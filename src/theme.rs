@@ -1,11 +1,11 @@
-//! 设计令牌：两套调色板（柔和石墨暗色、瓷白亮色）、字体名、尺寸。绘制代码只引用这里的字段和常量，不写色值和魔数。
+//! 设计令牌：两套调色板（柔和石墨暗色、瓷白亮色）、字体名、尺寸，以及呼吸、旋转、平滑滚动的快慢。绘制代码只引用这里的字段和常量，不写色值和魔数。
 
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
-/// 字体：全部用系统自带字体，不随程序带字体文件。缺少首选字体时退到括号里的备选
+/// 字体：不随程序带字体文件。界面文字用 Windows 11 自带的 Segoe UI Variable
 pub const FONT_UI: &str = "Segoe UI Variable Text";
-pub const FONT_UI_FALLBACK: &str = "Segoe UI";
 pub const FONT_DISPLAY: &str = "Segoe UI Variable Display";
+/// 等宽文字首选 Cascadia Mono；它不在 Windows 11 的系统组件里，不是每台机器都装着（常随开发工具装上），没有时用系统自带的 Consolas
 pub const FONT_MONO: &str = "Cascadia Mono";
 pub const FONT_MONO_FALLBACK: &str = "Consolas";
 /// 汉字回退字体：Segoe UI 系列不含汉字，统一落到它，避免系统挑出风格不一的字体
@@ -13,7 +13,9 @@ pub const FONT_CJK: &str = "Microsoft YaHei UI";
 
 /// 字号（DIP）
 pub const SIZE_BRAND: f32 = 14.5;
+pub const SIZE_SUB: f32 = 11.5;
 pub const SIZE_PROJECT: f32 = 13.5;
+pub const SIZE_COUNT: f32 = 11.0;
 pub const SIZE_TITLE: f32 = 13.5;
 pub const SIZE_LINE2: f32 = 11.5;
 pub const SIZE_SUMMARY: f32 = 12.0;
@@ -33,6 +35,18 @@ pub const BTN_GAP: f32 = 6.0;
 /// 按钮里图形的半边长和线宽
 pub const BTN_GLYPH: f32 = 5.0;
 pub const BTN_GLYPH_STROKE: f32 = 1.2;
+/// 应用名与副标题之间那道竖线：两侧的间距、竖线的高
+pub const BRAND_GAP: f32 = 9.0;
+pub const BRAND_SEP_H: f32 = 16.0;
+/// 主题按钮的太阳：中间圆的半径，光芒的道数，光芒的内端、外端到圆心的距离
+pub const SUN_R: f32 = 2.4;
+pub const SUN_RAYS: u32 = 8;
+pub const SUN_RAY_IN: f32 = 4.0;
+pub const SUN_RAY_OUT: f32 = 5.5;
+/// 主题按钮的月亮：外圆半径；外圆圆心相对按钮中心的偏移；挖去的同样大的圆，圆心相对外圆圆心的偏移
+pub const MOON_R: f32 = 4.6;
+pub const MOON_SHIFT: (f32, f32) = (-0.6, 0.6);
+pub const MOON_CUT: (f32, f32) = (3.4, -3.4);
 /// 细边框线宽
 pub const HAIRLINE: f32 = 1.0;
 
@@ -59,8 +73,9 @@ pub const LINE2_H: f32 = 16.0;
 pub const SUMMARY_H: f32 = 19.0;
 pub const ROW_PAD_B: f32 = 10.0;
 pub const ROW_H: f32 = ROW_PAD_T + TITLE_H + LINE_GAP + LINE2_H + LINE_GAP + SUMMARY_H + ROW_PAD_B + HAIRLINE;
-/// 状态图形：菱形边长、实心圆直径、圆环外径与线宽、空心小圆外径与线宽、半月外圆半径与挖去的圆半径及偏移
+/// 状态图形：菱形边长与圆角、实心圆直径、圆环外径与线宽、空心小圆外径与线宽、半月外圆半径与挖去的圆半径及偏移
 pub const GLYPH_DIAMOND: f32 = 8.0;
+pub const GLYPH_DIAMOND_R: f32 = 1.5;
 pub const GLYPH_DOT: f32 = 8.0;
 pub const GLYPH_RING: f32 = 11.0;
 pub const GLYPH_RING_STROKE: f32 = 1.5;
@@ -69,6 +84,14 @@ pub const GLYPH_MOON_R: f32 = 5.5;
 pub const GLYPH_MOON_CUT_R: f32 = 4.6;
 pub const GLYPH_MOON_CUT_DX: f32 = 2.6;
 pub const GLYPH_MOON_CUT_DY: f32 = -2.2;
+/// 运行中圆环那块图的边长：圆环外径四周各留 1 DIP，抗锯齿的边不被裁掉。静止和旋转的圆环都画在这样一块里
+pub const RING_ART: f32 = GLYPH_RING + 2.0;
+/// 卡片最后一行的竖轨左下角的圆角半径：竖轨贴在卡片边框里面，比卡片圆角小一个边框
+pub const RAIL_CORNER: f32 = R_MD - HAIRLINE;
+/// 项目头右端的计数：状态图形的边长、菱形的圆角，状态图形与数字的间距
+pub const COUNT_GLYPH: f32 = 6.0;
+pub const COUNT_DIAMOND_R: f32 = 1.0;
+pub const COUNT_GAP: f32 = 4.0;
 /// 主标题行右侧：各项之间的间距、状态标签的左右内边距、高、圆角
 pub const ITEM_GAP: f32 = 8.0;
 pub const PILL_PAD_X: f32 = 6.0;
@@ -83,13 +106,36 @@ pub const AGE_W: f32 = 30.0;
 /// 「主」标记的高、左右内边距
 pub const MAIN_TAG_H: f32 = 16.0;
 pub const MAIN_TAG_PAD_X: f32 = 5.0;
+/// 第二行：工作树名最宽多少；工作树名、「·」、分支图形之间的间距；分支图形与分支名的间距
+pub const DIR_MAX_W: f32 = 210.0;
+pub const LINE2_GAP: f32 = 6.0;
+pub const BRANCH_GAP: f32 = 4.0;
+/// 分支图形（取自原型的图标，坐标按 16 格的方格计）：边长、线宽；三个小圆的圆心和半径，主干的上下端，
+/// 分叉曲线的起点、两个控制点和终点
+pub const BRANCH_GLYPH: f32 = 11.0;
+pub const BRANCH_STROKE: f32 = 1.0;
+pub const BRANCH_GRID: f32 = 16.0;
+pub const BRANCH_DOTS: [(f32, f32); 3] = [(4.5, 3.5), (4.5, 12.5), (11.5, 6.5)];
+pub const BRANCH_DOT_R: f32 = 1.7;
+pub const BRANCH_TRUNK: [(f32, f32); 2] = [(4.5, 5.2), (4.5, 10.8)];
+pub const BRANCH_FORK: [(f32, f32); 4] = [(11.5, 8.2), (11.5, 10.3), (9.0, 10.6), (4.5, 10.6)];
+/// 休眠的行整体的不透明度；鼠标停在上面时
+pub const ASLEEP_ALPHA: f32 = 0.62;
+pub const ASLEEP_HOVER_ALPHA: f32 = 0.94;
+/// 呼吸：一个来回的秒数、最低的不透明度（最高是 1）；旋转：转一圈的秒数
+pub const BREATHE_SECS: f32 = 2.6;
+pub const BREATHE_MIN: f32 = 0.38;
+pub const SPIN_SECS: f32 = 1.15;
 /// 底栏：高度、左右内边距、状态点直径、点与文字的间距
 pub const STATUS_H: f32 = 28.0;
 pub const STATUS_PAD_X: f32 = 14.0;
 pub const STATUS_DOT: f32 = 6.0;
 pub const STATUS_DOT_GAP: f32 = 6.0;
-/// 滚轮每格滚动的距离；滚动条的宽、距右边、最短长度
+/// 滚轮每格滚动的距离；平滑滚动时一格滚到位的秒数（越接近越慢），离目标不足多少 DIP 时直接到位
 pub const WHEEL_STEP: f32 = 40.0;
+pub const SCROLL_SECS: f32 = 0.12;
+pub const SCROLL_SNAP: f32 = 0.5;
+/// 滚动条的宽、距右边、最短长度
 pub const SCROLLBAR_W: f32 = 3.0;
 pub const SCROLLBAR_MARGIN: f32 = 3.0;
 pub const SCROLLBAR_MIN: f32 = 16.0;
@@ -111,12 +157,16 @@ const fn rgba(v: u32, a: f32) -> D2D1_COLOR_F {
 
 /// 一套主题的颜色，绘制代码只引用这里的字段
 pub struct Theme {
+    /// 这套是不是暗色
+    pub dark: bool,
     /// 窗口底色
     pub bg: D2D1_COLOR_F,
     /// 项目卡片、顶栏、底栏
     pub surface: D2D1_COLOR_F,
     /// 项目头
     pub proj_head: D2D1_COLOR_F,
+    /// 项目头顶部的高光线
+    pub sheen: D2D1_COLOR_F,
     /// 悬停、按下
     pub raised: D2D1_COLOR_F,
     pub border: D2D1_COLOR_F,
@@ -148,9 +198,11 @@ pub struct Theme {
 
 /// 柔和石墨暗色
 const DARK: Theme = Theme {
+    dark: true,
     bg: hex(0x0F1218),
     surface: hex(0x1B202A),
     proj_head: hex(0x212835),
+    sheen: rgba(0xFFFFFF, 0.045),
     raised: hex(0x262E3D),
     border: rgba(0xD7E2F2, 0.12),
     border_soft: rgba(0xD7E2F2, 0.065),
@@ -176,9 +228,11 @@ const DARK: Theme = Theme {
 
 /// 瓷白亮色
 const LIGHT: Theme = Theme {
+    dark: false,
     bg: hex(0xE9EDF3),
     surface: hex(0xFFFFFF),
     proj_head: hex(0xF3F6FA),
+    sheen: rgba(0xFFFFFF, 0.85),
     raised: hex(0xE8EEF6),
     border: rgba(0x18263A, 0.13),
     border_soft: rgba(0x18263A, 0.07),

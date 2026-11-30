@@ -1,9 +1,13 @@
-//! 系统窗口的小工具：找到 Orca 的主窗口，把一个窗口切到前台。
+//! 只能问系统的事：找到 Orca 的主窗口、把一个窗口切到前台；系统现在是不是深色；接着哪些显示器、各自的工作区。
 //! Orca 没有把自己的窗口切到前台的入口，只能由 Deckline 按 Orca 的进程号找到窗口后来切。
 
-use windows::Win32::Foundation::{FALSE, HWND, LPARAM, TRUE};
+use windows::Win32::Foundation::{ERROR_SUCCESS, FALSE, HWND, LPARAM, RECT, TRUE};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Registry::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::BOOL;
+use windows::core::{BOOL, w};
+
+use crate::config::WorkArea;
 
 /// 找到 Orca 的主窗口
 pub fn orca_window(pid: u32) -> Option<HWND> {
@@ -37,5 +41,86 @@ pub fn raise(w: HWND) -> bool {
             let _ = ShowWindow(w, SW_RESTORE);
         }
         SetForegroundWindow(w).as_bool()
+    }
+}
+
+/// 系统现在是不是深色模式：看个性化设置里「应用」用不用浅色，读不到时按深色
+pub fn system_dark() -> bool {
+    let (mut light, mut size) = (0u32, 4u32);
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut light as *mut u32 as _),
+            Some(&mut size),
+        )
+    };
+    !(read == ERROR_SUCCESS && light == 1)
+}
+
+/// 一块显示器的设备名（如 `\\.\DISPLAY1`）和工作区
+fn monitor_info(h: HMONITOR) -> (String, WorkArea) {
+    let mut mi = MONITORINFOEXW { monitorInfo: MONITORINFO { cbSize: size_of::<MONITORINFOEXW>() as u32, ..Default::default() }, ..Default::default() };
+    unsafe {
+        let _ = GetMonitorInfoW(h, &mut mi as *mut MONITORINFOEXW as *mut MONITORINFO);
+    }
+    let w = mi.monitorInfo.rcWork;
+    (String::from_utf16_lossy(&mi.szDevice).trim_end_matches('\0').into(), (w.left, w.top, w.right, w.bottom))
+}
+
+/// 现在接着哪些显示器，各自能放窗口的区域：设备名（如 `\\.\DISPLAY1`）和工作区
+pub fn monitors() -> Vec<(String, WorkArea)> {
+    /// 每块显示器回调一次，收进列表
+    unsafe extern "system" fn add(h: HMONITOR, _: HDC, _: *mut RECT, lp: LPARAM) -> BOOL {
+        unsafe { (*(lp.0 as *mut Vec<HMONITOR>)).push(h) };
+        TRUE
+    }
+    let mut all = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(add), LPARAM(&mut all as *mut Vec<HMONITOR> as isize));
+    }
+    all.into_iter().map(monitor_info).collect()
+}
+
+/// 窗口现在在哪块显示器上：窗口矩形 `r` 所在（离它最近）的那块显示器的设备名和工作区
+pub fn monitor_of(r: &RECT) -> (String, WorkArea) {
+    monitor_info(unsafe { MonitorFromRect(r, MONITOR_DEFAULTTONEAREST) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_dark_is_the_opposite_of_the_apps_light_setting_and_dark_when_it_is_missing() {
+        // 用系统自带的 reg 命令另读一遍同一个设置来对照：值为 1 是浅色，为 0 或没有这一项都按深色
+        let out = std::process::Command::new("reg").args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "/v", "AppsUseLightTheme"]).output().expect("运行 reg 失败");
+        let light = out.status.success() && String::from_utf8_lossy(&out.stdout).split_whitespace().last() == Some("0x1");
+        assert_eq!(system_dark(), !light);
+    }
+
+    #[test]
+    fn each_display_has_a_name_and_a_work_area_and_a_window_belongs_to_the_display_it_is_on() {
+        let all = monitors();
+        assert!(!all.is_empty(), "至少接着一块显示器");
+        for (mon, work) in &all {
+            assert!(mon.starts_with(r"\\.\"), "设备名 {mon}");
+            assert!(work.2 > work.0 && work.3 > work.1, "工作区 {work:?}");
+            // 整个落在这块工作区里的窗口属于它
+            let r = RECT { left: work.0 + 10, top: work.1 + 10, right: work.0 + 110, bottom: work.1 + 110 };
+            assert_eq!(monitor_of(&r), (mon.clone(), *work));
+        }
+        // 主显示器的工作区在其中
+        let mut wa = RECT::default();
+        unsafe {
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut wa as *mut RECT as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).unwrap();
+        }
+        assert!(all.iter().any(|(_, work)| *work == (wa.left, wa.top, wa.right, wa.bottom)));
+        // 离所有显示器都很远的窗口算最近的那块
+        let far = RECT { left: -100_000, top: -100_000, right: -99_000, bottom: -99_000 };
+        assert!(all.contains(&monitor_of(&far)));
     }
 }

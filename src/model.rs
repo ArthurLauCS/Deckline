@@ -306,8 +306,10 @@ pub struct Row {
     /// 主工作区
     pub main: bool,
     pub title: String,
-    /// 工作树名 · 分支名；文件夹项目只有工作树名
-    pub line2: String,
+    /// 工作树名
+    pub dir: String,
+    /// 分支名；文件夹项目、游离头没有
+    pub branch: Option<String>,
     pub summary: String,
     pub summary_weak: bool,
     /// 代理标：类型和是否弱化，行跟随的那个代理在最前
@@ -317,10 +319,14 @@ pub struct Row {
     pub jump: Jump,
 }
 
-/// 界面上的一张卡片：一个项目和它的各行
+/// 界面上的一张卡片：一个项目、其中待确认和完成未看的行数，以及它的各行
 #[derive(Debug, Clone, PartialEq)]
 pub struct Card {
     pub name: String,
+    /// 待确认的行数
+    pub confirm: usize,
+    /// 完成未看的行数
+    pub unseen: usize,
     pub rows: Vec<Row>,
 }
 
@@ -543,7 +549,6 @@ fn jump_of(w: &Worktree) -> Jump {
 fn build_row(w: &Worktree, folder: bool, now: i64) -> Row {
     let first = primary(&w.agents);
     let (summary, summary_weak) = summary(w);
-    let line2 = if folder || w.branch.is_empty() { w.dir.clone() } else { format!("{} · {}", w.dir, w.branch) };
     // 行跟随的代理在最前，其余的弱化
     let others = w.agents.iter().filter(|a| !first.is_some_and(|f| std::ptr::eq(f, *a)));
     let marks = first.iter().map(|a| (a.kind, false)).chain(others.map(|a| (a.kind, true))).collect();
@@ -551,7 +556,8 @@ fn build_row(w: &Worktree, folder: bool, now: i64) -> Row {
         state: row_state(w),
         main: w.main,
         title: title(w),
-        line2,
+        dir: w.dir.clone(),
+        branch: (!folder && !w.branch.is_empty()).then(|| w.branch.clone()),
         summary,
         summary_weak,
         marks,
@@ -560,9 +566,13 @@ fn build_row(w: &Worktree, folder: bool, now: i64) -> Row {
     }
 }
 
-/// 把完整状态变成要显示的卡片和行
+/// 把完整状态变成要显示的卡片和行，并数出每个项目里待确认、完成未看的行数
 pub fn build_cards(snap: &Snapshot, now: i64) -> Vec<Card> {
-    let card = |p: &Project| Card { name: p.name.clone(), rows: p.rows.iter().map(|w| build_row(w, p.folder, now)).collect() };
+    let card = |p: &Project| {
+        let rows: Vec<Row> = p.rows.iter().map(|w| build_row(w, p.folder, now)).collect();
+        let count = |state: RowState| rows.iter().filter(|r| r.state == state).count();
+        Card { name: p.name.clone(), confirm: count(RowState::Confirm), unseen: count(RowState::Unseen), rows }
+    };
     snap.projects.iter().map(card).collect()
 }
 
@@ -1084,7 +1094,7 @@ mod tests {
         assert_eq!(r.state, RowState::Confirm);
         assert_eq!(r.title, "demo-app_log");
         assert_eq!(r.ago, "7m");
-        assert_eq!(r.line2, "demo-app_log · feat/log");
+        assert_eq!((r.dir.as_str(), r.branch.as_deref()), ("demo-app_log", Some("feat/log")));
         // 代理标：primary 在前、正常；另一个在后、弱化
         assert_eq!(r.marks, vec![(AgentKind::Agy, false), (AgentKind::Claude, true)]);
         // 摘要跟 primary：它没有回复
@@ -1103,8 +1113,8 @@ mod tests {
         assert_eq!((r.state, r.ago.as_str(), r.title.as_str()), (RowState::Idle, "3h", "scratch"));
         assert!(r.marks.is_empty());
         assert!(r.main);
-        // 分支为空（游离头）时只有工作树名，不带分隔点
-        assert_eq!(r.line2, "scratch");
+        // 分支为空（游离头）时只有工作树名，没有分支
+        assert_eq!((r.dir.as_str(), r.branch.as_deref()), ("scratch", None));
     }
 
     #[test]
@@ -1113,7 +1123,21 @@ mod tests {
         let cards = build_cards(&Snapshot { projects: vec![proj("notes", true, vec![w])] }, 0);
         assert_eq!(cards[0].rows.len(), 1);
         assert!(cards[0].rows[0].main);
-        assert_eq!(cards[0].rows[0].line2, "notes");
+        assert_eq!((cards[0].rows[0].dir.as_str(), cards[0].rows[0].branch.as_deref()), ("notes", None));
+    }
+
+    #[test]
+    fn build_cards_counts_confirm_and_unread_rows_of_each_project() {
+        let waiting = |dir: &str| Worktree { agents: vec![ag(AgentState::Waiting, true, false, 1)], ..row(dir, false) };
+        let unread = |dir: &str| Worktree { agents: vec![ag(AgentState::Done, true, true, 1)], ..row(dir, false) };
+        let working = |dir: &str| Worktree { agents: vec![ag(AgentState::Working, true, false, 1)], ..row(dir, false) };
+        let busy = proj("demo-app", false, vec![waiting("a"), unread("b"), working("c"), waiting("d"), row("e", true)]);
+        let quiet = proj("empty-app", false, vec![row("f", true)]);
+        let cards = build_cards(&Snapshot { projects: vec![busy, quiet] }, 0);
+        let states: Vec<RowState> = cards[0].rows.iter().map(|r| r.state).collect();
+        assert_eq!(states, [RowState::Confirm, RowState::Unseen, RowState::Running, RowState::Confirm, RowState::Idle]);
+        assert_eq!((cards[0].confirm, cards[0].unseen), (2, 1));
+        assert_eq!((cards[1].confirm, cards[1].unseen), (0, 0));
     }
 
     #[test]
