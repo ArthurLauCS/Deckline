@@ -30,7 +30,7 @@ use windows::core::*;
 
 use model::{Card, Jump, Snapshot};
 use sync::{Cmd, Msg, WM_APP_WAKE};
-use theme::{TOPBAR_H, Theme, WHEEL_STEP};
+use theme::{ROW_H, STATUS_H, TOPBAR_H, Theme, WHEEL_STEP};
 use view::{Fonts, Hit};
 
 /// 窗口类名；再次启动时按它找到已开的窗口
@@ -42,8 +42,10 @@ const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_POPUP.0 | WS_THICKFRAME.0 | WS_MINIM
 const EDGE: f32 = 6.0;
 /// 首次启动的窗口宽（DIP）
 const DEFAULT_W: f32 = 580.0;
-/// 最窄宽度（DIP）；高度的下限交给系统
+/// 最窄宽度（DIP）
 const MIN_W: f32 = 420.0;
+/// 最矮高度（DIP）：顶栏、底栏和一行。再矮底栏就会盖到顶栏的按钮上
+const MIN_H: f32 = TOPBAR_H + STATUS_H + ROW_H;
 /// 每分钟刷新相对时间的定时器编号和间隔（毫秒）
 const MINUTE_TIMER: usize = 1;
 const MINUTE_MS: u32 = 60_000;
@@ -139,6 +141,11 @@ fn edge_of(p: (i32, i32), r: (i32, i32, i32, i32), e: i32) -> Edge {
         (_, _, _, true) => Edge::Bottom,
         _ => Edge::None,
     }
+}
+
+/// 窗口能缩到的最小尺寸（宽、高，像素）
+fn min_size(scale: f32) -> (i32, i32) {
+    ((MIN_W * scale).ceil() as i32, (MIN_H * scale).ceil() as i32)
 }
 
 /// 首次启动的窗口矩形（左、上、宽、高，像素）：宽是 580 DIP 按缩放换算（最宽不超过工作区），
@@ -426,7 +433,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             WM_NCHITTEST => return app().nc_hit(lp),
             WM_GETMINMAXINFO => {
                 let mm = &mut *(lp.0 as *mut MINMAXINFO);
-                mm.ptMinTrackSize.x = (MIN_W * scale(hwnd)) as i32;
+                (mm.ptMinTrackSize.x, mm.ptMinTrackSize.y) = min_size(scale(hwnd));
             }
             // 按在可点区域上就捕获鼠标：抬起时即使已在窗口外也会送回来
             WM_LBUTTONDOWN => {
@@ -647,6 +654,14 @@ mod tests {
         assert_eq!(edge_of((106, 400), r, e), Edge::None);
         assert_eq!(edge_of((300, 56), r, e), Edge::None);
         assert_eq!(edge_of((300, 400), r, e), Edge::None);
+    }
+
+    #[test]
+    fn window_keeps_topbar_statusbar_and_one_row() {
+        // 最窄 420、最矮 152（顶栏 44 + 底栏 28 + 一行 80），按缩放换算成像素，不足一像素的进位
+        assert_eq!(min_size(1.0), (420, 152));
+        assert_eq!(min_size(1.5), (630, 228));
+        assert_eq!(min_size(1.25), (525, 190));
     }
 
     #[test]
