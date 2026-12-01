@@ -2,10 +2,15 @@
 //! Deckline：个人桌面应用，竖窗常驻在屏幕右侧。窗口没有系统标题栏，整块都是客户区：
 //! 顶栏空白处拖动窗口，四边四角改尺寸，右上角有最小化和关闭按钮；任务栏有按钮，没有托盘图标。
 //! 中间是 Orca 的项目和工作树列表（滚轮平滑滚动），单击一行就让 Orca 切到那个工作树和终端；底栏显示 Orca 的连接状态和提示。
-//! 窗口拖到哪、拉多大，下次启动照旧；主题跟随系统深浅色，点顶栏的主题按钮就换成另一套并记住。
+//! 项目可以按住头栏拖动排序、拖到另一个项目中间聚合成分组、拖进拖出分组；项目和分组都能折叠，分组能拆分、双击名字改名。
+//! 这些编排只记在本地设置里，重排、拆分、聚合、折叠都有过渡动画。
+//! 窗口拖到哪、拉多大，下次启动照旧（关闭和最小化时也记一次）；主题跟随系统深浅色，点顶栏的主题按钮就换成另一套并记住。
 
+mod board;
 mod config;
+mod deck;
 mod gfx;
+mod input;
 mod json;
 mod model;
 mod orca;
@@ -14,27 +19,30 @@ mod sys;
 mod theme;
 mod view;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
-use config::{Config, Place, WorkArea};
+use board::{Block, Span};
+use config::{Config, Place, WorkArea, tr};
+use deck::{Deck, Key, Target};
 use model::{Card, Jump, Snapshot};
 use sync::{Cmd, Msg, WM_APP_WAKE};
-use theme::{ROW_H, STATUS_H, TOPBAR_H, Theme, WHEEL_STEP};
-use view::{Fonts, Hit};
+use theme::{DRAG_START, EDGE_SPEED, EDGE_ZONE, MAKE_WAY_SECS, MOVE_SECS, RENAME_H, RENAME_PAD, ROW_H, SIZE_GROUP, STATUS_H, TOPBAR_H, Theme, WHEEL_STEP};
+use view::{Dragging, Fonts, Hit, Scene};
 
 /// 窗口类名；再次启动时按它找到已开的窗口
 const CLASS: PCWSTR = w!("DecklineMain");
@@ -77,14 +85,28 @@ pub struct App {
     pressed: Option<Hit>,
     /// Orca 最近一次交来的完整状态；断线后保留，用来每分钟重算相对时间
     snap: Option<Snapshot>,
-    /// 要显示的卡片，由 `snap` 算出
+    /// 要显示的卡片，由 `snap` 算出，按 Orca 的顺序
     cards: Vec<Card>,
+    /// 列表里的一块块：卡片按本地的编排（`cfg.deck`）排好、分好组
+    blocks: Vec<Block>,
+    /// 过渡动画：编排变了（重排、拆分、聚合、折叠）或拖动时插入处变了，各块从原来的位置滑到新位置；没在动时为空
+    tween: Option<Tween>,
+    /// 按在项目头、分组头上，还没抬起：移动够远就开始拖动；没按着时为空
+    drag: Option<Drag>,
+    /// 已向节拍要了一拍、还没送到：滚动、过渡动画和拖动时的自动滚动共用一串节拍，同一时刻最多要着一拍
+    beat_out: bool,
+    /// 改名的输入框开着
+    renaming: bool,
+    /// 怎么开改名的输入框：正式运行是 `input::ask`（另起一个进程），测试里换成只记下请求的
+    ask: fn(&input::Request, input::Done) -> bool,
+    /// 往界面送结果的通道的另一头：改名输入框的结果从这里送回
+    tx: Sender<Msg>,
     /// Orca 在线与否（一启动先当作在线，第一次同步失败时后台会通知）
     online: bool,
     /// 已请后台跳转、结果还没回来；这期间单击行不再发请求
     jumping: bool,
-    /// 上一下单击点在哪一行（工作树编号）和它的时间（窗口消息的毫秒数），用来认出双击的第二下；上一下没点在行上时为空
-    last_click: Option<(String, u32)>,
+    /// 上一下单击点在哪一行或哪个分组名上，和它的时间（窗口消息的毫秒数），用来认出双击的第二下；上一下点在别处时为空
+    last_click: Option<(Clicked, u32)>,
     /// 底栏提示，留到下一次单击（窗口内任何位置）或 Orca 断开；没有提示时为空
     notice: Option<String>,
     /// 画面现在的滚动量和要滚到的位置（DIP）
@@ -107,6 +129,45 @@ pub struct App {
     rx: Receiver<Msg>,
     /// 占用记录：只在带 `--trace <文件>` 启动时有
     trace: Option<Trace>,
+}
+
+/// 双击要认的单击对象：一行（按工作树编号认）或一个分组名（按分组编号认）
+#[derive(Clone, Debug, PartialEq)]
+enum Clicked {
+    Row(String),
+    Name(String),
+}
+
+/// 一次过渡动画：开始的时刻、走多久（秒），和各块在开始时的位置
+struct Tween {
+    start: Instant,
+    secs: f32,
+    from: HashMap<Key, Span>,
+}
+
+impl Tween {
+    /// 走到哪了（已缓动，0 到 1）
+    fn progress(&self) -> f32 {
+        board::ease(self.start.elapsed().as_secs_f32() / self.secs)
+    }
+}
+
+/// 按在头栏上的一次拖动
+struct Drag {
+    /// 被拖的那一块
+    key: Key,
+    /// 按下的位置（DIP，客户区坐标）
+    from: (f32, f32),
+    /// 按下时鼠标在头栏上沿以下多少（DIP）：影子跟着鼠标时保持这个距离
+    grab: f32,
+    /// 已经移动够远、真的在拖了；没开始时抬起算一次单击
+    active: bool,
+    /// 鼠标此刻的纵坐标（DIP，客户区坐标）
+    cursor_y: f32,
+    /// 现在松手会放到哪；编排不会变的落点不算，为空
+    target: Option<Target>,
+    /// 靠近列表区上下边自动滚动时，上一步的时刻
+    edge_at: Option<Instant>,
 }
 
 /// 占用记录最多逐帧记多少帧：量占用的脚本连续滚动约 16 秒，跟着 144 Hz 的显示器刷新也不到 2400 帧，这里留足；超出的帧只算进次数、最长和合计
@@ -244,6 +305,25 @@ fn want_dark(cfg: &Config) -> bool {
     cfg.theme.unwrap_or_else(sys::system_dark)
 }
 
+/// 拖动时自动滚动的速度（DIP/秒，向下为正）：鼠标纵坐标 `y` 离列表区 `area`（上沿、下沿）的上边或下边不到 `EDGE_ZONE` 时滚，越靠边越快，
+/// 出了列表区按最快算；其余时候为 0
+fn edge_speed(y: f32, area: (f32, f32)) -> f32 {
+    let (top, bottom) = area;
+    if y < top + EDGE_ZONE {
+        -EDGE_SPEED * ((top + EDGE_ZONE - y) / EDGE_ZONE).min(1.0)
+    } else if y > bottom - EDGE_ZONE {
+        EDGE_SPEED * ((y - bottom + EDGE_ZONE) / EDGE_ZONE).min(1.0)
+    } else {
+        0.0
+    }
+}
+
+/// 颜色写成 0xRRGGBB（不透明度不算）
+fn rgb(c: D2D1_COLOR_F) -> u32 {
+    let ch = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (ch(c.r) << 16) | (ch(c.g) << 8) | ch(c.b)
+}
+
 impl App {
     /// 请系统重画窗口
     fn invalidate(&self) {
@@ -289,7 +369,9 @@ impl App {
             let cursor = in_window.then(|| (pt.x as f32 / s, pt.y as f32 / s));
             self.gfx.dc.BeginDraw();
             let p = view::P { dc: &self.gfx.dc, br: &self.gfx.brush, theme: &self.theme, fonts: &self.fonts };
-            let frame = view::draw(&p, &self.cards, self.online, self.notice.as_deref(), self.scroll, cursor, size);
+            let dragging = self.dragging();
+            let scene = Scene { blocks: &self.blocks, tween: self.tween.as_ref().map(|t| (&t.from, t.progress())), drag: dragging.as_ref() };
+            let frame = view::draw(&p, &scene, self.online, self.notice.as_deref(), self.scroll, cursor, size);
             if self.gfx.dc.EndDraw(None, None).is_err() {
                 return self.reset_gfx();
             }
@@ -318,7 +400,7 @@ impl App {
             self.scroll = view::clamp_scroll(self.scroll, frame.content_h, size.1);
             self.scroll_to = view::clamp_scroll(self.scroll_to, frame.content_h, size.1);
             if let (Some(trace), Some(start), Some(raster)) = (&mut self.trace, started, raster) {
-                trace.frame(start, start.elapsed().as_secs_f64() * 1e3, raster.as_secs_f64() * 1e3, !self.cards.is_empty());
+                trace.frame(start, start.elapsed().as_secs_f64() * 1e3, raster.as_secs_f64() * 1e3, !self.blocks.is_empty());
             }
         }
     }
@@ -338,37 +420,85 @@ impl App {
         view::hit_at(&self.hits, pt.x as f32 / s, pt.y as f32 / s)
     }
 
-    /// 左键按下：记下按在哪个可点区域上（连同这一帧里它的跳转目标）。按在可点区域上时返回真，要捕获鼠标等它抬起
+    /// 左键按下：记下按在哪个可点区域上（连同这一帧里它的跳转目标）。Orca 在线、按在项目头或分组头（含分组名）上时，
+    /// 再记下这可能是一次拖动的开始。按在可点区域上时返回真，要捕获鼠标等它抬起
     fn press(&mut self, pt: POINT) -> bool {
         self.pressed = self.hit_at(pt).cloned();
+        self.drag = None;
+        let key = match &self.pressed {
+            Some(Hit::Head(k)) => Some(k.clone()),
+            Some(Hit::Name(g)) => Some(Key::Group(g.clone())),
+            _ => None,
+        };
+        if let Some(key) = key.filter(|_| self.online) {
+            let s = scale(self.hwnd);
+            let (x, y) = (pt.x as f32 / s, pt.y as f32 / s);
+            // 头栏的上沿取这一帧里那块头栏的可点区域
+            let head_top = self.hits.iter().find(|(_, hit)| *hit == Hit::Head(key.clone())).map_or(y, |(rc, _)| rc.top);
+            self.drag = Some(Drag { key, from: (x, y), grab: y - head_top, active: false, cursor_y: y, target: None, edge_at: None });
+        }
         self.pressed.is_some()
     }
 
-    /// 左键抬起，这是一次单击：抬起时还在按下的那个可点区域上就是点到了它，否则算点在空白处。`at` 是抬起的时间（窗口消息的毫秒数）
+    /// 左键抬起：正在拖动就放下；否则是一次单击，抬起时还在按下的那个可点区域上就是点到了它，否则算点在空白处。
+    /// `at` 是抬起的时间（窗口消息的毫秒数）
     fn release(&mut self, pt: POINT, at: u32) {
+        if self.drag.as_ref().is_some_and(|d| d.active) {
+            self.pressed = None;
+            return self.drop_drag();
+        }
+        self.drag = None;
         let target = self.pressed.take().filter(|hit| self.hit_at(pt) == Some(hit));
         self.click(target, at);
     }
 
     /// 一次单击：先清掉底栏提示；点在行上就请后台跳到它的终端，Orca 不在线、上一次跳转还没结束，或这是同一行在双击间隔内的第二下时不跳；
+    /// 双击分组名就改名；点在折叠按钮、「拆分分组」「移出组」「新建分组」上就改编排（Orca 不在线时不改）；
     /// 点在主题按钮上就换成另一套主题并记住；点在最小化、关闭按钮上就最小化、退出；点在别处不做别的。
-    /// `target` 是点到的可点区域，点在别处（空白处、项目名、底栏、顶栏拖动区、四边四角）为空；`at` 是这一下的时间（窗口消息的毫秒数）
+    /// `target` 是点到的可点区域，点在别处（空白处、底栏、顶栏拖动区、四边四角）为空；`at` 是这一下的时间（窗口消息的毫秒数）
     fn click(&mut self, target: Option<Hit>, at: u32) {
         if self.notice.take().is_some() {
             self.invalidate();
         }
-        // 每一下只和上一下比：这一下没点在行上，下一下就不是哪一行的第二下
+        // 每一下只和上一下比：这一下点在别处，下一下就不是哪一行、哪个分组名的第二下。
+        // 消息时间约 49.7 天绕回一次，按差值比
         let previous = self.last_click.take();
+        let second = |me: &Clicked| previous.as_ref().is_some_and(|(it, t)| it == me && at.wrapping_sub(*t) <= unsafe { GetDoubleClickTime() });
         match target {
-            // 同一行按工作树认：Orca 回得快时，第二下之前这一行的跳转目标可能已经变了。
-            // 消息时间约 49.7 天绕回一次，按差值比。请求送到了后台线程才算在跳转
+            // 同一行按工作树认：Orca 回得快时，第二下之前这一行的跳转目标可能已经变了。请求送到了后台线程才算在跳转
             Some(Hit::Row(to)) => {
                 let (Jump::Focus { worktree, .. } | Jump::Open { worktree, .. }) = &to;
-                let second = previous.is_some_and(|(row, t)| row == *worktree && at.wrapping_sub(t) <= unsafe { GetDoubleClickTime() });
-                self.last_click = Some((worktree.clone(), at));
-                if self.online && !self.jumping && !second {
+                let me = Clicked::Row(worktree.clone());
+                let again = second(&me);
+                self.last_click = Some((me, at));
+                if self.online && !self.jumping && !again {
                     self.jumping = self.cmd.send(Cmd::Jump(to)).is_ok();
                 }
+            }
+            // 第二下开始改名，之后重新数：紧接着的第三下不算又一次双击
+            Some(Hit::Name(g)) => {
+                let me = Clicked::Name(g.clone());
+                if !second(&me) {
+                    self.last_click = Some((me, at));
+                } else if self.online {
+                    self.rename(&g);
+                }
+            }
+            Some(Hit::NewGroup) if self.online => {
+                let shown: Vec<String> = self.cards.iter().map(|c| c.id.clone()).collect();
+                if !self.reshape(|d| d.new_group(&|id| shown.iter().any(|s| s == id)).is_some()) {
+                    self.notice = Some(tr("所有项目都已在分组中", "Every project is already in a group").to_string());
+                    self.invalidate();
+                }
+            }
+            Some(Hit::Fold(key)) if self.online => {
+                self.reshape(|d| d.toggle(&key));
+            }
+            Some(Hit::Split(g)) if self.online => {
+                self.reshape(|d| d.split(&g));
+            }
+            Some(Hit::Ungroup(p)) if self.online => {
+                self.reshape(|d| d.ungroup(&p));
             }
             // 两个按钮都只投递消息、不等它处理（和任务栏的最小化、关闭走同一条路）：
             // 最小化和销毁窗口都会把消息同步送回本窗口，不能在借着界面状态时直接做
@@ -385,8 +515,220 @@ impl App {
                 config::save(&self.data, &self.cfg);
                 self.retheme();
             }
-            None => {}
+            // 头栏、托盘、空白处，和 Orca 不在线时的编排按钮
+            _ => {}
         }
+    }
+
+    /// 改一次编排：`change` 改了编排（返回真）就存进设置、重排各块，各块从此刻画着的位置滑到新位置。改了返回真
+    fn reshape(&mut self, change: impl FnOnce(&mut Deck) -> bool) -> bool {
+        let from = self.drawn_spans();
+        if !change(&mut self.cfg.deck) {
+            return false;
+        }
+        config::save(&self.data, &self.cfg);
+        self.rebuild();
+        self.start_tween(from, MOVE_SECS);
+        true
+    }
+
+    /// 按卡片和编排重排各块；变了返回真
+    fn rebuild(&mut self) -> bool {
+        let blocks = board::arrange(&self.cards, &self.cfg.deck);
+        let changed = blocks != self.blocks;
+        self.blocks = blocks;
+        changed
+    }
+
+    /// 各块此刻画在哪：拖动时让出的空隙、过渡动画走到的位置都算上
+    fn drawn_spans(&self) -> HashMap<Key, Span> {
+        let target = self.drag.as_ref().and_then(|d| d.target.as_ref());
+        let (_, placed) = board::layout(&self.blocks, target, self.tween.as_ref().map(|t| (&t.from, t.progress())));
+        board::spans(&placed)
+    }
+
+    /// 开始一次过渡动画：各块从 `from` 用 `secs` 秒滑到排好的位置，每次显示器刷新画一帧
+    fn start_tween(&mut self, from: HashMap<Key, Span>, secs: f32) {
+        self.tween = Some(Tween { start: Instant::now(), secs, from });
+        self.invalidate();
+        self.want_beat();
+    }
+
+    /// 要下一拍；已经要着一拍时不再要
+    fn want_beat(&mut self) {
+        if !self.beat_out {
+            self.beat_out = true;
+            self.pacer.next();
+        }
+    }
+
+    /// 显示器刷新的一拍：滚动、过渡动画、拖动时的自动滚动各走一步；拖动中影子跟着鼠标画一帧。`refreshed` 为假时这一拍没等到刷新
+    fn beat(&mut self, refreshed: bool) {
+        self.tick_scroll(refreshed);
+        self.tick_tween();
+        self.tick_edge();
+        if self.drag_active() {
+            self.invalidate();
+        }
+    }
+
+    /// 过渡动画的一步：重画；还没走完就要下一拍。走完就停：最后一帧当场画掉，不在滚、不在拖时再像滚动停下那样交回连续绘制攒下的缓冲
+    fn tick_tween(&mut self) {
+        let Some(t) = &self.tween else { return };
+        let done = t.start.elapsed().as_secs_f32() >= t.secs;
+        self.invalidate();
+        if !done {
+            return self.want_beat();
+        }
+        self.tween = None;
+        if self.scroll_at.is_none() && !self.drag_active() {
+            self.paint();
+            self.gfx.trim();
+        }
+    }
+
+    /// 拖动中鼠标靠近列表区上下边时自动滚动的一步：越靠边越快；滚动了就重算落点、重画。还能接着滚就要下一拍，滚到头或离开边上就停
+    fn tick_edge(&mut self) {
+        let h = self.client_h();
+        let Some(d) = self.drag.as_mut().filter(|d| d.active) else { return };
+        let speed = edge_speed(d.cursor_y, view::list_area(h));
+        let now = Instant::now();
+        let secs = d.edge_at.map_or(0.0, |t| now.duration_since(t).as_secs_f32());
+        d.edge_at = (speed != 0.0).then_some(now);
+        if speed == 0.0 {
+            return;
+        }
+        let to = view::clamp_scroll(self.scroll + speed * secs, self.content_h, h);
+        if to != self.scroll {
+            (self.scroll, self.scroll_to) = (to, to);
+            self.retarget();
+            self.invalidate();
+        }
+        if view::clamp_scroll(to + speed.signum(), self.content_h, h) != to {
+            self.want_beat();
+        } else if let Some(d) = &mut self.drag {
+            d.edge_at = None;
+        }
+    }
+
+    /// 按着左键移动：按在头栏上移动够远就开始拖动（这一下不再算单击）；拖动中重算落点，影子等下一拍跟着鼠标画（一次显示器刷新最多画一帧），
+    /// 靠近列表区上下边时那一拍开始自动滚动。在拖动时返回真（这时没有悬停）
+    fn drag_move(&mut self, pt: POINT) -> bool {
+        let s = scale(self.hwnd);
+        let (x, y) = (pt.x as f32 / s, pt.y as f32 / s);
+        let Some(d) = &mut self.drag else { return false };
+        if !d.active {
+            if (x - d.from.0).hypot(y - d.from.1) < DRAG_START {
+                return false;
+            }
+            d.active = true;
+            self.pressed = None;
+        }
+        d.cursor_y = y;
+        self.retarget();
+        self.want_beat();
+        true
+    }
+
+    /// 按鼠标此刻的位置重算拖动的落点（编排不会变的落点不算）；落点变了，插入处的空隙就从此刻画着的位置滑过去
+    fn retarget(&mut self) {
+        let h = self.client_h();
+        let s = scale(self.hwnd);
+        let Some(d) = &self.drag else { return };
+        let y = d.cursor_y - view::list_area(h).0 + view::shown_scroll(self.scroll, self.content_h, h, s);
+        let placed = board::place(&self.blocks, None);
+        let target = board::target_at(&self.blocks, &placed, &d.key, y).filter(|t| self.cfg.deck.clone().put(&d.key, t));
+        if target != d.target {
+            let from = self.drawn_spans();
+            if let Some(d) = &mut self.drag {
+                d.target = target;
+            }
+            self.start_tween(from, MAKE_WAY_SECS);
+        }
+    }
+
+    /// 放下拖着的那一块：落点有效就改编排并存进设置；放没放成，各块都从此刻画着的位置（含让出的空隙）滑到排好的位置
+    fn drop_drag(&mut self) {
+        let from = self.drawn_spans();
+        let Some(d) = self.drag.take() else { return };
+        if let Some(t) = &d.target
+            && self.cfg.deck.put(&d.key, t)
+        {
+            config::save(&self.data, &self.cfg);
+            self.rebuild();
+        }
+        self.start_tween(from, MOVE_SECS);
+    }
+
+    /// 放弃拖动（Esc、鼠标被别的窗口抢走、Orca 断开、被拖的项目从 Orca 消失）：已经拖起来的，插入处的空隙收回去
+    fn cancel_drag(&mut self) {
+        if self.drag_active() {
+            let from = self.drawn_spans();
+            self.drag = None;
+            self.start_tween(from, MOVE_SECS);
+        }
+        self.drag = None;
+    }
+
+    /// 正在拖：按下后已经移动够远，拖起来了
+    fn drag_active(&self) -> bool {
+        self.drag.as_ref().is_some_and(|d| d.active)
+    }
+
+    /// 列表内容变了（Orca 送来新数据）之后的拖动：被拖的那一块不在了就放弃；拖起来了的，内容变短时先把滚动量收回到新内容之内，
+    /// 再按新的内容重算落点（不等下一帧量出新的内容高，落点总在鼠标下）
+    fn redrag(&mut self) {
+        let Some(d) = &self.drag else { return };
+        let (_, placed) = board::layout(&self.blocks, d.target.as_ref(), None);
+        if !placed.iter().any(|p| p.key == d.key) {
+            return self.cancel_drag();
+        }
+        if d.active {
+            let h = self.client_h();
+            self.content_h = board::content_height(&placed);
+            self.scroll = view::clamp_scroll(self.scroll, self.content_h, h);
+            self.scroll_to = view::clamp_scroll(self.scroll_to, self.content_h, h);
+            self.retarget();
+        }
+    }
+
+    /// 这一帧拖动的样子；没在拖（或还没拖起来）时为空
+    fn dragging(&self) -> Option<Dragging> {
+        let d = self.drag.as_ref().filter(|d| d.active)?;
+        Some(Dragging { key: d.key.clone(), ghost_top: d.cursor_y - d.grab, target: d.target.clone() })
+    }
+
+    /// 给分组 `id` 改名：在分组名上盖一个输入框（另一个进程，见 `input`），从分组名的左缘到「拆分分组」之前；
+    /// 改好的名字经通道送回来再改编排。输入框已经开着、这一帧里看不到这个分组名时什么都不做
+    fn rename(&mut self, id: &str) {
+        if self.renaming {
+            return;
+        }
+        let find = |want: Hit| self.hits.iter().find(|(_, hit)| *hit == want).map(|(rc, _)| *rc);
+        let (Some(name), Some(split)) = (find(Hit::Name(id.into())), find(Hit::Split(id.into()))) else { return };
+        let Some(group) = self.cfg.deck.groups().find(|g| g.id == id) else { return };
+        let s = scale(self.hwnd);
+        let px = |v: f32| (v * s).round() as i32;
+        let mid = (name.top + name.bottom) / 2.0;
+        let (left, right) = (name.left - RENAME_PAD, split.left - RENAME_PAD);
+        // 整个窗口都是客户区：客户区原点在屏幕上的位置
+        let mut origin = POINT::default();
+        unsafe {
+            let _ = ClientToScreen(self.hwnd, &mut origin);
+        }
+        let req = input::Request {
+            rect: (origin.x + px(left), origin.y + px(mid - RENAME_H / 2.0), px(right - left), px(RENAME_H)),
+            font_px: px(SIZE_GROUP),
+            colors: [rgb(self.theme.raised), rgb(self.theme.text), rgb(self.theme.accent)],
+            text: group.name.clone(),
+        };
+        let (tx, hwnd, gid) = (self.tx.clone(), self.hwnd.0 as usize, id.to_string());
+        self.renaming = (self.ask)(
+            &req,
+            Box::new(move |text| {
+                sync::deliver(&tx, Msg::Renamed(gid, text), hwnd);
+            }),
+        );
     }
 
     /// 取出后台线程送来的结果：新的列表内容或 Orca 断开就更新界面，跳转的结果交给专门的处理。
@@ -397,18 +739,29 @@ impl App {
         let mut raise = None;
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
+                // Orca 里新出现的项目收进编排，排到顶层末尾（不写设置：下次启动照样会收进来）
                 Msg::Data(snap) => {
-                    let cards = model::build_cards(&snap, now_ms());
-                    changed |= cards != self.cards || !self.online;
-                    self.cards = cards;
+                    let ids: Vec<&str> = snap.projects.iter().map(|p| p.id.as_str()).collect();
+                    self.cfg.deck.adopt(&ids);
+                    self.cards = model::build_cards(&snap, now_ms());
+                    changed |= self.rebuild() || !self.online;
+                    self.redrag();
                     self.online = true;
                     self.snap = Some(snap);
                 }
-                // 断线后保留最后的内容，由绘制整体变弱；底栏提示随断开消失，只显示「Orca 未运行」
+                // 断线后保留最后的内容，由绘制整体变弱；底栏提示随断开消失，只显示「Orca 未运行」。正在拖的放弃
                 Msg::Offline => {
                     changed |= self.online || self.notice.is_some();
                     self.online = false;
                     self.notice = None;
+                    self.cancel_drag();
+                }
+                // 改名的输入框关了：改好了就改编排
+                Msg::Renamed(id, text) => {
+                    self.renaming = false;
+                    if let Some(text) = text {
+                        self.reshape(|d| d.rename(&id, &text));
+                    }
                 }
                 Msg::Jumped(result) => {
                     if let Some(pid) = self.jumped(result) {
@@ -446,7 +799,7 @@ impl App {
         if to != self.scroll_to {
             if self.scroll_at.is_none() {
                 self.scroll_at = Some(Instant::now());
-                self.pacer.next();
+                self.want_beat();
             }
             self.scroll_to = to;
         }
@@ -454,8 +807,10 @@ impl App {
 
     /// 滚动动画的一步，显示器每刷新一次走一步：按离上一步过了多久向要滚到的位置挪一段，画面上的位置（取整到设备像素）变了才重画。
     /// 没到就要下一拍。到了就停下、不再要拍：窗口还在等的那次重画当场画掉，再让图形设备交回这一阵连续绘制攒下的内部缓冲，
-    /// 之后静置时既不重画也不碰设备。`refreshed` 为假时这一拍没等到刷新（屏幕关着、显示器断开等）：直接落到目标停下。没在滚时什么都不做
+    /// 之后静置时既不重画也不碰设备。`refreshed` 为假时这一拍没等到刷新（屏幕关着、显示器断开等）：直接落到目标停下。没在滚时什么都不做。
+    /// 每一拍都先经过这里：要着的那一拍已经送到
     fn tick_scroll(&mut self, refreshed: bool) {
+        self.beat_out = false;
         let Some(at) = self.scroll_at else { return };
         let now = Instant::now();
         let next = if refreshed { view::scroll_step(self.scroll, self.scroll_to, now.duration_since(at).as_secs_f32() * 1e3) } else { self.scroll_to };
@@ -464,9 +819,13 @@ impl App {
             self.invalidate();
         }
         self.scroll = next;
+        // 拖着的时候列表滚了：鼠标下的落点跟着变
+        if self.drag_active() {
+            self.retarget();
+        }
         if next != self.scroll_to {
             self.scroll_at = Some(now);
-            self.pacer.next();
+            self.want_beat();
             return;
         }
         self.scroll_at = None;
@@ -475,7 +834,10 @@ impl App {
         if self.redraw_pending() {
             self.paint();
         }
-        self.gfx.trim();
+        // 过渡动画还在走、正在拖时还要接着画，等它们停下再交回
+        if self.tween.is_none() && !self.drag_active() {
+            self.gfx.trim();
+        }
     }
 
     /// 客户区的高（DIP）
@@ -488,10 +850,10 @@ impl App {
     }
 
     /// 记下鼠标停在哪个可点区域上（鼠标不在任何区域上或已离开窗口时为空），画出来会变样才重画：
-    /// Orca 断开时行的悬停不变样，在行与行之间移动不重画
+    /// Orca 断开时列表里（行、头栏、托盘）的悬停不变样，在它们之间移动不重画；顶栏的按钮照样会亮
     fn hover(&mut self, target: Option<Hit>) {
         let online = self.online;
-        let lit = |h: &Option<Hit>| h.clone().filter(|h| online || !matches!(h, Hit::Row(_)));
+        let lit = |h: &Option<Hit>| h.clone().filter(|h| online || h.works_offline());
         let changed = lit(&target) != lit(&self.hover);
         self.hover = target;
         if changed {
@@ -502,9 +864,8 @@ impl App {
     /// 每分钟重算一次相对时间，文字变了才重画
     fn tick_minute(&mut self) {
         let Some(snap) = &self.snap else { return };
-        let cards = model::build_cards(snap, now_ms());
-        if cards != self.cards {
-            self.cards = cards;
+        self.cards = model::build_cards(snap, now_ms());
+        if self.rebuild() {
             self.invalidate();
         }
     }
@@ -583,7 +944,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 }
             }
             WM_TIMER if wp.0 == MINUTE_TIMER => app().tick_minute(),
-            gfx::WM_APP_FRAME => app().tick_scroll(wp.0 != 0),
+            gfx::WM_APP_FRAME => app().beat(wp.0 != 0),
             WM_MOUSEWHEEL => app().wheel((wp.0 >> 16) as i16 as f32 / 120.0),
             WM_MOUSEMOVE => {
                 let a = app();
@@ -593,8 +954,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     let _ = TrackMouseEvent(&mut track);
                     a.tracking = true;
                 }
-                a.hover(a.hit_at(lparam_pt(lp)).cloned());
+                // 拖动时没有悬停
+                let pt = lparam_pt(lp);
+                let hit = if a.drag_move(pt) { None } else { a.hit_at(pt).cloned() };
+                a.hover(hit);
             }
+            // Esc 放弃正在进行的拖动
+            WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => app().cancel_drag(),
             WM_MOUSELEAVE => {
                 let a = app();
                 a.tracking = false;
@@ -622,6 +988,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             // 拖动或缩放结束：记住位置和尺寸。最小化不发这条消息，记下的总是正常显示时的矩形
             WM_EXITSIZEMOVE => app().save_rect(),
+            // 关闭、最小化之前也记一次：用 Win+方向键贴靠、换屏挪过的位置也能记下。已经最小化时窗口不在原处，不记
+            WM_CLOSE if !IsIconic(hwnd).as_bool() => app().save_rect(),
+            WM_SYSCOMMAND if (wp.0 & 0xFFF0) as u32 == SC_MINIMIZE && !IsIconic(hwnd).as_bool() => app().save_rect(),
             // 系统设置变了，可能是深浅色：没有手动选过主题时跟着换。这条广播会连发很多次，主题没变就什么都不做
             WM_SETTINGCHANGE => app().retheme(),
             WM_NCHITTEST => return app().nc_hit(lp),
@@ -641,8 +1010,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             // 按在顶栏拖动区或四边四角：系统接着拖动或缩放窗口，抬起不会再送来，按下就算一次单击
             WM_NCLBUTTONDOWN => app().click(None, GetMessageTime() as u32),
-            // 按住期间鼠标被别的窗口抢走（弹窗、Alt+Tab）：放弃这次单击
-            WM_CAPTURECHANGED if lp.0 != hwnd.0 as isize => app().pressed = None,
+            // 按住期间鼠标被别的窗口抢走（弹窗、Alt+Tab）：放弃这次单击或拖动
+            WM_CAPTURECHANGED if lp.0 != hwnd.0 as isize => {
+                let a = app();
+                a.pressed = None;
+                a.cancel_drag();
+            }
             // 后台同步线程可能正在等管道：只通知它退出，不等它；等刷新的线程没人要节拍时停着不醒。
             // 消息循环结束后进程直接退出，两个线程随之结束；带 --trace 启动时先写下占用记录
             WM_DESTROY => {
@@ -727,8 +1100,12 @@ fn main() {
     std::panic::set_hook(Box::new(|info| {
         let _ = std::fs::write(std::env::temp_dir().join("deckline-crash.txt"), format!("{info}\n{}", std::backtrace::Backtrace::force_capture()));
     }));
-    // 不开窗口的验证：--dump <文件>。放在单实例检查之前，窗口开着时也能用
     let args: Vec<String> = std::env::args().collect();
+    // 改名用的输入框进程（见 `input`）：不建界面、不关输入法，放在单实例检查之前
+    if args.get(1).map(String::as_str) == Some(input::ARG) {
+        std::process::exit(input::run(&args[2..]));
+    }
+    // 不开窗口的验证：--dump <文件>。放在单实例检查之前，窗口开着时也能用
     if let Some(out) = config::arg(&args, "--dump") {
         std::process::exit(dump(out));
     }
@@ -788,7 +1165,7 @@ fn main() {
 
         // 后台同步线程：结果经通道送回，再发消息叫醒界面线程；线程只带窗口句柄的整数值
         let (tx, rx) = mpsc::channel();
-        let cmd = sync::spawn(hwnd.0 as usize, tx);
+        let cmd = sync::spawn(hwnd.0 as usize, tx.clone());
         // 界面状态交给 APP 持有到进程结束；main 自己不留引用，之后只有窗口过程借它
         APP = Box::into_raw(Box::new(App {
             hwnd,
@@ -804,6 +1181,13 @@ fn main() {
             pressed: None,
             snap: None,
             cards: Vec::new(),
+            blocks: Vec::new(),
+            tween: None,
+            drag: None,
+            beat_out: false,
+            renaming: false,
+            ask: input::ask,
+            tx,
             online: true,
             jumping: false,
             last_click: None,
@@ -890,8 +1274,8 @@ mod tests {
 
     #[test]
     fn a_chosen_theme_wins_and_without_a_choice_the_system_decides() {
-        assert!(want_dark(&Config { theme: Some(true), place: None }));
-        assert!(!want_dark(&Config { theme: Some(false), place: None }));
+        assert!(want_dark(&Config { theme: Some(true), ..Default::default() }));
+        assert!(!want_dark(&Config { theme: Some(false), ..Default::default() }));
         assert_eq!(want_dark(&Config::default()), sys::system_dark());
     }
 
@@ -955,6 +1339,13 @@ mod tests {
                 pressed: None,
                 snap: None,
                 cards: Vec::new(),
+                blocks: Vec::new(),
+                tween: None,
+                drag: None,
+                beat_out: false,
+                renaming: false,
+                ask: fake_ask,
+                tx: tx.clone(),
                 online: true,
                 jumping: false,
                 last_click: None,
@@ -977,7 +1368,7 @@ mod tests {
     /// 后台送来一份完整状态：一个个项目，各行是 `ids` 里的工作树，都没有代理会话（单击时只打开工作树）
     fn snap(projects: &[&[&str]]) -> Snapshot {
         let worktree = |id: &&str| model::Worktree { id: id.to_string(), dir: id.to_string(), branch: "main".into(), main: false, inactive: false, last_activity: 0, agents: Vec::new() };
-        let project = |(i, ids): (usize, &&[&str])| model::Project { name: format!("demo-app-{i}"), folder: false, rows: ids.iter().map(worktree).collect() };
+        let project = |(i, ids): (usize, &&[&str])| model::Project { id: format!("p-{i}"), name: format!("demo-app-{i}"), folder: false, rows: ids.iter().map(worktree).collect() };
         Snapshot { projects: projects.iter().enumerate().map(project).collect() }
     }
 
@@ -1311,7 +1702,12 @@ mod tests {
             app.hover(Some(Hit::Row(open(id))));
             assert!(!app.redraw_pending(), "断开时移到行 {id} 上却重画");
         }
-        // 按钮断开时照样会亮：移上去、移开都重画
+        // 「新建分组」断开时点了没用，也不亮
+        painted(&app);
+        app.hover(Some(Hit::NewGroup));
+        assert!(!app.redraw_pending(), "断开时移到「新建分组」上却重画");
+        app.hover(None);
+        // 主题、最小化、关闭断开时照样会亮：移上去、移开都重画
         for target in [Some(Hit::Close), None] {
             painted(&app);
             app.hover(target);
@@ -1729,6 +2125,401 @@ mod tests {
         }
         app.paint();
         assert_eq!(recorded(&app), Some((2, Some(at))));
+    }
+
+    thread_local! {
+        /// 这个测试线程里要过的改名输入框
+        static ASKED: std::cell::RefCell<Vec<input::Request>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// 测试用的「开改名输入框」：不开进程，只记下请求，当作开成了。结果由用例自己经通道送回
+    fn fake_ask(req: &input::Request, _done: input::Done) -> bool {
+        ASKED.with(|a| a.borrow_mut().push(req.clone()));
+        true
+    }
+
+    /// 上次取过以来要过的改名输入框
+    fn asked() -> Vec<input::Request> {
+        ASKED.with(|a| a.take())
+    }
+
+    /// 项目 `id` 这一块
+    fn project(id: &str) -> Key {
+        Key::Project(id.into())
+    }
+
+    /// 现在从上往下排着的各块
+    fn keys(app: &App) -> Vec<Key> {
+        app.blocks.iter().map(Block::key).collect()
+    }
+
+    /// 最近一帧里 `want` 的可点区域
+    fn rect_of(app: &App, want: &Hit) -> D2D_RECT_F {
+        app.hits.iter().find(|(_, hit)| hit == want).map(|(rc, _)| *rc).unwrap_or_else(|| panic!("这一帧里没有 {want:?}"))
+    }
+
+    /// 窗口里纵坐标 `y`（DIP）、横坐标在列表中间的一点（像素）
+    fn at_y(app: &App, y: f32) -> POINT {
+        let s = scale(app.hwnd);
+        POINT { x: (200.0 * s).round() as i32, y: (y * s).round() as i32 }
+    }
+
+    /// 最近一帧里点下去正好落在 `want` 上的一点（像素）：在它的可点区域中间那条线上从右往左找，避开叠在它上面的按钮
+    fn spot(app: &App, want: &Hit) -> POINT {
+        let s = scale(app.hwnd);
+        let rc = rect_of(app, want);
+        let y = (rc.top + rc.bottom) / 2.0;
+        let mut x = rc.right - 2.0;
+        while x > rc.left + 2.0 {
+            let pt = POINT { x: (x * s).round() as i32, y: (y * s).round() as i32 };
+            if app.hit_at(pt) == Some(want) {
+                return pt;
+            }
+            x -= 1.0;
+        }
+        panic!("{want:?} 整个被别的可点区域盖住了");
+    }
+
+    /// 当作过渡动画已经走完，画一帧：可点区域都在排好的位置上（实际使用时两下点击之间动画早已走完）
+    fn settle(app: &mut App) {
+        app.tween = None;
+        app.paint();
+    }
+
+    /// 在最近一帧里 `hit` 的可点区域上单击；`at` 是抬起的时间
+    fn click_on(app: &mut App, hit: &Hit, at: u32) {
+        let pt = spot(app, hit);
+        click_at(app, pt, at);
+    }
+
+    /// 在 `from` 按下左键，经 `via` 各点移到最后一点抬起；`at` 是抬起的时间
+    fn drag(app: &mut App, from: POINT, via: &[POINT], at: u32) {
+        assert!(app.press(from), "按在 {from:?} 上不是可点区域");
+        for &pt in via {
+            app.drag_move(pt);
+        }
+        app.release(*via.last().unwrap_or(&from), at);
+    }
+
+    /// 后台送来一份列表，画一帧；用例要写设置时用 `TempDir` 收拾。窗口不显示、够高，项目都放得下
+    fn board_app(rows: &[usize]) -> (App, Receiver<Cmd>, Sender<Msg>) {
+        let (mut app, cmds, tx) = test_app();
+        put_on(&mut app, hidden_window((0, 0, 400, 900)));
+        show(&mut app, &tx, rows);
+        (app, cmds, tx)
+    }
+
+    /// 项目 `p` 第 `k` 行的可点区域（各行都只打开工作树）
+    fn row_of(app: &App, p: usize, k: usize) -> D2D_RECT_F {
+        rect_of(app, &Hit::Row(open(&format!("wt-{p}-{k}"))))
+    }
+
+    #[test]
+    fn dragging_a_project_head_past_another_moves_it_there_remembers_it_and_slides_into_place() {
+        let (mut app, cmds, _tx) = board_app(&[1, 1, 1]);
+        let _data = config::TempDir(app.data.clone());
+        let from = spot(&app, &Hit::Head(project("p-0")));
+        // 落在最后一个项目的下沿附近：放到它后面
+        let below = at_y(&app, row_of(&app, 2, 0).bottom - 2.0);
+        assert!(app.press(from));
+        // 挪动不到 DRAG_START：还不算拖起来
+        assert!(!app.drag_move(POINT { x: from.x + 2, y: from.y + 1 }));
+        assert!(app.dragging().is_none());
+        assert!(app.drag_move(below));
+        let shown = app.dragging().expect("拖起来了");
+        assert_eq!(shown.target, Some(Target::Root { anchor: project("p-2"), after: true }));
+        // 影子跟着鼠标，按住的那一点相对影子不变
+        let grab = from.y as f32 / scale(app.hwnd) - rect_of(&app, &Hit::Head(project("p-0"))).top;
+        assert!((shown.ghost_top - (below.y as f32 / scale(app.hwnd) - grab)).abs() < 1e-3);
+        app.release(below, apart(0));
+        assert_eq!(keys(&app), [project("p-1"), project("p-2"), project("p-0")]);
+        assert!(app.drag.is_none() && app.tween.is_some(), "放下后滑到新位置");
+        // 写进了设置，下次启动还是这个顺序；拖动不算单击，不发跳转
+        assert_eq!(config::load(&app.data).deck, app.cfg.deck);
+        assert!(jumps_sent(&cmds).is_empty());
+    }
+
+    #[test]
+    fn dropping_a_project_on_the_middle_of_another_makes_a_group_of_the_two() {
+        let (mut app, _cmds, _tx) = board_app(&[1, 1, 1]);
+        let _data = config::TempDir(app.data.clone());
+        let head = rect_of(&app, &Hit::Head(project("p-1")));
+        let middle = at_y(&app, (head.top + row_of(&app, 1, 0).bottom) / 2.0);
+        let from = spot(&app, &Hit::Head(project("p-0")));
+        drag(&mut app, from, &[middle], apart(0));
+        let groups: Vec<&deck::Group> = app.cfg.deck.groups().collect();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].members, ["p-1", "p-0"]);
+        assert_eq!(keys(&app), [Key::Group(groups[0].id.clone()), project("p-2")]);
+        assert_eq!(config::load(&app.data).deck, app.cfg.deck);
+    }
+
+    #[test]
+    fn a_drag_put_back_where_it_was_changes_nothing_and_writes_nothing() {
+        let (mut app, _cmds, _tx) = board_app(&[1, 1]);
+        let from = spot(&app, &Hit::Head(project("p-0")));
+        // 拖起来，在自己身上放下
+        drag(&mut app, from, &[POINT { x: from.x, y: from.y + 10 }], apart(0));
+        assert_eq!(keys(&app), [project("p-0"), project("p-1")]);
+        assert!(!app.data.exists(), "没改编排却写了设置");
+    }
+
+    #[test]
+    fn escape_losing_the_mouse_or_orca_going_away_cancels_a_drag_without_moving_anything() {
+        let (mut app, _cmds, tx) = board_app(&[1, 1, 1]);
+        let from = spot(&app, &Hit::Head(project("p-0")));
+        let below = at_y(&app, row_of(&app, 2, 0).bottom - 2.0);
+        // Esc、鼠标被抢走走的是 cancel_drag；Orca 断开经通道送来
+        for offline in [false, true] {
+            assert!(app.press(from));
+            assert!(app.drag_move(below));
+            if offline {
+                tx.send(Msg::Offline).unwrap();
+                app.drain();
+            } else {
+                app.cancel_drag();
+            }
+            assert!(app.drag.is_none() && app.dragging().is_none(), "断开 {offline}");
+            assert!(app.tween.is_some(), "让出的空隙收回去");
+            // 之后抬起不放下，也不算单击
+            app.release(below, apart(offline as u32));
+            assert_eq!(keys(&app), [project("p-0"), project("p-1"), project("p-2")], "断开 {offline}");
+        }
+        assert!(!app.data.exists());
+    }
+
+    #[test]
+    fn while_orca_is_offline_nothing_on_the_board_can_be_dragged_or_rearranged() {
+        let (mut app, _cmds, tx) = board_app(&[1, 1]);
+        tx.send(Msg::Offline).unwrap();
+        app.drain();
+        let (head, fold, new_group) = (spot(&app, &Hit::Head(project("p-0"))), spot(&app, &Hit::Fold(project("p-0"))), spot(&app, &Hit::NewGroup));
+        let below = at_y(&app, row_of(&app, 1, 0).bottom - 2.0);
+        drag(&mut app, head, &[below], apart(0));
+        click_at(&mut app, fold, apart(1));
+        click_at(&mut app, new_group, apart(2));
+        assert_eq!(keys(&app), [project("p-0"), project("p-1")]);
+        assert!(app.cfg.deck.folded.is_empty());
+        assert!(!app.data.exists());
+    }
+
+    #[test]
+    fn the_fold_button_folds_and_unfolds_a_project_and_remembers_it() {
+        let (mut app, _cmds, _tx) = board_app(&[2, 1]);
+        let _data = config::TempDir(app.data.clone());
+        let fold = spot(&app, &Hit::Fold(project("p-0")));
+        for (n, folded) in [true, false].into_iter().enumerate() {
+            click_at(&mut app, fold, apart(n as u32));
+            assert_eq!(app.cfg.deck.folded.contains(&"p-0".to_string()), folded, "第 {} 下", n + 1);
+            assert!(app.tween.is_some(), "折叠、展开有过渡");
+            assert_eq!(config::load(&app.data).deck, app.cfg.deck);
+        }
+    }
+
+    #[test]
+    fn new_group_split_and_move_out_rearrange_the_board_and_say_so_when_nothing_is_left_to_group() {
+        let (mut app, _cmds, _tx) = board_app(&[1, 1]);
+        let _data = config::TempDir(app.data.clone());
+        // 新建分组：第一个项目原地变成只有它的一个分组
+        click_on(&mut app, &Hit::NewGroup, apart(0));
+        let first = app.cfg.deck.groups().next().map(|g| g.id.clone()).expect("建了分组");
+        assert_eq!(keys(&app), [Key::Group(first.clone()), project("p-1")]);
+        settle(&mut app);
+        // 再建一个就轮到第二个项目；所有项目都在分组里时底栏说明
+        click_on(&mut app, &Hit::NewGroup, apart(1));
+        assert_eq!(app.cfg.deck.groups().count(), 2);
+        settle(&mut app);
+        click_on(&mut app, &Hit::NewGroup, apart(2));
+        assert_eq!(app.cfg.deck.groups().count(), 2);
+        assert!(app.notice.is_some(), "没有可建分组的项目时没有说明");
+        // 拆分第一个分组：项目回到原处
+        click_on(&mut app, &Hit::Split(first), apart(3));
+        assert_eq!(keys(&app)[0], project("p-0"));
+        settle(&mut app);
+        // 把第二个项目移出它的分组：空了的分组随之去掉
+        click_on(&mut app, &Hit::Ungroup("p-1".into()), apart(4));
+        assert_eq!(keys(&app), [project("p-0"), project("p-1")]);
+        assert_eq!(config::load(&app.data).deck, app.cfg.deck);
+    }
+
+    #[test]
+    fn a_double_click_on_a_group_name_opens_one_input_box_over_it_and_the_typed_name_is_kept() {
+        let (mut app, _cmds, tx) = board_app(&[1, 1]);
+        let _data = config::TempDir(app.data.clone());
+        click_on(&mut app, &Hit::NewGroup, apart(0));
+        settle(&mut app);
+        let gid = app.cfg.deck.groups().next().map(|g| g.id.clone()).expect("建了分组");
+        let old = app.cfg.deck.groups().next().map(|g| g.name.clone()).unwrap_or_default();
+        let name = spot(&app, &Hit::Name(gid.clone()));
+        // 单击不改名；双击间隔之内的第二下开输入框，盖在分组名上，里面是原来的名字
+        click_at(&mut app, name, apart(1));
+        assert!(asked().is_empty());
+        click_at(&mut app, name, apart(1) + double_click_ms() / 2);
+        let req = asked();
+        assert_eq!(req.len(), 1);
+        assert_eq!(req[0].text, old);
+        let (s, rc) = (scale(app.hwnd), rect_of(&app, &Hit::Name(gid.clone())));
+        // 窗口不缩放、贴在屏幕原点：左缘比分组名往左 RENAME_PAD，和分组名垂直居中对齐，右边到「拆分分组」之前
+        let split = rect_of(&app, &Hit::Split(gid.clone()));
+        let px = |v: f32| (v * s).round() as i32;
+        let mid = (rc.top + rc.bottom) / 2.0;
+        assert_eq!(req[0].rect, (px(rc.left - RENAME_PAD), px(mid - RENAME_H / 2.0), px(split.left - rc.left), px(RENAME_H)));
+        assert!(app.renaming);
+        // 输入框开着时再双击：不开第二个
+        click_at(&mut app, name, apart(3));
+        click_at(&mut app, name, apart(3) + 1);
+        assert!(asked().is_empty());
+        // 改好了：去掉首尾空白和换行后记下
+        tx.send(Msg::Renamed(gid.clone(), Some("  游戏项目\r\n".into()))).unwrap();
+        app.drain();
+        assert!(!app.renaming);
+        assert_eq!(app.cfg.deck.groups().next().map(|g| g.name.as_str()), Some("游戏项目"));
+        assert_eq!(config::load(&app.data).deck, app.cfg.deck);
+        // 取消（Esc）或改成空的：名字不变；之后又能开输入框
+        for text in [None, Some("   ".to_string())] {
+            tx.send(Msg::Renamed(gid.clone(), text)).unwrap();
+            app.drain();
+            assert_eq!(app.cfg.deck.groups().next().map(|g| g.name.as_str()), Some("游戏项目"));
+        }
+        click_at(&mut app, name, apart(5));
+        click_at(&mut app, name, apart(5) + 1);
+        assert_eq!(asked().len(), 1);
+    }
+
+    #[test]
+    fn projects_new_in_orca_join_the_end_of_the_board_and_the_arrangement_is_kept() {
+        let (mut app, _cmds, tx) = board_app(&[1, 1]);
+        // 用户把第二个项目拖到了最前面
+        assert!(app.cfg.deck.move_project("p-1", &Target::Root { anchor: project("p-0"), after: false }));
+        app.rebuild();
+        // Orca 里多了一个项目：排到最后，原来的顺序不动；收进来不写设置
+        show(&mut app, &tx, &[1, 1, 1]);
+        assert_eq!(keys(&app), [project("p-1"), project("p-0"), project("p-2")]);
+        assert!(!app.data.exists());
+    }
+
+    #[test]
+    fn near_the_top_or_bottom_of_the_list_a_drag_scrolls_faster_the_closer_it_gets() {
+        let area = (44.0, 500.0);
+        assert_eq!(edge_speed(200.0, area), 0.0);
+        assert_eq!(edge_speed(44.0 + EDGE_ZONE, area), 0.0);
+        assert_eq!(edge_speed(44.0 + EDGE_ZONE / 2.0, area), -EDGE_SPEED / 2.0);
+        assert_eq!(edge_speed(500.0 - EDGE_ZONE / 4.0, area), EDGE_SPEED * 0.75);
+        // 出了列表区按最快算
+        assert_eq!(edge_speed(0.0, area), -EDGE_SPEED);
+        assert_eq!(edge_speed(900.0, area), EDGE_SPEED);
+    }
+
+    #[test]
+    fn dragging_at_the_bottom_edge_scrolls_the_list_and_retargets_until_the_end() {
+        let (mut app, _cmds, tx) = test_app();
+        put_on(&mut app, hidden_window((0, 0, 400, 300)));
+        show(&mut app, &tx, &[4, 4, 4, 4]);
+        let from = spot(&app, &Hit::Head(project("p-0")));
+        assert!(app.press(from));
+        // 拖到窗口最下面：列表区之外，按最快滚
+        assert!(app.drag_move(at_y(&app, 299.0)));
+        let target = app.drag.as_ref().and_then(|d| d.target.clone());
+        // 当作离上一步过了 0.1 秒
+        let mut steps = 0;
+        while app.scroll < app.content_h - (300.0 - TOPBAR_H - STATUS_H) {
+            if let Some(d) = &mut app.drag {
+                d.edge_at = Some(Instant::now() - std::time::Duration::from_millis(100));
+            }
+            let before = app.scroll;
+            app.tick_edge();
+            assert!(app.scroll > before, "第 {} 步没滚", steps + 1);
+            steps += 1;
+            assert!(steps <= 100, "滚了 {steps} 步还没到底");
+        }
+        assert_eq!(app.scroll, app.scroll_to);
+        assert_ne!(app.drag.as_ref().and_then(|d| d.target.clone()), target, "滚动后落点跟着变");
+        // 到底就不再要拍
+        assert!(app.drag.as_ref().is_some_and(|d| d.edge_at.is_none()));
+        app.cancel_drag();
+    }
+
+    #[test]
+    fn a_wheel_turned_while_dragging_moves_the_drop_point_with_the_list() {
+        let (mut app, _cmds, tx) = test_app();
+        put_on(&mut app, hidden_window((0, 0, 400, 400)));
+        show(&mut app, &tx, &[1, 1, 1, 1, 1, 1]);
+        let from = spot(&app, &Hit::Head(project("p-0")));
+        assert!(app.press(from));
+        // 拖到第二个项目的中间，离列表区上下边都远，不会自动滚
+        let second = rect_of(&app, &Hit::Head(project("p-1")));
+        assert!(app.drag_move(at_y(&app, second.bottom + 20.0)));
+        let before = app.drag.as_ref().and_then(|d| d.target.clone());
+        assert!(before.is_some());
+        // 鼠标不动，滚轮往下滚三格：滚动动画每走一步，落点跟着鼠标下的内容变
+        app.wheel(-3.0);
+        while app.scroll_at.is_some() {
+            step_after(&mut app, 16.0);
+        }
+        assert!(app.scroll > 0.0);
+        let after = app.drag.as_ref().and_then(|d| d.target.clone());
+        assert!(after.is_some() && after != before, "滚动前落点 {before:?}，滚动后 {after:?}");
+        app.cancel_drag();
+    }
+
+    #[test]
+    fn a_dragged_project_that_leaves_orca_ends_the_drag_and_one_that_stays_keeps_it() {
+        let (mut app, _cmds, tx) = board_app(&[1, 1, 1]);
+        // 拖着最后一个项目时 Orca 又送来一份内容：它还在，接着拖
+        assert!(app.press(spot(&app, &Hit::Head(project("p-2")))));
+        assert!(app.drag_move(at_y(&app, row_of(&app, 0, 0).bottom - 2.0)));
+        show(&mut app, &tx, &[1, 1, 1]);
+        assert!(app.drag_active());
+        // 它从 Orca 消失了：放弃拖动，松手什么都不改
+        show(&mut app, &tx, &[1, 1]);
+        assert!(app.drag.is_none());
+        app.release(at_y(&app, 100.0), apart(0));
+        assert!(!app.data.exists(), "放弃了的拖动却改了编排");
+        // 按住还没拖起来时它消失：之后移动也不会拖起来
+        assert!(app.press(spot(&app, &Hit::Head(project("p-1")))));
+        show(&mut app, &tx, &[1]);
+        assert!(!app.drag_move(at_y(&app, 300.0)));
+        assert!(app.drag.is_none());
+    }
+
+    #[test]
+    fn while_dragging_a_mouse_move_is_drawn_at_the_next_display_refresh() {
+        let (mut app, _cmds, tx) = test_app();
+        put_on(&mut app, offscreen_window(400, 900));
+        show(&mut app, &tx, &[1, 1, 1]);
+        let from = spot(&app, &Hit::Head(project("p-0")));
+        assert!(app.press(from));
+        assert!(app.drag_move(POINT { x: from.x, y: from.y + 10 }));
+        // 落点没变的移动：不当场重画，要一拍
+        painted(&app);
+        assert!(app.drag_move(POINT { x: from.x, y: from.y + 12 }));
+        assert!(!app.redraw_pending(), "鼠标一动就重画");
+        // 那一拍来了才画
+        let refreshed = gfx::next_beat(app.hwnd).expect("没要到拍");
+        app.beat(refreshed);
+        assert!(app.redraw_pending());
+        app.cancel_drag();
+    }
+
+    #[test]
+    fn after_a_transition_ends_nothing_more_is_drawn_and_no_beats_are_asked() {
+        let (mut app, _cmds, tx) = test_app();
+        put_on(&mut app, offscreen_window(400, 900));
+        show(&mut app, &tx, &[2, 1]);
+        let _data = config::TempDir(app.data.clone());
+        click_on(&mut app, &Hit::Fold(project("p-0")), apart(0));
+        assert!(app.tween.is_some());
+        // 每拍画一帧，走完就停
+        let mut beats = 0;
+        while app.tween.is_some() {
+            let refreshed = gfx::next_beat(app.hwnd).unwrap_or_else(|| panic!("第 {} 拍没来", beats + 1));
+            app.beat(refreshed);
+            beats += 1;
+            assert!(beats <= 200, "过了 {beats} 拍动画还没走完");
+        }
+        // 最后一帧当场画掉：不再等着重画，也不再要拍
+        assert!(!app.redraw_pending());
+        assert!(gfx::no_beat(app.hwnd), "动画走完还有节拍");
     }
 
     /// 这个进程已提交的私有内存（字节）：任务管理器里的「提交大小」，量测脚本里的「私有字节」

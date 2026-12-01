@@ -145,6 +145,79 @@ pub const TEXT_MEASURE_H: f32 = 64.0;
 /// 断线后整个列表变弱：盖在上面的底色罩的不透明度
 pub const OFFLINE_VEIL: f32 = 0.55;
 
+/// 分组外框：边线宽、圆角、左侧色条宽；分组头高（含下边线）；托盘的上、右、下、左内边距；组内项目卡片之间的间距
+pub const GROUP_BORDER: f32 = 1.5;
+pub const R_LG: f32 = 10.0;
+/// 分组色条有几种颜色（见 `Theme::group_color`）
+pub const GROUP_COLORS: u8 = 4;
+pub const GROUP_BAR_W: f32 = 3.5;
+pub const GROUP_HEAD_H: f32 = 38.0;
+pub const GROUP_PAD_T: f32 = 12.0;
+pub const GROUP_PAD_R: f32 = 10.0;
+pub const GROUP_PAD_B: f32 = 12.0;
+pub const GROUP_PAD_L: f32 = 13.0;
+pub const GROUP_GAP: f32 = 13.0;
+/// 分组名、分组名后的项目数的字号；项目数与分组名的间距
+pub const SIZE_GROUP: f32 = 13.0;
+pub const GROUP_COUNT_GAP: f32 = 8.0;
+/// 折叠按钮：边长；里面的箭头（取自原型，坐标按 12 格的方格计）：边长、线宽、三个点
+pub const CHEV_BTN: f32 = 22.0;
+pub const CHEV_GLYPH: f32 = 11.0;
+pub const CHEV_STROKE: f32 = 1.7;
+pub const CHEV_GRID: f32 = 12.0;
+pub const CHEV_POINTS: [(f32, f32); 3] = [(2.6, 4.4), (6.0, 7.8), (9.4, 4.4)];
+/// 拖动手柄的六个小点：点的半径，点阵（取自原型，6×12）的左缘距头栏左缘、点阵的高，三行两列的圆心
+pub const DOTS_R: f32 = 1.0;
+pub const DOTS_X: f32 = 3.0;
+pub const DOTS_H: f32 = 12.0;
+pub const DOTS_AT: [(f32, f32); 6] = [(1.5, 2.0), (4.5, 2.0), (1.5, 6.0), (4.5, 6.0), (1.5, 10.0), (4.5, 10.0)];
+pub const DOTS_ALPHA: f32 = 0.9;
+/// 头栏里的文字按钮（拆分分组、移出组）：高、左右内边距、字号；分组头不悬停时它的不透明度
+pub const TOOL_H: f32 = 22.0;
+pub const TOOL_PAD_X: f32 = 7.0;
+pub const SIZE_TOOL: f32 = 11.5;
+pub const GROUP_TOOLS_ALPHA: f32 = 0.72;
+/// 顶栏的「新建分组」：左右内边距、图标边长、图标与文字的间距、字号；图标的线宽、文件夹的轮廓和中间的加号（一竖一横的两端），
+/// 按 `ICON_GRID` 的格子（取自原型）
+pub const SOFT_PAD_X: f32 = 10.0;
+pub const SOFT_ICON: f32 = 13.0;
+pub const SOFT_GAP: f32 = 6.0;
+pub const SIZE_SOFT: f32 = 12.0;
+pub const SOFT_ICON_STROKE: f32 = 1.5;
+pub const SOFT_FOLDER: [(f32, f32); 6] = [(2.0, 4.5), (6.5, 4.5), (8.0, 6.0), (14.0, 6.0), (14.0, 12.5), (2.0, 12.5)];
+pub const SOFT_PLUS: [[(f32, f32); 2]; 2] = [[(8.0, 8.3), (8.0, 11.1)], [(6.6, 9.7), (9.4, 9.7)]];
+/// 小图标（新建分组、聚合提示条）画在多少格见方的格子上
+pub const ICON_GRID: f32 = 16.0;
+/// 放文字的区域比量出来的字宽多留多少：免得浮点误差让最后一个字被裁掉
+pub const TEXT_SLACK: f32 = 1.0;
+/// 拖动：鼠标按下后移动多少 DIP 才算开始拖；插入处让出的空隙、插入线的粗细；被拖的那一块的不透明度；
+/// 跟着鼠标的影子的不透明度；离列表区上下边多近时自动滚、最快每秒滚多少
+pub const DRAG_START: f32 = 4.0;
+pub const INSERT_GAP: f32 = 12.0;
+pub const INSERT_LINE: f32 = 2.0;
+pub const DRAGGED_ALPHA: f32 = 0.4;
+pub const GHOST_ALPHA: f32 = 0.94;
+pub const EDGE_ZONE: f32 = 40.0;
+pub const EDGE_SPEED: f32 = 900.0;
+/// 落点在顶层项目卡片的上、下多大比例里算放在它前、后，中间算聚合
+pub const MERGE_EDGE: f32 = 0.26;
+/// 聚合提示：虚线框线宽、虚线的线段与间隔；中间提示条的左右内边距、高、字号、图标边长、图标与文字的间距；
+/// 图标的两个小方块（`ICON_GRID` 的格子）
+pub const VEIL_STROKE: f32 = 1.5;
+pub const VEIL_DASH: [f32; 2] = [4.0, 3.0];
+pub const MERGE_PAD_X: f32 = 12.0;
+pub const MERGE_H: f32 = 26.0;
+pub const SIZE_MERGE: f32 = 12.0;
+pub const MERGE_ICON: f32 = 13.0;
+pub const MERGE_GAP: f32 = 6.0;
+pub const MERGE_ICON_RECTS: [(f32, f32, f32, f32); 2] = [(3.0, 4.0, 7.0, 12.0), (9.0, 4.0, 13.0, 12.0)];
+/// 改名的输入框：比分组名左缘往左、比「拆分分组」左缘往左各多少（和输入框里文字的左空差不多，字就落在原来的位置），和它的高
+pub const RENAME_PAD: f32 = SIZE_GROUP / 2.0;
+pub const RENAME_H: f32 = 26.0;
+/// 过渡动画：重排、拆分、聚合、折叠展开走多久，拖动时让位走多久
+pub const MOVE_SECS: f32 = 0.24;
+pub const MAKE_WAY_SECS: f32 = 0.13;
+
 /// 不透明的色值（原型里的 #RRGGBB 写法）
 const fn hex(v: u32) -> D2D1_COLOR_F {
     rgba(v, 1.0)
@@ -194,6 +267,22 @@ pub struct Theme {
     /// 代理标的颜色
     pub agent_claude: D2D1_COLOR_F,
     pub agent_agy: D2D1_COLOR_F,
+    /// 强调色（湖钴青）和它的浅底、半透明线
+    pub accent: D2D1_COLOR_F,
+    pub accent_soft: D2D1_COLOR_F,
+    pub accent_line: D2D1_COLOR_F,
+    /// 分组：托盘底色、分组头底色、外框线
+    pub group_well: D2D1_COLOR_F,
+    pub group_head: D2D1_COLOR_F,
+    pub group_border: D2D1_COLOR_F,
+}
+
+impl Theme {
+    /// 分组色条的颜色：编号依次是强调色、完成未看的绿、待确认的橙、AGY 的蓝（取自原型），越界的按 0
+    pub fn group_color(&self, n: u8) -> D2D1_COLOR_F {
+        let all: [D2D1_COLOR_F; GROUP_COLORS as usize] = [self.accent, self.done, self.confirm, self.agent_agy];
+        all.get(n as usize).copied().unwrap_or(self.accent)
+    }
 }
 
 /// 柔和石墨暗色
@@ -224,6 +313,12 @@ const DARK: Theme = Theme {
     sleep: hex(0x727D8F),
     agent_claude: hex(0xDF9476),
     agent_agy: hex(0x84B8F2),
+    accent: hex(0x52BEDE),
+    accent_soft: rgba(0x52BEDE, 0.13),
+    accent_line: rgba(0x52BEDE, 0.45),
+    group_well: hex(0x141922),
+    group_head: hex(0x19202C),
+    group_border: rgba(0x52BEDE, 0.28),
 };
 
 /// 瓷白亮色
@@ -254,6 +349,12 @@ const LIGHT: Theme = Theme {
     sleep: hex(0x7C899B),
     agent_claude: hex(0xA95434),
     agent_agy: hex(0x2862B0),
+    accent: hex(0x147491),
+    accent_soft: rgba(0x147491, 0.09),
+    accent_line: rgba(0x147491, 0.38),
+    group_well: hex(0xDFE5EE),
+    group_head: hex(0xD5DDE9),
+    group_border: rgba(0x147491, 0.34),
 };
 
 impl Theme {

@@ -1,19 +1,24 @@
 //! 界面文字的语言；本地设置（手动选的主题、记住的窗口位置）的结构、读写与换算；命令行参数的取值和设置放在哪个目录。
 //! 全部界面文字都经 `tr` 取，中英文各写一份。
 //! 设置存在数据目录下的 config.txt 里，每行一个键和值，中间一个竖线：`theme|dark` 或 `theme|light`；
-//! `place|设备名|左|上|右|下`，是窗口四条边在那块显示器工作区里的比例。键名和值的写法发布后不再改。
-//! 这里不碰窗口；设置文件之外的文件不读不写。
+//! `place|设备名|左|上|右|下`，是窗口四条边在那块显示器工作区里的比例；之后是项目编排的几种行（写法见 `deck`）。
+//! 键名和值的写法发布后不再改。这里不碰窗口；设置文件之外的文件不读不写。
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
+
+use crate::deck::Deck;
 
 /// 界面用英文（真）还是中文（假）
 static EN: AtomicBool = AtomicBool::new(false);
 
 /// 设置文件的名字，放在数据目录下
 const FILE: &str = "config.txt";
+/// 写设置时先写到这个临时文件
+const TEMP_FILE: &str = "config.txt.tmp";
 
 /// 显示器的工作区（能放窗口的区域）：左、上、右、下，像素
 pub type WorkArea = (i32, i32, i32, i32);
@@ -36,6 +41,8 @@ pub struct Config {
     pub theme: Option<bool>,
     /// 记住的窗口位置
     pub place: Option<Place>,
+    /// 项目编排（顶层顺序、分组、折叠）；没有编排过时为空，项目照 Orca 的顺序平铺
+    pub deck: Deck,
 }
 
 /// 记住的窗口位置：所在显示器的设备名（如 `\\.\DISPLAY1`），和窗口左、上、右、下四条边在它工作区里的比例
@@ -49,9 +56,14 @@ impl Config {
     /// 把配置文件的文字读成设置：认不出的行和值跳过，缺的项取默认（主题跟随系统、没有记住的位置）
     pub fn parse(text: &str) -> Config {
         let mut c = Config::default();
+        // 编排的组内项目行归最近一个分组行
+        let mut group = None;
         // 用记事本存成带 BOM 的 UTF-8 时第一行前面多一个 BOM，不去掉就读不出第一项
         for line in text.trim_start_matches('\u{feff}').lines() {
             let Some((key, value)) = line.split_once('|') else { continue };
+            if c.deck.read(key, value, &mut group) {
+                continue;
+            }
             match (key, value) {
                 ("theme", "dark") => c.theme = Some(true),
                 ("theme", "light") => c.theme = Some(false),
@@ -67,10 +79,11 @@ impl Config {
                 _ => {}
             }
         }
+        c.deck.finish_reading();
         c
     }
 
-    /// 把设置写成配置文件的文字：只写手动选过的主题和记住过的位置；用 `parse` 读回来与原来相等
+    /// 把设置写成配置文件的文字：只写手动选过的主题、记住过的位置和编排过的项目；用 `parse` 读回来与原来相等
     pub fn to_text(&self) -> String {
         let mut s = String::new();
         if let Some(dark) = self.theme {
@@ -79,7 +92,7 @@ impl Config {
         if let Some(Place { mon, frac: [l, t, r, b] }) = &self.place {
             s += &format!("place|{mon}|{l}|{t}|{r}|{b}\n");
         }
-        s
+        s + &self.deck.to_text()
     }
 }
 
@@ -100,13 +113,29 @@ pub fn to_px(frac: [f32; 4], work: WorkArea) -> (i32, i32, i32, i32) {
 
 /// 读回上次保存的设置：数据目录 `dir` 下的设置文件不在或读不了时是默认设置
 pub fn load(dir: &Path) -> Config {
-    Config::parse(&std::fs::read_to_string(dir.join(FILE)).unwrap_or_default())
+    Config::parse(&decode(&std::fs::read(dir.join(FILE)).unwrap_or_default()))
 }
 
-/// 把设置写进数据目录 `dir` 下的设置文件：目录不在就建，写不了时不报错
+/// 设置文件的内容换成文字。本程序写的是 UTF-8；手改过的文件也认：带 BOM 的 UTF-8、UTF-16（记事本、PowerShell 存的），
+/// 和别的编码（认不出的字换成替换符，每一行的格式还在，编排不会整份丢掉）
+fn decode(bytes: &[u8]) -> String {
+    match bytes {
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        [0xFF, 0xFE, rest @ ..] => String::from_utf16_lossy(&rest.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect::<Vec<_>>()),
+        [0xFE, 0xFF, rest @ ..] => String::from_utf16_lossy(&rest.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes(*c)).collect::<Vec<_>>()),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+/// 把设置写进数据目录 `dir` 下的设置文件：目录不在就建，写不了时不报错。
+/// 先写到旁边的临时文件、落到盘上，再整个换过去：写到一半断电、崩溃时，原来的设置文件还是完整的
 pub fn save(dir: &Path, cfg: &Config) {
     let _ = std::fs::create_dir_all(dir);
-    let _ = std::fs::write(dir.join(FILE), cfg.to_text());
+    let tmp = dir.join(TEMP_FILE);
+    let written = std::fs::File::create(&tmp).and_then(|mut f| f.write_all(cfg.to_text().as_bytes()).and_then(|()| f.sync_all()));
+    if written.is_ok() {
+        let _ = std::fs::rename(&tmp, dir.join(FILE));
+    }
 }
 
 /// 命令行 `args` 里紧跟在 `key` 后面的那一项
@@ -160,11 +189,16 @@ mod tests {
 
     #[test]
     fn settings_written_out_read_back_the_same() {
+        let mut arranged = Deck::default();
+        arranged.adopt(&["p-a", "p-b", "p-c"]);
+        arranged.move_project("p-c", &crate::deck::Target::Merge("p-a".into()));
+        arranged.toggle(&crate::deck::Key::Project("p-b".into()));
         let samples = [
             Config::default(),
-            Config { theme: Some(true), place: None },
-            Config { theme: Some(false), place: place(r"\\.\DISPLAY2", [-0.25, 0.0, 0.302_083_3, 1.0]) },
-            Config { theme: None, place: place(r"\\.\DISPLAY1", [0.697_916_7, 0.04, 1.0, 0.961_538_5]) },
+            Config { theme: Some(true), ..Default::default() },
+            Config { theme: Some(false), place: place(r"\\.\DISPLAY2", [-0.25, 0.0, 0.302_083_3, 1.0]), ..Default::default() },
+            Config { theme: None, place: place(r"\\.\DISPLAY1", [0.697_916_7, 0.04, 1.0, 0.961_538_5]), ..Default::default() },
+            Config { theme: Some(true), place: place(r"\\.\DISPLAY1", [0.5, 0.0, 1.0, 1.0]), deck: arranged },
         ];
         for c in samples {
             assert_eq!(Config::parse(&c.to_text()), c);
@@ -175,12 +209,16 @@ mod tests {
     fn file_has_one_key_and_value_per_line_split_by_a_bar_and_only_what_was_chosen() {
         // 没有手动选过主题、没有拖动过窗口：一行都没有
         assert_eq!(Config::default().to_text(), "");
-        assert_eq!(Config { theme: Some(true), place: None }.to_text(), "theme|dark\n");
-        assert_eq!(Config { theme: Some(false), place: None }.to_text(), "theme|light\n");
+        assert_eq!(Config { theme: Some(true), ..Default::default() }.to_text(), "theme|dark\n");
+        assert_eq!(Config { theme: Some(false), ..Default::default() }.to_text(), "theme|light\n");
         // 位置：设备名和左、上、右、下四个比例，竖线隔开
         let at = place(r"\\.\DISPLAY1", [0.5, 0.0, 1.0, 0.75]);
-        assert_eq!(Config { theme: None, place: at.clone() }.to_text(), "place|\\\\.\\DISPLAY1|0.5|0|1|0.75\n");
-        assert_eq!(Config { theme: Some(true), place: at }.to_text(), "theme|dark\nplace|\\\\.\\DISPLAY1|0.5|0|1|0.75\n");
+        assert_eq!(Config { place: at.clone(), ..Default::default() }.to_text(), "place|\\\\.\\DISPLAY1|0.5|0|1|0.75\n");
+        assert_eq!(Config { theme: Some(true), place: at.clone(), ..Default::default() }.to_text(), "theme|dark\nplace|\\\\.\\DISPLAY1|0.5|0|1|0.75\n");
+        // 编排过的项目接在后面
+        let mut deck = Deck::default();
+        deck.adopt(&["p-a"]);
+        assert_eq!(Config { theme: Some(true), place: at, deck }.to_text(), "theme|dark\nplace|\\\\.\\DISPLAY1|0.5|0|1|0.75\nproject|p-a\n");
     }
 
     #[test]
@@ -188,9 +226,9 @@ mod tests {
         assert_eq!(Config::parse(""), Config::default());
         // 记事本存的带 BOM、换行是回车换行；认不出的行和缺了一个比例的位置跳过，其余照读
         let text = "\u{feff}theme|light\r\nnot a setting\r\nlang|en\r\nplace|\\\\.\\DISPLAY1|0.1|0.2|0.9\r\n";
-        assert_eq!(Config::parse(text), Config { theme: Some(false), place: None });
+        assert_eq!(Config::parse(text), Config { theme: Some(false), ..Default::default() });
         let text = "theme|blue\nplace|\\\\.\\DISPLAY2|0.25|0|0.5|1\n";
-        assert_eq!(Config::parse(text), Config { theme: None, place: place(r"\\.\DISPLAY2", [0.25, 0.0, 0.5, 1.0]) });
+        assert_eq!(Config::parse(text), Config { place: place(r"\\.\DISPLAY2", [0.25, 0.0, 0.5, 1.0]), ..Default::default() });
         // 主题只认 dark、light；位置要正好四个有限的数
         for bad in [
             "theme",
@@ -229,10 +267,12 @@ mod tests {
         // 还没保存过：默认设置
         assert_eq!(load(&data), Config::default());
         // 目录不在就建；写进 config.txt，读回来一样
-        let first = Config { theme: Some(false), place: place(r"\\.\DISPLAY1", [0.6, 0.0, 1.0, 1.0]) };
+        let first = Config { theme: Some(false), place: place(r"\\.\DISPLAY1", [0.6, 0.0, 1.0, 1.0]), ..Default::default() };
         save(&data, &first);
         assert_eq!(std::fs::read_to_string(data.join("config.txt")).unwrap_or_default(), first.to_text());
         assert_eq!(load(&data), first);
+        // 写完不留临时文件
+        assert!(!data.join(TEMP_FILE).exists());
         // 再存一次整个换掉
         let second = Config { theme: Some(true), ..first.clone() };
         save(&data, &second);
@@ -243,6 +283,32 @@ mod tests {
         save(&blocked, &first);
         assert_eq!(std::fs::read_to_string(&blocked).unwrap(), "x");
         assert_eq!(load(&blocked), Config::default());
+    }
+
+    #[test]
+    fn a_hand_edited_settings_file_in_another_encoding_still_keeps_its_groups() {
+        let text = "theme|light
+group|g1|1|0|游戏
+member|p-1
+project|p-2
+";
+        let want = Config::parse(text);
+        assert_eq!(want.deck.groups().count(), 1);
+        let utf16 = |be: bool| text.encode_utf16().flat_map(move |u| if be { u.to_be_bytes() } else { u.to_le_bytes() }).collect::<Vec<u8>>();
+        // 带 BOM 的 UTF-8，和带 BOM 的 UTF-16（小端、大端）：原样读回
+        for (name, bytes) in [("UTF-8 BOM", [&[0xEF, 0xBB, 0xBF][..], text.as_bytes()].concat()), ("UTF-16LE", [&[0xFF, 0xFE][..], &utf16(false)].concat()), ("UTF-16BE", [&[0xFE, 0xFF][..], &utf16(true)].concat())] {
+            assert_eq!(Config::parse(&decode(&bytes)), want, "{name}");
+        }
+        // 别的编码（这里是 GBK 的「游戏」）：组名认不出，分组、成员、顺序和主题都还在
+        let gbk = [&b"theme|light
+group|g1|1|0|"[..], &[0xD3, 0xCE, 0xCF, 0xB7], b"
+member|p-1
+project|p-2
+"].concat();
+        let read = Config::parse(&decode(&gbk));
+        assert_eq!(read.theme, want.theme);
+        assert_eq!(read.deck.groups().map(|g| (&g.id, &g.members)).collect::<Vec<_>>(), want.deck.groups().map(|g| (&g.id, &g.members)).collect::<Vec<_>>());
+        assert_eq!(read.deck.items.len(), want.deck.items.len());
     }
 
     #[test]

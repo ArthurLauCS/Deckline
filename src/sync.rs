@@ -30,7 +30,7 @@ pub enum Cmd {
     Quit,
 }
 
-/// 后台线程交给界面线程的结果
+/// 交给界面线程的结果，都经同一条通道、由 `deliver` 送去：后台同步线程的同步和跳转结果，以及改名输入框的等待线程送回的名字
 pub enum Msg {
     /// 新的完整状态（和上次不同，或刚恢复连接）
     Data(Snapshot),
@@ -38,6 +38,8 @@ pub enum Msg {
     Offline,
     /// 一次跳转结束：成功带 Orca 的进程号；失败带底栏提示文字，Orca 断开造成的失败不带
     Jumped(Result<u32, Option<String>>),
+    /// 分组改名的输入框关了（由输入框的等待线程送来，不经后台同步线程）：分组编号，和改好的名字（取消时为空）
+    Renamed(String, Option<String>),
 }
 
 /// 后台线程的同步状态
@@ -217,7 +219,7 @@ pub fn spawn(hwnd: usize, tx: Sender<Msg>) -> Sender<Cmd> {
 }
 
 /// 把一个结果交给界面线程，再发消息叫醒它去取；界面那头已经关了时返回假
-fn deliver(tx: &Sender<Msg>, msg: Msg, hwnd: usize) -> bool {
+pub fn deliver(tx: &Sender<Msg>, msg: Msg, hwnd: usize) -> bool {
     if tx.send(msg).is_err() {
         return false;
     }

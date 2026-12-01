@@ -14,6 +14,8 @@ pub struct Snapshot {
 /// 一个项目（Orca 侧边栏里的一个仓库或文件夹）
 #[derive(Debug, Clone, PartialEq)]
 pub struct Project {
+    /// Orca 的项目编号；Deckline 的编排按它记
+    pub id: String,
     pub name: String,
     /// 文件夹项目：不是 Git 仓库，只有主工作区一行
     pub folder: bool,
@@ -241,7 +243,7 @@ fn project(r: &Repo, worktrees: &[(String, f64, Worktree)]) -> Project {
         main_first.then(higher_first).then_with(|| a.1.dir.cmp(&b.1.dir)).then_with(|| a.1.id.cmp(&b.1.id))
     });
     let rows = rows.into_iter().map(|(_, w)| w.clone()).collect();
-    Project { name: r.name.clone(), folder: r.folder, rows }
+    Project { id: r.id.clone(), name: r.name.clone(), folder: r.folder, rows }
 }
 
 /// 把项目和工作树拼成一份排好序的完整状态：项目按 Orca 的手动顺序平铺（分组展开成它自己的项目，后面接它的各个子分组，逐层如此），
@@ -322,7 +324,11 @@ pub struct Row {
 /// 界面上的一张卡片：一个项目、其中待确认和完成未看的行数，以及它的各行
 #[derive(Debug, Clone, PartialEq)]
 pub struct Card {
+    /// Orca 的项目编号
+    pub id: String,
     pub name: String,
+    /// 折叠着：只显示项目头（由 Deckline 的编排定，这里拼卡片时一律展开）
+    pub folded: bool,
     /// 待确认的行数
     pub confirm: usize,
     /// 完成未看的行数
@@ -571,7 +577,7 @@ pub fn build_cards(snap: &Snapshot, now: i64) -> Vec<Card> {
     let card = |p: &Project| {
         let rows: Vec<Row> = p.rows.iter().map(|w| build_row(w, p.folder, now)).collect();
         let count = |state: RowState| rows.iter().filter(|r| r.state == state).count();
-        Card { name: p.name.clone(), confirm: count(RowState::Confirm), unseen: count(RowState::Unseen), rows }
+        Card { id: p.id.clone(), name: p.name.clone(), folded: false, confirm: count(RowState::Confirm), unseen: count(RowState::Unseen), rows }
     };
     snap.projects.iter().map(card).collect()
 }
@@ -1080,7 +1086,7 @@ mod tests {
     }
 
     fn proj(name: &str, folder: bool, rows: Vec<Worktree>) -> Project {
-        Project { name: name.into(), folder, rows }
+        Project { id: format!("p-{name}"), name: name.into(), folder, rows }
     }
 
     #[test]
