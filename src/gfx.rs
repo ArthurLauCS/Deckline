@@ -310,6 +310,14 @@ impl Gfx {
         }
     }
 
+    /// 把整个画面（连同挂在它下面的动效图层）上下挪 `y` 像素（向上为负）：交给合成器，不重画。吸顶收起、滑出时用
+    pub fn slide(&self, s: &Surface, y: f32) -> Result<()> {
+        unsafe {
+            s.visual.SetOffsetY2(y)?;
+            self.dcomp.Commit()
+        }
+    }
+
     /// 交换链 `swap` 的缓冲改成 `w`×`h` 像素；缓冲还绑在绘制目标上时改不了，所以先解绑
     pub fn resize(&self, swap: &IDXGISwapChain1, w: u32, h: u32) -> Result<()> {
         unsafe {

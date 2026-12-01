@@ -7,11 +7,15 @@ use std::collections::BTreeSet;
 
 use crate::config::{Chat, tr};
 use crate::json::Json;
+use crate::theme::PROJECT_HUES;
 
-/// Orca 的一次完整状态，项目和工作树都已排好序
-#[derive(Debug, Clone, PartialEq)]
+/// Orca 的一次完整状态，项目和工作树都已排好序；另记下 Orca 里归档了的工作树（不显示，但还在 Orca 里），
+/// 和 Orca 是不是只给了一部分工作树（超过它一次给的上限）：这时列表里没有的工作树不一定不在了
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Snapshot {
     pub projects: Vec<Project>,
+    pub archived: Vec<String>,
+    pub partial: bool,
 }
 
 /// 一个项目（Orca 侧边栏里的一个仓库或文件夹）
@@ -175,6 +179,11 @@ pub fn decode_ps(ps: &Json) -> Vec<(String, f64, Worktree)> {
     rows
 }
 
+/// Orca 回复里归档了的工作树的编号：列表里不显示，但工作树还在 Orca 里
+pub fn decode_archived(ps: &Json) -> Vec<String> {
+    ps.get("worktrees").arr().iter().filter(|w| w.get("isArchived").bool()).map(|w| text(w.get("worktreeId"))).filter(|id| !id.is_empty()).collect()
+}
+
 /// 把 Orca 返回的项目读成自己的结构
 pub fn decode_repos(list: &Json) -> Vec<Repo> {
     let mut repos = Vec::new();
@@ -275,7 +284,7 @@ pub fn assemble(repos: &[Repo], groups: &[Group], worktrees: &[(String, f64, Wor
 
     // 平铺：分组本身不显示，只留展开后的项目
     let projects = tops.iter().flat_map(|(_, members)| members.iter().map(|r| project(r, worktrees))).collect();
-    Snapshot { projects }
+    Snapshot { projects, ..Default::default() }
 }
 
 /// 一个代理现在需要用户做什么。按声明顺序从弱到强排，比较大小就是处理的先后
@@ -382,6 +391,8 @@ pub struct Card {
     pub folder: bool,
     /// 主工作区的编号（专用终端开在这里）；Orca 没报主工作区时为空
     pub main_wt: Option<String>,
+    /// 项目名用第几种颜色（见 `hues`）
+    pub hue: usize,
     /// 折叠着：只显示项目头（由 Deckline 的编排定，这里拼卡片时一律展开）
     pub folded: bool,
     /// 待确认的行数（通用对话栏待确认时也算一个）
@@ -421,7 +432,7 @@ impl Row {
 impl Card {
     /// 测试用：项目 `id` 的卡片，没有通用对话栏（筛掉了），各行是 `rows`
     pub fn sample(id: &str, name: &str, rows: Vec<Row>) -> Card {
-        Card { id: id.into(), name: name.into(), folder: false, main_wt: None, folded: false, confirm: 0, unseen: 0, bar: None, rows }
+        Card { id: id.into(), name: name.into(), folder: false, main_wt: None, hue: 0, folded: false, confirm: 0, unseen: 0, bar: None, rows }
     }
 }
 
@@ -739,7 +750,9 @@ fn build_bar(agents: &[Agent], main_wt: &str, inactive: bool, now: i64) -> Bar {
 /// 把完整状态变成要显示的卡片和行，并数出每个项目里待确认、完成未看的行数。`names` 给出工作树（按编号）的简短名和它是不是自动取的，
 /// `chats` 是通用对话栏的专用终端：主工作区里属于它们的代理会话归通用对话栏，不算在主工作区那一行里
 pub fn build_cards<'n>(snap: &Snapshot, now: i64, names: &dyn Fn(&str) -> Option<(&'n str, bool)>, chats: &[Chat]) -> Vec<Card> {
-    let card = |p: &Project| {
+    let ids: Vec<&str> = snap.projects.iter().map(|p| p.id.as_str()).collect();
+    let hue_of = hues(&ids);
+    let card = |(p, hue): (&Project, usize)| {
         let panes: Vec<&str> = chats.iter().filter(|c| c.project == p.id).map(|c| c.pane.as_str()).collect();
         // 主工作区里开在专用终端上的代理归通用对话栏，不算进那一行
         let is_chat = |w: &Worktree, a: &Agent| w.main && panes.contains(&a.pane.as_str());
@@ -765,6 +778,7 @@ pub fn build_cards<'n>(snap: &Snapshot, now: i64, names: &dyn Fn(&str) -> Option
             name: p.name.clone(),
             folder: p.folder,
             main_wt: main.map(|w| w.id.clone()),
+            hue,
             folded: false,
             confirm: tally(&rows, bar.as_ref(), RowState::Confirm),
             unseen: tally(&rows, bar.as_ref(), RowState::Unseen),
@@ -772,7 +786,30 @@ pub fn build_cards<'n>(snap: &Snapshot, now: i64, names: &dyn Fn(&str) -> Option
             rows,
         }
     };
-    snap.projects.iter().map(card).collect()
+    snap.projects.iter().zip(hue_of).map(card).collect()
+}
+
+/// 各项目名的颜色编号，和 `ids`（项目编号）一一对应：每个项目按编号的散列落到 `PROJECT_HUES` 种颜色里的一种，
+/// 落到同一种的按散列的先后往后挪到还没人用的那种，同时在列表里的项目颜色就各不相同（项目比颜色多时才有重的）。
+/// 只看是哪些项目、不看它们的先后：重排项目颜色不变
+pub fn hues(ids: &[&str]) -> Vec<usize> {
+    // FNV-1a：不随 Rust 版本变，同一个项目每次启动都是同一种颜色
+    let hash = |id: &str| id.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    let mut order: Vec<(u64, usize)> = ids.iter().enumerate().map(|(i, id)| (hash(id), i)).collect();
+    order.sort_unstable();
+    let mut taken = [false; PROJECT_HUES];
+    let mut out = vec![0; ids.len()];
+    for (h, i) in order {
+        // 颜色都用过一轮了：重新一轮
+        if taken.iter().all(|t| *t) {
+            taken = [false; PROJECT_HUES];
+        }
+        let want = (h % PROJECT_HUES as u64) as usize;
+        let hue = (0..PROJECT_HUES).map(|k| (want + k) % PROJECT_HUES).find(|&k| !taken[k]).unwrap_or(want);
+        taken[hue] = true;
+        out[i] = hue;
+    }
+    out
 }
 
 /// 一张卡片里状态为 `state` 的有几个：各行，加上对话栏
@@ -1403,7 +1440,7 @@ mod tests {
             "id-auto" => Some(("自动的名字", true)),
             _ => None,
         };
-        let snap = Snapshot { projects: vec![proj("demo-app", false, vec![busy(), row("other", false), row("auto", false)])] };
+        let snap = Snapshot { projects: vec![proj("demo-app", false, vec![busy(), row("other", false), row("auto", false)])], ..Default::default() };
         let cards = build_cards(&snap, 0, &names, &[]);
         let r = &cards[0].rows;
         assert_eq!((r[0].title.as_str(), r[0].named, r[0].auto), ("日志重构", true, false));
@@ -1421,7 +1458,7 @@ mod tests {
         quiet.reply = "## 做完了\n细节".into();
         let waiting = Agent { kind: AgentKind::Agy, ..term(AgentState::Waiting, Some("term_w"), "t2:l2", 200) };
         let w = Worktree { inactive: true, agents: vec![idle, waiting, quiet], ..row("feat", false) };
-        let r = &plain_cards(&Snapshot { projects: vec![proj("demo-app", false, vec![w])] }, 0)[0].rows[0];
+        let r = &plain_cards(&Snapshot { projects: vec![proj("demo-app", false, vec![w])], ..Default::default() }, 0)[0].rows[0];
         // 等确认的 AGY 在最前；其余按最近；工作树未激活、终端也不在的算休眠
         let states: Vec<(AgentKind, RowState)> = r.terminals.iter().map(|t| (t.kind, t.state)).collect();
         assert_eq!(states, [(AgentKind::Agy, RowState::Confirm), (AgentKind::Claude, RowState::Asleep), (AgentKind::Claude, RowState::Idle)]);
@@ -1442,7 +1479,7 @@ mod tests {
         let mut agy = Agent { kind: AgentKind::Agy, ..term(AgentState::Done, None, "chat-a:l2", 200) };
         agy.prompt = "看看构建为什么慢。".into();
         let main = Worktree { id: "wt-main".into(), agents: vec![own, asked, agy], ..row("demo-app", true) };
-        let snap = Snapshot { projects: vec![proj("demo-app", false, vec![main, row("feat", false)])] };
+        let snap = Snapshot { projects: vec![proj("demo-app", false, vec![main, row("feat", false)])], ..Default::default() };
         let chat = |agent: &str, pane: &str| Chat { project: "p-demo-app".into(), agent: agent.into(), pane: pane.into() };
         (snap, vec![chat("claude", "chat-c:l1"), chat("antigravity", "chat-a:l2"), Chat { project: "p-other".into(), ..chat("claude", "own:l0") }])
     }
@@ -1467,7 +1504,7 @@ mod tests {
     #[test]
     fn hidden_rows_leave_the_list_unless_shown_but_a_row_waiting_for_the_user_stays() {
         let waiting = Worktree { agents: vec![term(AgentState::Waiting, Some("t"), "p:l", 1)], ..row("waiting", false) };
-        let snap = Snapshot { projects: vec![proj("demo-app", false, vec![row("demo-app", true), row("old", false), waiting])] };
+        let snap = Snapshot { projects: vec![proj("demo-app", false, vec![row("demo-app", true), row("old", false), waiting])], ..Default::default() };
         let hidden: BTreeSet<String> = ["id-old".to_string(), "id-waiting".to_string(), "id-gone".to_string()].into();
         let mut cards = plain_cards(&snap, 0);
         assert_eq!(hide_rows(&mut cards, &hidden, false), 2, "已经不在 Orca 里的不算");
@@ -1481,7 +1518,7 @@ mod tests {
 
     #[test]
     fn a_project_without_a_main_worktree_has_no_general_bar() {
-        let snap = Snapshot { projects: vec![proj("demo-app", false, vec![row("feat", false)])] };
+        let snap = Snapshot { projects: vec![proj("demo-app", false, vec![row("feat", false)])], ..Default::default() };
         let c = &plain_cards(&snap, 0)[0];
         assert_eq!((c.bar.as_ref(), c.main_wt.as_deref(), c.rows.len()), (None, None, 1));
     }
@@ -1533,7 +1570,7 @@ mod tests {
 
     #[test]
     fn searching_matches_project_names_worktree_names_branches_titles_and_summaries_ignoring_case() {
-        let snap = Snapshot { projects: vec![proj("demo-app", false, vec![busy(), row("scratch", false)]), proj("Web-Client", false, vec![row("web-client", true)])] };
+        let snap = Snapshot { projects: vec![proj("demo-app", false, vec![busy(), row("scratch", false)]), proj("Web-Client", false, vec![row("web-client", true)])], ..Default::default() };
         let names = |id: &str| (id == "id-scratch").then_some(("缓存实验", false));
         let cards = build_cards(&snap, 0, &names, &[]);
         let ids = |q: &str| -> Vec<String> {
@@ -1561,7 +1598,7 @@ mod tests {
     #[test]
     fn build_cards_two_agents_follow_primary_and_weaken_the_other() {
         let now = 5_000 + 7 * 60_000;
-        let cards = plain_cards(&Snapshot { projects: vec![proj("demo-app", false, vec![busy()])] }, now);
+        let cards = plain_cards(&Snapshot { projects: vec![proj("demo-app", false, vec![busy()])], ..Default::default() }, now);
         assert_eq!(cards.len(), 1);
         assert_eq!(cards[0].name, "demo-app");
         let r = &cards[0].rows[0];
@@ -1583,7 +1620,7 @@ mod tests {
     fn build_cards_row_without_session_uses_last_activity_and_dir() {
         let now = 3 * 3_600_000 + 100;
         let w = Worktree { last_activity: 100, ..row("scratch", true) };
-        let cards = plain_cards(&Snapshot { projects: vec![proj("demo-app", false, vec![w])] }, now);
+        let cards = plain_cards(&Snapshot { projects: vec![proj("demo-app", false, vec![w])], ..Default::default() }, now);
         let r = &cards[0].rows[0];
         assert_eq!((r.state, r.ago.as_str(), r.title.as_str()), (RowState::Idle, "3h", "scratch"));
         assert!(r.marks.is_empty());
@@ -1595,7 +1632,7 @@ mod tests {
     #[test]
     fn build_cards_folder_project_shows_no_branch() {
         let w = Worktree { branch: "main".into(), ..row("notes", true) };
-        let cards = plain_cards(&Snapshot { projects: vec![proj("notes", true, vec![w])] }, 0);
+        let cards = plain_cards(&Snapshot { projects: vec![proj("notes", true, vec![w])], ..Default::default() }, 0);
         assert_eq!(cards[0].rows.len(), 1);
         assert!(cards[0].rows[0].main);
         assert_eq!((cards[0].rows[0].dir.as_str(), cards[0].rows[0].branch.as_deref()), ("notes", None));
@@ -1608,7 +1645,7 @@ mod tests {
         let working = |dir: &str| Worktree { agents: vec![ag(AgentState::Working, true, false, 1)], ..row(dir, false) };
         let busy = proj("demo-app", false, vec![waiting("a"), unread("b"), working("c"), waiting("d"), row("e", true)]);
         let quiet = proj("empty-app", false, vec![row("f", true)]);
-        let cards = plain_cards(&Snapshot { projects: vec![busy, quiet] }, 0);
+        let cards = plain_cards(&Snapshot { projects: vec![busy, quiet], ..Default::default() }, 0);
         let states: Vec<RowState> = cards[0].rows.iter().map(|r| r.state).collect();
         assert_eq!(states, [RowState::Confirm, RowState::Unseen, RowState::Running, RowState::Confirm, RowState::Idle]);
         assert_eq!((cards[0].confirm, cards[0].unseen), (2, 1));
@@ -1617,7 +1654,7 @@ mod tests {
 
     #[test]
     fn build_cards_keeps_project_without_rows_and_order() {
-        let snap = Snapshot { projects: vec![proj("empty-app", false, vec![]), proj("demo-app", false, vec![row("demo-app", true), row("feat", false)])] };
+        let snap = Snapshot { projects: vec![proj("empty-app", false, vec![]), proj("demo-app", false, vec![row("demo-app", true), row("feat", false)])], ..Default::default() };
         let cards = plain_cards(&snap, 0);
         assert_eq!(cards.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["empty-app", "demo-app"]);
         assert!(cards[0].rows.is_empty());
@@ -1626,7 +1663,7 @@ mod tests {
 
     #[test]
     fn build_cards_time_changes_only_the_ago_text() {
-        let snap = Snapshot { projects: vec![proj("demo-app", false, vec![busy()])] };
+        let snap = Snapshot { projects: vec![proj("demo-app", false, vec![busy()])], ..Default::default() };
         let a = plain_cards(&snap, 5_000 + 7 * 60_000);
         let b = plain_cards(&snap, 5_000 + 7 * 60_000 + 10_000);
         let c = plain_cards(&snap, 5_000 + 8 * 60_000);
@@ -1702,10 +1739,30 @@ mod tests {
         let bare = Worktree { id: "wt-notes".into(), ..row("notes", true) };
         let live = Worktree { agents: vec![term(AgentState::Working, Some("term_n"), "tab1:leaf1", 1)], ..bare.clone() };
         let jumps = |folder: bool| {
-            let cards = plain_cards(&Snapshot { projects: vec![proj("notes", folder, vec![live.clone(), bare.clone()])] }, 0);
+            let cards = plain_cards(&Snapshot { projects: vec![proj("notes", folder, vec![live.clone(), bare.clone()])], ..Default::default() }, 0);
             cards[0].rows.iter().map(|r| r.jump.clone()).collect::<Vec<_>>()
         };
         assert_eq!(jumps(true), jumps(false));
         assert_eq!(jumps(true), [Jump::Focus { handle: "term_n".into(), worktree: "wt-notes".into() }, Jump::Open { worktree: "wt-notes".into(), pane: None }]);
+    }
+
+    #[test]
+    fn projects_get_name_colors_by_id_that_differ_while_there_are_enough_and_do_not_change_when_reordered() {
+        let ids = ["p-a", "p-b", "p-c", "p-d", "p-e", "p-f", "p-g"];
+        let got = hues(&ids);
+        let distinct: BTreeSet<usize> = got.iter().copied().collect();
+        assert_eq!(distinct.len(), PROJECT_HUES, "七个项目七种颜色：{got:?}");
+        // 只看是哪些项目，不看先后
+        let reversed: Vec<&str> = ids.iter().rev().copied().collect();
+        let back: Vec<usize> = hues(&reversed).into_iter().rev().collect();
+        assert_eq!(back, got);
+        // 比颜色多一个：七种都用上，只有一种重了
+        let more = hues(&["p-a", "p-b", "p-c", "p-d", "p-e", "p-f", "p-g", "p-h"]);
+        assert_eq!(more.iter().copied().collect::<BTreeSet<usize>>().len(), PROJECT_HUES);
+        // 卡片带着它的颜色
+        let snap = Snapshot { projects: vec![proj("demo-app", false, vec![]), proj("web-client", false, vec![])], ..Default::default() };
+        let cards = plain_cards(&snap, 0);
+        assert_eq!(cards.iter().map(|c| c.hue).collect::<Vec<_>>(), hues(&[cards[0].id.as_str(), cards[1].id.as_str()]));
+        assert_ne!(cards[0].hue, cards[1].hue);
     }
 }

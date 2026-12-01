@@ -7,17 +7,22 @@
 //! 列表上方的筛选栏按状态筛（全部、待确认、完成未看、运行中，带计数），搜索框边打边筛。每张卡片里有通用对话栏：
 //! 轻量聊天发给项目主工作区里的专用终端，也能开启一个新工作树并交给代理任务（文件夹项目只能聊天）。
 //! 行里的「确认」和单击这一行一样，「详情」打开抽屉：看这个工作树的各个代理会话并跳过去，给它起简短名。
-//! 窗口拖到哪、拉多大，下次启动照旧（关闭和最小化时也记一次）；顶栏的设置弹层里换主题（默认跟随系统深浅色）、
+//! 窗口拖到哪、拉多大，下次启动照旧（关闭和最小化时也记一次）；按住顶栏拖到显示器上缘松手就吸顶：窗口置顶、收成顶边一条细触发条，
+//! 鼠标停上去滑出、离开收回，向下拖离顶边解除，重开照旧吸顶（`dock`）。顶栏的设置弹层里换主题（默认跟随系统深浅色）、
 //! 高亮模式（柔和呼吸或静默省电）、界面语言（中文或英文）和自动取名（默认关），都记住。
 //! 自动取名开着时，代理一轮回复结束，Deckline 用 Claude Code 给附加工作树取简短名，也写到 Orca 卡片的标题上（`naming`）；手动改的名字锁定。
+//! 顶栏「清理」只读地检查各附加工作树，请 Claude Code 写一份清理建议报告存到数据目录的 reports 下，底栏给出路径，点了用默认程序打开（`cleanup`）。
 //! 托管：任何终端里的 `deckline` 命令（`src/bin/deckline-cli.rs`）经本机命名管道（`pipe`）请 Deckline 给工作树取名、隐藏、显示、
 //! 休眠、删除（先进 24 小时回收站）；顶栏「托管」抽屉里开闲置自动休眠、已合并自动隐藏，看最近操作并撤销。
 //! 隐藏的行默认不在列表里，底栏的「显示隐藏」把它们淡着显示出来；底栏右端还有 Deckline 自己的内存占用。
 
 mod board;
+mod claude;
+mod cleanup;
 mod compose;
 mod config;
 mod deck;
+mod dock;
 mod gfx;
 mod input;
 mod json;
@@ -45,7 +50,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, ReleaseCapture, SetCapture, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
@@ -84,6 +89,21 @@ const SCAN_EVERY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 const LOG_SHOWN: usize = 40;
 /// 鼠标离开窗口客户区的消息（申请跟踪后才会收到）
 const WM_MOUSELEAVE: u32 = 0x02A3;
+/// 点了底栏的清理报告路径：窗口过程放开界面状态后再用默认程序打开它（打开时系统可能把消息同步送回本窗口）
+const WM_APP_OPEN: u32 = WM_APP + 3;
+/// 吸顶的窗口要改高（滑出前长到展开时的高、收起后缩成触发条）：窗口过程放开界面状态后再做（改尺寸时系统会把消息同步送回本窗口）
+const WM_APP_DOCK: u32 = WM_APP + 4;
+/// 吸顶着：鼠标停在触发条上等着滑出的定时器，和展开后鼠标不在窗口客户区里时、每隔一会儿看它是不是离开了的定时器（编号、间隔毫秒）
+const HOVER_TIMER: usize = 2;
+const LEAVE_TIMER: usize = 3;
+const LEAVE_POLL_MS: u32 = 100;
+
+/// 窗口该用的样式：吸顶着时去掉拖边缘缩放（吸顶着本来就不能改尺寸）。带着它时系统不让窗口比缩放边框还矮（100% 缩放下 14 像素），
+/// 收不成触发条，多出来的看不见的一截还会挡住下面窗口的点击；去掉也让系统不对吸顶的窗口做贴靠。
+/// `current` 是窗口现在的样式（可见与否等别的位照留）
+fn style(current: WINDOW_STYLE, docked: bool) -> WINDOW_STYLE {
+    if docked { WINDOW_STYLE(current.0 & !WS_THICKFRAME.0) } else { WINDOW_STYLE(current.0 | WS_THICKFRAME.0) }
+}
 
 /// 界面状态：只在界面线程上读写
 pub struct App {
@@ -190,12 +210,60 @@ pub struct App {
     scanned: Option<Instant>,
     /// 休眠过（成功、失败都算）的工作树和当时的最近活动时间，每个工作树只留最近一次：活动变了才再自动休眠它（见 `manage::idle`）
     tried: Vec<(String, i64)>,
+    /// 上一次每分钟检查时，设置里记着、Orca 里已经没有了的工作树（见 `forget_gone`）
+    gone_before: Vec<String>,
     /// 正在播的一闪而过的效果：工作树编号（第二项为真时是项目编号，效果在它的通用对话栏上）、种类、开始的时刻；每行只留最近一个
     flashes: Vec<(String, bool, FlashKind, Instant)>,
     /// 底栏右端的占用（每分钟更新）
     usage: String,
     /// 自动取名：记下的首轮提问、在取的这一批、没取成的
     namer: naming::Namer,
+    /// 清理检查交给了后台、还没有结果
+    cleaning: bool,
+    /// 本机有没有 Claude Code：正式运行是去找它，测试里换成固定的回答
+    has_claude: fn() -> bool,
+    /// 「清理」旁边的提示（找不到 Claude Code），留到下一次单击
+    top_hint: Option<&'static str>,
+    /// 最近生成的清理报告和底栏显示的路径（在 %APPDATA% 下的写短），点了打开（打开后不再显示）
+    report: Option<(PathBuf, String)>,
+    /// 吸顶着：贴在哪、展开到哪；没吸顶时为空
+    dock: Option<dock::Dock>,
+    /// 吸顶的窗口等着改高（见 `WM_APP_DOCK`）：真是滑出前长高，假是收起后缩成触发条
+    dock_grow: Option<bool>,
+    /// 正在拖动或缩放窗口（在系统的移动循环里）：开始时的窗口矩形，和这次是不是在缩放；不在时为空
+    moving: Option<(RECT, bool)>,
+    /// 吸顶展开着、鼠标离开窗口的时刻；鼠标在窗口里，或有弹层、抽屉、输入框开着时为空
+    outside_since: Option<Instant>,
+    /// 鼠标停在触发条上、等着滑出的定时器开着；看鼠标是否离开了窗口的定时器开着
+    hover_wait: bool,
+    leave_wait: bool,
+    /// 申请过跟踪鼠标离开非客户区（吸顶展开着时顶栏的拖动区），还没离开
+    nc_tracking: bool,
+}
+
+/// 窗口要挪到的地方（左、上、宽、高，像素）、是不是吸顶（吸顶的置顶、不能拖边缘缩放），挪好之后接着做什么；在窗口过程里、放开界面状态之后挪
+struct Placement {
+    rect: (i32, i32, i32, i32),
+    docked: bool,
+    then: Then,
+}
+
+/// 挪好窗口之后接着做的
+enum Then {
+    /// 刚吸顶：记下来，向上收起
+    Collapse,
+    /// 刚解除吸顶：窗口留在放下的地方，记成普通时的位置
+    Undocked,
+}
+
+/// 按 `p` 挪窗口，换样式、改置顶（不抢激活）
+fn place(hwnd: HWND, p: &Placement) {
+    let (x, y, w, h) = p.rect;
+    unsafe {
+        let current = WINDOW_STYLE(GetWindowLongPtrW(hwnd, GWL_STYLE) as u32);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style(current, p.docked).0 as isize);
+        let _ = SetWindowPos(hwnd, Some(if p.docked { HWND_TOPMOST } else { HWND_NOTOPMOST }), x, y, w, h, SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
 }
 
 /// 双击要认的单击对象：一行（按工作树编号认）、一个项目的通用对话栏（按项目编号认）、一个分组名（按分组编号认），
@@ -315,6 +383,11 @@ fn scale(hwnd: HWND) -> f32 {
     unsafe { GetDpiForWindow(hwnd) as f32 / 96.0 }
 }
 
+/// 「清理」旁边的提示：本机找不到 Claude Code
+fn no_claude() -> &'static str {
+    tr("没找到 Claude Code", "Claude Code not found")
+}
+
 /// 托管的活交不出去时的说法：后台线程已经不在了
 fn worker_gone() -> &'static str {
     tr("Deckline 的后台线程不在了", "Deckline's worker is gone")
@@ -428,6 +501,16 @@ fn edge_speed(y: f32, area: (f32, f32)) -> f32 {
     }
 }
 
+/// 底栏里显示的报告路径：在 %APPDATA% 下的写成 `%APPDATA%\…`，短一些
+fn shown_path(path: &std::path::Path) -> String {
+    let full = path.to_string_lossy().into_owned();
+    let appdata = std::env::var("APPDATA").unwrap_or_default();
+    match (full.get(..appdata.len()), full.get(appdata.len()..)) {
+        (Some(head), Some(rest)) if !appdata.is_empty() && head.eq_ignore_ascii_case(&appdata) && rest.starts_with('\\') => format!("%APPDATA%{rest}"),
+        _ => full,
+    }
+}
+
 /// 颜色写成 0xRRGGBB（不透明度不算）
 fn rgb(c: D2D1_COLOR_F) -> u32 {
     let ch = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
@@ -462,17 +545,26 @@ impl App {
             if IsIconic(self.hwnd).as_bool() || rc.right <= 0 || rc.bottom <= 0 {
                 return;
             }
+            // 吸顶着时画面不跟着窗口变：展开（滑动中也是）按展开时的大小画，收起后只画触发条
+            let (cw, ch) = match &self.dock {
+                Some(d) if d.collapsed() => (d.w, d.strip),
+                Some(d) => (d.w, d.h),
+                None => (rc.right, rc.bottom),
+            };
             // 交换链新建时，挂在旧交换链上的动效图层一起换掉
             if self.surf.is_none() {
                 self.motion = None;
-                self.surf = self.gfx.surface(self.hwnd, rc.right as u32, rc.bottom as u32).ok();
+                self.surf = self.gfx.surface(self.hwnd, cw as u32, ch as u32).ok();
             }
             let Some(surf) = self.surf.clone() else { return };
             let s = scale(self.hwnd);
             if self.gfx.bind(&surf.swap, s * 96.0).is_err() {
                 return self.reset_gfx();
             }
-            let size = (rc.right as f32 / s, rc.bottom as f32 / s);
+            let size = (cw as f32 / s, ch as f32 / s);
+            if self.dock.as_ref().is_some_and(|d| d.collapsed()) {
+                return self.paint_strip(&surf, size, s);
+            }
             // 鼠标在窗口里时，此刻的位置（DIP）
             let mut pt = POINT::default();
             let in_window = self.tracking && GetCursorPos(&mut pt).is_ok() && ScreenToClient(self.hwnd, &mut pt).as_bool();
@@ -498,6 +590,9 @@ impl App {
                 usage: &self.usage,
                 flashes: &flashes,
                 thumb_held: self.thumb_grab.is_some(),
+                cleaning: self.cleaning,
+                top_hint: self.top_hint,
+                report: self.report.as_ref().map(|(_, shown)| shown.as_str()),
             };
             let frame = view::draw(&p, &scene, self.online, self.notice.as_deref(), self.scroll, cursor, size);
             if self.gfx.dc.EndDraw(None, None).is_err() {
@@ -530,6 +625,25 @@ impl App {
                 trace.frame(start, start.elapsed().as_secs_f64() * 1e3, raster.as_secs_f64() * 1e3, !self.blocks.is_empty());
             }
         }
+        self.recheck_leave();
+    }
+
+    /// 吸顶收起着的一帧：只画触发条（有待确认、运行中的项时带小色段）；没有可点的地方，也不放动效。`size` 是触发条的大小（DIP），`s` 是缩放比例
+    fn paint_strip(&mut self, surf: &gfx::Surface, size: (f32, f32), s: f32) {
+        unsafe {
+            self.gfx.dc.BeginDraw();
+            let p = view::P { dc: &self.gfx.dc, br: &self.gfx.brush, theme: &self.theme, fonts: &self.fonts };
+            view::strip(&p, size, self.counts.confirm > 0, self.counts.running > 0);
+            if self.gfx.dc.EndDraw(None, None).is_err() {
+                return self.reset_gfx();
+            }
+        }
+        let _ = self.gfx.present(&surf.swap);
+        if let Some(m) = &mut self.motion {
+            let _ = self.gfx.motion(m, &[], (0.0, 0.0), s);
+        }
+        self.hits.clear();
+        self.hover = None;
     }
 
     /// 详情抽屉里的那一行和它所在的项目名；抽屉没开、那个工作树已经不在时为空
@@ -595,6 +709,11 @@ impl App {
     /// 左键按下：记下按在哪个可点区域上（连同这一帧里它的跳转目标）。按在滚动条的滑块上就开始拖滑块；Orca 在线、按在项目头或分组头（含分组名）上时，
     /// 再记下这可能是一次拖动的开始。按在可点区域上时返回真，要捕获鼠标等它抬起
     fn press(&mut self, pt: POINT) -> bool {
+        // 吸顶收起、滑动时没有可点的
+        if self.dock.as_ref().is_some_and(|d| !d.expanded()) {
+            self.pressed = None;
+            return false;
+        }
         self.pressed = self.hit_at(pt).cloned();
         self.drag = None;
         // 按在滚动条的滑块上：正在滚的停在画着的位置（下一拍滚动动画就停下），之后滑块跟着鼠标走
@@ -643,7 +762,8 @@ impl App {
     /// 对话栏、详情抽屉、设置弹层、筛选栏上的各处见各分支；点在最小化、关闭按钮上就最小化、退出；点在别处不做别的。
     /// `target` 是点到的可点区域，点在别处（空白处、底栏、顶栏拖动区、四边四角）为空；`at` 是这一下的时间（窗口消息的毫秒数）
     fn click(&mut self, target: Option<Hit>, at: u32) {
-        if self.notice.take().is_some() {
+        let hinted = self.top_hint.take().is_some();
+        if self.notice.take().is_some() || hinted {
             self.invalidate();
         }
         // 每一下只和上一下比：这一下点在别处，下一下就不是哪一行、哪个分组名的第二下。
@@ -727,6 +847,11 @@ impl App {
                 self.invalidate();
                 self.want_beat();
             }
+            Some(Hit::Cleanup) if self.online && !self.cleaning => self.start_cleanup(),
+            // 打开报告要在借用之外做：投递给窗口过程
+            Some(Hit::Report) => unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_APP_OPEN, WPARAM(0), LPARAM(0));
+            },
             Some(Hit::SleepAfter(hours)) => {
                 self.cfg.policy.sleep_hours = hours;
                 self.tried.clear();
@@ -804,6 +929,286 @@ impl App {
             // 头栏、托盘、空白处，和 Orca 不在线时的编排按钮
             _ => {}
         }
+    }
+
+    /// 开始一次清理检查：找不到 Claude Code 时在「清理」旁边说一声、不做；否则把 Git 项目里的附加工作树（连同它们在 Orca 和 Deckline 里的样子）
+    /// 交给后台，按钮显示扫描中，上一份报告的路径不再显示
+    fn start_cleanup(&mut self) {
+        if !(self.has_claude)() {
+            self.top_hint = Some(no_claude());
+            return self.invalidate();
+        }
+        let Some(snap) = &self.snap else { return };
+        let mut items = Vec::new();
+        for p in snap.projects.iter().filter(|p| !p.folder) {
+            let Some(main) = p.rows.iter().find(|w| w.main) else { continue };
+            for w in p.rows.iter().filter(|w| !w.main) {
+                items.push(cleanup::Item {
+                    id: w.id.clone(),
+                    project: p.name.clone(),
+                    name: self.cfg.shown_name(&w.id).map_or_else(|| w.dir.clone(), |(name, _)| name.to_string()),
+                    path: w.path.clone(),
+                    branch: w.branch.clone(),
+                    repo: main.path.clone(),
+                    talk: model::row_state(w),
+                    last_activity: w.last_activity,
+                    hidden: self.cfg.hidden.contains(&w.id),
+                    binned: self.cfg.bin.iter().any(|b| b.id == w.id),
+                });
+            }
+        }
+        let survey = cleanup::Survey { items, dir: self.data.clone(), now: now_ms(), en: config::is_en() };
+        if self.cmd.send(Cmd::Work(Work::Cleanup(survey))).is_ok() {
+            self.cleaning = true;
+            self.report = None;
+        } else {
+            self.notice = Some(worker_gone().to_string());
+        }
+        self.invalidate();
+    }
+
+    /// 清理检查做完：写成了，底栏显示报告的路径；找不到 Claude Code 在「清理」旁边说；别的原因在底栏说
+    fn cleaned_up(&mut self, result: std::result::Result<PathBuf, cleanup::Unwritten>) {
+        self.cleaning = false;
+        match result {
+            Ok(path) => self.report = Some((path.clone(), shown_path(&path))),
+            Err(cleanup::Unwritten::NoClaude) => self.top_hint = Some(no_claude()),
+            Err(cleanup::Unwritten::Failed(why)) => self.notice = Some(format!("{}{}", tr("清理报告没有生成", "The cleanup report was not written"), config::paren(&why))),
+        }
+        self.invalidate();
+    }
+
+    /// 鼠标此刻在不在窗口的矩形里（吸顶时看要不要滑出、收回）
+    fn cursor_inside(&self) -> bool {
+        let (mut pt, mut r) = (POINT::default(), RECT::default());
+        unsafe { GetCursorPos(&mut pt).is_ok() && GetWindowRect(self.hwnd, &mut r).is_ok() && pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom }
+    }
+
+    /// 吸顶收起着、鼠标移到了触发条上：开始等它停够（已经在等就不再开）
+    fn hover_strip(&mut self) {
+        if self.dock.as_ref().is_some_and(|d| d.collapsed()) && !self.hover_wait {
+            self.hover_wait = unsafe { SetTimer(Some(self.hwnd), HOVER_TIMER, dock::HOVER_MS, None) } != 0;
+        }
+    }
+
+    /// 等触发条的时间到了：鼠标还在上面就滑出
+    fn hovered(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), HOVER_TIMER);
+        }
+        self.hover_wait = false;
+        if self.cursor_inside() {
+            self.open_dock();
+        }
+    }
+
+    /// 滑出：收起着的先请窗口过程把窗口长到展开时的高（见 `dock_resize`），正在收起的掉头
+    fn open_dock(&mut self) {
+        let Some(d) = &mut self.dock else { return };
+        if d.collapsed() {
+            // 正等着缩成触发条（消息已投递、还没缩）的改成长高，那条消息来了就长高；都没在等时投递一条
+            if self.dock_grow.replace(true).is_none() {
+                unsafe {
+                    let _ = PostMessageW(Some(self.hwnd), WM_APP_DOCK, WPARAM(0), LPARAM(0));
+                }
+            }
+        } else if d.heading_open() == Some(false) {
+            d.go(true, Instant::now());
+            self.want_beat();
+        }
+    }
+
+    /// 收起：向上滑，滑到头再把窗口缩成触发条（见 `tick_dock`）。展开着才收
+    fn close_dock(&mut self) {
+        if let Some(d) = &mut self.dock
+            && d.expanded()
+        {
+            d.go(false, Instant::now());
+            self.want_beat();
+        }
+    }
+
+    /// 吸顶展开着、鼠标可能已经离开了窗口（移出客户区或顶栏的拖动区、窗口失去激活、刚滑出时）：开始每隔一会儿看一次（见 `check_leave`），已经在看就不再开
+    fn watch_leave(&mut self) {
+        if !self.leave_wait && self.dock.as_ref().is_some_and(|d| d.expanded()) {
+            self.leave_wait = unsafe { SetTimer(Some(self.hwnd), LEAVE_TIMER, LEAVE_POLL_MS, None) } != 0;
+        }
+    }
+
+    /// 不再看鼠标是否离开
+    fn stop_leave(&mut self) {
+        if self.leave_wait {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), LEAVE_TIMER);
+            }
+            self.leave_wait = false;
+        }
+        self.outside_since = None;
+    }
+
+    /// 每画一帧后：吸顶展开着、没有东西让它留着、鼠标已不在窗口里，却没在看（弹层、抽屉、输入框刚关上，拖动刚结束）：开始看
+    fn recheck_leave(&mut self) {
+        if !self.leave_wait && self.dock.as_ref().is_some_and(|d| d.expanded()) && !self.holding_open() && !self.cursor_inside() {
+            self.watch_leave();
+        }
+    }
+
+    /// 弹层、抽屉、输入框开着，或正在拖窗口、拖头栏、拖滚动条：吸顶展开着的不自动收回
+    fn holding_open(&self) -> bool {
+        self.popover || self.drawer.is_some() || self.renaming || self.searching || self.composing.is_some() || self.moving.is_some() || self.drag.is_some() || self.thumb_grab.is_some()
+    }
+
+    /// 看一次鼠标：离开窗口够久、又没有东西让它留着（见 `holding_open`），就收起。鼠标回到窗口里（含顶栏的拖动区）、或有东西让它留着时不再看：
+    /// 再离开时有鼠标离开客户区、非客户区的消息，留着的东西关掉后画下一帧时再看（见 `recheck_leave`）
+    fn check_leave(&mut self) {
+        if !self.dock.as_ref().is_some_and(|d| d.expanded()) || self.holding_open() || self.cursor_inside() {
+            return self.stop_leave();
+        }
+        let since = *self.outside_since.get_or_insert_with(Instant::now);
+        if since.elapsed() >= dock::LEAVE {
+            self.stop_leave();
+            self.close_dock();
+        }
+    }
+
+    /// 吸顶的滑动走一步：画面跟着挪（交给合成器，不重画）；滑出到头开始看鼠标离开，收起到头请窗口过程把窗口缩成触发条
+    fn tick_dock(&mut self) {
+        let Some(d) = &mut self.dock else { return };
+        if !d.sliding() {
+            return;
+        }
+        let going = d.step(Instant::now());
+        let (shift, closed) = (d.shift(), d.collapsed());
+        if let Some(surf) = &self.surf {
+            let _ = self.gfx.slide(surf, shift);
+        }
+        if going {
+            return self.want_beat();
+        }
+        if closed {
+            self.dock_grow = Some(false);
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_APP_DOCK, WPARAM(0), LPARAM(0));
+            }
+        } else {
+            self.watch_leave();
+        }
+    }
+
+    /// 窗口过程改吸顶窗口的高之前：滑出的先开始滑，画面按展开时的大小画好、挪到只露出最下面触发条那么高，交回展开时的矩形；
+    /// 收起的交回触发条的矩形。第一项为真是滑出。没有要改的为空
+    fn dock_resize(&mut self) -> Option<(bool, (i32, i32, i32, i32))> {
+        let grow = self.dock_grow.take()?;
+        let d = self.dock.as_mut()?;
+        if !grow {
+            return d.collapsed().then(|| (false, d.strip_rect()));
+        }
+        if !d.collapsed() {
+            return None;
+        }
+        d.go(true, Instant::now());
+        let (w, h, shift, rect) = (d.w, d.h, d.shift(), d.full_rect());
+        if let Some(surf) = &self.surf {
+            let _ = self.gfx.resize(&surf.swap, w as u32, h as u32);
+            let _ = self.gfx.slide(surf, shift);
+        }
+        self.paint();
+        // 按展开时的大小画第一帧要花些时间，滑动从画好之后算起，头几步不至于一下跳过去
+        if let Some(d) = &mut self.dock {
+            d.restart(Instant::now());
+        }
+        Some((true, rect))
+    }
+
+    /// 窗口过程改好了吸顶窗口的高：滑出的接着滑；收起的交换链缩成触发条那么大、画面挪回原处，画触发条，交回连续绘制攒下的缓冲
+    fn dock_resized(&mut self, grow: bool) {
+        if grow {
+            return self.want_beat();
+        }
+        let Some(d) = &self.dock else { return };
+        if let Some(surf) = &self.surf {
+            let _ = self.gfx.resize(&surf.swap, d.w as u32, d.strip as u32);
+            let _ = self.gfx.slide(surf, 0.0);
+        }
+        self.paint();
+        self.gfx.trim();
+    }
+
+    /// 拖动或缩放窗口结束：缩放的照常记住位置；拖动的看松手的地方，吸顶、解除吸顶或照常记住位置（见 `dock::on_drop`）。
+    /// 要挪窗口时交回挪到哪，由窗口过程放开界面状态后挪
+    fn end_move(&mut self) -> Option<Placement> {
+        let (from, sized) = self.moving.take().unwrap_or_default();
+        let (mut r, mut pt) = (RECT::default(), POINT::default());
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut r);
+            let _ = GetCursorPos(&mut pt);
+        }
+        if sized {
+            self.save_rect();
+            return None;
+        }
+        let (cursor_mon, cursor_work) = sys::monitor_at(pt.x, pt.y);
+        let (win_mon, win_work) = sys::monitor_of(&r);
+        let s = scale(self.hwnd);
+        let edge = (dock::SNAP * s).round() as i32;
+        match dock::on_drop(self.dock.is_some(), r != from, (pt.x, pt.y), (&cursor_mon, cursor_work), (r.left, r.top, r.right, r.bottom), (&win_mon, win_work), edge) {
+            dock::Landing::Dock { mon, work, x, w, h } => {
+                let d = dock::Dock::new(mon, work, (x, w, h), s);
+                let rect = d.full_rect();
+                self.dock = Some(d);
+                Some(Placement { rect, docked: true, then: Then::Collapse })
+            }
+            dock::Landing::Undock => {
+                self.dock = None;
+                self.cfg.dock = None;
+                Some(Placement { rect: (r.left, r.top, r.right - r.left, r.bottom - r.top), docked: false, then: Then::Undocked })
+            }
+            dock::Landing::Nothing => {
+                self.save_rect();
+                None
+            }
+        }
+    }
+
+    /// 窗口挪好了：刚吸顶的记进设置（普通时的位置不动），画面按展开时的大小画好再收起；刚解除的记住放下的位置
+    fn placed(&mut self, then: Then) {
+        self.stop_leave();
+        match then {
+            Then::Collapse => {
+                let Some(d) = &self.dock else { return };
+                self.cfg.dock = Some(d.place());
+                let (w, h) = (d.w, d.h);
+                config::save(&self.data, &self.cfg);
+                if let Some(surf) = &self.surf {
+                    let _ = self.gfx.resize(&surf.swap, w as u32, h as u32);
+                }
+                self.paint();
+                self.close_dock();
+            }
+            Then::Undocked => {
+                self.save_rect();
+                self.invalidate();
+            }
+        }
+    }
+
+    /// 显示器接上、拔下，分辨率、任务栏变了：吸顶着的按现在的显示器重新贴（见 `Dock::refit`）并记进设置，画面按新大小重建；
+    /// 交回窗口要挪到的矩形，由窗口过程放开界面状态后挪。没吸顶时为空
+    fn refit_dock(&mut self) -> Option<dock::Bounds> {
+        let d = self.dock.as_mut()?;
+        let mut r = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut r);
+        }
+        let here = sys::monitor_of(&r);
+        let s = scale(self.hwnd);
+        d.refit(&sys::monitors(), (&here.0, here.1), min_size(s), s);
+        let rect = if d.collapsed() { d.strip_rect() } else { d.full_rect() };
+        self.cfg.dock = Some(d.place());
+        config::save(&self.data, &self.cfg);
+        self.surf = None;
+        self.invalidate();
+        Some(rect)
     }
 
     /// 请后台跳到 `to`：Orca 不在线、上一次跳转还没结束时不跳。请求送到了后台线程返回真
@@ -1067,17 +1472,27 @@ impl App {
         }
     }
 
-    /// Orca 最近一次交来的状态里已经没有的工作树：回收站里的不再等着删（见 `manage::vanished`），休眠过的记录也不留
-    fn forget_vanished(&mut self) {
+    /// Orca 最近一次交来的状态里已经没有的工作树：休眠过的记录不留
+    fn forget_untried(&mut self) {
         let Some(snap) = &self.snap else { return };
-        let gone = manage::vanished(snap, &self.cfg);
         self.tried.retain(|(id, _)| snap.projects.iter().any(|p| p.rows.iter().any(|w| w.id == *id)));
-        if !gone.is_empty() {
-            for id in &gone {
-                manage::forget(&mut self.cfg, id);
-            }
-            self.persist();
+    }
+
+    /// 每分钟一次：设置里记着、Orca 里已经没有了的工作树（在 Deckline 之外删掉的，见 `manage::vanished`），连着两次都没有的，
+    /// 清掉设置里关于它的一切（回收站、隐藏、手动的和自动取的简短名）。只看一次的话，Orca 重启时一时没列全的也会被当成删掉了。
+    /// 正交给后台处理的不动（删完自有结果）；Orca 不在线、还没有状态时不看
+    fn forget_gone(&mut self) {
+        let Some(snap) = self.snap.as_ref().filter(|_| self.online) else { return };
+        let missing: Vec<String> = manage::vanished(snap, &self.cfg).into_iter().filter(|id| !self.tending.contains(id)).collect();
+        let (forget, wait): (Vec<String>, Vec<String>) = missing.into_iter().partition(|id| self.gone_before.contains(id));
+        self.gone_before = wait;
+        if forget.is_empty() {
+            return;
         }
+        for id in &forget {
+            manage::forget(&mut self.cfg, id);
+        }
+        self.persist();
     }
 
     /// 回收站里的这个工作树正在从 Orca 删除（到期了，或关了删除安全保护）：这时不能再拿回
@@ -1423,6 +1838,7 @@ impl App {
         self.tick_edge();
         self.tick_drawer();
         self.tick_flashes();
+        self.tick_dock();
         if self.drag_active() {
             self.invalidate();
         }
@@ -1648,7 +2064,7 @@ impl App {
                     self.redrag();
                     self.online = true;
                     self.snap = Some(snap);
-                    self.forget_vanished();
+                    self.forget_untried();
                     self.close_gone_drawer();
                     self.name_due();
                 }
@@ -1734,6 +2150,7 @@ impl App {
                 Msg::Removed(t, result) => self.removed(t, result),
                 Msg::Merged(ids) => self.merged(&ids),
                 Msg::AutoNamed(job, took) => self.auto_named(job, took),
+                Msg::CleanedUp(result) => self.cleaned_up(result),
             }
         }
         if changed {
@@ -1827,8 +2244,11 @@ impl App {
         }
     }
 
-    /// 记住窗口现在在哪块显示器上、占它工作区的哪一部分，写进设置文件
+    /// 记住窗口现在在哪块显示器上、占它工作区的哪一部分，写进设置文件。吸顶着时不记：普通时的位置留着，吸顶另有记录
     fn save_rect(&mut self) {
+        if self.dock.is_some() {
+            return;
+        }
         let mut r = RECT::default();
         unsafe {
             let _ = GetWindowRect(self.hwnd, &mut r);
@@ -1859,6 +2279,11 @@ impl App {
         let s = scale(self.hwnd);
         // 整个窗口都是客户区，窗口左上角就是客户区原点
         let c = POINT { x: p.x - r.left, y: p.y - r.top };
+        // 吸顶着不能改尺寸；收起、滑动时也不能拖，展开后能按住顶栏空白处拖（向下拖离就解除）
+        if let Some(d) = &self.dock {
+            let caption = d.expanded() && (c.y as f32) < TOPBAR_H * s && self.hit_at(c).is_none();
+            return LRESULT(if caption { HTCAPTION } else { HTCLIENT } as isize);
+        }
         let code = match edge_of((p.x, p.y), (r.left, r.top, r.right, r.bottom), (EDGE * s) as i32) {
             Edge::Right if self.hit_at(c) == Some(&Hit::Scrollbar) => HTCLIENT,
             Edge::TopLeft => HTTOPLEFT,
@@ -1903,14 +2328,31 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 }
             }
             // 每分钟重算一次相对时间，文字变了才重画
+            WM_TIMER if wp.0 == HOVER_TIMER => app().hovered(),
+            WM_TIMER if wp.0 == LEAVE_TIMER => app().check_leave(),
             WM_TIMER if wp.0 == MINUTE_TIMER => {
                 let a = app();
                 a.refresh_cards();
+                a.forget_gone();
                 a.tend_policies();
                 a.name_due();
                 a.update_usage();
             }
             gfx::WM_APP_FRAME => app().beat(wp.0 != 0),
+            // 用默认程序打开清理报告：打开了就不再显示它的路径，打不开在底栏说
+            WM_APP_OPEN => {
+                let path = app().report.as_ref().map(|(path, _)| path.clone());
+                if let Some(path) = path {
+                    let opened = sys::open(&path);
+                    let a = app();
+                    if opened {
+                        a.report = None;
+                    } else {
+                        a.notice = Some(format!("{}{}", tr("打不开报告", "Could not open the report"), config::paren(&path.to_string_lossy())));
+                    }
+                    a.invalidate();
+                }
+            }
             // 弹层、抽屉开着时列表被盖住，不滚
             WM_MOUSEWHEEL if !app().popover && app().drawer.is_none() => app().wheel((wp.0 >> 16) as i16 as f32 / 120.0),
             WM_MOUSEMOVE => {
@@ -1925,45 +2367,135 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 let pt = lparam_pt(lp);
                 let hit = if a.thumb_move(pt) || a.drag_move(pt) { None } else { a.hit_at(pt).cloned() };
                 a.hover(hit);
+                // 吸顶着：收起时停在触发条上等着滑出；展开时鼠标在客户区里，不用看它离开没有
+                a.hover_strip();
+                if a.dock.as_ref().is_some_and(|d| d.expanded()) {
+                    a.stop_leave();
+                }
+            }
+            // 吸顶展开着、鼠标在顶栏的拖动区上（非客户区）：申请跟踪它离开，从这里移出窗口时也知道（离开客户区的跟踪管不到这里）
+            WM_NCMOUSEMOVE => {
+                let a = app();
+                if !a.nc_tracking && a.dock.as_ref().is_some_and(|d| d.expanded()) {
+                    let mut track = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE | TME_NONCLIENT, hwndTrack: hwnd, dwHoverTime: 0 };
+                    a.nc_tracking = TrackMouseEvent(&mut track).is_ok();
+                }
+            }
+            WM_NCMOUSELEAVE => {
+                let a = app();
+                a.nc_tracking = false;
+                a.watch_leave();
             }
             // Esc 关掉弹层、抽屉，放弃正在进行的拖动
             WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => app().escape(),
+            // 鼠标离开客户区（到了窗口外，或顶栏的拖动区上）：吸顶展开着就开始看它是不是离开了窗口
             WM_MOUSELEAVE => {
                 let a = app();
                 a.tracking = false;
                 a.hover(None);
+                a.watch_leave();
+            }
+            // 吸顶收起着被激活（点了任务栏按钮、再次启动 Deckline）：滑出；失去激活：展开着就看鼠标是不是已经离开了
+            WM_ACTIVATE => {
+                let a = app();
+                if wp.0 & 0xFFFF == 0 {
+                    a.watch_leave();
+                } else {
+                    a.open_dock();
+                }
+            }
+            // 吸顶的窗口改高（滑出前长高、收起后缩成触发条）：先在借用里准备好，放开后再改，改好了接着做
+            WM_APP_DOCK => {
+                let resize = app().dock_resize();
+                if let Some((grow, (x, y, w, h))) = resize {
+                    let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                    app().dock_resized(grow);
+                }
             }
             WM_SIZE => {
                 let a = app();
                 let minimized = wp.0 as u32 == SIZE_MINIMIZED;
                 // 最小化时后台放慢同步，还原时立即同步一次
                 let _ = a.cmd.send(Cmd::Pace(!minimized));
-                // 最小化时尺寸是 0x0，不改交换链，还原后再按新尺寸重画
+                // 最小化时尺寸是 0x0，不改交换链，还原后再按新尺寸重画。吸顶着时交换链的大小由吸顶自己管（见 `dock_resize`），
+                // 滑动中不重画；从最小化还原成展开的，看鼠标是不是已经离开了
                 if !minimized {
-                    if let Some(s) = &a.surf {
+                    if a.dock.is_none()
+                        && let Some(s) = &a.surf
+                    {
                         let _ = a.gfx.resize(&s.swap, (lp.0 & 0xFFFF) as u32, ((lp.0 >> 16) & 0xFFFF) as u32);
                     }
-                    a.invalidate();
+                    if !a.dock.as_ref().is_some_and(|d| d.sliding()) {
+                        a.invalidate();
+                    }
+                    a.watch_leave();
                 }
             }
             // 换到缩放比例不同的显示器：交换链按新尺寸重建。先丢掉旧的，再按系统给的矩形移动窗口，
-            // 移动时同步送回的 WM_SIZE 就不会再去改旧的
+            // 移动时同步送回的 WM_SIZE 就不会再去改旧的。
+            // 吸顶着、正被拖着：宽、高按新比例换，照系统给的矩形（松手时再看吸顶到哪）；没在拖（改了缩放比例、显示器拔掉了）：不用系统给的矩形，
+            // 按在工作区里的比例重新贴在顶边（见 `Dock::refit`）
             WM_DPICHANGED => {
-                app().surf = None;
+                let a = app();
+                a.surf = None;
                 let r = &*(lp.0 as *const RECT);
-                let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                let mut rect = (r.left, r.top, r.right - r.left, r.bottom - r.top);
+                let s = (wp.0 & 0xFFFF) as f32 / 96.0;
+                if let Some(d) = &mut a.dock {
+                    if a.moving.is_some() {
+                        d.rescale(s);
+                    } else {
+                        let here = sys::monitor_of(r);
+                        d.refit(&sys::monitors(), (&here.0, here.1), min_size(s), s);
+                        rect = if d.collapsed() { d.strip_rect() } else { d.full_rect() };
+                    }
+                }
+                let _ = SetWindowPos(hwnd, None, rect.0, rect.1, rect.2, rect.3, SWP_NOZORDER | SWP_NOACTIVATE);
             }
-            // 拖动或缩放结束：记住位置和尺寸。最小化不发这条消息，记下的总是正常显示时的矩形
-            WM_EXITSIZEMOVE => app().save_rect(),
+            // 显示器接上、拔下，分辨率变了：吸顶着的重新贴到顶边（见 `refit_dock`）
+            WM_DISPLAYCHANGE => {
+                let moved = app().refit_dock();
+                if let Some((x, y, w, h)) = moved {
+                    let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            }
+            // 拖动或缩放开始：记下窗口原来在哪；缩放时记一笔
+            WM_ENTERSIZEMOVE => {
+                let a = app();
+                let mut r = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut r);
+                a.moving = Some((r, false));
+            }
+            WM_SIZING => {
+                if let Some(m) = &mut app().moving {
+                    m.1 = true;
+                }
+            }
+            // 拖动或缩放结束：记住位置和尺寸，拖到屏幕上缘的吸顶、向下拖离顶边的解除（见 `end_move`）。最小化不发这条消息，记下的总是正常显示时的矩形
+            WM_EXITSIZEMOVE => {
+                let moved = app().end_move();
+                if let Some(p) = moved {
+                    place(hwnd, &p);
+                    app().placed(p.then);
+                }
+            }
             // 关闭、最小化之前也记一次：用 Win+方向键贴靠、换屏挪过的位置也能记下。已经最小化时窗口不在原处，不记
             WM_CLOSE if !IsIconic(hwnd).as_bool() => app().save_rect(),
             WM_SYSCOMMAND if (wp.0 & 0xFFF0) as u32 == SC_MINIMIZE && !IsIconic(hwnd).as_bool() => app().save_rect(),
             // 系统设置变了，可能是深浅色：没有手动选过主题时跟着换。这条广播会连发很多次，主题没变就什么都不做
-            WM_SETTINGCHANGE => app().retheme(),
+            // 任务栏挪了、改了大小（工作区变了）：吸顶着的也重新贴到顶边
+            WM_SETTINGCHANGE => {
+                app().retheme();
+                let moved = if wp.0 == SPI_SETWORKAREA.0 as usize { app().refit_dock() } else { None };
+                if let Some((x, y, w, h)) = moved {
+                    let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            }
             WM_NCHITTEST => return app().nc_hit(lp),
+            // 吸顶收起后窗口只有触发条那么高：吸顶着时不设最小尺寸
             WM_GETMINMAXINFO => {
                 let mm = &mut *(lp.0 as *mut MINMAXINFO);
-                (mm.ptMinTrackSize.x, mm.ptMinTrackSize.y) = min_size(scale(hwnd));
+                (mm.ptMinTrackSize.x, mm.ptMinTrackSize.y) = if app().dock.is_some() { (1, 1) } else { min_size(scale(hwnd)) };
             }
             // 按在可点区域上就捕获鼠标：抬起时即使已在窗口外也会送回来
             WM_LBUTTONDOWN => {
@@ -2091,6 +2623,8 @@ fn main() {
             return;
         }
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        // 界面线程进单线程套间：用默认程序打开清理报告（ShellExecuteW）时，文件关联的处理程序可能是要 COM 的外壳扩展
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED | windows::Win32::System::Com::COINIT_DISABLE_OLE1DDE);
         // 界面没有输入框：关掉本线程的输入法。否则窗口一拿到焦点，系统就把输入法（如搜狗拼音）加载进本进程，私有内存约 +34 MB
         let _ = windows::Win32::UI::Input::Ime::ImmDisableIME(windows::Win32::System::Threading::GetCurrentThreadId());
 
@@ -2116,14 +2650,30 @@ fn main() {
         let s = GetDpiForSystem() as f32 / 96.0;
         let mut wa = RECT::default();
         let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut wa as *mut _ as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
-        let (x, y, w, h) = start_rect(cfg.place.as_ref(), &sys::monitors(), (wa.left, wa.top, wa.right, wa.bottom), s);
-        // 普通应用窗口：不是工具窗口（任务栏有按钮）、不置顶、没有所有者；样式见 STYLE。
+        let monitors = sys::monitors();
+        // 上次关的时候吸顶着：那块显示器还在就照旧吸顶收起，只露触发条；不在了就按普通时的位置开，也不再记着吸顶
+        let mut cfg = cfg;
+        let docked = cfg.dock.as_ref().and_then(|p| {
+            // 触发条的高、最小尺寸按吸顶那块显示器的缩放比例算（可能和主屏不同）
+            let (_, work) = monitors.iter().find(|(mon, _)| *mon == p.mon)?;
+            let s = sys::scale_at(work.0, work.1);
+            dock::Dock::restore(p, &monitors, min_size(s), s)
+        });
+        if docked.is_none() {
+            cfg.dock = None;
+        }
+        let (x, y, w, h) = match &docked {
+            Some(d) => d.strip_rect(),
+            None => start_rect(cfg.place.as_ref(), &monitors, (wa.left, wa.top, wa.right, wa.bottom), s),
+        };
+        // 普通应用窗口：不是工具窗口（任务栏有按钮）、没有所有者，吸顶着时置顶；样式见 STYLE。
         // WS_EX_NOREDIRECTIONBITMAP 因为内容由 DirectComposition 交换链呈现
+        let topmost = if docked.is_some() { WS_EX_TOPMOST } else { WINDOW_EX_STYLE(0) };
         let hwnd = CreateWindowExW(
-            WS_EX_APPWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+            WS_EX_APPWINDOW | WS_EX_NOREDIRECTIONBITMAP | topmost,
             CLASS,
             w!("Deckline"),
-            STYLE,
+            style(STYLE, docked.is_some()),
             x,
             y,
             w,
@@ -2198,13 +2748,26 @@ fn main() {
             scanning: false,
             scanned: None,
             tried: Vec::new(),
+            gone_before: Vec::new(),
             flashes: Vec::new(),
             usage: String::new(),
             namer: naming::Namer::default(),
+            cleaning: false,
+            has_claude: || claude::find().is_some(),
+            top_hint: None,
+            report: None,
+            dock: docked,
+            dock_grow: None,
+            moving: None,
+            outside_since: None,
+            hover_wait: false,
+            leave_wait: false,
+            nc_tracking: false,
         }));
         app().update_usage();
         SetTimer(Some(hwnd), MINUTE_TIMER, MINUTE_MS, None);
-        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+        // 吸顶收起着开：不抢激活（激活会让它滑出）
+        let _ = ShowWindow(hwnd, if app().dock.is_some() { SW_SHOWNOACTIVATE } else { SW_SHOWNORMAL });
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -2453,9 +3016,21 @@ mod tests {
                 scanning: false,
                 scanned: None,
                 tried: Vec::new(),
+                gone_before: Vec::new(),
                 flashes: Vec::new(),
                 usage: String::new(),
                 namer: naming::Namer::default(),
+                cleaning: false,
+                has_claude: || true,
+                top_hint: None,
+                report: None,
+                dock: None,
+                dock_grow: None,
+                moving: None,
+                outside_since: None,
+                hover_wait: false,
+            leave_wait: false,
+            nc_tracking: false,
             };
             (app, cmd_rx, tx)
         }
@@ -2465,7 +3040,7 @@ mod tests {
     fn snap(projects: &[&[&str]]) -> Snapshot {
         let worktree = |id: &&str| model::Worktree { id: id.to_string(), dir: id.to_string(), path: format!(r"C:\src\{id}"), branch: "main".into(), main: false, inactive: false, last_activity: 0, agents: Vec::new() };
         let project = |(i, ids): (usize, &&[&str])| model::Project { id: format!("p-{i}"), name: format!("demo-app-{i}"), folder: false, rows: ids.iter().map(worktree).collect() };
-        Snapshot { projects: projects.iter().enumerate().map(project).collect() }
+        Snapshot { projects: projects.iter().enumerate().map(project).collect(), ..Default::default() }
     }
 
     /// 把这些卡片画成一帧：各行从上往下排（跨卡片连着数），每行高 60、从纵坐标 100 起，带着各自的跳转目标
@@ -3966,6 +4541,45 @@ mod tests {
         assert!(!app.cfg.hidden.contains("wt-feat") && app.cfg.kept.contains("wt-feat"));
     }
 
+    #[test]
+    fn records_of_a_worktree_deleted_outside_deckline_are_cleared_after_two_minute_checks_in_a_row() {
+        let (mut app, _cmds, tx) = test_app();
+        let _dir = config::TempDir(app.data.clone());
+        let id = |dir: &str| format!(r"p-0::C:\src\{dir}");
+        let wt = |dir: &str, main: bool| model::Worktree { id: id(dir), dir: dir.into(), path: format!(r"C:\src\{dir}"), branch: "main".into(), main, inactive: false, last_activity: 0, agents: Vec::new() };
+        let with = |rows: Vec<model::Worktree>| Snapshot { projects: vec![model::Project { id: "p-0".into(), name: "demo-app".into(), folder: false, rows }], ..Default::default() };
+        let show = |app: &mut App, rows: Vec<model::Worktree>| {
+            tx.send(Msg::Data(with(rows))).unwrap();
+            app.drain();
+        };
+        app.cfg.set_name(&id("feat"), "手动名");
+        app.cfg.hidden.insert(id("feat"));
+        show(&mut app, vec![wt("demo-app", true), wt("feat", false)]);
+        app.forget_gone();
+        assert!(app.cfg.names.contains_key(&id("feat")));
+        // 在 Orca 里删掉了：第一次看到没有先不清，下一分钟还没有才清，并存下来
+        show(&mut app, vec![wt("demo-app", true)]);
+        app.forget_gone();
+        assert!(app.cfg.names.contains_key(&id("feat")) && app.cfg.hidden.contains(&id("feat")));
+        app.forget_gone();
+        assert!(app.cfg.names.is_empty() && app.cfg.hidden.is_empty());
+        assert!(config::load(&app.data).names.is_empty());
+        // 中间回来过一次的重新数
+        app.cfg.set_name(&id("tmp"), "临时");
+        app.forget_gone();
+        show(&mut app, vec![wt("demo-app", true), wt("tmp", false)]);
+        app.forget_gone();
+        show(&mut app, vec![wt("demo-app", true)]);
+        app.forget_gone();
+        assert!(app.cfg.names.contains_key(&id("tmp")));
+        // Orca 断开时不看
+        tx.send(Msg::Offline).unwrap();
+        app.drain();
+        app.forget_gone();
+        app.forget_gone();
+        assert!(app.cfg.names.contains_key(&id("tmp")));
+    }
+
     /// 当作详情抽屉已经滑到头，画一帧
     fn slid(app: &mut App) {
         if let Some((_, at)) = &mut app.drawer {
@@ -4079,6 +4693,159 @@ mod tests {
         app.online = false;
         click_on(&mut app, &Hit::Compose("p-0".into()), apart(0));
         assert!(composed().is_empty());
+    }
+
+    #[test]
+    fn the_cleanup_button_hands_the_worktrees_over_shows_scanning_and_then_the_report_path_or_why_not() {
+        let (mut app, cmds, tx) = test_app();
+        let wt = |id: &str, main: bool| model::Worktree { id: format!("p-0::C:/src/{id}"), dir: id.into(), path: format!(r"C:\src\{id}"), branch: format!("feat/{id}"), main, inactive: false, last_activity: 7, agents: Vec::new() };
+        let mut snap = snap(&[]);
+        snap.projects.push(model::Project { id: "p-0".into(), name: "demo-app".into(), folder: false, rows: vec![wt("demo-app", true), wt("feat", false), wt("old", false)] });
+        snap.projects.push(model::Project { id: "p-notes".into(), name: "notes".into(), folder: true, rows: vec![wt("notes", true)] });
+        tx.send(Msg::Data(snap)).unwrap();
+        app.drain();
+        app.cfg.set_name("p-0::C:/src/feat", "缓存层");
+        app.cfg.hidden.insert("p-0::C:/src/old".into());
+        let _ = cmds.try_iter().count();
+        // 没有 Claude Code：「清理」旁边说一声，不交给后台；下一次单击清掉
+        app.has_claude = || false;
+        app.click(Some(Hit::Cleanup), apart(1));
+        assert_eq!(app.top_hint, Some("没找到 Claude Code"));
+        assert!(!app.cleaning && work_sent(&cmds).is_empty());
+        app.click(None, apart(2));
+        assert_eq!(app.top_hint, None);
+        // 有：Git 项目里的附加工作树交给后台（主工作区、文件夹项目不算），按钮显示扫描中，这期间再点不再交
+        app.has_claude = || true;
+        app.click(Some(Hit::Cleanup), apart(3));
+        app.click(Some(Hit::Cleanup), apart(4));
+        let sent = work_sent(&cmds);
+        let [Work::Cleanup(survey)] = &sent[..] else { panic!("{sent:?}") };
+        assert!(app.cleaning);
+        let shown: Vec<(&str, &str, &str, bool)> = survey.items.iter().map(|i| (i.id.as_str(), i.name.as_str(), i.repo.as_str(), i.hidden)).collect();
+        assert_eq!(shown, [("p-0::C:/src/feat", "缓存层", r"C:\src\demo-app", false), ("p-0::C:/src/old", "old", r"C:\src\demo-app", true)]);
+        assert_eq!((survey.dir.clone(), survey.en), (app.data.clone(), false));
+        // 写成了：底栏有报告的路径，可以点
+        let path = app.data.join("reports").join("cleanup-20261201-031500.md");
+        tx.send(Msg::CleanedUp(Ok(path.clone()))).unwrap();
+        app.drain();
+        assert!(!app.cleaning && app.report.as_ref().map(|(p, _)| p) == Some(&path));
+        app.hwnd = offscreen_window(600, 500);
+        painted(&app);
+        app.paint();
+        assert!(app.hits.iter().any(|(_, h)| *h == Hit::Report));
+        // 有提示时提示占着那里，路径不能点
+        app.notice = Some("别的提示".into());
+        app.paint();
+        assert!(!app.hits.iter().any(|(_, h)| *h == Hit::Report));
+        // 没写成：找不到 Claude Code 在「清理」旁边说，别的原因在底栏说
+        app.notice = None;
+        tx.send(Msg::CleanedUp(Err(cleanup::Unwritten::NoClaude))).unwrap();
+        app.drain();
+        assert_eq!(app.top_hint, Some("没找到 Claude Code"));
+        tx.send(Msg::CleanedUp(Err(cleanup::Unwritten::Failed("timed out".into())))).unwrap();
+        app.drain();
+        assert_eq!(app.notice.as_deref(), Some("清理报告没有生成（timed out）"));
+        unsafe {
+            let _ = DestroyWindow(app.hwnd);
+        }
+    }
+
+    /// 吸顶在一块假的显示器（工作区 0,0 到 1920,1032）上：左边 100、宽 580、展开时高 1000，缩放 1
+    fn docked(app: &mut App) {
+        app.dock = Some(dock::Dock::new(r"\\.\DISPLAY9".into(), (0, 0, 1920, 1032), (100, 580, 1000), 1.0));
+    }
+
+    #[test]
+    fn a_docked_window_slides_up_into_the_strip_takes_no_clicks_there_and_slides_out_again() {
+        let (mut app, _cmds, tx) = test_app();
+        let _dir = config::TempDir(app.data.clone());
+        show(&mut app, &tx, &[2]);
+        app.hwnd = offscreen_window(580, 1000);
+        docked(&mut app);
+        // 刚吸顶：记进设置（普通时的位置不动），收起
+        app.cfg.place = Some(Place { mon: r"\\.\DISPLAY1".into(), frac: [0.5, 0.0, 0.8, 1.0] });
+        app.placed(Then::Collapse);
+        assert_eq!(config::load(&app.data).dock, Some(app.dock.as_ref().unwrap().place()));
+        assert_eq!(config::load(&app.data).place, app.cfg.place);
+        assert_eq!(app.dock.as_ref().unwrap().heading_open(), Some(false));
+        // 吸顶着不记普通时的位置
+        app.save_rect();
+        assert_eq!(config::load(&app.data).place, app.cfg.place);
+        // 滑到头：请窗口过程缩成触发条
+        std::thread::sleep(std::time::Duration::from_secs_f32(dock::CLOSE_SECS + 0.05));
+        app.tick_dock();
+        assert!(app.dock.as_ref().unwrap().collapsed());
+        assert_eq!(app.dock_resize(), Some((false, (100, 0, 580, 5))));
+        // 收起后：只画触发条，没有可点的地方，按下不算
+        app.paint();
+        assert!(app.hits.is_empty());
+        assert!(!app.press(POINT { x: 10, y: 2 }));
+        // 滑出：先请窗口过程长到展开时的高，同时开始滑
+        app.open_dock();
+        app.open_dock();
+        assert_eq!(app.dock_grow, Some(true), "只请一次");
+        assert_eq!(app.dock_resize(), Some((true, (100, 0, 580, 1000))));
+        assert_eq!(app.dock.as_ref().unwrap().heading_open(), Some(true));
+        std::thread::sleep(std::time::Duration::from_secs_f32(dock::OPEN_SECS + 0.05));
+        app.tick_dock();
+        assert!(app.dock.as_ref().unwrap().expanded());
+        // 展开后照常能点
+        app.paint();
+        assert!(!app.hits.is_empty());
+        unsafe {
+            let _ = DestroyWindow(app.hwnd);
+        }
+    }
+
+    #[test]
+    fn a_docked_window_folds_away_only_after_the_mouse_has_been_out_a_while_and_nothing_holds_it_open() {
+        let (mut app, _cmds, _tx) = test_app();
+        // 测试窗口不在屏幕上，鼠标总在它外面
+        app.hwnd = offscreen_window(580, 1000);
+        docked(&mut app);
+        app.watch_leave();
+        assert!(app.leave_wait);
+        // 有东西让它留着时不收，也不再每隔一会儿看
+        app.popover = true;
+        app.check_leave();
+        std::thread::sleep(dock::LEAVE + std::time::Duration::from_millis(20));
+        app.check_leave();
+        assert!(app.dock.as_ref().unwrap().expanded(), "设置弹层开着不收");
+        assert!(!app.leave_wait);
+        app.recheck_leave();
+        assert!(!app.leave_wait, "弹层还开着，画一帧也不重新看");
+        app.popover = false;
+        app.renaming = true;
+        app.check_leave();
+        assert!(app.dock.as_ref().unwrap().expanded(), "输入框开着不收");
+        app.renaming = false;
+        // 留着的东西关了、鼠标在外面：画下一帧时重新开始看
+        app.recheck_leave();
+        assert!(app.leave_wait);
+        // 离开：第一次看到先计时，够久才收
+        app.check_leave();
+        assert!(app.dock.as_ref().unwrap().expanded());
+        std::thread::sleep(dock::LEAVE + std::time::Duration::from_millis(20));
+        app.check_leave();
+        assert_eq!(app.dock.as_ref().unwrap().heading_open(), Some(false));
+        assert!(!app.leave_wait);
+        unsafe {
+            let _ = DestroyWindow(app.hwnd);
+        }
+    }
+
+    #[test]
+    fn docking_drops_only_the_resize_border_and_coming_off_puts_it_back() {
+        let shown = WINDOW_STYLE(STYLE.0 | WS_VISIBLE.0);
+        assert_eq!(style(shown, true), WINDOW_STYLE(shown.0 & !WS_THICKFRAME.0), "还可见，只是不能拖边缘缩放");
+        assert_eq!(style(style(shown, true), false), shown);
+    }
+
+    #[test]
+    fn a_report_path_under_appdata_is_shown_short() {
+        let appdata = std::env::var("APPDATA").unwrap();
+        assert_eq!(shown_path(&std::path::Path::new(&appdata).join("Deckline").join("reports").join("a.md")), r"%APPDATA%\Deckline\reports\a.md");
+        assert_eq!(shown_path(std::path::Path::new(r"D:\data\reports\a.md")), r"D:\data\reports\a.md");
     }
 
     #[test]

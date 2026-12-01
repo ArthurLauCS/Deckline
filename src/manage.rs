@@ -7,6 +7,7 @@
 //! 这里不碰 Orca、不碰窗口：真去休眠、删除、查状态的是 `sync`，回复命令、触发定时的是界面线程。
 //! 主工作区、有代理在跑或等用户处理（待确认、完成未看）的工作树，托管一律不休眠、不删除、不自动隐藏。
 
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::Path;
 
@@ -273,10 +274,19 @@ pub fn dirty(binned: bool) -> &'static str {
     }
 }
 
-/// 回收站里、Orca 的状态里已经没有了的工作树（在 Deckline 之外删掉了）：不用再等着删它。
-/// 同一路径以后再建的工作树编号相同，不清掉的话新建的一出生就是隐藏的，到期还会被删
+/// 设置里记着（回收站、隐藏、不再自动隐藏的记号、手动的和自动取的简短名）、Orca 里却已经没有了的工作树：在 Deckline 之外删掉了。
+/// 同一路径以后再建的工作树编号相同，不清掉的话新建的会沿用旧名字、一出生就是隐藏的，回收站里的到期还会被删；自动取名的记录也会一直攒下去。
+/// Orca 的工作树编号是「项目编号::路径」：只有它的项目在列表里、项目的主工作区也列出来了，它却既不在列表里也不在归档里，才算删掉了。
+/// 项目在 Orca 里被隐藏、移出，或 Orca 刚启动还没列全、工作树多到 Orca 只给了一部分时，认不出来，都不算
 pub fn vanished(snap: &Snapshot, cfg: &Config) -> Vec<String> {
-    cfg.bin.iter().filter(|b| !snap.projects.iter().flat_map(|p| &p.rows).any(|w| w.id == b.id)).map(|b| b.id.clone()).collect()
+    if snap.partial {
+        return Vec::new();
+    }
+    let listed = |id: &str| snap.archived.iter().any(|a| a == id) || snap.projects.iter().flat_map(|p| &p.rows).any(|w| w.id == id);
+    let judged = |id: &str| id.split_once("::").and_then(|(project, _)| snap.projects.iter().find(|p| p.id == project)).is_some_and(|p| p.rows.iter().any(|w| w.main));
+    let mut ids: BTreeSet<&str> = cfg.bin.iter().map(|b| b.id.as_str()).collect();
+    ids.extend(cfg.hidden.iter().chain(&cfg.kept).chain(cfg.names.keys()).chain(cfg.autos.keys()).map(String::as_str));
+    ids.into_iter().filter(|id| judged(id) && !listed(id)).map(String::from).collect()
 }
 
 /// 回给命令行、写在底栏的一句话：先说是哪个工作树，再说怎么样了
@@ -586,7 +596,7 @@ mod tests {
     }
 
     fn snap(rows: Vec<Worktree>) -> Snapshot {
-        Snapshot { projects: vec![Project { id: "p1".into(), name: "demo".into(), folder: false, rows }] }
+        Snapshot { projects: vec![Project { id: "p1".into(), name: "demo".into(), folder: false, rows }], ..Default::default() }
     }
 
     fn id(dir: &str) -> String {
@@ -757,7 +767,7 @@ mod tests {
         let working = snap(vec![Worktree { agents: vec![agent(AgentState::Working, false)], ..wt("b", false) }]);
         assert!(expired(&working, &cfg, 10 + BIN_MS).is_empty());
         assert!(vanished(&quiet, &cfg).is_empty());
-        assert_eq!(vanished(&snap(vec![]), &cfg), std::slice::from_ref(&b));
+        assert_eq!(vanished(&snap(vec![wt("main", true)]), &cfg), std::slice::from_ref(&b));
         assert_eq!(hours_left(&cfg.bin[0], 10), 24);
         assert_eq!(hours_left(&cfg.bin[0], 10 + BIN_MS - 1), 1);
         let binned = log.entries.last().unwrap().clone();
@@ -775,6 +785,33 @@ mod tests {
         let strip = |l: &Log| l.entries.iter().map(|e| Entry { seq: 0, ..e.clone() }).collect::<Vec<_>>();
         assert_eq!(strip(&back), strip(&log));
         assert!(back.entries.windows(2).all(|w| w[0].seq < w[1].seq));
+    }
+
+    #[test]
+    fn records_of_worktrees_deleted_outside_deckline_are_found_only_where_their_project_is_fully_listed() {
+        let mut cfg = Config::default();
+        cfg.set_name(&id("named"), "手动名");
+        cfg.hidden.insert(id("hidden"));
+        cfg.kept.insert(id("kept"));
+        cfg.autos.insert(id("auto"), crate::config::AutoName { name: "自动名".into(), ..Default::default() });
+        cfg.bin.push(Binned { id: id("binned"), label: "demo · binned".into(), at: 0 });
+        // 设置里的编号不是 Orca 的写法：认不出它的项目，不算
+        cfg.hidden.insert("odd-id".into());
+        cfg.set_name(&format!("other::{}", r"C:\src\x"), "别的项目");
+        let mut all = ["auto", "binned", "hidden", "kept", "named"].map(id).to_vec();
+        all.sort();
+        // 项目和主工作区都列出来了、它们不在：都算删掉了；别的项目不在列表里（被隐藏或移出 Orca）的不算
+        assert_eq!(vanished(&snap(vec![wt("main", true)]), &cfg), all);
+        // 还在的、归档了的不算
+        let mut listed = snap(vec![wt("main", true), wt("named", false), wt("hidden", false)]);
+        listed.archived = vec![id("auto")];
+        assert_eq!(vanished(&listed, &cfg), [id("binned"), id("kept")]);
+        // Orca 只给了一部分工作树：列表里没有的不一定不在了，一个都不算
+        listed.partial = true;
+        assert!(vanished(&listed, &cfg).is_empty());
+        // 主工作区没列出来（Orca 刚启动还没列全）、项目不在：一个都不算
+        assert!(vanished(&snap(vec![wt("feat", false)]), &cfg).is_empty());
+        assert!(vanished(&Snapshot { projects: Vec::new(), ..Default::default() }, &cfg).is_empty());
     }
 
     #[test]

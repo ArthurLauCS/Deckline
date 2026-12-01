@@ -1,11 +1,22 @@
-//! 只能问系统的事：找到 Orca 的主窗口、把一个窗口切到前台；系统现在是不是深色；接着哪些显示器、各自的工作区；自己占了多少内存。
+//! 只能问系统的事：找到 Orca 的主窗口、把一个窗口切到前台；系统现在是不是深色；接着哪些显示器、各自的工作区；自己占了多少内存；
+//! 本地时间；用默认程序打开文件；限时跑一个命令行程序。
 //! Orca 没有把自己的窗口切到前台的入口，只能由 Deckline 按 Orca 的进程号找到窗口后来切。
 
-use windows::Win32::Foundation::{ERROR_SUCCESS, FALSE, HANDLE, HWND, LPARAM, RECT, TRUE};
+use std::io::{Read, Write};
+use std::os::windows::process::CommandExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{ERROR_SUCCESS, FALSE, FILETIME, HANDLE, HWND, LPARAM, POINT, RECT, SYSTEMTIME, TRUE};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Registry::*;
+use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{BOOL, w};
+use windows::core::{BOOL, HSTRING, PCWSTR, w};
 
 use crate::config::WorkArea;
 
@@ -120,6 +131,104 @@ pub fn monitor_of(r: &RECT) -> (String, WorkArea) {
     monitor_info(unsafe { MonitorFromRect(r, MONITOR_DEFAULTTONEAREST) })
 }
 
+/// 屏幕上的一点（像素）在哪块显示器上（不在任何一块上时取最近的）：设备名和工作区
+pub fn monitor_at(x: i32, y: i32) -> (String, WorkArea) {
+    monitor_info(unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) })
+}
+
+/// Unix 毫秒换成本地时间：年、月、日、时、分、秒；换不了时全是 0
+pub fn local_time(ms: i64) -> [u16; 6] {
+    // FILETIME 从 1601 年起，每 100 纳秒一格
+    let ticks = (ms.max(0) as u64 + 11_644_473_600_000) * 10_000;
+    let ft = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    unsafe {
+        if FileTimeToSystemTime(&ft, &mut utc).is_err() || SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_err() {
+            return [0; 6];
+        }
+    }
+    [local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute, local.wSecond]
+}
+
+/// 屏幕上 (`x`, `y`) 所在（或最近的）显示器的缩放比例（1 是 100%）；读不到时按 1
+pub fn scale_at(x: i32, y: i32) -> f32 {
+    let mut dpi = (0u32, 0u32);
+    let mon = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+    if unsafe { GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi.0, &mut dpi.1) }.is_ok() && dpi.0 > 0 { dpi.0 as f32 / 96.0 } else { 1.0 }
+}
+
+/// 用系统给这种文件关联的默认程序打开 `path`；打不开时返回假
+pub fn open(path: &Path) -> bool {
+    let file = HSTRING::from(path.as_os_str());
+    // 成功时返回值大于 32
+    unsafe { ShellExecuteW(None, w!("open"), &file, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL).0 as isize > 32 }
+}
+
+/// 一个命令行程序跑完的结果：正常结束（退出码 0）与否、退出码，和两路输出
+pub struct Ran {
+    pub ok: bool,
+    pub code: Option<i32>,
+    pub out: String,
+    pub err: String,
+}
+
+/// 程序结束后，等它的输出读完最多再等多久（它留下的子进程还拿着输出管道时不至于一直等）
+const PIPE_GRACE: Duration = Duration::from_secs(5);
+
+/// 子进程不开控制台窗口
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// 跑 `cmd`（不开控制台窗口，两路输出接回来），`input` 写进它的标准输入（没有时标准输入为空），最多等 `timeout`，超时就结束它。
+/// 输出里不是 UTF-8 的字节换成替换字符。起不来、超时、结束后标准输出迟迟读不完时返回原因
+pub fn run(cmd: &mut Command, input: Option<&str>, timeout: Duration) -> Result<Ran, String> {
+    let stdin = if input.is_some() { Stdio::piped() } else { Stdio::null() };
+    let mut child = cmd.creation_flags(CREATE_NO_WINDOW).stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+    // 输入另起一个线程写完就关上（它边读边写输出时不至于互相卡住；它不读就退出了，写失败也无妨）
+    if let (Some(text), Some(mut pipe)) = (input, child.stdin.take()) {
+        let bytes = text.as_bytes().to_vec();
+        std::thread::spawn(move || {
+            let _ = pipe.write_all(&bytes);
+        });
+    }
+    // 两路输出各一个线程读完（免得一路写满了卡住子进程），读到的经通道送回：第一项为真是标准输出
+    let (read_tx, read_rx) = mpsc::channel::<(bool, String)>();
+    let pipes: [(bool, Option<Box<dyn Read + Send>>); 2] =
+        [(true, child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>)), (false, child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>))];
+    for (is_out, pipe) in pipes {
+        let tx = read_tx.clone();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            let _ = tx.send((is_out, String::from_utf8_lossy(&buf).into_owned()));
+        });
+    }
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() < timeout => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("timed out".into());
+            }
+        }
+    };
+    let (mut out, mut err) = (None, String::new());
+    let until = Instant::now() + PIPE_GRACE;
+    for _ in 0..2 {
+        match read_rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok((true, s)) => out = Some(s),
+            Ok((false, s)) => err = s,
+            Err(_) => break,
+        }
+    }
+    let out = out.ok_or("output not read")?;
+    Ok(Ran { ok: status.success(), code: status.code(), out, err })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,5 +261,38 @@ mod tests {
         // 离所有显示器都很远的窗口算最近的那块
         let far = RECT { left: -100_000, top: -100_000, right: -99_000, bottom: -99_000 };
         assert!(all.contains(&monitor_of(&far)));
+        // 一点在哪块上，和一个落在那里的小窗口一样
+        for (mon, work) in &all {
+            assert_eq!(monitor_at(work.0 + 5, work.1 + 5), (mon.clone(), *work));
+        }
+    }
+
+    #[test]
+    fn local_time_agrees_with_the_unix_clock_up_to_the_time_zone() {
+        // 2026-12-01 03:04:05 UTC：各时区（UTC-12 到 UTC+14）的本地日期是 11 月 30 日或 12 月 1 日，偏移是整刻钟
+        let [y, mo, d, _, mi, s] = local_time(1_796_094_245_000);
+        assert!(y == 2026 && matches!((mo, d), (11, 30) | (12, 1)), "{y}-{mo}-{d}");
+        assert_eq!((mi % 15, s), (4, 5));
+    }
+
+    #[test]
+    fn a_program_runs_to_the_end_with_its_output_or_is_stopped_at_the_time_limit() {
+        let done = run(Command::new("cmd").args(["/c", "echo hi&& echo oops 1>&2&& exit 3"]), None, Duration::from_secs(10)).expect("跑得起来");
+        assert_eq!((done.ok, done.code, done.out.trim(), done.err.trim()), (false, Some(3), "hi", "oops"));
+        let started = Instant::now();
+        assert_eq!(run(Command::new("ping").args(["-n", "30", "127.0.0.1"]), None, Duration::from_millis(300)).err().as_deref(), Some("timed out"));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(run(&mut Command::new("no-such-program-deckline"), None, Duration::from_secs(1)).is_err());
+        // 交给它的输入从标准输入读到
+        let found = run(Command::new("findstr").arg("x"), Some("ax\r\nb\r\n"), Duration::from_secs(10)).expect("跑得起来");
+        assert_eq!((found.ok, found.out.trim()), (true, "ax"));
+        // 输出里不是 UTF-8 的字节换成替换字符，其余照读
+        let dir = crate::config::temp_path();
+        let _dir = crate::config::TempDir(dir.clone());
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("bytes.txt");
+        std::fs::write(&file, b"a\xffb").unwrap();
+        let typed = run(Command::new("cmd").arg("/c").arg("type").arg(&file), None, Duration::from_secs(10)).expect("跑得起来");
+        assert_eq!(typed.out, "a\u{fffd}b");
     }
 }

@@ -16,6 +16,10 @@ pub const FONT_CJK: &str = "Microsoft YaHei UI";
 pub const SIZE_BRAND: f32 = 14.0;
 pub const SIZE_SUB: f32 = 12.0;
 pub const SIZE_PROJECT: f32 = 13.0;
+/// 项目头里的项目名：比行里的字大，扫一眼就分得出各个项目
+pub const SIZE_PROJECT_NAME: f32 = 15.0;
+/// 项目名有几种颜色（见 `Theme::project_color`）
+pub const PROJECT_HUES: usize = 7;
 /// 项目头、分组头里名字后面的「4 树」「2 项目」
 pub const SIZE_META: f32 = 11.5;
 /// 头栏右端的状态计数、页签里的数
@@ -249,6 +253,12 @@ pub const ICON_GRID: f32 = 16.0;
 pub const ICON_STROKE: f32 = 1.3;
 /// 放文字的区域比量出来的字宽多留多少：免得浮点误差让最后一个字被裁掉
 pub const TEXT_SLACK: f32 = 1.0;
+/// 底栏链接（清理报告的路径）悬停时的下划线：在这一行中线以下多少（DIP）
+pub const LINK_UNDER: f32 = 7.0;
+/// 吸顶收起后的触发条：左端认得出是 Deckline 的那一小段强调色多宽；正中提示待确认、运行中的色段各多宽、隔多远（DIP）
+pub const STRIP_MARK: f32 = 16.0;
+pub const STRIP_SEG: f32 = 32.0;
+pub const STRIP_SEG_GAP: f32 = 4.0;
 /// 拖动：鼠标按下后移动多少 DIP 才算开始拖；插入处让出的空隙、插入线的粗细；被拖的那一块的不透明度；
 /// 跟着鼠标的影子的不透明度；离列表区上下边多近时自动滚、最快每秒滚多少
 pub const DRAG_START: f32 = 4.0;
@@ -373,6 +383,8 @@ pub struct Theme {
     pub group_rule: D2D1_COLOR_F,
     pub proj_head: D2D1_COLOR_F,
     pub proj_rule: D2D1_COLOR_F,
+    /// 项目名的几种颜色：紫、长春花蓝、兰紫、粉、玫红、金、黄绿。避开强调色（湖钴青）、三种状态色和两个代理的颜色，免得项目名被看成状态
+    pub project_hues: [D2D1_COLOR_F; PROJECT_HUES],
     pub text: D2D1_COLOR_F,
     pub text_2: D2D1_COLOR_F,
     pub muted: D2D1_COLOR_F,
@@ -421,6 +433,11 @@ pub struct Theme {
 }
 
 impl Theme {
+    /// 编号为 `hue` 的项目名颜色（见 `model::hues`），越界的绕回来
+    pub fn project_color(&self, hue: usize) -> D2D1_COLOR_F {
+        self.project_hues[hue % PROJECT_HUES]
+    }
+
     /// 分组色条的颜色：编号依次是强调色、完成未看的绿、待确认的橙、AGY 的蓝，越界的按 0
     pub fn group_color(&self, n: u8) -> D2D1_COLOR_F {
         let all: [D2D1_COLOR_F; GROUP_COLORS as usize] = [self.accent, self.done, self.confirm, self.agent_agy];
@@ -448,6 +465,7 @@ const DARK: Theme = Theme {
     group_rule: hex(0x2D3642),
     proj_head: hex(0x161B20),
     proj_rule: hex(0x262E38),
+    project_hues: [hex(0xB49BF2), hex(0x93A6F4), hex(0xD596E6), hex(0xF08BC0), hex(0xF2899B), hex(0xDDC060), hex(0xAFCF63)],
     text: hex(0xDDE4EB),
     text_2: hex(0xB4C0CD),
     muted: hex(0x8D99A8),
@@ -504,6 +522,7 @@ const LIGHT: Theme = Theme {
     group_rule: hex(0xD0D9E3),
     proj_head: hex(0xF6F8FA),
     proj_rule: hex(0xD9E0E7),
+    project_hues: [hex(0x6A47C8), hex(0x3F55C4), hex(0x9A3DB5), hex(0xB8337C), hex(0xC23350), hex(0x8A6A00), hex(0x5A7A12)],
     text: hex(0x17202B),
     text_2: hex(0x3B4A5C),
     muted: hex(0x566476),
@@ -544,5 +563,31 @@ impl Theme {
     /// 按是否暗色取一套调色板
     pub fn new(dark: bool) -> Theme {
         if dark { DARK } else { LIGHT }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 两种颜色的对比度（WCAG 的算法）
+    fn contrast(a: D2D1_COLOR_F, b: D2D1_COLOR_F) -> f32 {
+        let lum = |c: D2D1_COLOR_F| {
+            let ch = |v: f32| if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+            0.2126 * ch(c.r) + 0.7152 * ch(c.g) + 0.0722 * ch(c.b)
+        };
+        let (x, y) = (lum(a), lum(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    #[test]
+    fn every_project_name_color_reads_clearly_on_the_project_head_in_both_themes() {
+        for dark in [true, false] {
+            let t = Theme::new(dark);
+            for (i, c) in t.project_hues.iter().enumerate() {
+                let k = contrast(*c, t.proj_head);
+                assert!(k >= 4.5, "{} 第 {i} 种：对比度 {k:.2}", if dark { "暗色" } else { "亮色" });
+            }
+        }
     }
 }

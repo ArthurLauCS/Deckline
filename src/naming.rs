@@ -4,18 +4,14 @@
 //!   分支变了的，立即重取；开了新会话、新会话这一轮已经结束、离上次取名超过两小时的，重取。用户手动改过简短名的（锁定）、
 //!   主工作区、文件夹项目、回收站里的都不取。每批挑最多 `BATCH` 个，一个接一个交给后台，上一个回来才交下一个。
 //! - 依据：Orca 报来的提问、回复和分支名。Deckline 记下第一次见到的提问当作首轮提问，取名时配上最近结束的那一轮；看不到整段对话。
-//! - 问模型（`take`，在 `sync` 另起的线程里）：调 `claude -p`，不给它任何工具、不读用户的设置和钩子，从回复里读出名字。
+//! - 问模型（`take`，在 `sync` 另起的线程里）：经 `claude` 调 `claude -p`，不给它任何工具、不读用户的设置和钩子，从回复里读出名字。
 
 use std::collections::{HashMap, VecDeque};
-use std::io::Read;
-use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use crate::claude;
+pub use crate::claude::{Ask, AskFail};
 use crate::config::{AutoName, Config};
-use crate::json::{Json, quote};
 use crate::model::{Agent, AgentKind, AgentState, Snapshot, Worktree};
 
 /// 每批最多挑几个，免得一次排上太多模型调用
@@ -33,10 +29,6 @@ const NAME_SLACK: usize = 8;
 const TEXT_MAX: usize = 400;
 /// 一次模型调用最多等多久
 const ASK_TIMEOUT: Duration = Duration::from_secs(90);
-/// 模型调用结束后，等它的输出读完最多再等多久（它留下的子进程还拿着输出管道时不至于一直等）
-const PIPE_GRACE: Duration = Duration::from_secs(5);
-/// 子进程不开控制台窗口
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// 交给模型的说明：依据是分支名、首轮提问和最近一轮
 const SYSTEM: &str = "You label git worktrees in a sidebar so the user can tell them apart at a glance. \
@@ -75,16 +67,6 @@ pub enum Took {
     /// 没成：模型调用出错、超时，或回的不像名字
     Failed(String),
 }
-
-/// 问模型没成的原因
-#[derive(Debug, PartialEq)]
-pub enum AskFail {
-    NoClaude,
-    Failed(String),
-}
-
-/// 问模型的办法：说明和问题进，回复出。正式运行是 `ask`，测试里换成按脚本回答的
-pub type Ask = dyn Fn(&str, &str) -> Result<String, AskFail>;
 
 /// 界面线程上的取名状态（不存进设置）
 #[derive(Debug, Default)]
@@ -352,92 +334,9 @@ pub fn parse_note(text: &str) -> Result<String, String> {
     Ok(strip(&cut).to_string())
 }
 
-/// Claude Code 的程序：PATH 里的 claude.exe；原生安装的默认位置；npm 全局安装时 claude.cmd 旁边 node_modules 里的那个，和 npm 的默认目录。
-/// 只认 exe：npm 的 .cmd 要经命令解释器转一手，提问里的字可能被它当成命令
-fn find_claude() -> Option<PathBuf> {
-    let dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
-    let npm_exe = |dir: PathBuf| dir.join("node_modules").join("@anthropic-ai").join("claude-code").join("bin").join("claude.exe");
-    let mut tries: Vec<PathBuf> = dirs.iter().map(|d| d.join("claude.exe")).collect();
-    if let Some(home) = std::env::var_os("USERPROFILE") {
-        tries.push(PathBuf::from(home).join(".local").join("bin").join("claude.exe"));
-    }
-    tries.extend(dirs.iter().filter(|d| d.join("claude.cmd").is_file()).map(|d| npm_exe(d.clone())));
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        tries.push(npm_exe(PathBuf::from(appdata).join("npm")));
-    }
-    tries.into_iter().find(|p| p.is_file())
-}
-
-/// Claude Code 的设置目录：有 CLAUDE_CONFIG_DIR 用它，否则是用户目录下的 .claude
-fn claude_dir() -> Option<PathBuf> {
-    std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(".claude")))
-}
-
-/// 这次调用带的设置：关掉全部钩子；用户设置里配的代理照样带上（不读用户设置，否则钩子、插件都会跟着跑）
-fn call_settings() -> String {
-    let user = claude_dir().and_then(|d| std::fs::read_to_string(d.join("settings.json")).ok()).and_then(|t| Json::parse(&t)).unwrap_or(Json::Null);
-    let pass: Vec<String> = ["HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"].iter().filter_map(|k| user.get("env").get(k).str().map(|v| format!("{}:{}", quote(k), quote(v)))).collect();
-    format!("{{\"env\":{{{}}},\"disableAllHooks\":true}}", pass.join(","))
-}
-
-/// 用 Claude Code 问 haiku 一句：不给工具、不连 MCP、不留会话、不读用户设置；不带 Orca 终端的身份（ORCA_ 开头的环境变量），
-/// 免得这次调用算到用户的面板上。最多等 `ASK_TIMEOUT`，超时就结束它
+/// 用 Claude Code 问 haiku 一句（见 `claude::ask`），最多等 `ASK_TIMEOUT`
 pub fn ask(system: &str, text: &str) -> Result<String, AskFail> {
-    let exe = find_claude().ok_or(AskFail::NoClaude)?;
-    let mut cmd = Command::new(exe);
-    cmd.args(["-p", "--model", "haiku", "--tools", "", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence", "--setting-sources", ""]);
-    cmd.args(["--settings", &call_settings(), "--system-prompt", system, text]);
-    for (key, _) in std::env::vars_os() {
-        if key.to_string_lossy().to_ascii_uppercase().starts_with("ORCA_") {
-            cmd.env_remove(key);
-        }
-    }
-    if let Some(home) = std::env::var_os("USERPROFILE") {
-        cmd.current_dir(home);
-    }
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags(CREATE_NO_WINDOW);
-    let mut child = cmd.spawn().map_err(|e| AskFail::Failed(e.to_string()))?;
-    // 两路输出各一个线程读完（免得一路写满了卡住子进程），读到的经通道送回：第一项为真是标准输出
-    let (read_tx, read_rx) = mpsc::channel::<(bool, String)>();
-    let pipes: [(bool, Option<Box<dyn Read + Send>>); 2] =
-        [(true, child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>)), (false, child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>))];
-    for (is_out, pipe) in pipes {
-        let tx = read_tx.clone();
-        std::thread::spawn(move || {
-            let mut s = String::new();
-            if let Some(mut p) = pipe {
-                let _ = p.read_to_string(&mut s);
-            }
-            let _ = tx.send((is_out, s));
-        });
-    }
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() < ASK_TIMEOUT => std::thread::sleep(Duration::from_millis(100)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(AskFail::Failed("timed out".into()));
-            }
-        }
-    };
-    let (mut out, mut err) = (String::new(), String::new());
-    let until = Instant::now() + PIPE_GRACE;
-    for _ in 0..2 {
-        match read_rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
-            Ok((true, s)) => out = s,
-            Ok((false, s)) => err = s,
-            Err(_) => break,
-        }
-    }
-    if status.success() {
-        Ok(out)
-    } else {
-        let why = if err.trim().is_empty() { out } else { err };
-        Err(AskFail::Failed(format!("exit {:?}: {}", status.code(), why.trim().chars().take(200).collect::<String>())))
-    }
+    claude::ask("haiku", ASK_TIMEOUT, system, text)
 }
 
 #[cfg(test)]
@@ -466,7 +365,7 @@ mod tests {
     }
 
     fn snap(rows: Vec<Worktree>) -> Snapshot {
-        Snapshot { projects: vec![Project { id: "p-demo".into(), name: "demo-app".into(), folder: false, rows }] }
+        Snapshot { projects: vec![Project { id: "p-demo".into(), name: "demo-app".into(), folder: false, rows }], ..Default::default() }
     }
 
     fn on() -> Config {
@@ -676,12 +575,5 @@ mod tests {
         assert_eq!(take(&j, &echo), Ok("缓存层".into()));
         assert_eq!(take(&j, &|_, _| Err(AskFail::NoClaude)), Err(AskFail::NoClaude));
         assert!(matches!(take(&j, &|_, _| Ok("I cannot tell".into())), Err(AskFail::Failed(_))));
-    }
-
-    #[test]
-    fn the_call_passes_only_proxy_settings_and_turns_hooks_off() {
-        let j = Json::parse(&call_settings()).expect("设置是 JSON");
-        assert!(j.get("disableAllHooks").bool());
-        assert!(matches!(j.get("env"), Json::Obj(_)));
     }
 }

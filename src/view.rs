@@ -159,6 +159,10 @@ pub enum Hit {
     Unhide(String),
     /// 列表右边滚动条的滑块：按住上下拖，列表跟着滚
     Scrollbar,
+    /// 顶栏的「清理」：只读地检查各工作树，生成清理建议报告
+    Cleanup,
+    /// 底栏里清理报告的路径：用默认程序打开它
+    Report,
 }
 
 impl Hit {
@@ -190,11 +194,13 @@ impl Hit {
                 | Hit::Hide(_)
                 | Hit::Unhide(_)
                 | Hit::Scrollbar
+                | Hit::Cleanup
+                | Hit::Report
         )
     }
 
-    /// Orca 断开时还能点、悬停还会亮的：设置、最小化、关闭、筛选和搜索、抽屉的关闭和简短名、托管里只改本地设置的那些、滚动条
-    /// （列表、「新建分组」和跳转要等 Orca 连上）
+    /// Orca 断开时还能点、悬停还会亮的：设置、最小化、关闭、筛选和搜索、抽屉的关闭和简短名、托管里只改本地设置的那些、滚动条、清理报告的路径
+    /// （列表、「新建分组」「清理」和跳转要等 Orca 连上）
     pub fn works_offline(&self) -> bool {
         matches!(
             self,
@@ -221,6 +227,7 @@ impl Hit {
                 | Hit::Hide(_)
                 | Hit::Unhide(_)
                 | Hit::Scrollbar
+                | Hit::Report
         )
     }
 
@@ -260,7 +267,9 @@ impl Hit {
             | Hit::ShowHidden
             | Hit::Hide(_)
             | Hit::Unhide(_)
-            | Hit::Scrollbar => None,
+            | Hit::Scrollbar
+            | Hit::Cleanup
+            | Hit::Report => None,
         }
     }
 
@@ -344,6 +353,11 @@ pub struct Scene<'a> {
     pub flashes: &'a [Flash],
     /// 正按住滚动条的滑块拖：滑块一直是悬停的样子，列表里没有悬停
     pub thumb_held: bool,
+    /// 清理检查正在做（「清理」按钮显示扫描中）；「清理」旁边的提示（如找不到 Claude Code，没有为空）
+    pub cleaning: bool,
+    pub top_hint: Option<&'a str>,
+    /// 底栏里清理报告的路径（没有报告为空）
+    pub report: Option<&'a str>,
 }
 
 impl<'a> Scene<'a> {
@@ -367,6 +381,9 @@ impl<'a> Scene<'a> {
             usage: "",
             flashes: &[],
             thumb_held: false,
+            cleaning: false,
+            top_hint: None,
+            report: None,
         }
     }
 }
@@ -402,8 +419,10 @@ pub struct Fonts {
     pub brand: IDWriteTextFormat,
     /// 顶栏副标题
     pub sub: IDWriteTextFormat,
-    /// 项目名
-    pub project: IDWriteTextFormat,
+    /// 抽屉标题
+    pub drawer_title: IDWriteTextFormat,
+    /// 项目头里的项目名（大一号，按项目着色）
+    pub proj_name: IDWriteTextFormat,
     /// 头栏里名字后面的「4 树」「2 项目」（等宽）
     pub meta: IDWriteTextFormat,
     /// 等宽的数（页签里的数、抽屉里的计数、底栏的占用）
@@ -526,7 +545,8 @@ impl Fonts {
             laid: RefCell::default(),
             brand: mk(FONT_DISPLAY, SIZE_BRAND, b),
             sub: mk(FONT_UI, SIZE_SUB, n),
-            project: mk(FONT_DISPLAY, SIZE_PROJECT, b),
+            drawer_title: mk(FONT_DISPLAY, SIZE_PROJECT, b),
+            proj_name: mk(FONT_DISPLAY, SIZE_PROJECT_NAME, b),
             meta: mk(mono, SIZE_META, n),
             count: mk(mono, SIZE_COUNT, n),
             badge: mk(mono, SIZE_COUNT, b),
@@ -845,6 +865,16 @@ fn manage_rect(p: &P, new_group: &D2D_RECT_F) -> D2D_RECT_F {
     word_button_rect(p, manage_word(), new_group.left - BTN_GAP, new_group.top, new_group.bottom)
 }
 
+/// 「清理」按钮上的字：检查中是「扫描中…」
+fn cleanup_word(cleaning: bool) -> &'static str {
+    if cleaning { tr("扫描中…", "Scanning…") } else { tr("清理", "Cleanup") }
+}
+
+/// 顶栏「清理」按钮的位置：「托管」`manage` 左边隔一个按钮间距，同样高
+fn cleanup_rect(p: &P, manage: &D2D_RECT_F, cleaning: bool) -> D2D_RECT_F {
+    word_button_rect(p, cleanup_word(cleaning), manage.left - BTN_GAP, manage.top, manage.bottom)
+}
+
 /// 控件的框：透明底、细边框；`lit`（悬停、或它的弹层开着）时铺控件悬停色、边框加深。返回上面的字和图形该用的颜色
 fn control(p: &P, rc: &D2D_RECT_F, lit: bool) -> D2D1_COLOR_F {
     if lit {
@@ -860,19 +890,21 @@ fn word_button(p: &P, rc: &D2D_RECT_F, word: &str, hovered: bool) {
     p.put(word, &p.fonts.soft, &rect(rc.left + SOFT_PAD_X, rc.top, rc.right - SOFT_PAD_X + TEXT_SLACK, rc.bottom), color);
 }
 
-/// 顶栏：强调色小方块、应用名和副标题（副标题整段放不下时不显示），右端是托管、新建分组、设置、最小化、关闭五个按钮
-/// （位置来自 `button_rects`、`new_group_rect` 和 `manage_rect`），悬停的按钮铺上悬停色，设置弹层开着时设置按钮也是；
-/// 最小化是一横，关闭是一个叉。`w` 是窗口宽，`hover` 是这一帧的悬停区域
-fn topbar(p: &P, w: f32, hover: Option<&Hit>, popover: bool) {
+/// 顶栏：强调色小方块、应用名和副标题（副标题整段放不下时不显示），右端是清理、托管、新建分组、设置、最小化、关闭六个按钮
+/// （位置来自 `button_rects`、`new_group_rect`、`manage_rect` 和 `cleanup_rect`），悬停的按钮铺上悬停色，设置弹层开着时设置按钮也是，
+/// 清理检查正在做时「清理」也是（字换成扫描中）；最小化是一横，关闭是一个叉。「清理」旁边有提示（`hint`）时，它占副标题的位置。
+/// `w` 是窗口宽，`hover` 是这一帧的悬停区域
+fn topbar(p: &P, w: f32, hover: Option<&Hit>, popover: bool, cleaning: bool, hint: Option<&str>) {
     p.fill(&rect(0.0, 0.0, w, TOPBAR_H), p.theme.chrome);
     p.fill(&rect(0.0, TOPBAR_H - HAIRLINE, w, TOPBAR_H), p.theme.border);
     let (settings, min, close) = button_rects(w);
     let new_group = new_group_rect(p, &settings);
     let manage = manage_rect(p, &new_group);
+    let cleanup = cleanup_rect(p, &manage, cleaning);
     let mid = TOPBAR_H / 2.0;
     p.fill_round(&rect(TOPBAR_PAD, mid - BRAND_MARK / 2.0, TOPBAR_PAD + BRAND_MARK, mid + BRAND_MARK / 2.0), R_MARK, p.theme.accent);
     let name_left = TOPBAR_PAD + BRAND_MARK + BRAND_GAP;
-    let name_end = (name_left + p.fonts.width(APP_NAME, &p.fonts.brand)).min(manage.left - BTN_GAP);
+    let name_end = (name_left + p.fonts.width(APP_NAME, &p.fonts.brand)).min(cleanup.left - BTN_GAP);
     p.put(APP_NAME, &p.fonts.brand, &rect(name_left, 0.0, name_end, TOPBAR_H), p.theme.text);
     // 副标题前有一道竖线隔开应用名
     let sub = tr("Claude & AGY 工作树", "Claude & AGY Worktrees");
@@ -881,7 +913,11 @@ fn topbar(p: &P, w: f32, hover: Option<&Hit>, popover: bool) {
     let sub_right = sub_left + p.fonts.width(sub, &p.fonts.sub);
     word_button(p, &new_group, new_group_word(), hover == Some(&Hit::NewGroup));
     word_button(p, &manage, manage_word(), hover == Some(&Hit::Manage));
-    if sub_right <= manage.left - BRAND_GAP {
+    word_button(p, &cleanup, cleanup_word(cleaning), cleaning || hover == Some(&Hit::Cleanup));
+    if let Some(hint) = hint {
+        // 提示放不下时以省略号截断
+        p.put(hint, &p.fonts.sub, &rect(sep, 0.0, (cleanup.left - BRAND_GAP).max(sep), TOPBAR_H), p.theme.confirm);
+    } else if sub_right <= cleanup.left - BRAND_GAP {
         p.fill(&rect(sep, mid - BRAND_SEP_H / 2.0, sep + HAIRLINE, mid + BRAND_SEP_H / 2.0), p.theme.border_strong);
         p.put(sub, &p.fonts.sub, &rect(sub_left, 0.0, sub_right, TOPBAR_H), p.theme.muted);
     }
@@ -1842,7 +1878,7 @@ fn head(p: &P, (name, name_font): (&str, &IDWriteTextFormat), (meta, counts): (S
 fn project_head(p: &P, c: &Card, x: f32, y: f32, w: f32, grouped: bool) -> Head {
     let tool = grouped.then(ungroup_word);
     let pad = DOTS_X + if grouped { GROUP_HEAD_PAD } else { 0.0 };
-    head(p, (&c.name, &p.fonts.project), (trees_word(c), badges(c.confirm, c.unseen)), tool, (x, y, w), pad)
+    head(p, (&c.name, &p.fonts.proj_name), (trees_word(c), badges(c.confirm, c.unseen)), tool, (x, y, w), pad)
 }
 
 /// 「移出组」按钮上的字
@@ -1897,12 +1933,12 @@ fn badge(p: &P, state: RowState, text: &str, left: f32, text_w: f32, (top, botto
     }
 }
 
-/// 画头栏里共有的部分：拖动手柄、折叠箭头（`fold` 是折没折、点它的可点区域）、名字（文字和字体）、名字后面的数、状态计数，
+/// 画头栏里共有的部分：拖动手柄、折叠箭头（`fold` 是折没折、点它的可点区域）、名字（文字、字体和颜色）、名字后面的数、状态计数，
 /// 最右的按钮 `tool`（字和可点区域，悬停时抬亮，鼠标不在头栏上时按 `tools_alpha` 变淡）
-fn draw_head(p: &P, h: &Head, (name, name_font): (&str, &IDWriteTextFormat), (folded, fold_hit): (bool, Hit), tool: Option<(&str, Hit)>, look: HeadLook, tools_alpha: f32) {
+fn draw_head(p: &P, h: &Head, (name, name_font, name_color): (&str, &IDWriteTextFormat, D2D1_COLOR_F), (folded, fold_hit): (bool, Hit), tool: Option<(&str, Hit)>, look: HeadLook, tools_alpha: f32) {
     drag_dots(p, h.grip, h.mid);
     chevron(p, &h.chev, folded, look.hover == Some(&fold_hit));
-    p.put(name, name_font, &h.name, p.theme.text);
+    p.put(name, name_font, &h.name, name_color);
     let (text, left, w) = &h.meta;
     p.put(text, &p.fonts.meta, &rect(*left, h.top, left + w + TEXT_SLACK, h.bottom), p.theme.muted);
     for (state, text, left, text_w) in &h.badges {
@@ -1919,7 +1955,7 @@ fn draw_project_head(p: &P, c: &Card, h: &Head, open: bool, look: HeadLook) {
     p.fill(&h.band, p.theme.proj_head);
     p.fill(&rect(h.band.left, h.bottom, h.band.right, h.band.bottom), if open { p.theme.proj_rule } else { p.theme.border });
     let tool = h.tool.map(|_| (ungroup_word(), Hit::Ungroup(c.id.clone())));
-    draw_head(p, h, (&c.name, &p.fonts.project), (c.folded, Hit::Fold(Key::Project(c.id.clone()))), tool, look, TOOLS_ALPHA);
+    draw_head(p, h, (&c.name, &p.fonts.proj_name, p.theme.project_color(c.hue)), (c.folded, Hit::Fold(Key::Project(c.id.clone()))), tool, look, TOOLS_ALPHA);
 }
 
 /// 分组显示的名字：没有名字时是「未命名分组」
@@ -1940,7 +1976,7 @@ fn draw_group_head(p: &P, g: &GroupView, h: &Head, open: bool, look: HeadLook, t
     p.fill(&h.band, p.theme.group_head);
     p.fill(&rect(h.band.left, h.band.top, h.band.left + GROUP_BAR_W, h.band.bottom), p.theme.group_color(g.color));
     p.fill(&rect(h.band.left, h.bottom, h.band.right, h.band.bottom), if open { p.theme.group_rule } else { p.theme.border_strong });
-    draw_head(p, h, (group_name(g), &p.fonts.group), (g.folded, Hit::Fold(Key::Group(g.id.clone()))), Some((split_word(), Hit::Split(g.id.clone()))), look, tools_alpha);
+    draw_head(p, h, (group_name(g), &p.fonts.group, p.theme.text), (g.folded, Hit::Fold(Key::Group(g.id.clone()))), Some((split_word(), Hit::Split(g.id.clone()))), look, tools_alpha);
 }
 
 /// 列表的样子：这一帧的悬停（Orca 断开时、拖动时列表里没有悬停）、会动的部分是否留给动效图层画、选没选静默省电、
@@ -2434,7 +2470,7 @@ fn drawer_frame(p: &P, panel: &D2D_RECT_F, title: &str, close: &D2D_RECT_F, slid
     let head = rect(panel.left + HAIRLINE, 0.0, panel.right, DRAWER_HEAD_H);
     p.fill(&head, p.theme.chrome);
     p.fill(&rect(head.left, head.bottom - HAIRLINE, head.right, head.bottom), p.theme.border);
-    p.put(title, &p.fonts.project, &rect(head.left + DRAWER_PAD - HAIRLINE, 0.0, close.left - ITEM_GAP, DRAWER_HEAD_H), p.theme.text);
+    p.put(title, &p.fonts.drawer_title, &rect(head.left + DRAWER_PAD - HAIRLINE, 0.0, close.left - ITEM_GAP, DRAWER_HEAD_H), p.theme.text);
     mini_button(p, close, close_word(), false, hover == Some(&Hit::DrawerClose), 1.0);
 }
 
@@ -2770,13 +2806,45 @@ fn status_right(p: &P, scene: &Scene, y: f32, w: f32) -> (D2D_RECT_F, Option<(D2
     (usage, toggle)
 }
 
-/// 底栏：Orca 的连接状态（状态点加文字）；右端是占用和「显示隐藏」（见 `status_right`），有提示时显示在中间。
+/// 底栏左端连接状态的字
+fn status_word(online: bool) -> &'static str {
+    if online { tr("Orca 已连接", "Orca connected") } else { tr("Orca 未运行", "Orca is not running") }
+}
+
+/// 底栏中间放提示或报告路径的地方：连接状态的字之后，到「显示隐藏」（或占用）之前。`y` 是底栏的上沿，`w` 是窗口宽
+fn status_middle(p: &P, scene: &Scene, online: bool, y: f32, w: f32) -> D2D_RECT_F {
+    let text_left = STATUS_PAD_X + STATUS_DOT + STATUS_DOT_GAP;
+    let left = text_left + p.fonts.width(status_word(online), &p.fonts.status) + 2.0 * STATUS_PAD_X;
+    let (usage, toggle) = status_right(p, scene, y, w);
+    let right = toggle.as_ref().map_or(usage.left, |(rc, _)| rc.left) - ITEM_GAP;
+    rect(left, y, right.max(left), y + STATUS_H)
+}
+
+/// 底栏里清理报告的链接（有报告、没有提示时才有）：「清理报告：」加路径，路径整段放不下时从左边去掉几段目录（留住文件名）。
+/// 返回可点的位置（只在字上）和要显示的字
+fn report_link(p: &P, scene: &Scene, online: bool, notice: Option<&str>, y: f32, w: f32) -> Option<(D2D_RECT_F, String)> {
+    let path = scene.report.filter(|_| notice.is_none())?;
+    let slot = status_middle(p, scene, online, y, w);
+    let label = tr("清理报告：", "Cleanup report: ");
+    let room = slot.right - slot.left;
+    let parts: Vec<&str> = path.split('\\').collect();
+    let text = std::iter::once(format!("{label}{path}"))
+        .chain((1..parts.len()).map(|k| format!("{label}…\\{}", parts[k..].join("\\"))))
+        .find(|s| p.fonts.width(s, &p.fonts.status) <= room)
+        .unwrap_or_else(|| format!("{label}{}", parts.last().copied().unwrap_or(path)));
+    let text_w = p.fonts.width(&text, &p.fonts.status).min(room);
+    let pad = (STATUS_H - ROW_BTN_H) / 2.0;
+    Some((rect(slot.left, y + pad, slot.left + text_w, y + STATUS_H - pad), text))
+}
+
+/// 底栏：Orca 的连接状态（状态点加文字）；右端是占用和「显示隐藏」（见 `status_right`），有提示时显示在中间，
+/// 没有提示而有清理报告时中间是报告的路径（强调色，悬停时加下划线，见 `report_link`）。
 /// `y` 是底栏的上沿，`w` 是窗口宽，`hover` 是这一帧的悬停区域
 fn statusbar(p: &P, scene: &Scene, online: bool, notice: Option<&str>, y: f32, w: f32, hover: Option<&Hit>) {
     p.fill(&rect(0.0, y, w, y + STATUS_H), p.theme.chrome);
     p.fill(&rect(0.0, y, w, y + HAIRLINE), p.theme.border);
     p.fill_circle((STATUS_PAD_X + STATUS_DOT / 2.0, y + STATUS_H / 2.0), STATUS_DOT / 2.0, if online { p.theme.done } else { p.theme.faint });
-    let text = if online { tr("Orca 已连接", "Orca connected") } else { tr("Orca 未运行", "Orca is not running") };
+    let text = status_word(online);
     let text_left = STATUS_PAD_X + STATUS_DOT + STATUS_DOT_GAP;
     let text_w = p.fonts.width(text, &p.fonts.status);
     p.put(text, &p.fonts.status, &rect(text_left, y, text_left + text_w, y + STATUS_H), p.theme.muted);
@@ -2788,8 +2856,13 @@ fn statusbar(p: &P, scene: &Scene, online: bool, notice: Option<&str>, y: f32, w
         mini_button(p, rc, word, false, hover == Some(&Hit::ShowHidden), 1.0);
     }
     if let Some(hint) = notice {
-        let right = toggle.as_ref().map_or(usage.left, |(rc, _)| rc.left) - ITEM_GAP;
-        p.put(hint, &p.fonts.status, &rect(text_left + text_w + 2.0 * STATUS_PAD_X, y, right, y + STATUS_H), p.theme.text_2);
+        p.put(hint, &p.fonts.status, &status_middle(p, scene, online, y, w), p.theme.text_2);
+    } else if let Some((rc, text)) = report_link(p, scene, online, notice, y, w) {
+        p.put(&text, &p.fonts.status, &rect(rc.left, y, rc.right + TEXT_SLACK, y + STATUS_H), p.theme.accent);
+        if hover == Some(&Hit::Report) {
+            let under = y + STATUS_H / 2.0 + LINK_UNDER;
+            p.fill(&rect(rc.left, under, rc.right, under + HAIRLINE), p.theme.accent);
+        }
     }
 }
 
@@ -2843,9 +2916,13 @@ pub fn draw(p: &P, scene: &Scene, online: bool, notice: Option<&str>, scroll: f3
             }
         }
         let new_group = new_group_rect(p, &settings);
-        let mut hits = vec![(manage_rect(p, &new_group), Hit::Manage), (new_group, Hit::NewGroup), (settings, Hit::Settings), (min, Hit::Minimize), (close, Hit::Close)];
+        let manage = manage_rect(p, &new_group);
+        let mut hits = vec![(cleanup_rect(p, &manage, scene.cleaning), Hit::Cleanup), (manage, Hit::Manage), (new_group, Hit::NewGroup), (settings, Hit::Settings), (min, Hit::Minimize), (close, Hit::Close)];
         if let (_, Some((rc, _))) = status_right(p, scene, bottom, w) {
             hits.push((rc, Hit::ShowHidden));
+        }
+        if let Some((rc, _)) = report_link(p, scene, online, notice, bottom, w) {
+            hits.push((rc, Hit::Report));
         }
         toolbar_hits(&tabs, w, scene.filter, &mut hits);
         if scene.blocks.is_empty() && scene.filter.active() {
@@ -2939,7 +3016,7 @@ pub fn draw(p: &P, scene: &Scene, online: bool, notice: Option<&str>, scroll: f3
 
     // Orca 断开时「新建分组」点了没用，悬停也不亮
     let lit = hover.as_ref().filter(|hit| online || hit.works_offline());
-    topbar(p, w, lit, scene.popover);
+    topbar(p, w, lit, scene.popover, scene.cleaning, scene.top_hint);
     toolbar(p, &tabs, w, scene.filter, lit);
     statusbar(p, scene, online, notice, bottom, w, lit);
     if scene.popover {
@@ -2954,6 +3031,25 @@ pub fn draw(p: &P, scene: &Scene, online: bool, notice: Option<&str>, scroll: f3
     p.stroke_round(&rect(0.0, 0.0, w, h), 0.0, p.theme.win_border);
     p.fonts.forget_unused();
     Frame { hits, content_h, hover, spots }
+}
+
+/// 画吸顶收起后的触发条：顶栏底色铺满，下沿一道深一些的细线，左端一小段强调色（认得出是 Deckline）；
+/// 有待确认、运行中的工作树时，正中各一小段琥珀、湖青（静止的，不放动效）。`size` 是触发条的宽和高（DIP）
+pub fn strip(p: &P, size: (f32, f32), confirm: bool, running: bool) {
+    let (w, h) = size;
+    unsafe {
+        p.dc.Clear(Some(&p.theme.chrome));
+    }
+    let body = h - HAIRLINE;
+    p.fill(&rect(0.0, body, w, h), p.theme.border_strong);
+    p.fill(&rect(0.0, 0.0, STRIP_MARK, body), p.theme.accent);
+    let tones: Vec<D2D1_COLOR_F> = [(confirm, p.theme.confirm), (running, p.theme.running)].into_iter().filter(|(on, _)| *on).map(|(_, c)| c).collect();
+    let total = tones.len() as f32 * (STRIP_SEG + STRIP_SEG_GAP) - STRIP_SEG_GAP;
+    let mut x = (w - total) / 2.0;
+    for color in tones {
+        p.fill(&rect(x, 0.0, x + STRIP_SEG, body), color);
+        x += STRIP_SEG + STRIP_SEG_GAP;
+    }
 }
 
 /// 「清除筛选」按钮上的字

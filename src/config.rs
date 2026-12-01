@@ -2,6 +2,7 @@
 //! 托管策略、项目编排）的结构、读写与换算；命令行参数的取值和设置放在哪个目录。全部界面文字都经 `tr` 取，中英文各写一份。
 //! 设置存在数据目录下的 config.txt 里，每行一个键和值，中间一个竖线：`theme|dark` 或 `theme|light`；`lang|zh` 或 `lang|en`；
 //! `motion|calm`（静默省电）；`place|设备名|左|上|右|下`，是窗口四条边在那块显示器工作区里的比例；
+//! `dock|设备名|左|宽|高`（吸顶着：窗口左边、宽、展开时的高在那块显示器工作区里的比例；吸顶时 `place` 不动，留着普通时的位置）；
 //! `name|工作树编号|简短名`；`chat|项目编号|代理|面板标识`；`hide|工作树编号`（隐藏）；`keep|工作树编号`（自动隐藏后用户又显示出来的，
 //! 自动隐藏不再动它）；`bin|放进回收站的时刻（毫秒）|工作树编号|显示的名字`；`sleep|小时数`（闲置自动休眠，没有这行是关）；
 //! `hidemerged|on`（已合并分支自动隐藏）；`safedelete|off`（关掉删除安全保护，没有这行是开）；`autoname|on`（自动取名，没有这行是关）；
@@ -85,8 +86,10 @@ pub struct Config {
     pub lang: Option<bool>,
     /// 静默省电：待确认、运行中的高亮全部静止，不放呼吸和旋转
     pub calm: bool,
-    /// 记住的窗口位置
+    /// 记住的窗口位置（不吸顶时的）
     pub place: Option<Place>,
+    /// 吸顶着：贴在哪块显示器的顶边、在哪；没吸顶时为空
+    pub dock: Option<DockPlace>,
     /// 手动改的简短名，按工作树编号记：有它的工作树锁定，自动取名跳过
     pub names: BTreeMap<String, String>,
     /// 自动取名开着（默认关：每次取名都要用 Claude Code 调一次模型）
@@ -228,6 +231,13 @@ pub struct Place {
     pub frac: [f32; 4],
 }
 
+/// 记住的吸顶：贴在哪块显示器（设备名）的顶边，和窗口左边、宽、展开时的高在它工作区里的比例
+#[derive(Clone, Debug, PartialEq)]
+pub struct DockPlace {
+    pub mon: String,
+    pub frac: [f32; 3],
+}
+
 impl Config {
     /// 把配置文件的文字读成设置：认不出的行和值跳过，缺的项取默认（主题跟随系统、没有记住的位置）
     pub fn parse(text: &str) -> Config {
@@ -288,12 +298,13 @@ impl Config {
                     }
                 }
                 ("place", _) => {
-                    let mut parts = value.split('|');
-                    let mon = parts.next().unwrap_or_default();
-                    // 设备名之后要正好四个有限的数
-                    let frac: Option<Vec<f32>> = parts.map(|v| v.parse().ok().filter(|f: &f32| f.is_finite())).collect();
-                    if let Some(Ok(frac)) = frac.map(<[f32; 4]>::try_from) {
-                        c.place = Some(Place { mon: mon.into(), frac });
+                    if let Some((mon, frac)) = fractions(value) {
+                        c.place = Some(Place { mon, frac });
+                    }
+                }
+                ("dock", _) => {
+                    if let Some((mon, frac)) = fractions(value) {
+                        c.dock = Some(DockPlace { mon, frac });
                     }
                 }
                 _ => {}
@@ -318,6 +329,9 @@ impl Config {
         }
         if let Some(Place { mon, frac: [l, t, r, b] }) = &self.place {
             s += &format!("place|{mon}|{l}|{t}|{r}|{b}\n");
+        }
+        if let Some(DockPlace { mon, frac: [l, w, h] }) = &self.dock {
+            s += &format!("dock|{mon}|{l}|{w}|{h}\n");
         }
         for (id, name) in &self.names {
             s += &format!("name|{id}|{name}\n");
@@ -351,6 +365,14 @@ impl Config {
         }
         s + &self.deck.to_text()
     }
+}
+
+/// 读 `设备名|比例|比例…` 这样的值：设备名之后要正好 `N` 个有限的数
+fn fractions<const N: usize>(value: &str) -> Option<(String, [f32; N])> {
+    let mut parts = value.split('|');
+    let mon = parts.next().unwrap_or_default().to_string();
+    let frac: Option<Vec<f32>> = parts.map(|v| v.parse().ok().filter(|f: &f32| f.is_finite())).collect();
+    Some((mon, frac?.try_into().ok()?))
 }
 
 /// 窗口矩形 `r`（左、上、宽、高，像素）换算成四条边在显示器工作区 `work` 里的比例：左、上、右、下
@@ -480,6 +502,13 @@ mod tests {
         c.autos.insert(r"p-a::C:\src\feat".into(), auto);
         c.autos.insert("wt-3".into(), AutoName::default());
         assert_eq!(Config::parse(&c.to_text()), c);
+        // 吸顶和普通时的位置各记各的
+        c.place = place(r"\\.\DISPLAY1", [0.5, 0.0, 1.0, 1.0]);
+        c.dock = Some(DockPlace { mon: r"\\.\DISPLAY5".into(), frac: [0.25, 0.302_083_3, 1.0] });
+        assert_eq!(Config::parse(&c.to_text()), c);
+        // 数不对、不是数的吸顶行不认
+        assert_eq!(Config::parse(r"dock|\\.\DISPLAY1|0.1|0.2").dock, None);
+        assert_eq!(Config::parse(r"dock|\\.\DISPLAY1|0.1|x|0.3").dock, None);
     }
 
     #[test]

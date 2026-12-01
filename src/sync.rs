@@ -1,10 +1,11 @@
 //! 后台同步：周期向 Orca 要工作树和项目，拼出完整状态，有变化才交给界面线程；单击一行时替界面让 Orca 跳过去。
 //! 对 Orca 的调用都在这个线程里排成一条线，界面线程从不等管道。
 //! 通用对话栏发话、开启工作树要等 Orca 启动代理、建工作树，可能要好几秒：各自另起一个线程、单独连一次 Orca 去做，不耽误同步。
-//! 托管的休眠、删除前查工作区、删除、查已合并，和自动取名（要调模型）也一样（`Work`）。
+//! 托管的休眠、删除前查工作区、删除、查已合并，自动取名和清理检查（要调模型）也一样（`Work`）。
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -12,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
+use crate::cleanup::{self, Survey, Unwritten};
 use crate::compose::Outcome;
 use crate::config::{paren, tr};
 use crate::json::{Json, quote};
@@ -26,6 +28,8 @@ const VISIBLE_EVERY: Duration = Duration::from_secs(1);
 const MINIMIZED_EVERY: Duration = Duration::from_secs(5);
 /// 每隔几次同步重读一次项目和分组
 const PROJECTS_EVERY: u32 = 5;
+/// 一次最多要多少个工作树：Orca 不给上限时只给 200 个，多出来的不在回复里（回复标 truncated）
+const LIST_LIMIT: usize = 10_000;
 
 /// 往项目的通用对话栏发一句话：发给主工作区 `worktree` 里代理 `agent` 的专用终端，它现在在 `at`；
 /// 要新开专用终端时用 `pane` 作它的面板标识（界面先定好，成功后记进设置）
@@ -80,6 +84,8 @@ pub enum Work {
     Scan(Vec<String>),
     /// 给一个工作树自动取名：问模型，取到的写到 Orca 卡片上（见 `name`）
     Name(Job),
+    /// 清理检查：只读地收集事实，请模型写清理建议报告（见 `cleanup`）
+    Cleanup(Survey),
 }
 
 /// 界面线程发给后台线程的请求
@@ -145,6 +151,8 @@ pub enum Msg {
     Cli(String, Sender<String>),
     /// 一个工作树的自动取名做完：它的依据和结果
     AutoNamed(Job, Took),
+    /// 清理检查做完：报告文件的路径，或没写成的原因
+    CleanedUp(Result<PathBuf, Unwritten>),
 }
 
 /// 发话、开启工作树时 Orca 回的结果最多等多久：建工作树要跑 Git 和准备脚本
@@ -255,6 +263,7 @@ impl Work {
             Work::Remove(t) => t.remove(rt),
             Work::Scan(ids) => scan(rt, ids),
             Work::Name(job) => name(rt, job, &naming::ask),
+            Work::Cleanup(s) => Msg::CleanedUp(cleanup::run(rt, s, &cleanup::ask)),
         }
     }
 
@@ -268,6 +277,7 @@ impl Work {
             Work::Remove(t) => Msg::Removed(t.clone(), Err(Unremoved::Offline)),
             Work::Scan(_) => Msg::Merged(Vec::new()),
             Work::Name(job) => Msg::AutoNamed(job.clone(), Took::Failed(offline())),
+            Work::Cleanup(_) => Msg::CleanedUp(Err(Unwritten::Failed(tr("连不上 Orca", "Orca is unreachable").to_string()))),
         }
     }
 }
@@ -448,8 +458,11 @@ pub struct Poller<R> {
     /// 上次工作树、项目回复的快照号，下次带上，内容没变时 Orca 只回 unchanged
     ps_id: Option<String>,
     repo_id: Option<String>,
-    /// 上次解码的结果
+    /// 上次解码的结果；归档了的工作树只记编号
     worktrees: Vec<(String, f64, Worktree)>,
+    archived: Vec<String>,
+    /// Orca 上次给的工作树列表被截断了（见 `LIST_LIMIT`）
+    partial: bool,
     repos: Vec<Repo>,
     groups: Vec<Group>,
     /// 上次交给界面的完整状态
@@ -475,6 +488,8 @@ impl<R: Call> Poller<R> {
             ps_id: None,
             repo_id: None,
             worktrees: Vec::new(),
+            archived: Vec::new(),
+            partial: false,
             repos: Vec::new(),
             groups: Vec::new(),
             last: None,
@@ -504,7 +519,9 @@ impl<R: Call> Poller<R> {
             return None;
         }
         let t = Instant::now();
-        let snap = model::assemble(&self.repos, &self.groups, &self.worktrees);
+        let mut snap = model::assemble(&self.repos, &self.groups, &self.worktrees);
+        snap.archived.clone_from(&self.archived);
+        snap.partial = self.partial;
         self.timings.push(("assemble", t.elapsed()));
         // 刚恢复连接时即使内容没变也要交出，界面才知道又在线了
         if !back && self.last.as_ref() == Some(&snap) {
@@ -525,7 +542,7 @@ impl<R: Call> Poller<R> {
 
         // 带上次的快照号；第一次带 null，Orca 回完整内容和快照号
         let after = self.ps_id.as_deref().map_or("null".to_string(), quote);
-        let ps = rt.call(orca::WORKTREE_PS, &format!("{{\"afterSnapshotId\":{after},\"supportsWorktreeVisibilitySourceDefaults\":true}}"))?;
+        let ps = rt.call(orca::WORKTREE_PS, &format!("{{\"afterSnapshotId\":{after},\"limit\":{LIST_LIMIT},\"supportsWorktreeVisibilitySourceDefaults\":true}}"))?;
         if !ps.get("unchanged").bool() {
             let t = Instant::now();
             let rows = model::decode_ps(&ps);
@@ -533,6 +550,8 @@ impl<R: Call> Poller<R> {
             // 上次的回复里没有的项目编号：可能是新加的项目，马上重读项目
             new_project = rows.iter().any(|(id, ..)| !self.worktrees.iter().any(|(old, ..)| old == id));
             self.worktrees = rows;
+            self.archived = model::decode_archived(&ps);
+            self.partial = ps.get("truncated").bool();
             self.ps_id = ps.get("snapshotId").str().map(String::from);
             fresh = true;
         }
@@ -780,6 +799,20 @@ mod tests {
         assert!(params(&s, 0).contains(r#""afterSnapshotId":null"#));
         assert!(params(&s, 0).contains(r#""supportsWorktreeVisibilitySourceDefaults":true"#));
         assert!(params(&s, 1).contains(r#""afterSnapshotId":null"#));
+        // 要足所有工作树（Orca 不给上限时只给 200 个）
+        assert!(params(&s, 0).contains(r#""limit":10000"#));
+        assert!(!snap.partial);
+    }
+
+    #[test]
+    fn a_list_orca_cut_short_is_marked_partial() {
+        let s = script();
+        let mut p = poller(&s);
+        say(&s, PS, &PS_1.replacen('{', r#"{"truncated":true,"#, 1));
+        say(&s, REPOS, REPOS_1);
+        say(&s, GROUPS, GROUPS_1);
+        let Some(Msg::Data(snap)) = p.tick() else { panic!("第一次同步应交出数据") };
+        assert!(snap.partial);
     }
 
     #[test]
