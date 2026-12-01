@@ -9,6 +9,9 @@
 //! 行里的「确认」和单击这一行一样，「详情」打开抽屉：看这个工作树的各个代理会话并跳过去，给它起简短名。
 //! 窗口拖到哪、拉多大，下次启动照旧（关闭和最小化时也记一次）；顶栏的设置弹层里换主题（默认跟随系统深浅色）、
 //! 高亮模式（柔和呼吸或静默省电）和界面语言（中文或英文），都记住。
+//! 托管：任何终端里的 `deckline` 命令（`src/bin/deckline-cli.rs`）经本机命名管道（`pipe`）请 Deckline 给工作树取名、隐藏、显示、
+//! 休眠、删除（先进 24 小时回收站）；顶栏「托管」抽屉里开闲置自动休眠、已合并自动隐藏，看最近操作并撤销。
+//! 隐藏的行默认不在列表里，底栏的「显示隐藏」把它们淡着显示出来；底栏右端还有 Deckline 自己的内存占用。
 
 mod board;
 mod compose;
@@ -17,8 +20,11 @@ mod deck;
 mod gfx;
 mod input;
 mod json;
+mod link;
+mod manage;
 mod model;
 mod orca;
+mod pipe;
 mod sync;
 mod sys;
 mod theme;
@@ -45,13 +51,14 @@ use board::{Block, Span};
 use compose::{Draft, Outcome};
 use config::{Config, Place, WorkArea, tr};
 use deck::{Deck, Key, Target};
+use manage::{Act, By, Command, New, Plan, Quick, Request};
 use model::{Card, Counts, Filter, Jump, Snapshot};
-use sync::{Cmd, Msg, WM_APP_WAKE, Work};
+use sync::{Cmd, Msg, Tend, Unremoved, WM_APP_WAKE, Work};
 use theme::{
     DRAG_START, DRAWER_SECS, EDGE_SPEED, EDGE_ZONE, MAKE_WAY_SECS, MOVE_SECS, NAME_BOX_H, RENAME_H, RENAME_PAD, ROW_BTN_PAD_X, ROW_H, SEARCH_ICON, SEARCH_ICON_GAP, SEARCH_PAD_X, SIZE_GROUP,
-    SIZE_INFO, SIZE_SOFT, STATUS_H, TOOLBAR_H, TOPBAR_H, Theme, WHEEL_STEP,
+    SIZE_INFO, SIZE_SOFT, STATUS_H, SWEEP_SECS, TOOLBAR_H, TOPBAR_H, Theme, WHEEL_STEP,
 };
-use view::{Dragging, Drawer, Fonts, Hit, Opt, Scene};
+use view::{BinLine, Dragging, Drawer, Fonts, Hit, LogLine, Manage, Opt, Scene};
 
 /// 窗口类名；再次启动时按它找到已开的窗口
 const CLASS: PCWSTR = w!("DecklineMain");
@@ -66,9 +73,13 @@ const DEFAULT_W: f32 = 580.0;
 const MIN_W: f32 = 420.0;
 /// 最矮高度（DIP）：顶栏、筛选栏、底栏和一行。再矮底栏就会盖到顶栏的按钮上
 const MIN_H: f32 = TOPBAR_H + TOOLBAR_H + STATUS_H + ROW_H;
-/// 每分钟刷新相对时间的定时器编号和间隔（毫秒）
+/// 每分钟刷新相对时间、跑一遍托管策略、更新底栏占用的定时器编号和间隔（毫秒）
 const MINUTE_TIMER: usize = 1;
 const MINUTE_MS: u32 = 60_000;
+/// 已合并分支自动隐藏多久查一次（要 Orca 每个工作树跑一次 Git）
+const SCAN_EVERY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// 托管抽屉里最多列出多少条最近操作（放不下的不排）
+const LOG_SHOWN: usize = 40;
 /// 鼠标离开窗口客户区的消息（申请跟踪后才会收到）
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
@@ -121,9 +132,9 @@ pub struct App {
     searching: bool,
     /// 设置弹层开着
     popover: bool,
-    /// 详情抽屉开着：哪个工作树，和开始滑出的时刻
-    drawer: Option<(String, Instant)>,
-    /// 详情抽屉还在滑出：每次显示器刷新画一帧，滑到头为止
+    /// 抽屉开着：哪一种（详情抽屉带着工作树编号），和开始滑出的时刻
+    drawer: Option<(Panel, Instant)>,
+    /// 抽屉还在滑出：每次显示器刷新画一帧，滑到头为止
     drawer_moving: bool,
     /// 开着输入区的项目
     composing: Option<String>,
@@ -159,6 +170,26 @@ pub struct App {
     rx: Receiver<Msg>,
     /// 占用记录：只在带 `--trace <文件>` 启动时有
     trace: Option<Trace>,
+    /// 托管的审计日志（存在数据目录下的 audit.txt）
+    log: manage::Log,
+    /// 底栏「显示隐藏」开着（不存进设置）
+    show_hidden: bool,
+    /// Orca 里还在的工作树有几个是隐藏的（底栏「显示隐藏的 N」）
+    hidden: usize,
+    /// 等着回复的 `deckline` 命令：凭号码找回把回复交回管道线程的通道
+    tickets: HashMap<u64, Sender<String>>,
+    next_ticket: u64,
+    /// 托管交给后台、还没有结果的工作树（休眠、查工作区、删除）：结果回来之前不再对它做别的
+    tending: Vec<String>,
+    /// 在等 Orca 查已合并；上次去查的时刻（还没查过为空）
+    scanning: bool,
+    scanned: Option<Instant>,
+    /// 休眠过（成功、失败都算）的工作树和当时的最近活动时间，每个工作树只留最近一次：活动变了才再自动休眠它（见 `manage::idle`）
+    tried: Vec<(String, i64)>,
+    /// 正在扫光的行：工作树编号和开始的时刻
+    sweeps: Vec<(String, Instant)>,
+    /// 底栏右端的占用（每分钟更新）
+    usage: String,
 }
 
 /// 双击要认的单击对象：一行（按工作树编号认）、一个项目的通用对话栏（按项目编号认）、一个分组名（按分组编号认），
@@ -169,6 +200,13 @@ enum Clicked {
     Bar(String),
     Name(String),
     Overlay,
+}
+
+/// 从右边滑出的抽屉：一个工作树的详情（按工作树编号），或托管
+#[derive(Clone, Debug, PartialEq)]
+enum Panel {
+    Detail(String),
+    Manage,
 }
 
 /// 一次过渡动画：开始的时刻、走多久（秒），和各块在开始时的位置
@@ -269,6 +307,11 @@ fn app() -> &'static mut App {
 /// 窗口当前的缩放比例（1.0 即 96 DPI）：像素 = DIP × 缩放
 fn scale(hwnd: HWND) -> f32 {
     unsafe { GetDpiForWindow(hwnd) as f32 / 96.0 }
+}
+
+/// 托管的活交不出去时的说法：后台线程已经不在了
+fn worker_gone() -> &'static str {
+    tr("Deckline 的后台线程不在了", "Deckline's worker is gone")
 }
 
 /// 现在的时间（毫秒，Unix 纪元起），和 Orca 给的时间同一个口径
@@ -404,6 +447,7 @@ impl App {
             let p = view::P { dc: &self.gfx.dc, br: &self.gfx.brush, theme: &self.theme, fonts: &self.fonts };
             let dragging = self.dragging();
             let drawer = self.drawer_row().map(|(project, row)| Drawer { project, row, slide: self.drawer_slide() });
+            let sweeps: Vec<(String, f32)> = self.sweeps.iter().map(|(id, at)| (id.clone(), board::ease(at.elapsed().as_secs_f32() / SWEEP_SECS))).collect();
             let scene = Scene {
                 blocks: &self.blocks,
                 tween: self.tween.as_ref().map(|t| (&t.from, t.progress())),
@@ -413,6 +457,11 @@ impl App {
                 popover: self.popover,
                 calm: self.cfg.calm,
                 drawer,
+                manage: self.manage_view(),
+                hidden: self.hidden,
+                show_hidden: self.show_hidden,
+                usage: &self.usage,
+                sweeps: &sweeps,
             };
             let frame = view::draw(&p, &scene, self.online, self.notice.as_deref(), self.scroll, cursor, size);
             if self.gfx.dc.EndDraw(None, None).is_err() {
@@ -450,11 +499,45 @@ impl App {
 
     /// 详情抽屉里的那一行和它所在的项目名；抽屉没开、那个工作树已经不在时为空
     fn drawer_row(&self) -> Option<(&str, &model::Row)> {
-        let (id, _) = self.drawer.as_ref()?;
+        let Some((Panel::Detail(id), _)) = &self.drawer else { return None };
         self.cards.iter().find_map(|c| c.rows.iter().find(|r| r.id == *id).map(|r| (c.name.as_str(), r)))
     }
 
-    /// 详情抽屉滑出到哪了（已缓动，0 到 1）；没开时为 0
+    /// 托管抽屉开着时它要显示的：策略、回收站（还剩几小时；正在删的不能撤销）、最近操作（从新到旧，最多 `LOG_SHOWN` 条）
+    fn manage_view(&self) -> Option<Manage<'_>> {
+        let Some((Panel::Manage, _)) = &self.drawer else { return None };
+        let now = now_ms();
+        let left = |b: &config::Binned| {
+            let hours = manage::hours_left(b, now);
+            if config::is_en() { format!("{hours} h left") } else { format!("剩 {hours} 小时") }
+        };
+        Some(Manage {
+            slide: self.drawer_slide(),
+            policy: &self.cfg.policy,
+            bin: self
+                .cfg
+                .bin
+                .iter()
+                .map(|b| {
+                    let removing = self.removing(&b.id);
+                    BinLine { id: b.id.clone(), label: b.label.clone(), left: if removing { tr("正在删除", "removing").to_string() } else { left(b) }, undo: !removing }
+                })
+                .collect(),
+            log: self
+                .log
+                .entries
+                .iter()
+                .rev()
+                .take(LOG_SHOWN)
+                .map(|e| {
+                    let undo = manage::can_undo(e, &self.cfg) && !(e.act == Act::Bin && self.removing(&e.id));
+                    LogLine { seq: e.seq, ago: model::ago(now, e.at), by: e.by.word(), label: e.label.clone(), summary: e.summary(), undo, undone: e.undone }
+                })
+                .collect(),
+        })
+    }
+
+    /// 抽屉滑出到哪了（已缓动，0 到 1）；没开时为 0
     fn drawer_slide(&self) -> f32 {
         self.drawer.as_ref().map_or(0.0, |(_, at)| board::ease(at.elapsed().as_secs_f32() / DRAWER_SECS))
     }
@@ -557,7 +640,7 @@ impl App {
             Some(Hit::Compose(pid)) => self.compose(&pid),
             Some(Hit::Detail(id)) if self.online => {
                 self.last_click = Some((Clicked::Overlay, at));
-                self.drawer = Some((id, Instant::now()));
+                self.drawer = Some((Panel::Detail(id), Instant::now()));
                 self.drawer_moving = true;
                 self.cancel_drag();
                 self.invalidate();
@@ -583,6 +666,50 @@ impl App {
                 self.invalidate();
             }
             Some(Hit::Opt(o)) => self.toggle(o),
+            // 打开托管抽屉
+            Some(Hit::Manage) => {
+                self.last_click = Some((Clicked::Overlay, at));
+                self.popover = false;
+                self.drawer = Some((Panel::Manage, Instant::now()));
+                self.drawer_moving = true;
+                self.cancel_drag();
+                self.invalidate();
+                self.want_beat();
+            }
+            Some(Hit::SleepAfter(hours)) => {
+                self.cfg.policy.sleep_hours = hours;
+                self.tried.clear();
+                self.persist();
+            }
+            Some(Hit::HideMerged) => {
+                self.cfg.policy.hide_merged = !self.cfg.policy.hide_merged;
+                // 刚打开：下一分钟就去查
+                self.scanned = None;
+                self.persist();
+            }
+            Some(Hit::SafeDelete) => {
+                self.cfg.policy.safe_delete = !self.cfg.policy.safe_delete;
+                self.persist();
+            }
+            // 撤销、拿回、隐藏、取消隐藏之后列表或卡片会挪动：双击的第二下不算，免得落到挪过来的按钮或行上
+            Some(Hit::Undo(seq)) => {
+                self.last_click = Some((Clicked::Overlay, at));
+                self.undo(seq);
+            }
+            // 回收站里的「撤销」和详情抽屉里的「取消隐藏」：显示出来（回收站里的就不删了）
+            Some(Hit::Restore(id) | Hit::Unhide(id)) => {
+                self.last_click = Some((Clicked::Overlay, at));
+                self.by_hand(&Quick::Show, &id);
+            }
+            Some(Hit::Hide(id)) => {
+                self.last_click = Some((Clicked::Overlay, at));
+                self.by_hand(&Quick::Hide, &id);
+            }
+            Some(Hit::ShowHidden) => {
+                self.show_hidden = !self.show_hidden;
+                self.refresh_cards();
+                self.invalidate();
+            }
             Some(Hit::Tab(state)) => self.set_filter(Filter { state, ..self.filter.clone() }),
             Some(Hit::ClearSearch) => self.set_filter(Filter { query: String::new(), ..self.filter.clone() }),
             Some(Hit::ClearFilter) => self.set_filter(Filter::default()),
@@ -637,7 +764,7 @@ impl App {
         false
     }
 
-    /// 关掉详情抽屉（开着时）
+    /// 关掉抽屉（开着时）
     fn close_drawer(&mut self) {
         self.drawer_moving = false;
         if self.drawer.take().is_some() {
@@ -645,7 +772,7 @@ impl App {
         }
     }
 
-    /// Esc：关掉设置弹层、详情抽屉，放弃正在进行的拖动
+    /// Esc：关掉设置弹层、抽屉，放弃正在进行的拖动
     fn escape(&mut self) {
         if std::mem::take(&mut self.popover) {
             self.invalidate();
@@ -854,8 +981,312 @@ impl App {
     /// 由 Orca 最近一次交来的完整状态重算卡片（简短名、专用终端、语言、时间变了之后），变了就重画
     fn refresh_cards(&mut self) {
         let Some(snap) = &self.snap else { return };
-        self.cards = model::build_cards(snap, now_ms(), &self.cfg.names, &self.cfg.chats);
+        (self.cards, self.hidden) = self.cards_of(snap);
         if self.rebuild() {
+            self.invalidate();
+        }
+    }
+
+    /// 由 Orca 交来的完整状态算出卡片（简短名、专用终端、隐藏都算上），和其中隐藏的工作树有几个
+    fn cards_of(&self, snap: &Snapshot) -> (Vec<Card>, usize) {
+        let mut cards = model::build_cards(snap, now_ms(), &self.cfg.names, &self.cfg.chats);
+        let hidden = model::hide_rows(&mut cards, &self.cfg.hidden, self.show_hidden);
+        (cards, hidden)
+    }
+
+    /// 托管改了设置或日志：存下来，重算卡片，重画（抽屉里的内容也跟着变）；详情抽屉里的工作树被藏起来了就关上抽屉
+    fn persist(&mut self) {
+        config::save(&self.data, &self.cfg);
+        self.log.save(&self.data);
+        self.refresh_cards();
+        self.close_gone_drawer();
+        self.invalidate();
+    }
+
+    /// 详情抽屉里的工作树不在列表里了（被藏起来，或从 Orca 删掉了）：关上抽屉。托管抽屉不受影响
+    fn close_gone_drawer(&mut self) {
+        if matches!(self.drawer, Some((Panel::Detail(_), _))) && self.drawer_row().is_none() {
+            self.close_drawer();
+        }
+    }
+
+    /// Orca 最近一次交来的状态里已经没有的工作树：回收站里的不再等着删（见 `manage::vanished`），休眠过的记录也不留
+    fn forget_vanished(&mut self) {
+        let Some(snap) = &self.snap else { return };
+        let gone = manage::vanished(snap, &self.cfg);
+        self.tried.retain(|(id, _)| snap.projects.iter().any(|p| p.rows.iter().any(|w| w.id == *id)));
+        if !gone.is_empty() {
+            for id in &gone {
+                manage::forget(&mut self.cfg, id);
+            }
+            self.persist();
+        }
+    }
+
+    /// 回收站里的这个工作树正在从 Orca 删除（到期了，或关了删除安全保护）：这时不能再拿回
+    fn removing(&self, id: &str) -> bool {
+        self.tending.iter().any(|t| t == id) && self.cfg.bin.iter().any(|b| b.id == id)
+    }
+
+    /// 正在删、拿不回来了：底栏说一声，返回真
+    fn refuse_removing(&mut self, id: &str) -> bool {
+        if !self.removing(id) {
+            return false;
+        }
+        self.notice = Some(manage::about(&self.label_of(id), tr("正在从 Orca 删除，拿不回来了", "being removed from Orca; it can no longer be taken back")));
+        self.invalidate();
+        true
+    }
+
+    /// 托管抽屉里撤销日志里的一条（正在删的回收站条目不撤）
+    fn undo(&mut self, seq: u64) {
+        let binned = self.log.entries.iter().find(|e| e.seq == seq && e.act == Act::Bin).map(|e| e.id.clone());
+        if binned.is_some_and(|id| self.refuse_removing(&id)) {
+            return;
+        }
+        if manage::undo(&mut self.log, &mut self.cfg, seq) {
+            self.persist();
+        }
+    }
+
+    /// 编号为 `id` 的工作树和它所在的项目（在 Orca 最近一次交来的状态里）
+    fn worktree(&self, id: &str) -> Option<(&model::Project, &model::Worktree)> {
+        self.snap.as_ref()?.projects.iter().find_map(|p| p.rows.iter().find(|w| w.id == id).map(|w| (p, w)))
+    }
+
+    /// 日志、回复里的名字；工作树已经不在 Orca 里时用编号
+    fn label_of(&self, id: &str) -> String {
+        self.worktree(id).map_or_else(|| id.to_string(), |(p, w)| manage::label(p, w, &self.cfg))
+    }
+
+    /// 用户在界面里隐藏、显示一个工作树（显示回收站里的就是拿回来；正在删的拿不回来）
+    fn by_hand(&mut self, act: &Quick, id: &str) {
+        if self.refuse_removing(id) {
+            return;
+        }
+        let label = self.cfg.bin.iter().find(|b| b.id == id).map_or_else(|| self.label_of(id), |b| b.label.clone());
+        manage::apply(act, id, &label, By::User, now_ms(), &mut self.cfg, &mut self.log);
+        self.persist();
+    }
+
+    /// 刚取过名的行播一次扫光
+    fn sweep(&mut self, id: &str) {
+        self.sweeps.retain(|(i, _)| i != id);
+        self.sweeps.push((id.to_string(), Instant::now()));
+        self.invalidate();
+        self.want_beat();
+    }
+
+    /// 扫光的一步：扫完的拿掉，重画；还有在扫的就要下一拍。都扫完了、也没有别的动画时画完最后一帧，
+    /// 交回绘图设备为连续绘制留着的缓冲（同 `tick_tween`）
+    fn tick_sweeps(&mut self) {
+        if self.sweeps.is_empty() {
+            return;
+        }
+        self.sweeps.retain(|(_, at)| at.elapsed().as_secs_f32() < SWEEP_SECS);
+        self.invalidate();
+        if !self.sweeps.is_empty() {
+            self.want_beat();
+        } else if self.tween.is_none() && self.scroll_at.is_none() && !self.drag_active() && !self.drawer_moving {
+            self.paint();
+            self.gfx.trim();
+        }
+    }
+
+    /// `deckline` 命令（一行请求，回复交给 `reply`）：判断能不能做，取名、隐藏、显示当场做完回复；休眠、删除交给后台，结果回来再回复
+    fn command(&mut self, line: &str, reply: Sender<String>) {
+        let say = |reply: &Sender<String>, ok: bool, text: &str| {
+            let _ = reply.send(link::reply(ok, text));
+        };
+        let (req, want, cwd) = match manage::parse(line) {
+            Ok(req) => req,
+            Err(usage) => return say(&reply, false, &usage),
+        };
+        let Some(snap) = self.snap.as_ref().filter(|_| self.online) else {
+            return say(&reply, false, tr("Orca 未运行", "Orca is not running"));
+        };
+        let cmd = match req {
+            Request::List => return say(&reply, true, &manage::list(snap, &self.cfg, &cwd)),
+            Request::On(cmd) => cmd,
+        };
+        match manage::plan(cmd, want.as_deref(), &cwd, snap, &self.cfg) {
+            Plan::Reply(Ok(text)) => say(&reply, true, &text),
+            Plan::Reply(Err(text)) => say(&reply, false, &text),
+            Plan::Do { id, label, .. } if self.tending.contains(&id) => say(&reply, false, &manage::in_hand(&label)),
+            Plan::Do { cmd: Command::Sleep, id, label } => self.tend(Work::Sleep, id, label, Some(reply)),
+            Plan::Do { cmd: Command::Delete, id, label } => self.tend(Work::Clean, id, label, Some(reply)),
+            Plan::Do { cmd: Command::Now(act), id, label } => {
+                let text = manage::apply(&act, &id, &label, By::Cli, now_ms(), &mut self.cfg, &mut self.log);
+                if matches!(act, Quick::Name(_)) {
+                    self.sweep(&id);
+                }
+                self.persist();
+                say(&reply, true, &text);
+            }
+        }
+    }
+
+    /// 交给后台托管一个工作树（休眠、查工作区、删除）；`reply` 是等着回复的命令（Deckline 按策略自己做的为空）
+    fn tend(&mut self, make: fn(Tend) -> Work, id: String, label: String, reply: Option<Sender<String>>) {
+        let ticket = reply.map(|r| {
+            self.next_ticket += 1;
+            self.tickets.insert(self.next_ticket, r);
+            self.next_ticket
+        });
+        let t = Tend { id: id.clone(), label, ticket };
+        if self.cmd.send(Cmd::Work(make(t))).is_ok() {
+            self.tending.push(id);
+        } else {
+            self.answer(ticket, false, worker_gone());
+        }
+    }
+
+    /// 回复等着的命令（没有等着的不回）
+    fn answer(&mut self, ticket: Option<u64>, ok: bool, text: &str) {
+        if let Some(reply) = ticket.and_then(|t| self.tickets.remove(&t)) {
+            let _ = reply.send(link::reply(ok, text));
+        }
+    }
+
+    /// 一件托管做完：不再算在做；是命令做的算命令，否则算自动
+    fn done(&mut self, t: &Tend) -> By {
+        self.tending.retain(|id| *id != t.id);
+        if t.ticket.is_some() { By::Cli } else { By::Auto }
+    }
+
+    /// 记一条托管日志并存下来，重画（设置没变、不用重算卡片时用；变了的用 `persist`）
+    fn record(&mut self, by: By, act: Act, t: &Tend, text: &str) {
+        self.log.add(now_ms(), New { by, act, id: &t.id, label: &t.label, text, before: None });
+        self.log.save(&self.data);
+        self.invalidate();
+    }
+
+    /// 休眠完：记日志、回复命令、马上同步。成功失败都记下它当时的最近活动，活动变了才再自动休眠它
+    /// （没成的不至于每分钟再试；Orca 说休眠了而它的状态还没跟上时，也不至于再休眠一次）
+    fn slept(&mut self, t: Tend, result: std::result::Result<(), String>) {
+        let by = self.done(&t);
+        if let Some((_, w)) = self.worktree(&t.id) {
+            let at = w.last_activity;
+            self.tried.retain(|(id, _)| *id != t.id);
+            self.tried.push((t.id.clone(), at));
+        }
+        match result {
+            Ok(()) => {
+                self.record(by, Act::Sleep, &t, "");
+                self.answer(t.ticket, true, &manage::about(&t.label, tr("已休眠", "slept")));
+                let _ = self.cmd.send(Cmd::Sync);
+            }
+            Err(why) => self.answer(t.ticket, false, &manage::about(&t.label, &why)),
+        }
+    }
+
+    /// 删除前查完工作区：干净的进回收站（关了删除安全保护时直接删）；有改动的不删，记下来等用户处理。
+    /// 查的那几秒里又有代理动起来了的也不删
+    fn checked(&mut self, t: Tend, result: std::result::Result<bool, String>) {
+        let busy = self.worktree(&t.id).is_some_and(|(_, w)| !manage::deletable(w));
+        match result {
+            Ok(true) if busy => {
+                self.done(&t);
+                self.answer(t.ticket, false, &manage::about(&t.label, manage::busy_not_deleted()));
+            }
+            // 还算在做：删完（`removed`）才放手
+            Ok(true) if !self.cfg.policy.safe_delete => {
+                if self.cmd.send(Cmd::Work(Work::Remove(t.clone()))).is_err() {
+                    self.done(&t);
+                    self.answer(t.ticket, false, worker_gone());
+                }
+            }
+            Ok(true) => {
+                let by = self.done(&t);
+                let text = manage::bin(&t.id, &t.label, by, now_ms(), &mut self.cfg, &mut self.log);
+                self.persist();
+                self.answer(t.ticket, true, &text);
+            }
+            Ok(false) => {
+                let by = self.done(&t);
+                let why = manage::dirty(false);
+                self.record(by, Act::Refused, &t, why);
+                self.notice = Some(manage::about(&t.label, why));
+                self.answer(t.ticket, false, &manage::about(&t.label, why));
+            }
+            Err(why) => {
+                self.done(&t);
+                self.answer(t.ticket, false, &manage::about(&t.label, &why));
+            }
+        }
+    }
+
+    /// 删除结束：删掉了，设置里不再留它；连不上 Orca 的留在回收站下次再删；Orca 不肯删的记下原因，
+    /// 原来在回收站里的拿出来、显示出来（关了删除安全保护直接删的，原来隐藏着就还隐藏着）
+    fn removed(&mut self, t: Tend, result: std::result::Result<(), Unremoved>) {
+        let by = self.done(&t);
+        let binned = self.cfg.bin.iter().any(|b| b.id == t.id);
+        let why = match result {
+            Ok(()) => {
+                manage::forget(&mut self.cfg, &t.id);
+                self.log.add(now_ms(), New { by, act: Act::Delete, id: &t.id, label: &t.label, text: "", before: None });
+                self.persist();
+                self.answer(t.ticket, true, &manage::about(&t.label, tr("已从 Orca 删除，分支保留", "removed from Orca; branch kept")));
+                let _ = self.cmd.send(Cmd::Sync);
+                return;
+            }
+            Err(Unremoved::Offline) => return self.answer(t.ticket, false, &manage::about(&t.label, tr("连不上 Orca，没有删除", "Orca is unreachable; not deleted"))),
+            Err(Unremoved::Dirty) => manage::dirty(binned).to_string(),
+            Err(Unremoved::Failed(w)) => {
+                let taken = if binned { tr("，已拿出回收站", "; taken out of the bin") } else { "" };
+                format!("{}{}{taken}", tr("Orca 没删掉", "Orca did not remove it"), config::paren(&w))
+            }
+        };
+        if binned {
+            manage::restore(&mut self.cfg, &t.id);
+        }
+        self.log.add(now_ms(), New { by, act: Act::Refused, id: &t.id, label: &t.label, text: &why, before: None });
+        self.notice = Some(manage::about(&t.label, &why));
+        self.persist();
+        self.answer(t.ticket, false, &manage::about(&t.label, &why));
+    }
+
+    /// Orca 查出分支里没有要合并的东西的工作树：现在还能自动隐藏的隐藏起来，记成自动的
+    fn merged(&mut self, ids: &[String]) {
+        self.scanning = false;
+        let Some(snap) = &self.snap else { return };
+        let hide: Vec<(String, String)> = manage::still_hideable(snap, &self.cfg, ids, now_ms()).into_iter().map(|(p, w)| (w.id.clone(), manage::label(p, w, &self.cfg))).collect();
+        for (id, label) in &hide {
+            self.cfg.hidden.insert(id.clone());
+            self.log.add(now_ms(), New { by: By::Auto, act: Act::Hide, id, label, text: tr("分支已合并", "branch merged"), before: None });
+        }
+        if !hide.is_empty() {
+            self.persist();
+        }
+    }
+
+    /// 每分钟一次：按策略自动休眠闲置的、到时查已合并的、真删回收站里到期的。Orca 不在线、还没有状态时不做
+    fn tend_policies(&mut self) {
+        let Some(snap) = self.snap.as_ref().filter(|_| self.online) else { return };
+        let now = now_ms();
+        let idle: Vec<String> = manage::idle(snap, &self.cfg, now, &self.tried).into_iter().map(|(id, _)| id).filter(|id| !self.tending.contains(id)).collect();
+        let due: Vec<config::Binned> = manage::expired(snap, &self.cfg, now).into_iter().filter(|b| !self.tending.contains(&b.id)).collect();
+        let scan = (!self.scanning && self.scanned.is_none_or(|t| t.elapsed() >= SCAN_EVERY)).then(|| manage::merge_candidates(snap, &self.cfg, now)).filter(|ids| !ids.is_empty());
+        for id in idle {
+            let label = self.label_of(&id);
+            self.tend(Work::Sleep, id, label, None);
+        }
+        for b in due {
+            self.tend(Work::Remove, b.id, b.label, None);
+        }
+        if let Some(ids) = scan
+            && self.cmd.send(Cmd::Work(Work::Scan(ids))).is_ok()
+        {
+            self.scanning = true;
+            self.scanned = Some(Instant::now());
+        }
+    }
+
+    /// 底栏右端的占用：Deckline 自己的私有工作集
+    fn update_usage(&mut self) {
+        let usage = format!("{:.1} MB", sys::memory().private_working_set as f64 / 1_048_576.0);
+        if usage != self.usage {
+            self.usage = usage;
             self.invalidate();
         }
     }
@@ -888,6 +1319,7 @@ impl App {
         self.tick_tween();
         self.tick_edge();
         self.tick_drawer();
+        self.tick_sweeps();
         if self.drag_active() {
             self.invalidate();
         }
@@ -905,7 +1337,7 @@ impl App {
         }
         self.drawer_moving = false;
         self.paint();
-        if self.tween.is_none() && self.scroll_at.is_none() && !self.drag_active() {
+        if self.tween.is_none() && self.scroll_at.is_none() && !self.drag_active() && self.sweeps.is_empty() {
             self.gfx.trim();
         }
     }
@@ -919,7 +1351,7 @@ impl App {
             return self.want_beat();
         }
         self.tween = None;
-        if self.scroll_at.is_none() && !self.drag_active() {
+        if self.scroll_at.is_none() && !self.drag_active() && self.sweeps.is_empty() {
             self.paint();
             self.gfx.trim();
         }
@@ -1075,15 +1507,13 @@ impl App {
                 Msg::Data(snap) => {
                     let ids: Vec<&str> = snap.projects.iter().map(|p| p.id.as_str()).collect();
                     self.cfg.deck.adopt(&ids);
-                    self.cards = model::build_cards(&snap, now_ms(), &self.cfg.names, &self.cfg.chats);
+                    (self.cards, self.hidden) = self.cards_of(&snap);
                     changed |= self.rebuild() || !self.online;
                     self.redrag();
                     self.online = true;
                     self.snap = Some(snap);
-                    // 详情抽屉里的工作树不在了：抽屉关上
-                    if self.drawer.is_some() && self.drawer_row().is_none() {
-                        self.close_drawer();
-                    }
+                    self.forget_vanished();
+                    self.close_gone_drawer();
                 }
                 // 断线后保留最后的内容，由绘制整体变弱；底栏提示随断开消失，只显示「Orca 未运行」。正在拖的放弃
                 Msg::Offline => {
@@ -1107,6 +1537,7 @@ impl App {
                     {
                         config::save(&self.data, &self.cfg);
                         self.refresh_cards();
+                        self.sweep(&id);
                     }
                 }
                 Msg::Typed(text) => self.set_filter(Filter { query: text, ..self.filter.clone() }),
@@ -1158,6 +1589,11 @@ impl App {
                         raise = Some(pid);
                     }
                 }
+                Msg::Cli(line, reply) => self.command(&line, reply),
+                Msg::Slept(t, result) => self.slept(t, result),
+                Msg::Checked(t, result) => self.checked(t, result),
+                Msg::Removed(t, result) => self.removed(t, result),
+                Msg::Merged(ids) => self.merged(&ids),
             }
         }
         if changed {
@@ -1225,7 +1661,7 @@ impl App {
             self.paint();
         }
         // 过渡动画还在走、正在拖时还要接着画，等它们停下再交回
-        if self.tween.is_none() && !self.drag_active() {
+        if self.tween.is_none() && !self.drag_active() && self.sweeps.is_empty() {
             self.gfx.trim();
         }
     }
@@ -1325,7 +1761,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 }
             }
             // 每分钟重算一次相对时间，文字变了才重画
-            WM_TIMER if wp.0 == MINUTE_TIMER => app().refresh_cards(),
+            WM_TIMER if wp.0 == MINUTE_TIMER => {
+                let a = app();
+                a.refresh_cards();
+                a.tend_policies();
+                a.update_usage();
+            }
             gfx::WM_APP_FRAME => app().beat(wp.0 != 0),
             // 弹层、抽屉开着时列表被盖住，不滚
             WM_MOUSEWHEEL if !app().popover && app().drawer.is_none() => app().wheel((wp.0 >> 16) as i16 as f32 / 120.0),
@@ -1553,6 +1994,8 @@ fn main() {
         // 后台同步线程：结果经通道送回，再发消息叫醒界面线程；线程只带窗口句柄的整数值
         let (tx, rx) = mpsc::channel();
         let cmd = sync::spawn(hwnd.0 as usize, tx.clone());
+        pipe::spawn(tx.clone(), hwnd.0 as usize);
+        let log = manage::Log::load(&data);
         // 界面状态交给 APP 持有到进程结束；main 自己不留引用，之后只有窗口过程借它
         APP = Box::into_raw(Box::new(App {
             hwnd,
@@ -1601,7 +2044,19 @@ fn main() {
             rx,
             // 量占用用：带 --trace <文件> 时记下每一帧开始的时刻、耗时和其中等光栅化的时间，以及列表出现的时刻，退出时写进那个文件；不带时什么都不记
             trace: config::arg(&args, "--trace").map(|path| Trace::new(path.into())),
+            log,
+            show_hidden: false,
+            hidden: 0,
+            tickets: HashMap::new(),
+            next_ticket: 0,
+            tending: Vec::new(),
+            scanning: false,
+            scanned: None,
+            tried: Vec::new(),
+            sweeps: Vec::new(),
+            usage: String::new(),
         }));
+        app().update_usage();
         SetTimer(Some(hwnd), MINUTE_TIMER, MINUTE_MS, None);
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
 
@@ -1769,6 +2224,17 @@ mod tests {
                 cmd,
                 rx,
                 trace: None,
+                log: manage::Log::default(),
+                show_hidden: false,
+            hidden: 0,
+                tickets: HashMap::new(),
+                next_ticket: 0,
+                tending: Vec::new(),
+                scanning: false,
+                scanned: None,
+                tried: Vec::new(),
+                sweeps: Vec::new(),
+                usage: String::new(),
             };
             (app, cmd_rx, tx)
         }
@@ -1776,7 +2242,7 @@ mod tests {
 
     /// 后台送来一份完整状态：一个个项目，各行是 `ids` 里的工作树，都没有代理会话（单击时只打开工作树）
     fn snap(projects: &[&[&str]]) -> Snapshot {
-        let worktree = |id: &&str| model::Worktree { id: id.to_string(), dir: id.to_string(), branch: "main".into(), main: false, inactive: false, last_activity: 0, agents: Vec::new() };
+        let worktree = |id: &&str| model::Worktree { id: id.to_string(), dir: id.to_string(), path: format!(r"C:\src\{id}"), branch: "main".into(), main: false, inactive: false, last_activity: 0, agents: Vec::new() };
         let project = |(i, ids): (usize, &&[&str])| model::Project { id: format!("p-{i}"), name: format!("demo-app-{i}"), folder: false, rows: ids.iter().map(worktree).collect() };
         Snapshot { projects: projects.iter().enumerate().map(project).collect() }
     }
@@ -2956,6 +3422,165 @@ mod tests {
         cmds.try_iter().filter_map(|c| if let Cmd::Work(w) = c { Some(w) } else { None }).collect()
     }
 
+    /// 往界面送一条 `deckline` 命令（参数、当前目录）：返回等回复的那一头，和界面当场给的回复（要等 Orca 的当场没有）
+    fn cli(app: &mut App, tx: &Sender<Msg>, args: &[&str], cwd: &str) -> (Receiver<String>, Option<(bool, String)>) {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        tx.send(Msg::Cli(link::request(&args, cwd), reply_tx)).unwrap();
+        app.drain();
+        let now = reply_rx.try_recv().ok().and_then(|line| link::read_reply(&line));
+        (reply_rx, now)
+    }
+
+    /// 等着的命令收到的回复
+    fn replied(reply_rx: &Receiver<String>) -> Option<(bool, String)> {
+        reply_rx.try_recv().ok().and_then(|line| link::read_reply(&line))
+    }
+
+    #[test]
+    fn the_deckline_command_names_hides_and_shows_at_once_and_the_log_can_undo_it() {
+        let (mut app, _cmds, tx) = test_app();
+        let _data = config::TempDir(app.data.clone());
+        put_on(&mut app, hidden_window((0, 0, 400, 900)));
+        tx.send(Msg::Data(main_snap(vec![]))).unwrap();
+        app.drain();
+        // 当前目录在 wt-feat 里：取名，存进设置和日志，那一行播扫光
+        let (_, r) = cli(&mut app, &tx, &["name", "缓存层"], r"C:\src\wt-feat\src");
+        assert!(r.as_ref().is_some_and(|(ok, text)| *ok && text.contains("缓存层")), "{r:?}");
+        assert_eq!(app.cfg.names.get("wt-feat").map(String::as_str), Some("缓存层"));
+        assert_eq!(config::load(&app.data).names, app.cfg.names);
+        assert_eq!(app.sweeps.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["wt-feat"]);
+        // 按简短名指定、隐藏：列表里没有它了；底栏「显示隐藏」打开后它回来，标着隐藏
+        let (_, r) = cli(&mut app, &tx, &["hide", "-w", "缓存层"], "");
+        assert!(r.is_some_and(|(ok, _)| ok));
+        assert!(app.cards[0].rows.iter().all(|r| r.id != "wt-feat"));
+        app.paint();
+        click_on(&mut app, &Hit::ShowHidden, apart(0));
+        assert!(app.cards[0].rows.iter().any(|r| r.id == "wt-feat" && r.hidden));
+        // 主工作区不能隐藏；认不出的命令回用法；Orca 不在线时什么都不做
+        let (_, r) = cli(&mut app, &tx, &["hide"], r"C:\src\wt-main");
+        assert!(r.is_some_and(|(ok, _)| !ok));
+        let (_, r) = cli(&mut app, &tx, &["fly"], "");
+        assert!(r.is_some_and(|(ok, text)| !ok && text.contains("deckline")));
+        // 托管抽屉里撤销隐藏：显示出来
+        assert_eq!(app.log.entries.iter().map(|e| e.act).collect::<Vec<_>>(), [Act::Name, Act::Hide]);
+        let hide = app.log.entries[1].seq;
+        app.paint();
+        click_on(&mut app, &Hit::Manage, apart(1));
+        assert_eq!(app.drawer.as_ref().map(|(panel, _)| panel), Some(&Panel::Manage));
+        slid(&mut app);
+        click_on(&mut app, &Hit::Undo(hide), apart(2));
+        assert!(app.cfg.hidden.is_empty() && app.log.entries[1].undone);
+        assert_eq!(manage::Log::load(&app.data).entries.len(), 2);
+        app.online = false;
+        let (_, r) = cli(&mut app, &tx, &["list"], "");
+        assert!(r.is_some_and(|(ok, _)| !ok));
+    }
+
+    #[test]
+    fn sleep_and_delete_from_the_command_wait_for_orca_and_delete_goes_through_the_bin() {
+        let (mut app, cmds, tx) = test_app();
+        let _data = config::TempDir(app.data.clone());
+        put_on(&mut app, hidden_window((0, 0, 400, 900)));
+        tx.send(Msg::Data(main_snap(vec![]))).unwrap();
+        app.drain();
+        let feat = r"C:\src\wt-feat";
+        // 休眠：交给后台，Orca 做完才回复，记进日志
+        let (reply, r) = cli(&mut app, &tx, &["sleep"], feat);
+        assert!(r.is_none(), "休眠要等 Orca");
+        let Some(Work::Sleep(t)) = work_sent(&cmds).pop() else { panic!("没有交给后台") };
+        assert_eq!((t.id.as_str(), t.label.as_str()), ("wt-feat", "demo-app-0 · wt-feat"));
+        tx.send(Msg::Slept(t, Ok(()))).unwrap();
+        app.drain();
+        assert!(replied(&reply).is_some_and(|(ok, _)| ok));
+        assert_eq!(app.log.entries.last().map(|e| (e.act, e.by)), Some((Act::Sleep, By::Cli)));
+        // 删除：先查工作区；结果回来之前对它的别的命令不交给后台
+        let (reply, _) = cli(&mut app, &tx, &["delete"], feat);
+        let Some(Work::Clean(t)) = work_sent(&cmds).pop() else { panic!("没有先查工作区") };
+        let (_, r) = cli(&mut app, &tx, &["sleep"], feat);
+        assert!(r.is_some_and(|(ok, _)| !ok));
+        assert!(work_sent(&cmds).is_empty());
+        // 干净：进回收站、隐藏起来
+        tx.send(Msg::Checked(t, Ok(true))).unwrap();
+        app.drain();
+        assert!(replied(&reply).is_some_and(|(ok, text)| ok && text.contains("回收站")));
+        assert!(app.cfg.bin.iter().any(|b| b.id == "wt-feat") && app.cfg.hidden.contains("wt-feat"));
+        // 24 小时后 Deckline 自己去删；删掉了设置里不再留它
+        app.cfg.bin[0].at -= manage::BIN_MS;
+        app.tend_policies();
+        let Some(Work::Remove(t)) = work_sent(&cmds).pop() else { panic!("到期没去删") };
+        assert_eq!(t.ticket, None);
+        // 正在删的时候拿不回来，抽屉里也没有它的「撤销」
+        app.by_hand(&Quick::Show, "wt-feat");
+        assert!(app.cfg.bin.iter().any(|b| b.id == "wt-feat") && app.notice.is_some());
+        app.drawer = Some((Panel::Manage, Instant::now()));
+        assert!(app.manage_view().is_some_and(|m| !m.bin[0].undo && m.log.iter().all(|l| !l.undo || l.seq != app.log.entries.last().unwrap().seq)));
+        app.drawer = None;
+        tx.send(Msg::Removed(t, Ok(()))).unwrap();
+        app.drain();
+        assert!(app.cfg.bin.is_empty() && app.cfg.hidden.is_empty());
+        assert_eq!(app.log.entries.last().map(|e| (e.act, e.by)), Some((Act::Delete, By::Auto)));
+        // 有改动的不删：回复说明，底栏也说，记进日志
+        let (reply, _) = cli(&mut app, &tx, &["delete"], feat);
+        let Some(Work::Clean(t)) = work_sent(&cmds).pop() else { panic!() };
+        tx.send(Msg::Checked(t, Ok(false))).unwrap();
+        app.drain();
+        assert!(replied(&reply).is_some_and(|(ok, text)| !ok && text.contains("未提交")));
+        assert!(app.notice.is_some() && app.cfg.bin.is_empty());
+        assert_eq!(app.log.entries.last().map(|e| e.act), Some(Act::Refused));
+        // 到期时 Orca 因为有改动不肯删：拿出回收站、显示出来
+        app.cfg.bin.push(config::Binned { id: "wt-feat".into(), label: "x".into(), at: 0 });
+        app.cfg.hidden.insert("wt-feat".into());
+        app.tend_policies();
+        let Some(Work::Remove(t)) = work_sent(&cmds).pop() else { panic!() };
+        tx.send(Msg::Removed(t, Err(Unremoved::Dirty))).unwrap();
+        app.drain();
+        assert!(app.cfg.bin.is_empty() && app.cfg.hidden.is_empty());
+    }
+
+    #[test]
+    fn the_policies_turned_on_in_the_drawer_sleep_idle_worktrees_and_hide_merged_ones() {
+        let (mut app, cmds, tx) = test_app();
+        let _data = config::TempDir(app.data.clone());
+        put_on(&mut app, hidden_window((0, 0, 400, 900)));
+        let mut s = main_snap(vec![]);
+        s.projects[0].rows[1].last_activity = now_ms() - manage::MERGED_IDLE_MS - 3_600_000;
+        tx.send(Msg::Data(s)).unwrap();
+        app.drain();
+        // 策略关着：什么都不做
+        app.tend_policies();
+        assert!(work_sent(&cmds).is_empty());
+        // 在托管抽屉里打开：闲置 2 小时休眠、已合并自动隐藏（wt-feat 一天多没动，两样都轮得到），存进设置
+        app.paint();
+        click_on(&mut app, &Hit::Manage, apart(0));
+        slid(&mut app);
+        // 同步交来新的状态：托管抽屉照样开着
+        let mut again = main_snap(vec![]);
+        again.projects[0].rows[1].last_activity = now_ms() - manage::MERGED_IDLE_MS - 3_600_000;
+        tx.send(Msg::Data(again)).unwrap();
+        app.drain();
+        assert_eq!(app.drawer.as_ref().map(|(panel, _)| panel), Some(&Panel::Manage));
+        click_on(&mut app, &Hit::SleepAfter(Some(2)), apart(1));
+        click_on(&mut app, &Hit::HideMerged, apart(2));
+        assert_eq!(config::load(&app.data).policy, config::Policy { sleep_hours: Some(2), hide_merged: true, safe_delete: true });
+        app.tend_policies();
+        let works = work_sent(&cmds);
+        assert!(works.iter().any(|w| matches!(w, Work::Sleep(t) if t.id == "wt-feat" && t.ticket.is_none())), "{works:?}");
+        assert!(works.contains(&Work::Scan(vec!["wt-feat".into()])), "{works:?}");
+        // 已合并：隐藏起来，记一条自动的
+        tx.send(Msg::Merged(vec!["wt-feat".into()])).unwrap();
+        app.drain();
+        assert!(app.cfg.hidden.contains("wt-feat"));
+        let auto = app.log.entries.last().cloned().unwrap();
+        assert_eq!((auto.act, auto.by), (Act::Hide, By::Auto));
+        // 十分钟之内不再去查；撤销自动隐藏：显示出来，之后不再自动隐藏
+        app.tend_policies();
+        assert!(!work_sent(&cmds).iter().any(|w| matches!(w, Work::Scan(_))));
+        app.paint();
+        click_on(&mut app, &Hit::Undo(auto.seq), apart(3));
+        assert!(!app.cfg.hidden.contains("wt-feat") && app.cfg.kept.contains("wt-feat"));
+    }
+
     /// 当作详情抽屉已经滑到头，画一帧
     fn slid(app: &mut App) {
         if let Some((_, at)) = &mut app.drawer {
@@ -3082,7 +3707,7 @@ mod tests {
         let (detail, name) = (Hit::Detail("wt-main".into()), Hit::NameField("wt-main".into()));
         // 「详情」只开抽屉，不跳
         click_on(&mut app, &detail, apart(0));
-        assert_eq!(app.drawer.as_ref().map(|(id, _)| id.as_str()), Some("wt-main"));
+        assert_eq!(app.drawer.as_ref().map(|(panel, _)| panel), Some(&Panel::Detail("wt-main".into())));
         assert!(jumps_sent(&cmds).is_empty());
         slid(&mut app);
         // 改简短名：输入框盖在简短名那一格上，里面是空的（没改过）；改好了存进设置，行的标题随之换
@@ -3303,28 +3928,7 @@ mod tests {
 
     /// 这个进程已提交的私有内存（字节）：任务管理器里的「提交大小」，量测脚本里的「私有字节」
     fn private_bytes() -> usize {
-        // PROCESS_MEMORY_COUNTERS_EX 的布局：`windows` 里这个结构所在的特性没有开，这里自己声明
-        #[repr(C)]
-        #[derive(Default)]
-        struct Counters {
-            cb: u32,
-            page_faults: u32,
-            peak_working_set: usize,
-            working_set: usize,
-            peak_paged_pool: usize,
-            paged_pool: usize,
-            peak_nonpaged_pool: usize,
-            nonpaged_pool: usize,
-            pagefile: usize,
-            peak_pagefile: usize,
-            private: usize,
-        }
-        unsafe extern "system" {
-            fn K32GetProcessMemoryInfo(process: HANDLE, counters: *mut Counters, cb: u32) -> BOOL;
-        }
-        let mut c = Counters { cb: size_of::<Counters>() as u32, ..Default::default() };
-        let _ = unsafe { K32GetProcessMemoryInfo(windows::Win32::System::Threading::GetCurrentProcess(), &mut c, c.cb) };
-        c.private
+        sys::memory().private
     }
 
     /// 标明「这是单独开出来跑一个用例的进程」的环境变量

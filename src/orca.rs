@@ -23,9 +23,14 @@ pub const PROJECT_GROUP_LIST: &str = "projectGroup.list";
 pub const TERMINAL_FOCUS: &str = "terminal.focus";
 pub const WORKTREE_ACTIVATE: &str = "worktree.activate";
 pub const TERMINAL_RESOLVE_PANE: &str = "terminal.resolvePane";
-/// 最后两个只由用户在通用对话栏里发起：往终端发一句话，启动代理（新开终端或新建工作树）
+/// 这两个只由用户在通用对话栏里发起：往终端发一句话，启动代理（新开终端或新建工作树）
 pub const TERMINAL_SEND: &str = "terminal.send";
 pub const AGENT_LAUNCH: &str = "agent.launch";
+/// 托管用的：休眠工作树、删除工作树（只在回收站到期或关了删除安全保护时）、读工作区状态、查分支是否已合并（后两个只读）
+pub const WORKTREE_SLEEP: &str = "worktree.sleep";
+pub const WORKTREE_RM: &str = "worktree.rm";
+pub const GIT_STATUS: &str = "git.status";
+pub const CLEANUP_SCAN: &str = "workspaceCleanup.scan";
 
 /// 一次调用平常最多等多久：连上、写出请求、读回回复合计
 const TIMEOUT: Duration = Duration::from_secs(2);
@@ -223,9 +228,15 @@ fn reply(line: &str, id: &str, runtime: &str) -> Option<Result<Json, Fail>> {
         return Some(Err(Fail::Gone));
     }
     if !field("ok").bool() {
-        let code = field("error").get("code").str().unwrap_or("");
+        let error = field("error");
+        let code = error.get("code").str().unwrap_or("");
         // 令牌失效也算断开：重读运行时文件才能拿到新令牌
-        return Some(Err(if code == "unauthorized" { Fail::Gone } else { Fail::Refused(code.to_string()) }));
+        if code == "unauthorized" {
+            return Some(Err(Fail::Gone));
+        }
+        // 通用的运行时错误：原因写在说明里（如删除工作树时「有未提交的改动」）
+        let why = error.get("message").str().filter(|m| code == "runtime_error" && !m.is_empty()).unwrap_or(code);
+        return Some(Err(Fail::Refused(why.to_string())));
     }
     // 把结果整块拿走，不复制
     Some(Ok(frame.remove("result").unwrap_or(Json::Null)))
@@ -266,6 +277,9 @@ mod tests {
     fn reply_refusal_carries_code() {
         let r = reply(r#"{"id":"7","ok":false,"error":{"code":"selector_not_found","message":"x"},"_meta":{"runtimeId":"rt-1"}}"#, "7", "rt-1");
         assert_eq!(r, Some(Err(Fail::Refused("selector_not_found".into()))));
+        // 通用的运行时错误带的是说明
+        let line = r#"{"id":"7","ok":false,"error":{"code":"runtime_error","message":"Worktree has uncommitted or untracked changes."},"_meta":{"runtimeId":"rt-1"}}"#;
+        assert_eq!(reply(line, "7", "rt-1"), Some(Err(Fail::Refused("Worktree has uncommitted or untracked changes.".into()))));
         // 令牌失效算断开：要重读运行时文件拿新令牌
         let r = reply(r#"{"id":"7","ok":false,"error":{"code":"unauthorized"}}"#, "7", "rt-1");
         assert_eq!(r, Some(Err(Fail::Gone)));

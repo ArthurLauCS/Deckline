@@ -1,11 +1,13 @@
-//! 界面文字的语言；本地设置（手动选的主题和语言、高亮模式、记住的窗口位置、简短名、通用对话栏的专用终端、项目编排）的结构、读写与换算；
-//! 命令行参数的取值和设置放在哪个目录。全部界面文字都经 `tr` 取，中英文各写一份。
+//! 界面文字的语言；本地设置（手动选的主题和语言、高亮模式、记住的窗口位置、简短名、通用对话栏的专用终端、隐藏和回收站、
+//! 托管策略、项目编排）的结构、读写与换算；命令行参数的取值和设置放在哪个目录。全部界面文字都经 `tr` 取，中英文各写一份。
 //! 设置存在数据目录下的 config.txt 里，每行一个键和值，中间一个竖线：`theme|dark` 或 `theme|light`；`lang|zh` 或 `lang|en`；
 //! `motion|calm`（静默省电）；`place|设备名|左|上|右|下`，是窗口四条边在那块显示器工作区里的比例；
-//! `name|工作树编号|简短名`；`chat|项目编号|代理|面板标识`；之后是项目编排的几种行（写法见 `deck`）。
+//! `name|工作树编号|简短名`；`chat|项目编号|代理|面板标识`；`hide|工作树编号`（隐藏）；`keep|工作树编号`（自动隐藏后用户又显示出来的，
+//! 自动隐藏不再动它）；`bin|放进回收站的时刻（毫秒）|工作树编号|显示的名字`；`sleep|小时数`（闲置自动休眠，没有这行是关）；
+//! `hidemerged|on`（已合并分支自动隐藏）；`safedelete|off`（关掉删除安全保护，没有这行是开）；之后是项目编排的几种行（写法见 `deck`）。
 //! 键名和值的写法发布后不再改。这里不碰窗口；设置文件之外的文件不读不写。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -57,6 +59,21 @@ pub fn is_en() -> bool {
     with_en(|e| e.load(Relaxed))
 }
 
+/// 一句话里的冒号：中文用全角，英文用半角加空格
+pub fn colon() -> &'static str {
+    tr("：", ": ")
+}
+
+/// 括起补充说明：中文用全角括号，英文前面空一格
+pub fn paren(s: &str) -> String {
+    if is_en() { format!(" ({s})") } else { format!("（{s}）") }
+}
+
+/// 引起一个名字：中文用书名号，英文用双引号
+pub fn quoted(s: &str) -> String {
+    if is_en() { format!("\"{s}\"") } else { format!("「{s}」") }
+}
+
 /// 本地设置。没有手动切换过主题、没有拖动过窗口时，对应的项为空，文件里也没有那一行
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Config {
@@ -72,9 +89,42 @@ pub struct Config {
     pub names: BTreeMap<String, String>,
     /// 通用对话栏的专用终端：每个项目每个代理一个
     pub chats: Vec<Chat>,
+    /// 隐藏的工作树（按编号）：列表里不显示，底栏「显示隐藏」打开时才显示
+    pub hidden: BTreeSet<String>,
+    /// 自动隐藏之后用户又显示出来的工作树：自动隐藏不再动它
+    pub kept: BTreeSet<String>,
+    /// 回收站：删掉的工作树先隐藏在这里，到期才真删（按放进来的先后）
+    pub bin: Vec<Binned>,
+    /// 托管策略
+    pub policy: Policy,
     /// 项目编排（顶层顺序、分组、折叠）；没有编排过时为空，项目照 Orca 的顺序平铺
     pub deck: Deck,
 }
+
+/// 回收站里的一个工作树：编号、放进来时显示的名字（工作树没了也认得出），和放进来的时刻（毫秒）
+#[derive(Clone, Debug, PartialEq)]
+pub struct Binned {
+    pub id: String,
+    pub label: String,
+    pub at: i64,
+}
+
+/// 托管策略：闲置多少小时自动休眠（为空是不自动休眠）、已合并分支自动隐藏、删除安全保护（删除先进回收站，到期才真删）
+#[derive(Clone, Debug, PartialEq)]
+pub struct Policy {
+    pub sleep_hours: Option<u32>,
+    pub hide_merged: bool,
+    pub safe_delete: bool,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Policy { sleep_hours: None, hide_merged: false, safe_delete: true }
+    }
+}
+
+/// 闲置自动休眠可选的小时数，打开时默认第二个
+pub const SLEEP_CHOICES: [u32; 4] = [1, 2, 4, 8];
 
 /// 通用对话栏的一个专用终端：Deckline 在项目主工作区里替这个代理开的那一个，按 Orca 的面板标识认
 #[derive(Clone, Debug, PartialEq)]
@@ -154,6 +204,24 @@ impl Config {
                         c.set_chat(project, agent, pane);
                     }
                 }
+                ("hide", id) if !id.is_empty() => {
+                    c.hidden.insert(id.to_string());
+                }
+                ("keep", id) if !id.is_empty() => {
+                    c.kept.insert(id.to_string());
+                }
+                ("bin", _) => {
+                    let mut parts = value.splitn(3, '|');
+                    if let (Some(Ok(at)), Some(id), Some(label)) = (parts.next().map(str::parse), parts.next(), parts.next())
+                        && !id.is_empty()
+                        && !c.bin.iter().any(|b| b.id == id)
+                    {
+                        c.bin.push(Binned { id: id.into(), label: label.into(), at });
+                    }
+                }
+                ("sleep", hours) => c.policy.sleep_hours = hours.parse().ok().filter(|h| SLEEP_CHOICES.contains(h)),
+                ("hidemerged", "on") => c.policy.hide_merged = true,
+                ("safedelete", "off") => c.policy.safe_delete = false,
                 ("place", _) => {
                     let mut parts = value.split('|');
                     let mon = parts.next().unwrap_or_default();
@@ -170,8 +238,8 @@ impl Config {
         c
     }
 
-    /// 把设置写成配置文件的文字：只写手动选过的主题和语言、选了的静默省电、记住过的位置、改过的简短名、开过的专用终端和编排过的项目；
-    /// 用 `parse` 读回来与原来相等
+    /// 把设置写成配置文件的文字：只写手动选过的主题和语言、选了的静默省电、记住过的位置、改过的简短名、开过的专用终端、
+    /// 隐藏的、回收站里的、和默认不同的托管策略，以及编排过的项目；用 `parse` 读回来与原来相等
     pub fn to_text(&self) -> String {
         let mut s = String::new();
         if let Some(dark) = self.theme {
@@ -191,6 +259,24 @@ impl Config {
         }
         for c in &self.chats {
             s += &format!("chat|{}|{}|{}\n", c.project, c.agent, c.pane);
+        }
+        for id in &self.hidden {
+            s += &format!("hide|{id}\n");
+        }
+        for id in &self.kept {
+            s += &format!("keep|{id}\n");
+        }
+        for b in &self.bin {
+            s += &format!("bin|{}|{}|{}\n", b.at, b.id, b.label.replace(['\r', '\n'], " "));
+        }
+        if let Some(hours) = self.policy.sleep_hours {
+            s += &format!("sleep|{hours}\n");
+        }
+        if self.policy.hide_merged {
+            s += "hidemerged|on\n";
+        }
+        if !self.policy.safe_delete {
+            s += "safedelete|off\n";
         }
         s + &self.deck.to_text()
     }
@@ -311,6 +397,23 @@ mod tests {
         c.set_chat("p-a", "claude", "tab-1:leaf-1");
         c.set_chat("p-a", "antigravity", "tab-2:leaf-2");
         assert_eq!(Config::parse(&c.to_text()), c);
+        // 隐藏的、回收站里的（名字可以带竖线）和托管策略也照样读回来
+        c.hidden.insert(r"p-a::C:\src\feat".into());
+        c.kept.insert(r"p-a::C:\src\old".into());
+        c.bin.push(Binned { id: r"p-a::C:\src\gone".into(), label: "旧的 | 实验".into(), at: 1_700_000_000_000 });
+        c.policy = Policy { sleep_hours: Some(4), hide_merged: true, safe_delete: false };
+        assert_eq!(Config::parse(&c.to_text()), c);
+    }
+
+    #[test]
+    fn policy_lines_are_only_written_when_they_differ_from_the_defaults_and_odd_values_are_skipped() {
+        assert_eq!(Config { policy: Policy::default(), ..Default::default() }.to_text(), "");
+        assert_eq!(Config::parse("sleep|3\nsleep|x\n").policy.sleep_hours, None);
+        assert_eq!(Config::parse("sleep|8\n").policy.sleep_hours, Some(8));
+        // 手改的回收站行：时刻不是数、编号是空的、同一个编号两行，都只认对的第一行
+        let read = Config::parse("bin|x|a|名字\nbin|5||名字\nbin|5|a|第一\nbin|6|a|第二\nhide|\n");
+        assert_eq!(read.bin, vec![Binned { id: "a".into(), label: "第一".into(), at: 5 }]);
+        assert!(read.hidden.is_empty());
     }
 
     #[test]

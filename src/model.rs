@@ -3,7 +3,7 @@
 //! 只做数据，不碰 Win32，不做输入输出，可以脱离窗口测试。
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::config::{Chat, tr};
 use crate::json::Json;
@@ -31,6 +31,8 @@ pub struct Worktree {
     pub id: String,
     /// 目录名（路径的最后一段）
     pub dir: String,
+    /// 完整的目录路径（`deckline` 命令按当前目录认工作树时用）
+    pub path: String,
     pub branch: String,
     /// 是不是项目的主工作区
     pub main: bool,
@@ -157,6 +159,7 @@ pub fn decode_ps(ps: &Json) -> Vec<(String, f64, Worktree)> {
         let row = Worktree {
             id: text(w.get("worktreeId")),
             dir: dir_name(w.get("path").str().unwrap_or("")),
+            path: w.get("path").str().unwrap_or("").to_string(),
             branch: branch.strip_prefix("refs/heads/").unwrap_or(branch).to_string(),
             main: w.get("isMainWorktree").bool(),
             inactive: w.get("status").str() == Some("inactive") && w.get("liveTerminalCount").u64() == 0,
@@ -325,6 +328,8 @@ pub struct Row {
     pub marks: Vec<(AgentKind, bool)>,
     /// 相对时间
     pub ago: String,
+    /// 用户或托管把它隐藏了（「显示隐藏」打开时才在列表里，整行变淡）
+    pub hidden: bool,
     pub jump: Jump,
     /// 这个工作树里的每个代理会话（详情抽屉里逐个直达），行跟随的那个在最前
     pub terminals: Vec<Term>,
@@ -398,6 +403,7 @@ impl Row {
             summary_weak: true,
             marks: vec![],
             ago: String::new(),
+            hidden: false,
             jump: Jump::Open { worktree: id.into(), pane: None },
             terminals: vec![],
         }
@@ -433,13 +439,18 @@ fn agent_need(a: &Agent) -> Need {
     }
 }
 
+/// 工作树里有代理在跑、在等确认或完成了还没看：托管不休眠、不删除、不自动隐藏它
+pub fn busy(w: &Worktree) -> bool {
+    w.agents.iter().any(|a| agent_need(a) != Need::Nothing)
+}
+
 /// 一行显示哪个代理：最需要处理的那个，同级取最近的；没有代理时为空
 fn primary(agents: &[Agent]) -> Option<&Agent> {
     agents.iter().max_by_key(|a| (agent_need(a), a.since))
 }
 
 /// 一行的状态：先看最需要处理的代理；都不需要处理时，未激活、留有会话又没有任何代理还活着的算休眠，其余算空闲
-fn row_state(w: &Worktree) -> RowState {
+pub fn row_state(w: &Worktree) -> RowState {
     let Some(first) = primary(&w.agents) else { return RowState::Idle };
     match agent_need(first) {
         Need::Confirm => RowState::Confirm,
@@ -615,7 +626,7 @@ fn summary(w: &Worktree) -> (String, bool) {
 }
 
 /// 多久以前，写成短的相对时间；没有时间（0）时为空串
-fn ago(now: i64, since: i64) -> String {
+pub fn ago(now: i64, since: i64) -> String {
     if since <= 0 {
         return String::new();
     }
@@ -694,6 +705,7 @@ fn build_row(w: &Worktree, folder: bool, now: i64, name: Option<&String>) -> Row
         summary_weak,
         marks,
         ago: ago(now, first.map_or(w.last_activity, |a| a.since)),
+        hidden: false,
         jump: jump_of(w),
         terminals,
     }
@@ -740,20 +752,44 @@ pub fn build_cards(snap: &Snapshot, now: i64, names: &BTreeMap<String, String>, 
             .collect();
         // 通用对话栏开在主工作区上：没有主工作区的项目没有它
         let bar = main.map(|w| build_bar(&mine, &w.id, w.inactive, now));
-        let count = |state: RowState| rows.iter().filter(|r| r.state == state).count() + usize::from(bar.as_ref().is_some_and(|b| b.state == state));
         Card {
             id: p.id.clone(),
             name: p.name.clone(),
             folder: p.folder,
             main_wt: main.map(|w| w.id.clone()),
             folded: false,
-            confirm: count(RowState::Confirm),
-            unseen: count(RowState::Unseen),
+            confirm: tally(&rows, bar.as_ref(), RowState::Confirm),
+            unseen: tally(&rows, bar.as_ref(), RowState::Unseen),
             bar,
             rows,
         }
     };
     snap.projects.iter().map(card).collect()
+}
+
+/// 一张卡片里状态为 `state` 的有几个：各行，加上对话栏
+fn tally(rows: &[Row], bar: Option<&Bar>, state: RowState) -> usize {
+    rows.iter().filter(|r| r.state == state).count() + usize::from(bar.is_some_and(|b| b.state == state))
+}
+
+/// 按隐藏的工作树 `hidden` 标出各行；`show` 为假（底栏「显示隐藏」没开）时把它们拿掉，但待确认的照样留着（要用户处理的不藏），
+/// 再重数项目头的待确认、完成未看。返回标成隐藏的有几行（`hidden` 里已经不在 Orca 里的不算）
+pub fn hide_rows(cards: &mut [Card], hidden: &BTreeSet<String>, show: bool) -> usize {
+    if hidden.is_empty() {
+        return 0;
+    }
+    let mut n = 0;
+    for c in cards {
+        for r in &mut c.rows {
+            r.hidden = hidden.contains(&r.id);
+            n += usize::from(r.hidden);
+        }
+        if !show {
+            c.rows.retain(|r| !r.hidden || r.state == RowState::Confirm);
+        }
+        (c.confirm, c.unseen) = (tally(&c.rows, c.bar.as_ref(), RowState::Confirm), tally(&c.rows, c.bar.as_ref(), RowState::Unseen));
+    }
+    n
 }
 
 /// 往通用对话栏的专用终端发话时，那个终端现在在哪
@@ -860,7 +896,7 @@ mod tests {
     }
 
     fn row(dir: &str, main: bool) -> Worktree {
-        Worktree { id: format!("id-{dir}"), dir: dir.into(), branch: String::new(), main, inactive: false, last_activity: 0, agents: Vec::new() }
+        Worktree { id: format!("id-{dir}"), dir: dir.into(), path: format!(r"C:\src\{dir}"), branch: String::new(), main, inactive: false, last_activity: 0, agents: Vec::new() }
     }
 
     fn names(s: &Snapshot) -> Vec<&str> {
@@ -896,7 +932,7 @@ mod tests {
         // 字段全缺：取空值，不出错
         let (project, order, w) = &rows[1];
         assert_eq!((project.as_str(), *order), ("", 0.0));
-        assert_eq!(w, &Worktree { id: "wt-bare".into(), dir: String::new(), branch: String::new(), main: false, inactive: false, last_activity: 0, agents: Vec::new() });
+        assert_eq!(w, &Worktree { id: "wt-bare".into(), dir: String::new(), path: String::new(), branch: String::new(), main: false, inactive: false, last_activity: 0, agents: Vec::new() });
     }
 
     #[test]
@@ -1410,6 +1446,21 @@ mod tests {
         assert_eq!((c.main_wt.as_deref(), c.folder), (Some("wt-main"), false));
         // 项目头的待确认数算上对话栏：主工作区那一行在跑，只有对话栏待确认
         assert_eq!((c.confirm, c.unseen), (1, 0));
+    }
+
+    #[test]
+    fn hidden_rows_leave_the_list_unless_shown_but_a_row_waiting_for_the_user_stays() {
+        let waiting = Worktree { agents: vec![term(AgentState::Waiting, Some("t"), "p:l", 1)], ..row("waiting", false) };
+        let snap = Snapshot { projects: vec![proj("demo-app", false, vec![row("demo-app", true), row("old", false), waiting])] };
+        let hidden: BTreeSet<String> = ["id-old".to_string(), "id-waiting".to_string(), "id-gone".to_string()].into();
+        let mut cards = plain_cards(&snap, 0);
+        assert_eq!(hide_rows(&mut cards, &hidden, false), 2, "已经不在 Orca 里的不算");
+        let ids: Vec<(&str, bool)> = cards[0].rows.iter().map(|r| (r.id.as_str(), r.hidden)).collect();
+        assert_eq!(ids, [("id-demo-app", false), ("id-waiting", true)]);
+        assert_eq!(cards[0].confirm, 1);
+        let mut cards = plain_cards(&snap, 0);
+        hide_rows(&mut cards, &hidden, true);
+        assert_eq!(cards[0].rows.iter().filter(|r| r.hidden).count(), 2);
     }
 
     #[test]

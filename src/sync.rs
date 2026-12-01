@@ -1,6 +1,7 @@
 //! 后台同步：周期向 Orca 要工作树和项目，拼出完整状态，有变化才交给界面线程；单击一行时替界面让 Orca 跳过去。
 //! 对 Orca 的调用都在这个线程里排成一条线，界面线程从不等管道。
 //! 通用对话栏发话、开启工作树要等 Orca 启动代理、建工作树，可能要好几秒：各自另起一个线程、单独连一次 Orca 去做，不耽误同步。
+//! 托管的休眠、删除前查工作区、删除、查已合并也一样（`Work`）。
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
@@ -12,8 +13,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use crate::compose::Outcome;
-use crate::config::tr;
-use crate::json::quote;
+use crate::config::{paren, tr};
+use crate::json::{Json, quote};
 use crate::model::{self, ChatAt, Group, Jump, Repo, Snapshot, Worktree};
 use crate::orca::{self, Call, Fail};
 
@@ -46,11 +47,36 @@ pub struct Branch {
     pub text: String,
 }
 
+/// 托管要 Orca 对一个工作树做的事：哪个工作树、它显示的名字（记日志、回复用），和等着回复的 `deckline` 命令
+/// （Deckline 按策略自己做的为空）
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tend {
+    pub id: String,
+    pub label: String,
+    pub ticket: Option<u64>,
+}
+
+/// 删除没成的原因：连不上 Orca（下次再试）、工作区有改动（Orca 不强删）、别的原因（Orca 给的说法）
+#[derive(Clone, Debug, PartialEq)]
+pub enum Unremoved {
+    Offline,
+    Dirty,
+    Failed(String),
+}
+
 /// 要等 Orca 好一阵的活：另起线程去做（见 `spawn_work`）
 #[derive(Clone, Debug, PartialEq)]
 pub enum Work {
     Say(Say),
     Branch(Branch),
+    /// 休眠工作树：Orca 停掉它的终端，记下怎么恢复
+    Sleep(Tend),
+    /// 删除之前查工作区干不干净
+    Clean(Tend),
+    /// 从 Orca 删掉工作树：不强删、保留分支，等 Git 真删完再回
+    Remove(Tend),
+    /// 查这些工作树的分支里还有没有要合并的东西（Orca 自己的清理扫描，见 `scan`）
+    Scan(Vec<String>),
 }
 
 /// 界面线程发给后台线程的请求
@@ -104,6 +130,16 @@ pub enum Msg {
     SearchClosed(bool),
     /// 通用对话栏的输入区关了：项目编号，和交回的结果（Esc 取消时为空）
     Composed(String, Option<Outcome>),
+    /// 休眠结束，失败带原因
+    Slept(Tend, Result<(), String>),
+    /// 查完工作区：真是干净（没有未提交的改动、未跟踪的文件），查不了带原因
+    Checked(Tend, Result<bool, String>),
+    /// 删除结束，失败带原因
+    Removed(Tend, Result<(), Unremoved>),
+    /// Orca 查出分支里没有要合并的东西、也没有未提交改动的工作树（见 `scan`；查不了时为空）
+    Merged(Vec<String>),
+    /// `deckline` 命令：请求的那一行，和把回复交回给管道线程的通道
+    Cli(String, Sender<String>),
 }
 
 /// 发话、开启工作树时 Orca 回的结果最多等多久：建工作树要跑 Git 和准备脚本
@@ -135,6 +171,20 @@ fn launch_params(agent: &str, target: &str, text: &str, pane: Option<&str>) -> S
 fn unreachable() -> String {
     tr("连不上 Orca，没有发出去", "Orca is unreachable; nothing was sent").to_string()
 }
+
+/// 托管连不上 Orca 时的提示
+fn offline() -> String {
+    tr("连不上 Orca，没有做", "Orca is unreachable; nothing was done").to_string()
+}
+
+/// Orca 删除工作树时因为有未提交的改动或未跟踪的文件而拒绝（不强删）
+const DIRTY_REFUSAL: &str = "uncommitted or untracked";
+/// 清理扫描一次最多查这么多个工作树（Orca 的上限）
+const SCAN_BATCH: usize = 500;
+/// 清理扫描的理由里，表示分支里已经没有还要合并的东西的两种（见 `merged`）
+const MERGED_REASONS: [&str; 2] = ["merged", "unchanged"];
+/// 清理扫描的阻碍里，表示工作区有未提交改动的那种：这样的不自动隐藏
+const DIRTY_BLOCKER: &str = "dirty-files";
 
 /// 粘贴进终端之后等多久再提交（和 Orca 自己往代理里粘贴提示词时一样）
 const PASTE_SUBMIT_DELAY: Duration = Duration::from_millis(50);
@@ -195,6 +245,10 @@ impl Work {
         match self {
             Work::Say(s) => s.run(rt),
             Work::Branch(b) => b.run(rt),
+            Work::Sleep(t) => t.sleep(rt),
+            Work::Clean(t) => t.clean(rt),
+            Work::Remove(t) => t.remove(rt),
+            Work::Scan(ids) => scan(rt, ids),
         }
     }
 
@@ -203,8 +257,77 @@ impl Work {
         match self {
             Work::Say(s) => Msg::Said { project: s.project.clone(), agent: s.agent.clone(), result: Err(Unsaid::none(unreachable())) },
             Work::Branch(b) => Msg::Branched { project: b.project.clone(), name: b.name.clone(), result: Err(unreachable()) },
+            Work::Sleep(t) => Msg::Slept(t.clone(), Err(offline())),
+            Work::Clean(t) => Msg::Checked(t.clone(), Err(offline())),
+            Work::Remove(t) => Msg::Removed(t.clone(), Err(Unremoved::Offline)),
+            Work::Scan(_) => Msg::Merged(Vec::new()),
         }
     }
+}
+
+impl Tend {
+    /// Orca 认的工作树写法
+    fn selector(&self) -> String {
+        quote(&format!("id:{}", self.id))
+    }
+
+    /// 休眠：Orca 停掉它的全部终端（记下怎么恢复）；有终端没停下时算失败
+    fn sleep<R: Call>(&self, rt: &mut R) -> Msg {
+        let result = match rt.call(orca::WORKTREE_SLEEP, &format!("{{\"worktree\":{}}}", self.selector())) {
+            Ok(r) => match r.get("failure").str() {
+                None => Ok(()),
+                Some(why) => Err(format!("{}{}", tr("Orca 没能停下它的全部终端", "Orca could not stop all of its terminals"), paren(why))),
+            },
+            Err(Fail::Gone) => Err(offline()),
+            Err(Fail::Refused(why)) => Err(format!("{}{}", tr("Orca 没能休眠它", "Orca could not sleep it"), paren(&why))),
+        };
+        Msg::Slept(self.clone(), result)
+    }
+
+    /// 查工作区：没有改动也没有未跟踪的文件才算干净；读不出、条目太多读不全、回复不认得时都不算查过
+    fn clean<R: Call>(&self, rt: &mut R) -> Msg {
+        let unknown = || tr("读不出它的工作区状态", "could not read its working tree").to_string();
+        let result = match rt.call(orca::GIT_STATUS, &format!("{{\"worktree\":{},\"includeLineStats\":false}}", self.selector())) {
+            Ok(r) if r.get("readError").str().is_some_and(|e| !e.is_empty()) => Err(format!("{}{}", unknown(), paren(r.get("readError").str().unwrap_or_default()))),
+            Ok(r) if r.get("didHitLimit").bool() => Err(unknown()),
+            Ok(r) => match r.get("entries") {
+                Json::Arr(entries) => Ok(entries.is_empty()),
+                _ => Err(unknown()),
+            },
+            Err(Fail::Gone) => Err(offline()),
+            Err(Fail::Refused(why)) => Err(format!("{}{}", unknown(), paren(&why))),
+        };
+        Msg::Checked(self.clone(), result)
+    }
+
+    /// 从 Orca 删掉：不强删（有改动时 Orca 拒绝）、保留分支、等 Git 删完再回。工作树已经不在了也算删掉了
+    fn remove<R: Call>(&self, rt: &mut R) -> Msg {
+        let params = format!("{{\"worktree\":{},\"deleteBranch\":false,\"waitForBackgroundRemoval\":true}}", self.selector());
+        let result = match rt.call(orca::WORKTREE_RM, &params) {
+            Ok(r) if r.get("removed").bool() || r.get("removing").bool() => Ok(()),
+            Ok(_) => Err(Unremoved::Failed(tr("Orca 没有删掉它", "Orca did not remove it").to_string())),
+            Err(Fail::Gone) => Err(Unremoved::Offline),
+            Err(Fail::Refused(why)) if why == "selector_not_found" => Ok(()),
+            Err(Fail::Refused(why)) if why.contains(DIRTY_REFUSAL) => Err(Unremoved::Dirty),
+            Err(Fail::Refused(why)) => Err(Unremoved::Failed(why)),
+        };
+        Msg::Removed(self.clone(), result)
+    }
+}
+
+/// 请 Orca 的清理扫描查这些工作树（按工作树编号，每批最多 `SCAN_BATCH` 个），留下分支里没有还要合并的东西、也没有未提交改动的；
+/// 查不了的那批跳过。Orca 给的理由里，`merged` 是提交不在主线历史里、内容却已经合进去了（压缩合并、变基合并、GitHub 上合并了拉取请求），
+/// `unchanged` 是没有领先主线的提交：普通合并、快进合并过的分支都是这一种，刚建还没提交的也是（界面那边用「一天没动」把它筛掉）
+fn scan<R: Call>(rt: &mut R, ids: &[String]) -> Msg {
+    let has = |c: &Json, key: &str, words: &[&str]| c.get(key).arr().iter().any(|w| w.str().is_some_and(|w| words.contains(&w)));
+    let mut found = Vec::new();
+    for batch in ids.chunks(SCAN_BATCH) {
+        let list: Vec<String> = batch.iter().map(|id| quote(id)).collect();
+        let Ok(r) = rt.call(orca::CLEANUP_SCAN, &format!("{{\"worktreeIds\":[{}]}}", list.join(","))) else { continue };
+        let done = r.get("candidates").arr().iter().filter(|c| has(c, "reasons", &MERGED_REASONS) && !has(c, "blockers", &[DIRTY_BLOCKER]));
+        found.extend(done.filter_map(|c| c.get("worktreeId").str().map(String::from)));
+    }
+    Msg::Merged(found)
 }
 
 impl Say {
@@ -240,7 +363,7 @@ impl Say {
         match rt.call(orca::AGENT_LAUNCH, &launch_params(&self.agent, &target, &self.text, Some(&self.pane))) {
             Ok(_) => done(Ok(Some(self.pane.clone()))),
             Err(Fail::Gone) => done(Err(Unsaid::none(unreachable()))),
-            Err(Fail::Refused(code)) => done(Err(Unsaid::none(format!("{}（{code}）", tr("Orca 没能启动代理", "Orca could not start the agent"))))),
+            Err(Fail::Refused(code)) => done(Err(Unsaid::none(format!("{}{}", tr("Orca 没能启动代理", "Orca could not start the agent"), paren(&code))))),
         }
     }
 
@@ -257,7 +380,7 @@ impl Branch {
         let result = match rt.call(orca::AGENT_LAUNCH, &launch_params(&self.agent, &target, &self.text, None)) {
             Ok(_) => Ok(()),
             Err(Fail::Gone) => Err(unreachable()),
-            Err(Fail::Refused(code)) => Err(format!("{}（{code}）", tr("Orca 没能开启工作树", "Orca could not create the worktree"))),
+            Err(Fail::Refused(code)) => Err(format!("{}{}", tr("Orca 没能开启工作树", "Orca could not create the worktree"), paren(&code))),
         };
         Msg::Branched { project: self.project.clone(), name: self.name.clone(), result }
     }
@@ -1092,6 +1215,84 @@ mod tests {
             assert_eq!(said_typed(work_on(&s, &Work::Say(say_at(at)))), Err(Unsaid::none(unreachable())));
             assert_eq!(calls(&s).len(), 1);
         }
+    }
+
+    /// 托管对工作树 p1::C:\src\b 做的事，带着等回复的命令 7
+    fn tend() -> Tend {
+        Tend { id: r"p1::C:\src\b".into(), label: "demo · b".into(), ticket: Some(7) }
+    }
+
+    const SEL: &str = r#""worktree":"id:p1::C:\\src\\b""#;
+
+    #[test]
+    fn sleep_asks_orca_to_sleep_the_worktree_and_reports_terminals_it_could_not_stop() {
+        let s = script();
+        say(&s, orca::WORKTREE_SLEEP, r#"{"worktreeId":"w","chatFailed":false,"receipts":[]}"#);
+        let Msg::Slept(t, result) = work_on(&s, &Work::Sleep(tend())) else { panic!() };
+        assert_eq!((t, result), (tend(), Ok(())));
+        assert_eq!(calls(&s), [call(orca::WORKTREE_SLEEP, &format!("{{{SEL}}}"))]);
+        let s = script();
+        say(&s, orca::WORKTREE_SLEEP, r#"{"worktreeId":"w","failure":"terminal_worktree_sleep_still_live"}"#);
+        let Msg::Slept(_, result) = work_on(&s, &Work::Sleep(tend())) else { panic!() };
+        assert!(result.unwrap_err().contains("still_live"));
+    }
+
+    #[test]
+    fn clean_means_no_entries_and_a_status_that_was_read_in_full() {
+        let check = |reply: &str| {
+            let s = script();
+            say(&s, orca::GIT_STATUS, reply);
+            let Msg::Checked(_, result) = work_on(&s, &Work::Clean(tend())) else { panic!() };
+            assert_eq!(calls(&s), [call(orca::GIT_STATUS, &format!("{{{SEL},\"includeLineStats\":false}}"))]);
+            result
+        };
+        assert_eq!(check(r#"{"entries":[]}"#), Ok(true));
+        assert_eq!(check(r#"{"entries":[{"path":"a.txt","area":"untracked"}]}"#), Ok(false));
+        // 读不出、读不全、回复不认得：都不当作干净
+        assert!(check(r#"{"entries":[],"readError":"fatal"}"#).is_err());
+        assert!(check(r#"{"entries":[],"didHitLimit":true}"#).is_err());
+        assert!(check(r#"{"status":{}}"#).is_err());
+    }
+
+    #[test]
+    fn remove_never_forces_keeps_the_branch_waits_for_git_and_tells_a_dirty_tree_apart() {
+        let removed = |reply: Result<&str, &str>| {
+            let s = script();
+            match reply {
+                Ok(r) => say(&s, orca::WORKTREE_RM, r),
+                Err(code) => refuse(&s, orca::WORKTREE_RM, code),
+            }
+            let Msg::Removed(_, result) = work_on(&s, &Work::Remove(tend())) else { panic!() };
+            assert_eq!(calls(&s), [call(orca::WORKTREE_RM, &format!("{{{SEL},\"deleteBranch\":false,\"waitForBackgroundRemoval\":true}}"))]);
+            result
+        };
+        assert_eq!(removed(Ok(r#"{"removed":true}"#)), Ok(()));
+        assert_eq!(removed(Err("selector_not_found")), Ok(()), "已经不在了");
+        let dirty = removed(Err(r"Failed to delete worktree at C:\src\b. Worktree has uncommitted or untracked changes."));
+        assert!(matches!(dirty, Err(Unremoved::Dirty)), "{dirty:?}");
+        assert!(matches!(removed(Err("Refusing to delete protected worktree path")), Err(Unremoved::Failed(_))));
+        assert!(matches!(removed(Ok(r#"{"removed":false}"#)), Err(Unremoved::Failed(_))));
+    }
+
+    #[test]
+    fn merged_keeps_worktrees_with_nothing_left_to_merge_and_no_uncommitted_changes() {
+        let s = script();
+        // 真 Orca 回的样子：普通合并过的分支是 unchanged；有未提交改动的、只是闲置的不算
+        let scan = r#"{"candidates":[
+            {"worktreeId":"p1::a","reasons":["merged"],"blockers":[]},
+            {"worktreeId":"p1::b","reasons":["inactive","unchanged"],"blockers":["ignored-files"]},
+            {"worktreeId":"p1::c","reasons":["inactive","unchanged"],"blockers":["dirty-files"]},
+            {"worktreeId":"p1::d","reasons":["inactive"],"blockers":["unpushed-commits"]}],"errors":[]}"#;
+        say(&s, orca::CLEANUP_SCAN, &scan.replace('\n', ""));
+        let ids: Vec<String> = ["p1::a", "p1::b", "p1::c", "p1::d"].map(String::from).into();
+        let Msg::Merged(found) = work_on(&s, &Work::Scan(ids)) else { panic!() };
+        assert_eq!(found, ["p1::a", "p1::b"]);
+        assert_eq!(calls(&s), [call(orca::CLEANUP_SCAN, r#"{"worktreeIds":["p1::a","p1::b","p1::c","p1::d"]}"#)]);
+        // 查不了：什么都不算已合并
+        let s = script();
+        fail(&s, orca::CLEANUP_SCAN);
+        let Msg::Merged(found) = work_on(&s, &Work::Scan(vec!["p1::a".into()])) else { panic!() };
+        assert!(found.is_empty());
     }
 
     fn branch_of() -> Work {

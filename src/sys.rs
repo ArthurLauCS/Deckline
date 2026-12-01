@@ -1,13 +1,43 @@
-//! 只能问系统的事：找到 Orca 的主窗口、把一个窗口切到前台；系统现在是不是深色；接着哪些显示器、各自的工作区。
+//! 只能问系统的事：找到 Orca 的主窗口、把一个窗口切到前台；系统现在是不是深色；接着哪些显示器、各自的工作区；自己占了多少内存。
 //! Orca 没有把自己的窗口切到前台的入口，只能由 Deckline 按 Orca 的进程号找到窗口后来切。
 
-use windows::Win32::Foundation::{ERROR_SUCCESS, FALSE, HWND, LPARAM, RECT, TRUE};
+use windows::Win32::Foundation::{ERROR_SUCCESS, FALSE, HANDLE, HWND, LPARAM, RECT, TRUE};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, w};
 
 use crate::config::WorkArea;
+
+/// 这个进程的内存计数：PROCESS_MEMORY_COUNTERS_EX2 的布局（`windows` 里这个结构所在的特性没有开，这里自己声明）
+#[repr(C)]
+#[derive(Default)]
+pub struct Memory {
+    cb: u32,
+    page_faults: u32,
+    peak_working_set: usize,
+    working_set: usize,
+    peak_paged_pool: usize,
+    paged_pool: usize,
+    peak_nonpaged_pool: usize,
+    nonpaged_pool: usize,
+    pagefile: usize,
+    peak_pagefile: usize,
+    /// 已提交的私有内存（任务管理器的「提交大小」）
+    pub private: usize,
+    /// 私有工作集：只有自己用、正在物理内存里的那部分（任务管理器「内存」一栏的数）
+    pub private_working_set: usize,
+    shared_commit: u64,
+}
+
+/// 读这个进程的内存计数；读不到时都是 0
+pub fn memory() -> Memory {
+    unsafe extern "system" {
+        fn K32GetProcessMemoryInfo(process: HANDLE, counters: *mut Memory, cb: u32) -> BOOL;
+    }
+    let mut m = Memory { cb: size_of::<Memory>() as u32, ..Default::default() };
+    if unsafe { K32GetProcessMemoryInfo(windows::Win32::System::Threading::GetCurrentProcess(), &mut m, m.cb) }.as_bool() { m } else { Memory::default() }
+}
 
 /// 找到 Orca 的主窗口
 pub fn orca_window(pid: u32) -> Option<HWND> {

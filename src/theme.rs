@@ -113,6 +113,10 @@ pub const BRANCH_FORK: [(f32, f32); 4] = [(11.5, 8.2), (11.5, 10.3), (9.0, 10.6)
 /// 休眠的行整体的不透明度；鼠标停在上面时
 pub const ASLEEP_ALPHA: f32 = 0.62;
 pub const ASLEEP_HOVER_ALPHA: f32 = 0.94;
+/// 取名后行上的扫光：光带半宽、最浓处的不透明度（叠三段，见 `view::sweep_band`）、扫一遍多久（秒）
+pub const SWEEP_W: f32 = 70.0;
+pub const SWEEP_ALPHA: f32 = 0.10;
+pub const SWEEP_SECS: f32 = 0.9;
 /// 呼吸：一个来回的秒数、最低的不透明度（最高是 1）；旋转：转一圈的秒数
 pub const BREATHE_SECS: f32 = 2.6;
 pub const BREATHE_MIN: f32 = 0.38;
