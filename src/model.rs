@@ -311,6 +311,23 @@ pub enum RowState {
     Asleep,
 }
 
+impl RowState {
+    /// 活跃的状态：待确认、完成未看、运行中。活跃的工作树行显示完整三行，通用对话栏展开成独立一行
+    pub fn live(self) -> bool {
+        matches!(self, RowState::Confirm | RowState::Unseen | RowState::Running)
+    }
+
+    /// 处理的先后（小的先）：待确认、完成未看、运行中，其余（空闲、休眠）最后
+    pub fn rank(state: Option<RowState>) -> u8 {
+        match state {
+            Some(RowState::Confirm) => 0,
+            Some(RowState::Unseen) => 1,
+            Some(RowState::Running) => 2,
+            _ => 3,
+        }
+    }
+}
+
 /// 单击一行去哪
 #[derive(Debug, Clone, PartialEq)]
 pub enum Jump {
@@ -381,7 +398,7 @@ pub struct Bar {
     pub busy: Vec<AgentKind>,
 }
 
-/// 界面上的一张卡片：一个项目、其中待确认和完成未看的行数，以及它的通用对话栏和各行
+/// 界面上的一个项目块：一个项目、其中待确认、完成未看和运行中的个数，以及它的通用对话栏和各行
 #[derive(Debug, Clone, PartialEq)]
 pub struct Card {
     /// Orca 的项目编号
@@ -391,7 +408,7 @@ pub struct Card {
     pub folder: bool,
     /// 主工作区的编号（专用终端开在这里）；Orca 没报主工作区时为空
     pub main_wt: Option<String>,
-    /// 项目名用第几种颜色（见 `hues`）
+    /// 项目名前的身份色标用第几种颜色（见 `hues`）
     pub hue: usize,
     /// 折叠着：只显示项目头（由 Deckline 的编排定，这里拼卡片时一律展开）
     pub folded: bool,
@@ -399,9 +416,47 @@ pub struct Card {
     pub confirm: usize,
     /// 完成未看的行数（通用对话栏完成未看时也算一个）
     pub unseen: usize,
+    /// 运行中的行数（通用对话栏运行中时也算一个）
+    pub running: usize,
     /// 通用对话栏；项目没有主工作区时、或筛选或搜索时它不匹配就为空
     pub bar: Option<Bar>,
     pub rows: Vec<Row>,
+}
+
+impl Card {
+    /// 项目里最需要处理的状态：有待确认是待确认，否则有完成未看是完成未看，否则有运行中是运行中；全空闲为空。
+    /// 按筛选之前的计数，筛选不改变它
+    pub fn top_state(&self) -> Option<RowState> {
+        [(RowState::Confirm, self.confirm), (RowState::Unseen, self.unseen), (RowState::Running, self.running)].into_iter().find(|&(_, n)| n > 0).map(|(s, _)| s)
+    }
+
+    /// 最需要处理的那种状态有几个；全空闲是 0
+    pub fn top_count(&self) -> usize {
+        match self.top_state() {
+            Some(RowState::Confirm) => self.confirm,
+            Some(RowState::Unseen) => self.unseen,
+            Some(RowState::Running) => self.running,
+            _ => 0,
+        }
+    }
+
+    /// 在项目头下面展开成独立一行的通用对话栏：文件夹项目一直展开，Git 项目只在运行中、待确认、完成未看时展开
+    /// （空闲、休眠时收进项目头的「+ 快聊」）；没有对话栏（或筛掉了）为空
+    pub fn shown_bar(&self) -> Option<&Bar> {
+        self.bar.as_ref().filter(|b| self.folder || b.state.live())
+    }
+
+    /// 项目头上有「+ 快聊」：有主工作区的 Git 项目，通用对话栏没有展开时
+    pub fn head_chat(&self) -> bool {
+        !self.folder && self.main_wt.is_some() && self.shown_bar().is_none()
+    }
+}
+
+impl Row {
+    /// 压成一行：空闲、休眠的工作树行
+    pub fn compact(&self) -> bool {
+        !self.state.live()
+    }
 }
 
 #[cfg(test)]
@@ -432,7 +487,7 @@ impl Row {
 impl Card {
     /// 测试用：项目 `id` 的卡片，没有通用对话栏（筛掉了），各行是 `rows`
     pub fn sample(id: &str, name: &str, rows: Vec<Row>) -> Card {
-        Card { id: id.into(), name: name.into(), folder: false, main_wt: None, hue: 0, folded: false, confirm: 0, unseen: 0, bar: None, rows }
+        Card { id: id.into(), name: name.into(), folder: false, main_wt: None, hue: 0, folded: false, confirm: 0, unseen: 0, running: 0, bar: None, rows }
     }
 }
 
@@ -747,7 +802,7 @@ fn build_bar(agents: &[Agent], main_wt: &str, inactive: bool, now: i64) -> Bar {
     }
 }
 
-/// 把完整状态变成要显示的卡片和行，并数出每个项目里待确认、完成未看的行数。`names` 给出工作树（按编号）的简短名和它是不是自动取的，
+/// 把完整状态变成要显示的项目块和行，并数出每个项目里待确认、完成未看、运行中的个数（各行加上通用对话栏）。`names` 给出工作树（按编号）的简短名和它是不是自动取的，
 /// `chats` 是通用对话栏的专用终端：主工作区里属于它们的代理会话归通用对话栏，不算在主工作区那一行里
 pub fn build_cards<'n>(snap: &Snapshot, now: i64, names: &dyn Fn(&str) -> Option<(&'n str, bool)>, chats: &[Chat]) -> Vec<Card> {
     let ids: Vec<&str> = snap.projects.iter().map(|p| p.id.as_str()).collect();
@@ -782,6 +837,7 @@ pub fn build_cards<'n>(snap: &Snapshot, now: i64, names: &dyn Fn(&str) -> Option
             folded: false,
             confirm: tally(&rows, bar.as_ref(), RowState::Confirm),
             unseen: tally(&rows, bar.as_ref(), RowState::Unseen),
+            running: tally(&rows, bar.as_ref(), RowState::Running),
             bar,
             rows,
         }
@@ -789,7 +845,7 @@ pub fn build_cards<'n>(snap: &Snapshot, now: i64, names: &dyn Fn(&str) -> Option
     snap.projects.iter().zip(hue_of).map(card).collect()
 }
 
-/// 各项目名的颜色编号，和 `ids`（项目编号）一一对应：每个项目按编号的散列落到 `PROJECT_HUES` 种颜色里的一种，
+/// 各项目身份色标的颜色编号，和 `ids`（项目编号）一一对应：每个项目按编号的散列落到 `PROJECT_HUES` 种颜色里的一种，
 /// 落到同一种的按散列的先后往后挪到还没人用的那种，同时在列表里的项目颜色就各不相同（项目比颜色多时才有重的）。
 /// 只看是哪些项目、不看它们的先后：重排项目颜色不变
 pub fn hues(ids: &[&str]) -> Vec<usize> {
@@ -812,13 +868,13 @@ pub fn hues(ids: &[&str]) -> Vec<usize> {
     out
 }
 
-/// 一张卡片里状态为 `state` 的有几个：各行，加上对话栏
+/// 一个项目块里状态为 `state` 的有几个：各行，加上对话栏
 fn tally(rows: &[Row], bar: Option<&Bar>, state: RowState) -> usize {
     rows.iter().filter(|r| r.state == state).count() + usize::from(bar.is_some_and(|b| b.state == state))
 }
 
 /// 按隐藏的工作树 `hidden` 标出各行；`show` 为假（底栏「显示隐藏」没开）时把它们拿掉，但待确认的照样留着（要用户处理的不藏），
-/// 再重数项目头的待确认、完成未看。返回标成隐藏的有几行（`hidden` 里已经不在 Orca 里的不算）
+/// 再重数项目头的待确认、完成未看、运行中。返回标成隐藏的有几行（`hidden` 里已经不在 Orca 里的不算）
 pub fn hide_rows(cards: &mut [Card], hidden: &BTreeSet<String>, show: bool) -> usize {
     if hidden.is_empty() {
         return 0;
@@ -832,7 +888,7 @@ pub fn hide_rows(cards: &mut [Card], hidden: &BTreeSet<String>, show: bool) -> u
         if !show {
             c.rows.retain(|r| !r.hidden || r.state == RowState::Confirm);
         }
-        (c.confirm, c.unseen) = (tally(&c.rows, c.bar.as_ref(), RowState::Confirm), tally(&c.rows, c.bar.as_ref(), RowState::Unseen));
+        (c.confirm, c.unseen, c.running) = (tally(&c.rows, c.bar.as_ref(), RowState::Confirm), tally(&c.rows, c.bar.as_ref(), RowState::Unseen), tally(&c.rows, c.bar.as_ref(), RowState::Running));
     }
     n
 }
@@ -1639,7 +1695,7 @@ mod tests {
     }
 
     #[test]
-    fn build_cards_counts_confirm_and_unread_rows_of_each_project() {
+    fn build_cards_counts_confirm_unread_and_running_rows_of_each_project() {
         let waiting = |dir: &str| Worktree { agents: vec![ag(AgentState::Waiting, true, false, 1)], ..row(dir, false) };
         let unread = |dir: &str| Worktree { agents: vec![ag(AgentState::Done, true, true, 1)], ..row(dir, false) };
         let working = |dir: &str| Worktree { agents: vec![ag(AgentState::Working, true, false, 1)], ..row(dir, false) };
@@ -1648,8 +1704,8 @@ mod tests {
         let cards = plain_cards(&Snapshot { projects: vec![busy, quiet], ..Default::default() }, 0);
         let states: Vec<RowState> = cards[0].rows.iter().map(|r| r.state).collect();
         assert_eq!(states, [RowState::Confirm, RowState::Unseen, RowState::Running, RowState::Confirm, RowState::Idle]);
-        assert_eq!((cards[0].confirm, cards[0].unseen), (2, 1));
-        assert_eq!((cards[1].confirm, cards[1].unseen), (0, 0));
+        assert_eq!((cards[0].confirm, cards[0].unseen, cards[0].running), (2, 1, 1));
+        assert_eq!((cards[1].confirm, cards[1].unseen, cards[1].running), (0, 0, 0));
     }
 
     #[test]
@@ -1747,11 +1803,11 @@ mod tests {
     }
 
     #[test]
-    fn projects_get_name_colors_by_id_that_differ_while_there_are_enough_and_do_not_change_when_reordered() {
+    fn projects_get_swatch_colors_by_id_that_differ_while_there_are_enough_and_do_not_change_when_reordered() {
         let ids = ["p-a", "p-b", "p-c", "p-d", "p-e", "p-f", "p-g"];
         let got = hues(&ids);
         let distinct: BTreeSet<usize> = got.iter().copied().collect();
-        assert_eq!(distinct.len(), PROJECT_HUES, "七个项目七种颜色：{got:?}");
+        assert_eq!(distinct.len(), PROJECT_HUES, "七个项目七种色标：{got:?}");
         // 只看是哪些项目，不看先后
         let reversed: Vec<&str> = ids.iter().rev().copied().collect();
         let back: Vec<usize> = hues(&reversed).into_iter().rev().collect();

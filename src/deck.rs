@@ -255,7 +255,6 @@ impl Deck {
     }
 
     /// 这一块折叠着没有
-    #[cfg(test)]
     pub fn is_folded(&self, key: &Key) -> bool {
         match key {
             Key::Project(id) => self.folded.contains(id),

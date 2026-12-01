@@ -18,8 +18,10 @@ pub const SIZE_SUB: f32 = 12.0;
 pub const SIZE_PROJECT: f32 = 13.0;
 /// 项目头里的项目名：比行里的字大，扫一眼就分得出各个项目
 pub const SIZE_PROJECT_NAME: f32 = 15.0;
-/// 项目名有几种颜色（见 `Theme::project_color`）
+/// 项目名左边的身份色标有几种颜色（见 `Theme::project_color`）
 pub const PROJECT_HUES: usize = 7;
+/// 空闲、休眠时压成一行的工作树行的主标题
+pub const SIZE_COMPACT_TITLE: f32 = 12.5;
 /// 项目头、分组头里名字后面的「4 树」「2 项目」
 pub const SIZE_META: f32 = 11.5;
 /// 头栏右端的状态计数、页签里的数
@@ -56,10 +58,65 @@ pub const BRAND_SEP_H: f32 = 14.0;
 /// 细边框线宽
 pub const HAIRLINE: f32 = 1.0;
 
-/// 列表区：最后一块距底栏
+/// 列表区的上、左、右内边距（露出槽底）
+pub const LIST_PAD: f32 = 8.0;
+/// 列表区里最后一块和底栏之间留的空
 pub const LIST_PAD_BOTTOM: f32 = 20.0;
-/// 项目头、分组头的高度（含下边线）
-pub const HEAD_H: f32 = 30.0;
+/// 顶层的块（项目块、分组块）之间的槽沟；分组托盘里项目块之间的间距，托盘的上、下、左右内边距
+pub const BLOCK_GAP: f32 = 10.0;
+pub const MEMBER_GAP: f32 = 6.0;
+pub const TRAY_PAD_T: f32 = 6.0;
+pub const TRAY_PAD_B: f32 = 2.0;
+pub const TRAY_PAD_X: f32 = 6.0;
+/// 项目头的高度（含下边线，不含项目块的上边框）、分组头的高度（含下边线）
+pub const HEAD_H: f32 = 38.0;
+pub const GROUP_HEAD_H: f32 = 32.0;
+/// 项目头：文字离项目块内缘的左内边距、悬停时浮现的拖动手柄离内缘多远；折叠箭头占的宽；身份色标的宽、高
+pub const HEAD_PAD_X: f32 = 10.0;
+pub const GRIP_X: f32 = 4.0;
+pub const CHEV_BOX: f32 = 16.0;
+pub const SWATCH_W: f32 = 3.0;
+pub const SWATCH_H: f32 = 13.0;
+/// 项目头右端的状态标签：高、左右内边距、图形与字与数之间的间距；项目头里「快聊」按钮不悬停时的不透明度
+pub const HEAD_BADGE_H: f32 = 20.0;
+pub const HEAD_BADGE_PAD_X: f32 = 6.0;
+pub const HEAD_BADGE_INNER: f32 = 4.0;
+pub const HEAD_CHAT_ALPHA: f32 = 0.78;
+/// 项目头的状态洗底从左缘淡到哪（项目头宽的比例）：待确认、完成未看，运行中
+pub const WASH_END: f32 = 0.68;
+pub const WASH_END_RUNNING: f32 = 0.55;
+/// 项目块的边框在待确认、完成未看时取状态色的不透明度；项目头里运行中标签的边框
+pub const CONFIRM_BORDER_ALPHA: f32 = 0.45;
+pub const DONE_BORDER_ALPHA: f32 = 0.40;
+pub const RUNNING_BADGE_BORDER_ALPHA: f32 = 0.45;
+/// 项目下的子行（通用对话栏、工作树行）往右缩进多少；缩进槽里归属线离项目块内缘多远、它的下端离项目块下沿多远
+pub const CHILD_INDENT: f32 = 14.0;
+pub const TREE_X: f32 = 8.0;
+pub const TREE_END: f32 = 6.0;
+/// 空闲、休眠的工作树行压成一行后的高（含下边线）；放不下时主标题至少占剩下宽度的多少（其余给分支名）
+pub const COMPACT_H: f32 = 32.0;
+pub const COMPACT_TITLE_SHARE: f32 = 0.55;
+/// 项目态势条：上下、左右内边距，芯片的高、左右内边距、芯片之间（含折行后的行距）的间距、芯片里图形与字与数之间的间距，
+/// 「项目态势」与芯片的间距（「项目态势」用小按钮的加粗字，芯片用页签的字）
+pub const RADAR_PAD_Y: f32 = 6.0;
+pub const RADAR_PAD_X: f32 = 10.0;
+pub const CHIP_H: f32 = 22.0;
+pub const CHIP_PAD_X: f32 = 7.0;
+pub const CHIP_GAP: f32 = 5.0;
+pub const CHIP_INNER: f32 = 5.0;
+pub const RADAR_LABEL_GAP: f32 = 8.0;
+/// 来自折叠分组的芯片的虚线边框：线段与间隔
+pub const CHIP_DASH: [f32; 2] = [3.0, 2.0];
+/// 折叠分组头右端透出的项目标签：高、左右内边距、标签之间和图形与字之间的间距
+pub const BLEED_H: f32 = 20.0;
+pub const BLEED_PAD_X: f32 = 6.0;
+pub const BLEED_GAP: f32 = 4.0;
+/// 头栏右端排标签时，分组名、项目名至少留多宽（名字本身更短时按名字的宽）
+pub const HEAD_NAME_MIN: f32 = 64.0;
+/// 单击芯片定位后项目块外的强调色描边：一共亮多久、最后淡出用掉多久（秒），线宽
+pub const LOCATE_SECS: f32 = 0.9;
+pub const LOCATE_FADE: f32 = 0.2;
+pub const LOCATE_RING: f32 = 2.0;
 /// 一行里从左到右：状态竖轨宽、紧挨着的图标位宽（之后是文字左缘）；右内边距
 pub const RAIL_W: f32 = 3.0;
 pub const SLOT_W: f32 = 31.0;
@@ -93,12 +150,6 @@ pub const TAB_NUM_ALPHA: f32 = 0.82;
 pub const HALO_D: f32 = 10.0;
 pub const HALO_STROKE: f32 = 1.5;
 pub const HALO_ART: f32 = 24.0;
-/// 头栏右端的计数：状态图形的边长、菱形的圆角，状态图形与数字的间距
-pub const COUNT_GLYPH: f32 = 8.0;
-pub const COUNT_DIAMOND_R: f32 = 1.0;
-/// 头栏计数前完成未看的圆点半径（比菱形那块小一圈）
-pub const COUNT_DOT_R: f32 = COUNT_GLYPH / 2.0 - 1.0;
-pub const COUNT_GAP: f32 = 3.0;
 /// 第一行里各项之间的间距（主标题、状态文字、代理标、相对时间）
 pub const ITEM_GAP: f32 = 6.0;
 /// 「主」「已隐藏」小标记的高、左右内边距
@@ -211,18 +262,15 @@ pub const TEXT_MEASURE_H: f32 = 64.0;
 /// 断线后整个列表变弱：盖在上面的底色罩的不透明度
 pub const OFFLINE_VEIL: f32 = 0.55;
 
-/// 分组：头栏左侧色条宽；组内项目左边那道竖线的宽（代替一层层的外框），组内项目头的文字往右缩多少
+/// 分组：头栏左侧色条宽；分组头的拖动手柄比项目头的往右多缩多少（让出色条）
 pub const GROUP_BAR_W: f32 = 3.0;
-pub const GROUP_INDENT: f32 = 3.0;
 pub const GROUP_HEAD_PAD: f32 = 4.0;
 /// 分组色条有几种颜色（见 `Theme::group_color`）
 pub const GROUP_COLORS: u8 = 4;
 /// 分组名、分组名后的项目数的字号
 pub const SIZE_GROUP: f32 = 12.5;
-/// 头栏里名字和后面的数、数和数之间的间距
+/// 头栏里名字和后面的数、右端各标签和按钮之间的间距
 pub const HEAD_GAP: f32 = 6.0;
-/// 头栏右端各个状态计数之间的间距
-pub const BADGE_GAP: f32 = 8.0;
 /// 折叠箭头（原型里 11px 的「▾」「▸」，坐标按 12 格的方格计）：占的宽、可点的方块边长；实心小三角的边长、三个顶点（展开时朝下）
 pub const CHEV_W: f32 = 12.0;
 pub const CHEV_BTN: f32 = 18.0;
@@ -358,15 +406,17 @@ const fn rgba(v: u32, a: f32) -> D2D1_COLOR_F {
 pub struct Theme {
     /// 这套是不是暗色
     pub dark: bool,
-    /// 列表区和抽屉的底色
+    /// 抽屉、态势条芯片的底色
     pub bg: D2D1_COLOR_F,
+    /// 列表区的槽底：项目块、分组块之间的槽沟和分组托盘露出来的颜色
+    pub trough: D2D1_COLOR_F,
     /// 顶栏、底栏
     pub chrome: D2D1_COLOR_F,
     /// 筛选栏
     pub toolbar: D2D1_COLOR_F,
     /// 次一级的面（报告路径框、聚合提示条）
     pub surface: D2D1_COLOR_F,
-    /// 没有代理的行
+    /// 项目块里子行的底色
     pub row: D2D1_COLOR_F,
     /// 悬停（没有代理的行、页签、弹层里的项）
     pub raised: D2D1_COLOR_F,
@@ -377,14 +427,17 @@ pub struct Theme {
     pub border: D2D1_COLOR_F,
     pub border_soft: D2D1_COLOR_F,
     pub border_strong: D2D1_COLOR_F,
-    /// 分组：托盘底色、分组头底色、分组头的下边线；项目头的底色和下边线
+    /// 分组：分组块底色、分组头底色、分组头的下边线；项目头的底色（比子行抬亮一档）、悬停时的底色和下边线
     pub group_bg: D2D1_COLOR_F,
     pub group_head: D2D1_COLOR_F,
     pub group_rule: D2D1_COLOR_F,
     pub proj_head: D2D1_COLOR_F,
+    pub proj_head_hover: D2D1_COLOR_F,
     pub proj_rule: D2D1_COLOR_F,
-    /// 项目名的几种颜色：紫、长春花蓝、兰紫、粉、玫红、金、黄绿。避开强调色（湖钴青）、三种状态色和两个代理的颜色，免得项目名被看成状态
+    /// 项目名左边身份色标的几种颜色：紫、长春花蓝、兰紫、粉、玫红、金、黄绿。避开强调色（湖钴青）、三种状态色和两个代理的颜色，免得色标被看成状态
     pub project_hues: [D2D1_COLOR_F; PROJECT_HUES],
+    /// 项目名：比正文更亮（暗色）、更深（亮色）的主色
+    pub text_hi: D2D1_COLOR_F,
     pub text: D2D1_COLOR_F,
     pub text_2: D2D1_COLOR_F,
     pub muted: D2D1_COLOR_F,
@@ -401,31 +454,34 @@ pub struct Theme {
     /// 控件悬停：底色、字
     pub hover_ctrl: D2D1_COLOR_F,
     pub hover_ctrl_text: D2D1_COLOR_F,
-    /// 待确认：前景、到达时的扫光、内缘微光（平常、呼吸到最浓时）
+    /// 待确认：前景、到达时的扫光、内缘微光（平常、呼吸到最浓时）、行和标签的淡底、项目头左端的洗底
     pub confirm: D2D1_COLOR_F,
     pub confirm_sweep: D2D1_COLOR_F,
     pub confirm_glow: D2D1_COLOR_F,
     pub confirm_glow_hi: D2D1_COLOR_F,
+    pub confirm_bg: D2D1_COLOR_F,
+    pub confirm_wash: D2D1_COLOR_F,
     /// 完成未看
     pub done: D2D1_COLOR_F,
     pub done_sweep: D2D1_COLOR_F,
     pub done_glow: D2D1_COLOR_F,
     pub done_glow_hi: D2D1_COLOR_F,
-    /// 运行中：前景、流动光段的亮处、竖轨的底
+    pub done_bg: D2D1_COLOR_F,
+    pub done_wash: D2D1_COLOR_F,
+    /// 运行中：前景、流动光段的亮处、竖轨的底、项目头左端的洗底（也是态势条里运行中芯片的底）
     pub running: D2D1_COLOR_F,
     pub running_bright: D2D1_COLOR_F,
     pub running_rail: D2D1_COLOR_F,
+    pub running_wash: D2D1_COLOR_F,
+    /// 子行缩进槽里的归属线
+    pub tree_line: D2D1_COLOR_F,
     /// 休眠
     pub sleep: D2D1_COLOR_F,
     /// 状态色实心底上的字（悬停时的「确认」）
     pub on_status: D2D1_COLOR_F,
-    /// 代理：标的颜色、行的底色、悬停时行的底色
+    /// 代理标的颜色（行不再按代理铺底，代理只靠右侧的彩色圆点和名字区分）
     pub agent_claude: D2D1_COLOR_F,
-    pub claude_row: D2D1_COLOR_F,
-    pub claude_hover: D2D1_COLOR_F,
     pub agent_agy: D2D1_COLOR_F,
-    pub agy_row: D2D1_COLOR_F,
-    pub agy_hover: D2D1_COLOR_F,
     /// 弹层的投影
     pub shadow: D2D1_COLOR_F,
     /// 抽屉滑出时盖在其余部分上的暗罩
@@ -449,10 +505,11 @@ impl Theme {
 const DARK: Theme = Theme {
     dark: true,
     bg: hex(0x111519),
+    trough: hex(0x0B0E12),
     chrome: hex(0x161B20),
     toolbar: hex(0x14191E),
     surface: hex(0x161B20),
-    row: hex(0x111519),
+    row: hex(0x13181E),
     raised: hex(0x1D242B),
     popover: hex(0x181E24),
     input: hex(0x0E1216),
@@ -463,9 +520,11 @@ const DARK: Theme = Theme {
     group_bg: hex(0x13181D),
     group_head: hex(0x192028),
     group_rule: hex(0x2D3642),
-    proj_head: hex(0x161B20),
-    proj_rule: hex(0x262E38),
+    proj_head: hex(0x1E2630),
+    proj_head_hover: hex(0x242E3A),
+    proj_rule: hex(0x2B3542),
     project_hues: [hex(0xB49BF2), hex(0x93A6F4), hex(0xD596E6), hex(0xF08BC0), hex(0xF2899B), hex(0xDDC060), hex(0xAFCF63)],
+    text_hi: hex(0xEEF3F8),
     text: hex(0xDDE4EB),
     text_2: hex(0xB4C0CD),
     muted: hex(0x8D99A8),
@@ -483,21 +542,23 @@ const DARK: Theme = Theme {
     confirm_sweep: rgba(0xEE9550, 0.22),
     confirm_glow: rgba(0xEE9550, 0.15),
     confirm_glow_hi: rgba(0xEE9550, 0.28),
+    confirm_bg: rgba(0xEE9550, 0.11),
+    confirm_wash: rgba(0xEE9550, 0.08),
     done: hex(0x52C07F),
     done_sweep: rgba(0x52C07F, 0.22),
     done_glow: rgba(0x52C07F, 0.14),
     done_glow_hi: rgba(0x52C07F, 0.26),
+    done_bg: rgba(0x52C07F, 0.10),
+    done_wash: rgba(0x52C07F, 0.07),
     running: hex(0x52BEDE),
     running_bright: hex(0x98E6FB),
     running_rail: rgba(0x52BEDE, 0.22),
+    running_wash: rgba(0x52BEDE, 0.05),
+    tree_line: hex(0x293340),
     sleep: hex(0x7C8999),
     on_status: hex(0x0B1220),
     agent_claude: hex(0xEB9A79),
-    claude_row: hex(0x251A16),
-    claude_hover: hex(0x30221C),
     agent_agy: hex(0x7DB8FA),
-    agy_row: hex(0x121F2D),
-    agy_hover: hex(0x192A3D),
     shadow: rgba(0x000000, 0.48),
     mask: rgba(0x070A0E, 0.48),
 };
@@ -506,6 +567,7 @@ const DARK: Theme = Theme {
 const LIGHT: Theme = Theme {
     dark: false,
     bg: hex(0xFFFFFF),
+    trough: hex(0xE6ECF2),
     chrome: hex(0xF6F8FA),
     toolbar: hex(0xF6F8FA),
     surface: hex(0xF6F8FA),
@@ -520,9 +582,11 @@ const LIGHT: Theme = Theme {
     group_bg: hex(0xF6F8FA),
     group_head: hex(0xEDF1F5),
     group_rule: hex(0xD0D9E3),
-    proj_head: hex(0xF6F8FA),
-    proj_rule: hex(0xD9E0E7),
+    proj_head: hex(0xEBF0F5),
+    proj_head_hover: hex(0xE2E9F0),
+    proj_rule: hex(0xCFD8E3),
     project_hues: [hex(0x6A47C8), hex(0x3F55C4), hex(0x9A3DB5), hex(0xB8337C), hex(0xC23350), hex(0x8A6A00), hex(0x5A7A12)],
+    text_hi: hex(0x0E1621),
     text: hex(0x17202B),
     text_2: hex(0x3B4A5C),
     muted: hex(0x566476),
@@ -540,21 +604,23 @@ const LIGHT: Theme = Theme {
     confirm_sweep: rgba(0xB9560A, 0.16),
     confirm_glow: rgba(0xB9560A, 0.12),
     confirm_glow_hi: rgba(0xB9560A, 0.22),
+    confirm_bg: rgba(0xB9560A, 0.08),
+    confirm_wash: rgba(0xB9560A, 0.07),
     done: hex(0x1D7C43),
     done_sweep: rgba(0x1D7C43, 0.17),
     done_glow: rgba(0x1D7C43, 0.11),
     done_glow_hi: rgba(0x1D7C43, 0.21),
+    done_bg: rgba(0x1D7C43, 0.07),
+    done_wash: rgba(0x1D7C43, 0.06),
     running: hex(0x147491),
     running_bright: hex(0x34A8CC),
     running_rail: rgba(0x147491, 0.24),
+    running_wash: rgba(0x147491, 0.05),
+    tree_line: hex(0xCFD8E3),
     sleep: hex(0x6A7788),
     on_status: hex(0xFFFFFF),
     agent_claude: hex(0xA84928),
-    claude_row: hex(0xFDF3EE),
-    claude_hover: hex(0xFAE8DF),
     agent_agy: hex(0x1D5BB8),
-    agy_row: hex(0xEEF5FE),
-    agy_hover: hex(0xE1EEFC),
     shadow: rgba(0x000000, 0.12),
     mask: rgba(0x111519, 0.24),
 };
@@ -581,12 +647,28 @@ mod tests {
     }
 
     #[test]
-    fn every_project_name_color_reads_clearly_on_the_project_head_in_both_themes() {
+    fn project_names_read_at_7_to_1_and_every_identity_swatch_stands_out_at_3_to_1_on_the_project_head_in_both_themes() {
         for dark in [true, false] {
             let t = Theme::new(dark);
+            let mode = if dark { "暗色" } else { "亮色" };
+            for head in [t.proj_head, t.proj_head_hover] {
+                let k = contrast(t.text_hi, head);
+                assert!(k >= 7.0, "{mode} 项目名：对比度 {k:.2}");
+            }
             for (i, c) in t.project_hues.iter().enumerate() {
                 let k = contrast(*c, t.proj_head);
-                assert!(k >= 4.5, "{} 第 {i} 种：对比度 {k:.2}", if dark { "暗色" } else { "亮色" });
+                assert!(k >= 3.0, "{mode} 第 {i} 种色标：对比度 {k:.2}");
+            }
+        }
+    }
+
+    #[test]
+    fn muted_text_reads_at_4_5_to_1_on_rows_project_heads_and_the_radar_strip_in_both_themes() {
+        for dark in [true, false] {
+            let t = Theme::new(dark);
+            for (what, ground) in [("子行", t.row), ("项目头", t.proj_head), ("态势条", t.chrome), ("芯片", t.bg)] {
+                let k = contrast(t.muted, ground);
+                assert!(k >= 4.5, "{} {what}：对比度 {k:.2}", if dark { "暗色" } else { "亮色" });
             }
         }
     }

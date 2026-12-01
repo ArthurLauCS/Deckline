@@ -62,7 +62,7 @@ use manage::{Act, By, Command, New, Plan, Quick, Request};
 use model::{Card, Counts, Filter, Jump, RowState, Snapshot};
 use sync::{Cmd, Msg, Tend, Unremoved, WM_APP_WAKE, Work};
 use theme::{
-    DRAG_START, DRAWER_SECS, EDGE_SPEED, EDGE_ZONE, MAKE_WAY_SECS, MOVE_SECS, NAME_BOX_H, RENAME_H, RENAME_PAD, ROW_BTN_PAD_X, ROW_H, SEARCH_PAD_X, SIZE_GROUP,
+    DRAG_START, DRAWER_SECS, EDGE_SPEED, EDGE_ZONE, LOCATE_SECS, MAKE_WAY_SECS, MOVE_SECS, NAME_BOX_H, RENAME_H, RENAME_PAD, ROW_BTN_PAD_X, ROW_H, SEARCH_PAD_X, SIZE_GROUP,
     SIZE_INFO, SIZE_SOFT, STATUS_H, TOOLBAR_H, TOPBAR_H, Theme, WHEEL_STEP,
 };
 use view::{BinLine, Dragging, Drawer, Flash, FlashKind, Fonts, Hit, LogLine, Manage, Opt, Scene};
@@ -150,6 +150,11 @@ pub struct App {
     /// 列表的筛选和搜索（不存进设置）；筛选栏上的计数（全部卡片的，不随筛选变）
     filter: Filter,
     counts: Counts,
+    /// 项目态势条上的芯片（按全部卡片，不随筛选变），和最近一帧里态势条的高（没有态势条时是 0）
+    radar: Vec<board::RadarChip>,
+    radar_h: f32,
+    /// 刚由芯片定位到的项目和定位的时刻：外面描一圈强调色，`LOCATE_SECS` 后去掉
+    locate: Option<(String, Instant)>,
     /// 搜索框开着
     searching: bool,
     /// 设置弹层开着
@@ -176,7 +181,7 @@ pub struct App {
     scroll: f32,
     scroll_to: f32,
     /// 在不在滚只看它：在滚时是滚动动画上一步的时刻，这时正好有一拍要着、还没到；没在滚时为空，上面两个位置相等。
-    /// 只有 `wheel` 让它有值（开始滚），只有 `tick_scroll` 让它变空（停下）
+    /// 只有 `scroll_toward`（滚轮、芯片定位）让它有值（开始滚），只有 `tick_scroll` 让它变空（停下）
     scroll_at: Option<Instant>,
     /// 正按住滚动条的滑块拖：按下时鼠标离滑块上沿多远（DIP）；没在拖时为空
     thumb_grab: Option<f32>,
@@ -593,6 +598,8 @@ impl App {
                 cleaning: self.cleaning,
                 top_hint: self.top_hint,
                 report: self.report.as_ref().map(|(_, shown)| shown.as_str()),
+                radar: &self.radar,
+                locate: self.locate.as_ref().map(|(id, at)| (id.as_str(), at.elapsed().as_secs_f32())),
             };
             let frame = view::draw(&p, &scene, self.online, self.notice.as_deref(), self.scroll, cursor, size);
             if self.gfx.dc.EndDraw(None, None).is_err() {
@@ -613,14 +620,23 @@ impl App {
             if let Some(m) = &mut self.motion {
                 let (br, theme, fonts) = (&self.gfx.brush, &self.theme, &self.fonts);
                 let paint = |dc: &ID2D1DeviceContext, art: gfx::Art| view::art(&view::P { dc, br, theme, fonts }, art);
-                let _ = self.gfx.motion_art(m, self.theme.dark, s, &paint).and_then(|()| self.gfx.motion(m, &frame.spots, view::list_area(size.1), s));
+                let _ = self.gfx.motion_art(m, self.theme.dark, s, &paint).and_then(|()| self.gfx.motion(m, &frame.spots, frame.list, s));
             }
             self.hits = frame.hits;
             self.hover = frame.hover;
             self.content_h = frame.content_h;
-            // 正在滚的话，接着滚向收回后的目标
-            self.scroll = view::clamp_scroll(self.scroll, frame.content_h, size.1);
-            self.scroll_to = view::clamp_scroll(self.scroll_to, frame.content_h, size.1);
+            self.radar_h = frame.list.0 - view::list_area(size.1, 0.0).0;
+            // 正在滚的话，接着滚向收回后的目标。过渡动画中内容的高还没到终点（展开着的分组还在长高），这时不收回目标：
+            // 由芯片定位时要滚到的地方可能在长高之后才有
+            self.scroll = view::clamp_scroll(self.scroll, frame.content_h, frame.list);
+            if self.tween.is_none() {
+                self.scroll_to = view::clamp_scroll(self.scroll_to, frame.content_h, frame.list);
+            }
+            // 滚动动画先到了位、又因内容还没长高被收回：接着滚，等内容长高后滚到目标
+            if self.scroll_at.is_none() && self.scroll != self.scroll_to {
+                self.scroll_at = Some(Instant::now());
+                self.want_beat();
+            }
             if let (Some(trace), Some(start), Some(raster)) = (&mut self.trace, started, raster) {
                 trace.frame(start, start.elapsed().as_secs_f64() * 1e3, raster.as_secs_f64() * 1e3, !self.blocks.is_empty());
             }
@@ -718,9 +734,9 @@ impl App {
         self.drag = None;
         // 按在滚动条的滑块上：正在滚的停在画着的位置（下一拍滚动动画就停下），之后滑块跟着鼠标走
         if self.pressed == Some(Hit::Scrollbar) {
-            let (h, s) = (self.client_h(), scale(self.hwnd));
-            let shown = view::shown_scroll(self.scroll, self.content_h, h, s);
-            self.thumb_grab = view::thumb_span(self.content_h, shown, h).map(|(top, _)| pt.y as f32 / s - top);
+            let (list, s) = (self.list(), scale(self.hwnd));
+            let shown = view::shown_scroll(self.scroll, self.content_h, list, s);
+            self.thumb_grab = view::thumb_span(self.content_h, shown, list).map(|(top, _)| pt.y as f32 / s - top);
             self.scroll = shown;
             self.scroll_to = shown;
             self.invalidate();
@@ -806,7 +822,12 @@ impl App {
                     None => self.compose(&pid),
                 }
             }
-            Some(Hit::Compose(pid)) => self.compose(&pid),
+            Some(Hit::Compose(pid) | Hit::HeadChat(pid)) => self.compose(&pid),
+            // 定位之后列表会挪动、展开：双击的第二下不算，免得落到挪过来的东西上
+            Some(Hit::Radar(pid) | Hit::Bleed(pid)) if self.online => {
+                self.last_click = Some((Clicked::Overlay, at));
+                self.locate(&pid);
+            }
             Some(Hit::Detail(id)) if self.online => {
                 self.last_click = Some((Clicked::Overlay, at));
                 self.drawer = Some((Panel::Detail(id), Instant::now()));
@@ -909,7 +930,15 @@ impl App {
                 }
             }
             Some(Hit::Fold(key)) if self.online => {
-                self.reshape(|d| d.toggle(&key));
+                // 在吸顶的项目头上折叠：列表跟着滚，让折好的项目头留在列表顶（上面露出内边距），
+                // 免得它缩回滚出去的原位、下一个项目滑到鼠标底下
+                let pinned = self.pinned_top(&key);
+                if self.reshape(|d| d.toggle(&key))
+                    && let Some(y) = pinned
+                {
+                    let to = (y - theme::LIST_PAD).max(0.0);
+                    (self.scroll, self.scroll_to, self.scroll_at) = (to, to, None);
+                }
             }
             Some(Hit::Split(g)) if self.online => {
                 self.reshape(|d| d.split(&g));
@@ -1345,16 +1374,18 @@ impl App {
         );
     }
 
-    /// 打开项目 `pid` 的通用对话栏输入区：盖在对话栏上（底下放不下时往上挪），带上上次没发出去的内容和此刻不能聊天的代理。
-    /// Orca 不在线、输入区已经开着、这个项目上一次发话还没结果、这一帧里看不到对话栏时什么都不做
+    /// 打开项目 `pid` 的通用对话栏输入区：盖在展开着的对话栏上，对话栏收进了项目头时盖在项目头下面（底下放不下时往上挪），
+    /// 带上上次没发出去的内容和此刻不能聊天的代理。
+    /// Orca 不在线、输入区已经开着、这个项目上一次发话还没结果、这一帧里看不到对话栏和项目头时什么都不做
     fn compose(&mut self, pid: &str) {
         if !self.online || self.composing.is_some() || self.sending.iter().any(|p| p == pid) {
             return;
         }
         let Some(card) = self.cards.iter().find(|c| c.id == pid) else { return };
-        let Some(bar) = self.rect_of(&Hit::Bar(pid.into())) else { return };
+        let under_head = || self.rect_of(&Hit::Head(Key::Project(pid.into()))).map(|head| D2D_RECT_F { top: head.bottom, ..head });
+        let Some(bar) = self.rect_of(&Hit::Bar(pid.into())).or_else(under_head) else { return };
         let h = if card.folder { compose::H_FOLDER } else { compose::H_GIT };
-        let (list_top, bottom) = view::list_area(self.client_h());
+        let (list_top, bottom) = self.list();
         let top = bar.top.min(bottom - h).max(list_top);
         let area = D2D_RECT_F { left: bar.left, top, right: bar.right, bottom: top + h };
         let busy = card.bar.as_ref().map_or(Vec::new(), |b| b.busy.iter().map(|k| model::agent_id(*k).to_string()).collect());
@@ -1416,6 +1447,13 @@ impl App {
         }
     }
 
+    /// 项目 `key` 展开着、项目头此刻吸在列表顶（项目块的上沿已经滚出列表顶）时，项目块在内容里的上沿；否则为空
+    fn pinned_top(&self, key: &Key) -> Option<f32> {
+        let Key::Project(_) = key else { return None };
+        let span = board::place(&self.blocks, None).into_iter().find(|p| p.key == *key)?.span;
+        (span.h > board::CARD_FOLDED_H + board::OPEN_SLACK && span.y + theme::HAIRLINE < self.scroll).then_some(span.y)
+    }
+
     /// 改一次编排：`change` 改了编排（返回真）就存进设置、重排各块，各块从此刻画着的位置滑到新位置。改了返回真
     fn reshape(&mut self, change: impl FnOnce(&mut Deck) -> bool) -> bool {
         let from = self.drawn_spans();
@@ -1428,13 +1466,15 @@ impl App {
         true
     }
 
-    /// 按卡片、筛选和编排重排各块，重数筛选栏上的计数；变了返回真
+    /// 按卡片、筛选和编排重排各块，重数筛选栏上的计数，重排项目态势条（按全部卡片：筛选不改变它）；变了返回真
     fn rebuild(&mut self) -> bool {
         let counts = model::counts(&self.cards);
         let blocks = board::arrange(&model::filter_cards(&self.cards, &self.filter), &self.cfg.deck);
-        let changed = blocks != self.blocks || counts != self.counts;
+        let radar = if self.filter.active() { board::radar(&board::arrange(&self.cards, &self.cfg.deck)) } else { board::radar(&blocks) };
+        let changed = blocks != self.blocks || counts != self.counts || radar != self.radar;
         self.blocks = blocks;
         self.counts = counts;
+        self.radar = radar;
         changed
     }
 
@@ -1554,15 +1594,23 @@ impl App {
         self.flash(id, false, FlashKind::Named);
     }
 
-    /// 一闪而过的效果的一步：播完的拿掉，重画；还有在播的就要下一拍。都播完了、也没有别的动画时画完最后一帧，
+    /// 有一闪而过的效果在播：行和对话栏上的，或芯片定位后项目块外的描边
+    fn flashing(&self) -> bool {
+        !self.flashes.is_empty() || self.locate.is_some()
+    }
+
+    /// 一闪而过的效果（连同定位后的描边）的一步：播完的拿掉，重画；还有在播的就要下一拍。都播完了、也没有别的动画时画完最后一帧，
     /// 交回绘图设备为连续绘制留着的缓冲（同 `tick_tween`）
     fn tick_flashes(&mut self) {
-        if self.flashes.is_empty() {
+        if !self.flashing() {
             return;
         }
         self.flashes.retain(|(_, _, kind, at)| at.elapsed().as_secs_f32() < kind.secs());
+        if self.locate.as_ref().is_some_and(|(_, at)| at.elapsed().as_secs_f32() >= LOCATE_SECS) {
+            self.locate = None;
+        }
         self.invalidate();
-        if !self.flashes.is_empty() {
+        if self.flashing() {
             self.want_beat();
         } else if self.tween.is_none() && self.scroll_at.is_none() && !self.drag_active() && !self.drawer_moving {
             self.paint();
@@ -1856,7 +1904,7 @@ impl App {
         }
         self.drawer_moving = false;
         self.paint();
-        if self.tween.is_none() && self.scroll_at.is_none() && !self.drag_active() && self.flashes.is_empty() {
+        if self.tween.is_none() && self.scroll_at.is_none() && !self.drag_active() && !self.flashing() {
             self.gfx.trim();
         }
     }
@@ -1870,7 +1918,7 @@ impl App {
             return self.want_beat();
         }
         self.tween = None;
-        if self.scroll_at.is_none() && !self.drag_active() && self.flashes.is_empty() {
+        if self.scroll_at.is_none() && !self.drag_active() && !self.flashing() {
             self.paint();
             self.gfx.trim();
         }
@@ -1878,22 +1926,22 @@ impl App {
 
     /// 拖动中鼠标靠近列表区上下边时自动滚动的一步：越靠边越快；滚动了就重算落点、重画。还能接着滚就要下一拍，滚到头或离开边上就停
     fn tick_edge(&mut self) {
-        let h = self.client_h();
+        let list = self.list();
         let Some(d) = self.drag.as_mut().filter(|d| d.active) else { return };
-        let speed = edge_speed(d.cursor_y, view::list_area(h));
+        let speed = edge_speed(d.cursor_y, list);
         let now = Instant::now();
         let secs = d.edge_at.map_or(0.0, |t| now.duration_since(t).as_secs_f32());
         d.edge_at = (speed != 0.0).then_some(now);
         if speed == 0.0 {
             return;
         }
-        let to = view::clamp_scroll(self.scroll + speed * secs, self.content_h, h);
+        let to = view::clamp_scroll(self.scroll + speed * secs, self.content_h, list);
         if to != self.scroll {
             (self.scroll, self.scroll_to) = (to, to);
             self.retarget();
             self.invalidate();
         }
-        if view::clamp_scroll(to + speed.signum(), self.content_h, h) != to {
+        if view::clamp_scroll(to + speed.signum(), self.content_h, list) != to {
             self.want_beat();
         } else if let Some(d) = &mut self.drag {
             d.edge_at = None;
@@ -1923,9 +1971,9 @@ impl App {
     /// 画面上的位置变了才重画。在拖滑块时返回真（这时没有悬停）
     fn thumb_move(&mut self, pt: POINT) -> bool {
         let Some(grab) = self.thumb_grab else { return false };
-        let (h, s) = (self.client_h(), scale(self.hwnd));
-        let to = view::thumb_scroll(self.content_h, pt.y as f32 / s - grab, h);
-        if view::shown_scroll(to, self.content_h, h, s) != view::shown_scroll(self.scroll, self.content_h, h, s) {
+        let (list, s) = (self.list(), scale(self.hwnd));
+        let to = view::thumb_scroll(self.content_h, pt.y as f32 / s - grab, list);
+        if view::shown_scroll(to, self.content_h, list, s) != view::shown_scroll(self.scroll, self.content_h, list, s) {
             self.invalidate();
         }
         self.scroll = to;
@@ -1940,7 +1988,7 @@ impl App {
             return;
         }
         self.invalidate();
-        if self.scroll_at.is_none() && self.tween.is_none() && !self.drag_active() && self.flashes.is_empty() {
+        if self.scroll_at.is_none() && self.tween.is_none() && !self.drag_active() && !self.flashing() {
             self.paint();
             self.gfx.trim();
         }
@@ -1948,10 +1996,10 @@ impl App {
 
     /// 按鼠标此刻的位置重算拖动的落点（编排不会变的落点不算）；落点变了，插入处的空隙就从此刻画着的位置滑过去
     fn retarget(&mut self) {
-        let h = self.client_h();
+        let list = self.list();
         let s = scale(self.hwnd);
         let Some(d) = &self.drag else { return };
-        let y = d.cursor_y - view::list_area(h).0 + view::shown_scroll(self.scroll, self.content_h, h, s);
+        let y = d.cursor_y - list.0 + view::shown_scroll(self.scroll, self.content_h, list, s);
         let placed = board::place(&self.blocks, None);
         let target = board::target_at(&self.blocks, &placed, &d.key, y).filter(|t| self.cfg.deck.clone().put(&d.key, t));
         if target != d.target {
@@ -2000,10 +2048,10 @@ impl App {
             return self.cancel_drag();
         }
         if d.active {
-            let h = self.client_h();
+            let list = self.list();
             self.content_h = board::content_height(&placed);
-            self.scroll = view::clamp_scroll(self.scroll, self.content_h, h);
-            self.scroll_to = view::clamp_scroll(self.scroll_to, self.content_h, h);
+            self.scroll = view::clamp_scroll(self.scroll, self.content_h, list);
+            self.scroll_to = view::clamp_scroll(self.scroll_to, self.content_h, list);
             self.retarget();
         }
     }
@@ -2174,11 +2222,17 @@ impl App {
         }
     }
 
-    /// 滚轮滚动列表：定下要滚到的位置，不超出内容两端，由滚动动画平滑滚过去；滚不动时什么都不做。
-    /// 停着时滚动动画从这里开始：记下起点的时刻，要显示器刷新的第一拍；已经在滚就只改目标。`notches` 是滚轮格数，为正是向上滚
+    /// 滚轮滚动列表：定下要滚到的位置，不超出内容两端，由滚动动画平滑滚过去（见 `scroll_toward`）。`notches` 是滚轮格数，为正是向上滚
     fn wheel(&mut self, notches: f32) {
-        // 连滚几格时从上一个目标接着算
-        let to = view::clamp_scroll(self.scroll_to - notches * WHEEL_STEP, self.content_h, self.client_h());
+        // 连滚几格时从上一个目标接着算；过渡动画中目标可能还在内容之外（等着内容长高），先收回来，免得这一格白滚
+        let list = self.list();
+        let from = view::clamp_scroll(self.scroll_to, self.content_h, list);
+        let to = view::clamp_scroll(from - notches * WHEEL_STEP, self.content_h, list);
+        self.scroll_toward(to);
+    }
+
+    /// 让滚动动画平滑滚到 `to`；已经是这个目标时什么都不做。停着时滚动动画从这里开始：记下起点的时刻，要显示器刷新的第一拍；已经在滚就只改目标
+    fn scroll_toward(&mut self, to: f32) {
         if to != self.scroll_to {
             if self.scroll_at.is_none() {
                 self.scroll_at = Some(Instant::now());
@@ -2186,6 +2240,37 @@ impl App {
             }
             self.scroll_to = to;
         }
+    }
+
+    /// 定位到项目 `pid`（态势条上的芯片、折叠分组头上的项目标签）：它被筛选或搜索整个筛掉时先清掉筛选和搜索，否则筛选不动；
+    /// 它折叠着、或在折叠的分组里时展开（各块滑到新位置）；列表滚到它整个露出来（见 `view::reveal_scroll`），外面描一圈强调色
+    fn locate(&mut self, pid: &str) {
+        // 芯片还在画面上、项目刚从 Orca 里没了：什么都不动，筛选也不清
+        if !self.cards.iter().any(|c| c.id == pid) {
+            return;
+        }
+        if self.filter.active() && !model::filter_cards(&self.cards, &self.filter).iter().any(|c| c.id == pid) {
+            self.set_filter(Filter::default());
+        }
+        let project = Key::Project(pid.to_string());
+        let group = self.cfg.deck.group_of(pid).map(|g| Key::Group(g.to_string()));
+        self.reshape(|d| {
+            let mut changed = false;
+            for key in std::iter::once(&project).chain(group.as_ref()) {
+                if d.is_folded(key) {
+                    changed |= d.toggle(key);
+                }
+            }
+            changed
+        });
+        let placed = board::place(&self.blocks, None);
+        if let Some(span) = placed.iter().find(|p| p.key == project).map(|p| p.span) {
+            let to = view::reveal_scroll(span, self.scroll_to, board::content_height(&placed), self.list());
+            self.scroll_toward(to);
+        }
+        self.locate = Some((pid.to_string(), Instant::now()));
+        self.invalidate();
+        self.want_beat();
     }
 
     /// 滚动动画的一步，显示器每刷新一次走一步：按离上一步过了多久向要滚到的位置挪一段，画面上的位置（取整到设备像素）变了才重画。
@@ -2197,8 +2282,8 @@ impl App {
         let Some(at) = self.scroll_at else { return };
         let now = Instant::now();
         let next = if refreshed { view::scroll_step(self.scroll, self.scroll_to, now.duration_since(at).as_secs_f32() * 1e3) } else { self.scroll_to };
-        let (h, s) = (self.client_h(), scale(self.hwnd));
-        if view::shown_scroll(next, self.content_h, h, s) != view::shown_scroll(self.scroll, self.content_h, h, s) {
+        let (list, s) = (self.list(), scale(self.hwnd));
+        if view::shown_scroll(next, self.content_h, list, s) != view::shown_scroll(self.scroll, self.content_h, list, s) {
             self.invalidate();
         }
         self.scroll = next;
@@ -2218,7 +2303,7 @@ impl App {
             self.paint();
         }
         // 过渡动画还在走、正在拖时还要接着画，等它们停下再交回
-        if self.tween.is_none() && !self.drag_active() && self.flashes.is_empty() {
+        if self.tween.is_none() && !self.drag_active() && !self.flashing() {
             self.gfx.trim();
         }
     }
@@ -2230,6 +2315,11 @@ impl App {
             let _ = GetClientRect(self.hwnd, &mut rc);
         }
         rc.bottom as f32 / scale(self.hwnd)
+    }
+
+    /// 列表区的上沿和下沿（DIP，窗口坐标）：项目态势条的高取最近一帧的
+    fn list(&self) -> (f32, f32) {
+        view::list_area(self.client_h(), self.radar_h)
     }
 
     /// 记下鼠标停在哪个可点区域上（鼠标不在任何区域上或已离开窗口时为空），画出来会变样才重画：
@@ -2716,6 +2806,9 @@ fn main() {
             tx,
             filter: Filter::default(),
             counts: Counts::default(),
+            radar: Vec::new(),
+            radar_h: 0.0,
+            locate: None,
             searching: false,
             popover: false,
             drawer: None,
@@ -2984,6 +3077,9 @@ mod tests {
                 ask_compose: fake_ask_compose,
                 filter: Filter::default(),
                 counts: Counts::default(),
+                radar: Vec::new(),
+                radar_h: 0.0,
+                locate: None,
                 searching: false,
                 popover: false,
                 drawer: None,
@@ -3496,17 +3592,17 @@ mod tests {
     fn dragging_the_scrollbar_thumb_scrolls_the_list_along_and_letting_go_is_no_click() {
         let (mut app, _cmds, tx) = test_app();
         put_on(&mut app, offscreen_window(400, 400));
-        show(&mut app, &tx, &[6]);
-        let (h, s) = (app.client_h(), scale(app.hwnd));
-        let most = view::clamp_scroll(f32::MAX, app.content_h, h);
-        assert!(most > 100.0, "6 行时能滚 {most}");
+        show(&mut app, &tx, &[16]);
+        let (list, s) = (app.list(), scale(app.hwnd));
+        let most = view::clamp_scroll(f32::MAX, app.content_h, list);
+        assert!(most > 100.0, "16 行时能滚 {most}");
         let grab = rect_of(&app, &Hit::Scrollbar);
         let from = POINT { x: (((grab.left + grab.right) / 2.0) * s).round() as i32, y: (((grab.top + grab.bottom) / 2.0) * s).round() as i32 };
         assert!(app.press(from));
         // 往下拖：滑块抓着的那一点跟着鼠标走，列表直接滚到对应的位置，不走滚动动画
         let dy = (30.0 * s).round() as i32;
         assert!(app.thumb_move(POINT { x: from.x, y: from.y + dy }));
-        let want = view::thumb_scroll(app.content_h, grab.top + dy as f32 / s, h);
+        let want = view::thumb_scroll(app.content_h, grab.top + dy as f32 / s, list);
         assert!(want > 0.0 && (app.scroll - want).abs() < 1e-3, "滚到 {}，应为 {want}", app.scroll);
         assert_eq!((app.scroll_to, app.scroll_at), (app.scroll, None));
         assert!(app.redraw_pending());
@@ -3530,7 +3626,7 @@ mod tests {
     fn on_the_right_edge_the_scrollbar_thumb_is_grabbed_and_the_rest_of_the_edge_still_resizes() {
         let (mut app, _cmds, tx) = test_app();
         put_on(&mut app, offscreen_window(400, 400));
-        show(&mut app, &tx, &[6]);
+        show(&mut app, &tx, &[16]);
         let s = scale(app.hwnd);
         let mut r = RECT::default();
         unsafe {
@@ -3689,14 +3785,17 @@ mod tests {
     #[test]
     fn when_the_list_gets_shorter_mid_scroll_both_positions_come_back_inside_and_the_next_beat_ends_the_animation() {
         let (mut app, _cmds, tx) = test_app();
-        // 窗口高 238 再加上筛选栏（项目没有主工作区，没有对话栏）：列表区高 174，2 行的项目（项目头 30 + 2 行 144 + 底部留白 20）比它高 20
-        let h = 238.0 + TOOLBAR_H;
+        // 列表区（窗口去掉顶栏、筛选栏、一行雷达条和底栏）高 111；项目没有主工作区，没有对话栏，行都空闲（压成一行）：
+        // 2 行的项目（上内边距 8 + 边框 1 + 项目头 38 + 2 行 64 + 底部留白 20）比列表区高 20
+        let radar_h = theme::RADAR_PAD_Y * 2.0 + theme::CHIP_H + theme::HAIRLINE;
+        let h = 111.0 + TOPBAR_H + TOOLBAR_H + radar_h + STATUS_H;
         put_on(&mut app, offscreen_window(400, h as i32));
-        let list_h = h - TOPBAR_H - TOOLBAR_H - STATUS_H;
-        // 后台送来一个有 6 行的项目，画一帧
-        show(&mut app, &tx, &[6]);
+        // 后台送来一个有 10 行的项目，画一帧
+        show(&mut app, &tx, &[10]);
+        let list_h = app.list().1 - app.list().0;
+        assert_eq!(list_h, 111.0);
         let bottom = app.content_h - list_h;
-        assert!(bottom > 200.0, "6 行时能滚 {bottom}");
+        assert!(bottom > 200.0, "10 行时能滚 {bottom}");
         // 一下滚到底，走了两拍，正在半路
         app.wheel(-20.0);
         assert_eq!(app.scroll_to, bottom);
@@ -4597,21 +4696,22 @@ mod tests {
         tx.send(Msg::Data(main_snap(vec![]))).unwrap();
         app.drain();
         app.paint();
-        let (bar, compose) = (Hit::Bar("p-0".into()), Hit::Compose("p-0".into()));
-        // 还没有专用终端：点对话栏打开输入区，盖在对话栏上（窗口不缩放、贴在屏幕原点），默认 Claude，没有草稿
-        click_on(&mut app, &bar, apart(0));
+        let (bar, compose, chat) = (Hit::Bar("p-0".into()), Hit::Compose("p-0".into()), Hit::HeadChat("p-0".into()));
+        // 还没有专用终端：对话栏空闲，收进项目头的「+ 快聊」。点它打开输入区，盖在项目头下面（窗口不缩放、贴在屏幕原点），默认 Claude，没有草稿
+        assert!(!app.hits.iter().any(|(_, h)| *h == bar));
+        click_on(&mut app, &chat, apart(0));
         let req = composed();
         assert_eq!(req.len(), 1);
         assert_eq!((req[0].agent.as_str(), req[0].folder, req[0].text.as_str(), req[0].busy.len()), ("claude", false, "", 0));
-        let rc = rect_of(&app, &bar);
-        assert_eq!((req[0].rect.0, req[0].rect.1, req[0].rect.2), (rc.left.round() as i32, rc.top.round() as i32, (rc.right - rc.left).round() as i32));
+        let rc = rect_of(&app, &Hit::Head(project("p-0")));
+        assert_eq!((req[0].rect.0, req[0].rect.1, req[0].rect.2), (rc.left.round() as i32, rc.bottom.round() as i32, (rc.right - rc.left).round() as i32));
         // 开着时再点不开第二个
-        click_on(&mut app, &compose, apart(1));
+        click_on(&mut app, &chat, apart(1));
         assert!(composed().is_empty());
         // 点到别处：没写完的留作草稿，下次带上
         tx.send(Msg::Composed("p-0".into(), Some(Outcome::Draft(Draft { agent: "antigravity".into(), name: String::new(), text: "半句".into() })))).unwrap();
         app.drain();
-        click_on(&mut app, &compose, apart(2));
+        click_on(&mut app, &chat, apart(2));
         let req = composed();
         assert_eq!((req[0].agent.as_str(), req[0].text.as_str()), ("antigravity", "半句"));
         // 发一句话：交给后台，新开终端时用一个新的面板标识；结果回来之前这个项目不再打开输入区，草稿换成这句话留着
@@ -4621,7 +4721,7 @@ mod tests {
         assert_eq!((say.project.as_str(), say.worktree.as_str(), say.agent.as_str(), say.text.as_str(), &say.at), ("p-0", "wt-main", "claude", "你好", &model::ChatAt::Gone));
         assert_eq!(app.drafts.get("p-0").map(|d| d.text.as_str()), Some("你好"));
         assert!(app.notice.is_some());
-        click_on(&mut app, &compose, apart(3));
+        click_on(&mut app, &chat, apart(3));
         assert!(composed().is_empty());
         // 新开了终端：记下它（存进设置），马上同步
         tx.send(Msg::Said { project: "p-0".into(), agent: "claude".into(), result: Ok(Some(say.pane.clone())) }).unwrap();
@@ -4631,8 +4731,8 @@ mod tests {
         assert_eq!(config::load(&app.data).chats, app.cfg.chats);
         assert!(cmds.try_iter().any(|c| matches!(c, Cmd::Sync)));
         assert_eq!(app.notice, None);
-        // 同步回来那个终端里的会话：归对话栏，不算进主工作区那一行；单击对话栏改成跳到它
-        tx.send(Msg::Data(main_snap(vec![claude_at(&say.pane, "term-9")]))).unwrap();
+        // 同步回来那个终端里的会话，一轮结束还没看：归对话栏（展开成一行），不算进主工作区那一行；单击对话栏改成跳到它
+        tx.send(Msg::Data(main_snap(vec![model::Agent { unread: true, ..claude_at(&say.pane, "term-9") }]))).unwrap();
         app.drain();
         app.paint();
         let card = &app.cards[0];
@@ -4691,7 +4791,7 @@ mod tests {
         assert_eq!(app.drafts.get("p-0").map(|d| (d.agent.as_str(), d.name.as_str(), d.text.as_str())), Some(("claude", "缓存层", "加缓存")));
         // Orca 不在线：输入区不开
         app.online = false;
-        click_on(&mut app, &Hit::Compose("p-0".into()), apart(0));
+        click_on(&mut app, &Hit::HeadChat("p-0".into()), apart(0));
         assert!(composed().is_empty());
     }
 
@@ -4967,6 +5067,94 @@ mod tests {
     }
 
     #[test]
+    fn a_radar_chip_unfolds_its_project_and_group_scrolls_just_far_enough_and_rings_it_briefly() {
+        let (mut app, _cmds, tx) = test_app();
+        let _data = config::TempDir(app.data.clone());
+        put_on(&mut app, offscreen_window(400, 500));
+        show(&mut app, &tx, &[12, 12, 2, 2]);
+        // p-2、p-3 成组，分组折叠，p-3 自己也折叠
+        assert!(app.cfg.deck.move_project("p-3", &Target::Merge("p-2".into())));
+        let g = Key::Group(app.cfg.deck.group_of("p-2").unwrap().to_string());
+        assert!(app.cfg.deck.toggle(&g) && app.cfg.deck.toggle(&project("p-3")));
+        app.rebuild();
+        settle(&mut app);
+        // 单击 p-3 的芯片：分组和它都展开，列表滚到它整块刚好露出（下面留一个内边距），高亮一圈
+        app.click(Some(Hit::Radar("p-3".into())), apart(0));
+        assert!(!app.cfg.deck.is_folded(&g) && !app.cfg.deck.is_folded(&project("p-3")));
+        assert_eq!(app.locate.as_ref().map(|(id, _)| id.as_str()), Some("p-3"));
+        settle(&mut app);
+        while app.scroll_at.is_some() {
+            step_after(&mut app, 16.0);
+        }
+        app.paint();
+        let span = board::place(&app.blocks, None).into_iter().find(|p| p.key == project("p-3")).unwrap().span;
+        let (top, bottom) = app.list();
+        assert_eq!(top + span.bottom() - app.scroll, bottom - theme::LIST_PAD);
+        // 高亮只亮一会儿
+        if let Some((_, at)) = &mut app.locate {
+            *at -= std::time::Duration::from_secs_f32(theme::LOCATE_SECS);
+        }
+        app.tick_flashes();
+        assert!(app.locate.is_none());
+    }
+
+    #[test]
+    fn a_radar_chip_clears_the_filter_only_when_its_project_is_filtered_out_and_a_vanished_project_changes_nothing() {
+        let (mut app, _cmds, tx) = test_app();
+        let _data = config::TempDir(app.data.clone());
+        put_on(&mut app, offscreen_window(400, 500));
+        show(&mut app, &tx, &[1, 1]);
+        // 只看运行中：两个项目都被筛掉了，单击芯片先清掉筛选和搜索
+        app.set_filter(Filter { state: Some(RowState::Running), query: "demo".into() });
+        app.click(Some(Hit::Radar("p-0".into())), apart(0));
+        assert_eq!(app.filter, Filter::default());
+        // 搜索留着 p-1：单击它的芯片不动搜索
+        app.set_filter(Filter { state: None, query: "demo-app-1".into() });
+        app.click(Some(Hit::Radar("p-1".into())), apart(2));
+        assert_eq!(app.filter.query, "demo-app-1");
+        // 芯片还在画面上、项目刚从 Orca 里没了：筛选不清，也不高亮
+        app.locate = None;
+        app.click(Some(Hit::Radar("p-9".into())), apart(4));
+        assert_eq!((app.filter.query.as_str(), app.locate.is_none()), ("demo-app-1", true));
+    }
+
+    #[test]
+    fn folding_a_project_from_its_pinned_head_keeps_that_head_at_the_top_of_the_list() {
+        let (mut app, _cmds, tx) = test_app();
+        let _data = config::TempDir(app.data.clone());
+        put_on(&mut app, offscreen_window(400, 500));
+        // 第三个项目也长：第二个折起来后列表照样能滚
+        show(&mut app, &tx, &[2, 30, 30]);
+        let y1 = board::place(&app.blocks, None)[1].span.y;
+        let top = app.list().0;
+        // 滚进第二个项目：它的项目头吸在列表顶
+        (app.scroll, app.scroll_to) = (y1 + 200.0, y1 + 200.0);
+        app.paint();
+        assert_eq!(rect_of(&app, &Hit::Head(project("p-1"))).top, top);
+        // 在吸顶的项目头上折叠：列表跟着滚，折好的项目头留在列表顶（上面露出内边距）
+        click_on(&mut app, &Hit::Fold(project("p-1")), apart(0));
+        assert_eq!((app.scroll, app.scroll_to, app.scroll_at), (y1 - theme::LIST_PAD, y1 - theme::LIST_PAD, None));
+        settle(&mut app);
+        assert_eq!(rect_of(&app, &Hit::Head(project("p-1"))).top, top + theme::LIST_PAD + theme::HAIRLINE);
+        // 没吸顶的项目头上折叠、展开：滚动不动
+        click_on(&mut app, &Hit::Fold(project("p-1")), apart(2));
+        settle(&mut app);
+        click_on(&mut app, &Hit::Fold(project("p-1")), apart(4));
+        assert_eq!(app.scroll, y1 - theme::LIST_PAD);
+    }
+
+    #[test]
+    fn a_wheel_notch_while_the_target_waits_beyond_the_content_still_moves_the_list() {
+        let (mut app, _cmds, _tx) = test_app();
+        app.hwnd = hidden_window((0, 0, 400, 600));
+        app.content_h = 600.0 - TOPBAR_H - TOOLBAR_H - STATUS_H + 100.0;
+        // 过渡动画中芯片定位的目标还在内容之外（等内容长高），列表停在底：向上一格从底往回算
+        (app.scroll, app.scroll_to) = (100.0, 180.0);
+        app.wheel(1.0);
+        assert_eq!(app.scroll_to, 60.0);
+    }
+
+    #[test]
     fn dragging_at_the_bottom_edge_scrolls_the_list_and_retargets_until_the_end() {
         let (mut app, _cmds, tx) = test_app();
         put_on(&mut app, hidden_window((0, 0, 400, 300)));
@@ -4978,7 +5166,7 @@ mod tests {
         let target = app.drag.as_ref().and_then(|d| d.target.clone());
         // 当作离上一步过了 0.1 秒
         let mut steps = 0;
-        while app.scroll < app.content_h - (300.0 - TOPBAR_H - TOOLBAR_H - STATUS_H) {
+        while app.scroll < view::clamp_scroll(f32::MAX, app.content_h, app.list()) {
             if let Some(d) = &mut app.drag {
                 d.edge_at = Some(Instant::now() - std::time::Duration::from_millis(100));
             }

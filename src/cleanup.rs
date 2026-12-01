@@ -536,7 +536,7 @@ mod tests {
         let (remote, work) = (base.join("remote.git"), base.join("work"));
         let git_ok = |dir: &Path, args: &[&str]| {
             let ok = Command::new("git").arg("-C").arg(dir).args(args).env("GIT_AUTHOR_DATE", "2026-11-01T00:00:00Z").env("GIT_COMMITTER_DATE", "2026-11-01T00:00:00Z").output().unwrap();
-            assert!(ok.status.success(), "{args:?}: {}", String::from_utf8_lossy(&ok.stderr));
+            assert!(ok.status.success(), "{args:?}：{}，{}", ok.status, String::from_utf8_lossy(&ok.stderr));
         };
         std::fs::create_dir_all(&work).unwrap();
         git_ok(&base, &["init", "-q", "--bare", "remote.git"]);
