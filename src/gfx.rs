@@ -27,7 +27,7 @@ use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObj
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows::core::*;
 
-use crate::theme::{BREATHE_MIN, BREATHE_SECS, RAIL_CORNER, RAIL_W, RING_ART, ROW_H, SPIN_SECS};
+use crate::theme::{BAR_H, BREATHE_MIN, BREATHE_SECS, RAIL_CORNER, RAIL_W, RING_ART, ROW_H, SPIN_SECS};
 
 /// 绘图设备：画东西用的上下文 `dc`、一支反复换色的纯色画刷，以及建交换链和图层用的设备
 pub struct Gfx {
@@ -53,13 +53,15 @@ pub enum SpotKind {
     Ring,
 }
 
-/// 一个要放动效图层的位置：那块图左上角的窗口坐标（DIP）；`round` 为真时左下角按卡片圆角裁掉（卡片最后一行的竖轨）
+/// 一个要放动效图层的位置：那块图左上角的窗口坐标（DIP）；`round` 为真时左下角按卡片圆角裁掉（卡片最后一行的竖轨），
+/// `short` 为真时竖轨只留通用对话栏那么高
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Spot {
     pub kind: SpotKind,
     pub x: f32,
     pub y: f32,
     pub round: bool,
+    pub short: bool,
 }
 
 /// 动效图层：挂在主画面图层下的容器，竖轨和圆环两块共用的图（各是一条小交换链），呼吸、旋转两段动画，竖轨左下角的圆角裁剪，
@@ -72,6 +74,8 @@ pub struct Motion {
     breathe: IDCompositionEffectGroup,
     spin: IDCompositionRotateTransform,
     corner: IDCompositionRectangleClip,
+    /// 通用对话栏的竖轨：裁成对话栏那么高
+    short: IDCompositionRectangleClip,
     layers: Vec<(Spot, IDCompositionVisual)>,
     drawn: Option<(bool, f32)>,
     placed: Option<((f32, f32), f32)>,
@@ -284,6 +288,7 @@ impl Gfx {
                 breathe,
                 spin,
                 corner: self.dcomp.CreateRectangleClip()?,
+                short: self.dcomp.CreateRectangleClip()?,
                 layers: Vec::new(),
                 drawn: None,
                 placed: None,
@@ -317,6 +322,10 @@ impl Gfx {
             m.corner.SetBottom2(ROW_H * scale)?;
             m.corner.SetBottomLeftRadiusX2(RAIL_CORNER * scale)?;
             m.corner.SetBottomLeftRadiusY2(RAIL_CORNER * scale)?;
+            m.short.SetLeft2(0.0)?;
+            m.short.SetTop2(0.0)?;
+            m.short.SetRight2(RAIL_W * scale)?;
+            m.short.SetBottom2((BAR_H * scale).round())?;
             m.spin.SetCenterX2(RING_ART / 2.0 * scale)?;
             m.spin.SetCenterY2(RING_ART / 2.0 * scale)?;
         }
@@ -332,7 +341,9 @@ impl Gfx {
                 SpotKind::Rail => {
                     v.SetContent(&m.rail)?;
                     v.SetEffect(&m.breathe)?;
-                    if spot.round {
+                    if spot.short {
+                        v.SetClip(&m.short)?;
+                    } else if spot.round {
                         v.SetClip(&m.corner)?;
                     }
                 }
@@ -359,7 +370,7 @@ impl Gfx {
                 m.container.RemoveVisual(&v)?;
             }
             for (i, spot) in spots.iter().enumerate() {
-                if !m.layers.get(i).is_some_and(|(old, _)| (old.kind, old.round) == (spot.kind, spot.round)) {
+                if !m.layers.get(i).is_some_and(|(old, _)| (old.kind, old.round, old.short) == (spot.kind, spot.round, spot.short)) {
                     let v = self.layer(m, spot)?;
                     m.container.AddVisual(&v, false, None::<&IDCompositionVisual>)?;
                     match m.layers.get_mut(i) {
@@ -518,8 +529,8 @@ mod tests {
         // 同一组动效图层先后摆到几帧的位置上，看图层的增减和复用
         with_motion(|gfx, m| {
             gfx.motion_art(m, true, 1.0, &|_| {}, &|_| {}).unwrap();
-            let rail = |y: f32, round: bool| Spot { kind: SpotKind::Rail, x: 15.0, y, round };
-            let ring = |y: f32| Spot { kind: SpotKind::Ring, x: 32.5, y, round: false };
+            let rail = |y: f32, round: bool| Spot { kind: SpotKind::Rail, x: 15.0, y, round, short: false };
+            let ring = |y: f32| Spot { kind: SpotKind::Ring, x: 32.5, y, round: false, short: false };
             let area = (44.0, 172.0);
             let placed = |m: &Motion| m.layers.iter().map(|(spot, _)| *spot).collect::<Vec<_>>();
             let visuals = |m: &Motion| m.layers.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>();

@@ -1,15 +1,20 @@
 //! 后台同步：周期向 Orca 要工作树和项目，拼出完整状态，有变化才交给界面线程；单击一行时替界面让 Orca 跳过去。
 //! 对 Orca 的调用都在这个线程里排成一条线，界面线程从不等管道。
+//! 通用对话栏发话、开启工作树要等 Orca 启动代理、建工作树，可能要好几秒：各自另起一个线程、单独连一次 Orca 去做，不耽误同步。
 
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
+use crate::compose::Outcome;
 use crate::config::tr;
 use crate::json::quote;
-use crate::model::{self, Group, Jump, Repo, Snapshot, Worktree};
+use crate::model::{self, ChatAt, Group, Jump, Repo, Snapshot, Worktree};
 use crate::orca::{self, Call, Fail};
 
 /// 后台线程送出结果后发给窗口的消息：只是叫醒界面线程去通道里取结果
@@ -20,17 +25,64 @@ const MINIMIZED_EVERY: Duration = Duration::from_secs(5);
 /// 每隔几次同步重读一次项目和分组
 const PROJECTS_EVERY: u32 = 5;
 
+/// 往项目的通用对话栏发一句话：发给主工作区 `worktree` 里代理 `agent` 的专用终端，它现在在 `at`；
+/// 要新开专用终端时用 `pane` 作它的面板标识（界面先定好，成功后记进设置）
+#[derive(Clone, Debug, PartialEq)]
+pub struct Say {
+    pub project: String,
+    pub worktree: String,
+    pub agent: String,
+    pub text: String,
+    pub at: ChatAt,
+    pub pane: String,
+}
+
+/// 在项目 `project` 里开启一个名叫 `name` 的工作树，在它的终端里启动代理 `agent` 并交给它任务 `text`
+#[derive(Clone, Debug, PartialEq)]
+pub struct Branch {
+    pub project: String,
+    pub agent: String,
+    pub name: String,
+    pub text: String,
+}
+
+/// 要等 Orca 好一阵的活：另起线程去做（见 `spawn_work`）
+#[derive(Clone, Debug, PartialEq)]
+pub enum Work {
+    Say(Say),
+    Branch(Branch),
+}
+
 /// 界面线程发给后台线程的请求
 pub enum Cmd {
     /// 让 Orca 跳到单击的那一行
     Jump(Jump),
+    /// 发话、开启工作树
+    Work(Work),
+    /// 不等间隔、马上同步一次（发话、开启工作树之后让列表快点跟上）
+    Sync,
     /// 窗口可见（真）或最小化（假）；由最小化变为可见时立即同步一次，连项目和分组一起读
     Pace(bool),
     /// 程序要退出
     Quit,
 }
 
-/// 交给界面线程的结果，都经同一条通道、由 `deliver` 送去：后台同步线程的同步和跳转结果，以及改名输入框的等待线程送回的名字
+/// 发话没成：底栏的提示，和话是否已经放进了代理的输入框（放进去了界面就不再留草稿，免得用户再发一遍）
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unsaid {
+    pub hint: String,
+    pub typed: bool,
+}
+
+impl Unsaid {
+    /// 什么都没发出去
+    fn none(hint: impl Into<String>) -> Self {
+        Unsaid { hint: hint.into(), typed: false }
+    }
+}
+
+/// 交给界面线程的结果，都经同一条通道、由 `deliver` 送去：后台同步线程的同步和跳转结果，发话和开启工作树的线程送回的结果，
+/// 以及输入框、输入区的等待线程送回的文字
 pub enum Msg {
     /// 新的完整状态（和上次不同，或刚恢复连接）
     Data(Snapshot),
@@ -38,8 +90,188 @@ pub enum Msg {
     Offline,
     /// 一次跳转结束：成功带 Orca 的进程号；失败带底栏提示文字，Orca 断开造成的失败不带
     Jumped(Result<u32, Option<String>>),
-    /// 分组改名的输入框关了（由输入框的等待线程送来，不经后台同步线程）：分组编号，和改好的名字（取消时为空）
+    /// 往通用对话栏发完一句话：项目、代理，成功时带新开的专用终端的面板标识（没新开为空），没成时见 `Unsaid`（连不上 Orca 时也有）
+    Said { project: String, agent: String, result: Result<Option<String>, Unsaid> },
+    /// 开启工作树结束：项目、名称，失败带底栏提示
+    Branched { project: String, name: String, result: Result<(), String> },
+    /// 分组改名的输入框关了：分组编号，和改好的名字（取消时为空）
     Renamed(String, Option<String>),
+    /// 改简短名的输入框关了：工作树编号，和改好的名字（取消时为空）
+    Named(String, Option<String>),
+    /// 搜索框里的字变了：此刻的整段关键词
+    Typed(String),
+    /// 搜索框关了：留着关键词（真）还是清掉（假）
+    SearchClosed(bool),
+    /// 通用对话栏的输入区关了：项目编号，和交回的结果（Esc 取消时为空）
+    Composed(String, Option<Outcome>),
+}
+
+/// 发话、开启工作树时 Orca 回的结果最多等多久：建工作树要跑 Git 和准备脚本
+const WORK_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// 一个新的面板标识：两段随机的 UUID 用冒号连起来（Orca 认的写法是「标签编号:窗格编号」，窗格编号要是 UUID）
+pub fn fresh_pane() -> String {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let word = || {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(N.fetch_add(1, Ordering::Relaxed));
+        h.write_u128(SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+        h.finish()
+    };
+    let uuid = || {
+        let (a, b) = (word(), word());
+        format!("{:08x}-{:04x}-4{:03x}-{:04x}-{:012x}", a >> 32, (a >> 16) & 0xFFFF, a & 0x0FFF, ((b >> 48) & 0x3FFF) | 0x8000, b & 0xFFFF_FFFF_FFFF)
+    };
+    format!("{}:{}", uuid(), uuid())
+}
+
+/// 启动代理的参数：在 `target`（JSON）里启动 `agent`，交给它 `text`；在终端里跑，不抢 Orca 当前的标签；`pane` 有值时用它作面板标识
+fn launch_params(agent: &str, target: &str, text: &str, pane: Option<&str>) -> String {
+    let pane = pane.map_or(String::new(), |p| format!(",\"paneKey\":{}", quote(p)));
+    format!("{{\"agent\":{},\"target\":{target},\"prompt\":{{\"text\":{},\"delivery\":\"submit\"}},\"surface\":\"terminal\",\"presentation\":\"background\"{pane}}}", quote(agent), quote(text))
+}
+
+/// 连不上 Orca 时的提示
+fn unreachable() -> String {
+    tr("连不上 Orca，没有发出去", "Orca is unreachable; nothing was sent").to_string()
+}
+
+/// 粘贴进终端之后等多久再提交（和 Orca 自己往代理里粘贴提示词时一样）
+const PASTE_SUBMIT_DELAY: Duration = Duration::from_millis(50);
+
+/// 一段话写成一次括号粘贴：换行统一成回车（和终端里粘贴时一样，免得裸换行被当成提交），
+/// 话里的 ESC 换成看得见的 ␛（免得它提前结束粘贴、把后半段当按键执行），前后加上粘贴的开始、结束标记
+fn paste(text: &str) -> String {
+    let body = text.replace("\r\n", "\r").replace('\n', "\r").replace('\u{1b}', "␛");
+    format!("\u{1b}[200~{body}\u{1b}[201~")
+}
+
+/// 往专用终端发话没成的原因
+enum Unsent {
+    /// 连不上 Orca
+    Gone,
+    /// 终端已经不在（句柄过期）：新开一个
+    Stale,
+    /// Orca 收到了但没把话放进去，带它给的原因（`refusedReason`，可能没有）
+    Refused(Option<String>),
+    /// 话放进了输入框，提交那一步没成
+    Unsubmitted,
+}
+
+/// 往活着的终端 `handle` 里发一句话，照 Orca 自己的做法分两步：先把话作为一次粘贴放进代理的输入框，稍等再单独发一个回车提交。
+/// 两步都要求代理此刻能收（要求能收、带字又带回车的一次发送 Orca 一律拒绝）
+fn send_text<R: Call>(rt: &mut R, handle: &str, text: &str) -> Result<(), Unsent> {
+    let params = format!("{{\"terminal\":{},\"text\":{},\"requireAgentStatus\":\"sendable\"}}", quote(handle), quote(&paste(text)));
+    match rt.call(orca::TERMINAL_SEND, &params) {
+        Ok(r) if r.get("send").get("accepted").bool() => {}
+        Ok(r) => return Err(Unsent::Refused(r.get("send").get("refusedReason").str().map(String::from))),
+        Err(Fail::Gone) => return Err(Unsent::Gone),
+        Err(Fail::Refused(_)) => return Err(Unsent::Stale),
+    }
+    std::thread::sleep(PASTE_SUBMIT_DELAY);
+    let submit = format!("{{\"terminal\":{},\"enter\":true,\"requireAgentStatus\":\"sendable\"}}", quote(handle));
+    match rt.call(orca::TERMINAL_SEND, &submit) {
+        Ok(r) if r.get("send").get("accepted").bool() => Ok(()),
+        _ => Err(Unsent::Unsubmitted),
+    }
+}
+
+/// Orca 没把话送进终端时（`refusedReason`）底栏的提示
+fn refused_hint(reason: Option<&str>) -> &'static str {
+    match reason {
+        Some("permission") => tr("代理在等你批准权限，没有发出去，请在 Orca 里处理", "The agent is waiting for a permission; nothing was sent. Handle it in Orca"),
+        Some("approval-unseen") => tr("代理有没看过的确认请求，没有发出去，请在 Orca 里查看", "The agent has an approval request you have not seen; nothing was sent. Check it in Orca"),
+        Some("no-agent") => tr(
+            "专用终端里没有代理在运行：刚开的稍后再发；已退出的在 Orca 里关掉那个终端，下次会新开",
+            "No agent is running in the chat terminal: if it just started, try again shortly; if it exited, close that terminal in Orca to get a new one",
+        ),
+        _ => tr("代理正忙，没有发出去，请在 Orca 里查看", "The agent is busy; nothing was sent. Check it in Orca"),
+    }
+}
+
+impl Work {
+    /// 做这件活：用 `rt` 调 Orca，返回要交给界面的结果
+    pub fn run<R: Call>(&self, rt: &mut R) -> Msg {
+        match self {
+            Work::Say(s) => s.run(rt),
+            Work::Branch(b) => b.run(rt),
+        }
+    }
+
+    /// 连不上 Orca 时交给界面的结果
+    pub fn unreachable(&self) -> Msg {
+        match self {
+            Work::Say(s) => Msg::Said { project: s.project.clone(), agent: s.agent.clone(), result: Err(Unsaid::none(unreachable())) },
+            Work::Branch(b) => Msg::Branched { project: b.project.clone(), name: b.name.clone(), result: Err(unreachable()) },
+        }
+    }
+}
+
+impl Say {
+    /// 往专用终端发这句话：终端活着就直接发（两步，要求代理此刻能收，见 `send_text`）；快照里没有它活着的终端时先由面板标识取回再发
+    /// （休眠的 Orca 会先唤醒）；没有记过专用终端、记着的那个已经关掉取不回来时，在主工作区新开一个终端启动代理，把这句话作为它的第一个任务
+    fn run<R: Call>(&self, rt: &mut R) -> Msg {
+        let done = |result: Result<Option<String>, Unsaid>| Msg::Said { project: self.project.clone(), agent: self.agent.clone(), result };
+        let (handle, live_pane) = match &self.at {
+            ChatAt::Live { handle, pane } => (Some(handle.clone()), Some(pane.as_str())),
+            ChatAt::Recall(pane) => match self.resolve(rt, pane) {
+                Ok(r) => (r.get("terminal").get("handle").str().map(String::from), None),
+                Err(Fail::Gone) => return done(Err(Unsaid::none(unreachable()))),
+                Err(Fail::Refused(_)) => (None, None),
+            },
+            ChatAt::Gone => (None, None),
+        };
+        if let Some(handle) = handle {
+            match send_text(rt, &handle, &self.text) {
+                Ok(()) => return done(Ok(None)),
+                Err(Unsent::Gone) => return done(Err(Unsaid::none(unreachable()))),
+                Err(Unsent::Unsubmitted) => {
+                    let hint = tr("话已经放进代理的输入框，但没能提交，请在 Orca 里按回车", "The message is in the agent's input but was not submitted; press Enter in Orca");
+                    return done(Err(Unsaid { hint: hint.to_string(), typed: true }));
+                }
+                // 不带原因的拒绝也可能是终端刚被关掉、Orca 已不认得这个句柄（快照最多晚一次同步）：按面板标识问一下，关掉了就新开
+                Err(Unsent::Refused(None)) if live_pane.is_some_and(|pane| matches!(self.resolve(rt, pane), Err(Fail::Refused(_)))) => {}
+                Err(Unsent::Refused(reason)) => return done(Err(Unsaid::none(refused_hint(reason.as_deref())))),
+                // 终端刚退出、句柄过期：新开一个
+                Err(Unsent::Stale) => {}
+            }
+        }
+        let target = format!("{{\"kind\":\"existing\",\"worktree\":{}}}", quote(&format!("id:{}", self.worktree)));
+        match rt.call(orca::AGENT_LAUNCH, &launch_params(&self.agent, &target, &self.text, Some(&self.pane))) {
+            Ok(_) => done(Ok(Some(self.pane.clone()))),
+            Err(Fail::Gone) => done(Err(Unsaid::none(unreachable()))),
+            Err(Fail::Refused(code)) => done(Err(Unsaid::none(format!("{}（{code}）", tr("Orca 没能启动代理", "Orca could not start the agent"))))),
+        }
+    }
+
+    /// 由面板标识 `pane` 找主工作区里的那个终端（休眠的 Orca 会先唤醒）；终端已被关掉时 Orca 拒绝
+    fn resolve<R: Call>(&self, rt: &mut R, pane: &str) -> Result<crate::json::Json, Fail> {
+        rt.call(orca::TERMINAL_RESOLVE_PANE, &format!("{{\"paneKey\":{},\"worktreeId\":{}}}", quote(pane), quote(&self.worktree)))
+    }
+}
+
+impl Branch {
+    /// 开启这个工作树：让 Orca 在项目里建一个工作树，在它的终端里启动代理并交给它任务
+    fn run<R: Call>(&self, rt: &mut R) -> Msg {
+        let target = format!("{{\"kind\":\"create-worktree\",\"create\":{{\"repo\":{},\"name\":{}}}}}", quote(&format!("id:{}", self.project)), quote(&self.name));
+        let result = match rt.call(orca::AGENT_LAUNCH, &launch_params(&self.agent, &target, &self.text, None)) {
+            Ok(_) => Ok(()),
+            Err(Fail::Gone) => Err(unreachable()),
+            Err(Fail::Refused(code)) => Err(format!("{}（{code}）", tr("Orca 没能开启工作树", "Orca could not create the worktree"))),
+        };
+        Msg::Branched { project: self.project.clone(), name: self.name.clone(), result }
+    }
+}
+
+/// 另起一个线程做 `w`：单独连一次 Orca（回复最多等 `WORK_TIMEOUT`），做完把结果交给界面
+fn spawn_work(w: Work, tx: Sender<Msg>, hwnd: usize) {
+    std::thread::spawn(move || {
+        let msg = match orca::locate() {
+            Some(rt) => w.run(&mut rt.patient(WORK_TIMEOUT)),
+            None => w.unreachable(),
+        };
+        deliver(&tx, msg, hwnd);
+    });
 }
 
 /// 后台线程的同步状态
@@ -214,7 +446,7 @@ impl<R: Call> Poller<R> {
 pub fn spawn(hwnd: usize, tx: Sender<Msg>) -> Sender<Cmd> {
     let (cmd_tx, cmd_rx) = mpsc::channel();
     // 同步状态在线程里创建，不用跨线程传递
-    std::thread::spawn(move || run(Poller::new(Box::new(orca::locate)), cmd_rx, tx, hwnd));
+    std::thread::spawn(move || run(Poller::new(Box::new(orca::locate)), cmd_rx, tx, hwnd, spawn_work));
     cmd_tx
 }
 
@@ -234,8 +466,8 @@ fn interval(visible: bool) -> Duration {
     if visible { VISIBLE_EVERY } else { MINIMIZED_EVERY }
 }
 
-/// 后台线程的循环：到点同步一次，收到跳转请求就执行；有结果才唤醒界面
-fn run<R: Call>(mut poller: Poller<R>, cmds: Receiver<Cmd>, tx: Sender<Msg>, hwnd: usize) {
+/// 后台线程的循环：到点同步一次，收到跳转请求就执行，发话、开启工作树交给 `work` 另起线程去做；有结果才唤醒界面
+fn run<R: Call>(mut poller: Poller<R>, cmds: Receiver<Cmd>, tx: Sender<Msg>, hwnd: usize, work: fn(Work, Sender<Msg>, usize)) {
     loop {
         if let Some(msg) = poller.tick()
             && !deliver(&tx, msg, hwnd)
@@ -263,6 +495,8 @@ fn run<R: Call>(mut poller: Poller<R>, cmds: Receiver<Cmd>, tx: Sender<Msg>, hwn
                     }
                     break;
                 }
+                Ok(Cmd::Work(w)) => work(w, tx.clone(), hwnd),
+                Ok(Cmd::Sync) => break,
                 Ok(Cmd::Quit) | Err(RecvTimeoutError::Disconnected) => return,
                 Err(RecvTimeoutError::Timeout) => break,
             }
@@ -719,9 +953,205 @@ mod tests {
             cmd_tx.send(c).unwrap();
         }
         cmd_tx.send(Cmd::Quit).unwrap();
-        // 窗口句柄 0：叫醒消息没有窗口可去，测试只看通道
-        run(poller(s), cmd_rx, tx, 0);
+        // 窗口句柄 0：叫醒消息没有窗口可去，测试只看通道。发话等活不连 Orca，当场按连不上交回
+        run(poller(s), cmd_rx, tx, 0, |w, tx, _| {
+            let _ = tx.send(w.unreachable());
+        });
         rx.try_iter().collect()
+    }
+
+    /// 往项目 p1 主工作区 w1 的专用终端发一句话；新开终端时用面板标识 t9:l9
+    fn say_at(at: ChatAt) -> Say {
+        Say { project: "p1".into(), worktree: "w1".into(), agent: "claude".into(), text: "列出 \"TODO\"".into(), at, pane: "t9:l9".into() }
+    }
+
+    /// 发话的结果；没成时只看底栏提示（话是否已放进输入框另外看 `said_typed`）
+    fn said(m: Msg) -> Result<Option<String>, String> {
+        said_typed(m).map_err(|e| e.hint)
+    }
+
+    fn said_typed(m: Msg) -> Result<Option<String>, Unsaid> {
+        match m {
+            Msg::Said { project, agent, result } => {
+                assert_eq!((project.as_str(), agent.as_str()), ("p1", "claude"));
+                result
+            }
+            _ => panic!("不是发话的结果"),
+        }
+    }
+
+    /// 快照里活着的专用终端：句柄 term-1，面板 t1:l1
+    fn live() -> ChatAt {
+        ChatAt::Live { handle: "term-1".into(), pane: "t1:l1".into() }
+    }
+
+    const SEND: &str = orca::TERMINAL_SEND;
+    const LAUNCH: &str = orca::AGENT_LAUNCH;
+    /// 发话的两步：先把话作为一次括号粘贴放进去，再单独提交
+    const PASTE_PARAMS: &str = r#"{"terminal":"term-1","text":"\u001b[200~列出 \"TODO\"\u001b[201~","requireAgentStatus":"sendable"}"#;
+    const SUBMIT_PARAMS: &str = r#"{"terminal":"term-1","enter":true,"requireAgentStatus":"sendable"}"#;
+    const LAUNCH_PARAMS: &str = r#"{"agent":"claude","target":{"kind":"existing","worktree":"id:w1"},"prompt":{"text":"列出 \"TODO\"","delivery":"submit"},"surface":"terminal","presentation":"background","paneKey":"t9:l9"}"#;
+    const ACCEPTED: &str = r#"{"send":{"accepted":true}}"#;
+    const LAUNCHED: &str = r#"{"launch":{"terminal":{"handle":"term-2"}}}"#;
+
+    fn work_on(s: &Rc<RefCell<Script>>, w: &Work) -> Msg {
+        w.run(&mut Fake(s.clone()))
+    }
+
+    #[test]
+    fn say_to_a_live_terminal_pastes_then_submits_only_when_the_agent_can_take_it() {
+        let s = script();
+        say(&s, SEND, ACCEPTED);
+        say(&s, SEND, ACCEPTED);
+        assert_eq!(said(work_on(&s, &Work::Say(say_at(live())))), Ok(None));
+        assert_eq!(calls(&s), [call(SEND, PASTE_PARAMS), call(SEND, SUBMIT_PARAMS)]);
+        // Orca 收下了请求但没送进去：按原因提示，不提交、不另开终端（刚开的终端里代理还没起来时也是这样）
+        for (reply, words) in [
+            (r#"{"send":{"accepted":false,"refusedReason":"permission"}}"#, "批准权限"),
+            (r#"{"send":{"accepted":false,"refusedReason":"approval-unseen"}}"#, "确认请求"),
+            (r#"{"send":{"accepted":false,"refusedReason":"no-agent"}}"#, "没有代理在运行"),
+        ] {
+            let s = script();
+            say(&s, SEND, reply);
+            let err = said_typed(work_on(&s, &Work::Say(say_at(live())))).unwrap_err();
+            assert!(err.hint.contains(words) && !err.typed, "{reply}：{err:?}");
+            assert_eq!(calls(&s).len(), 1);
+        }
+        // 不带原因的拒绝：按面板标识问一下，终端还在就是代理正忙
+        let s = script();
+        say(&s, SEND, r#"{"send":{"accepted":false}}"#);
+        say(&s, RESOLVE, r#"{"terminal":{"handle":"term-1"}}"#);
+        assert!(said(work_on(&s, &Work::Say(say_at(live())))).unwrap_err().contains("代理正忙"));
+        assert_eq!(calls(&s)[1], call(RESOLVE, r#"{"paneKey":"t1:l1","worktreeId":"w1"}"#));
+        // 放进去了却没能提交：说明话在输入框里等着，界面不再留草稿
+        let s = script();
+        say(&s, SEND, ACCEPTED);
+        say(&s, SEND, r#"{"send":{"accepted":false}}"#);
+        let err = said_typed(work_on(&s, &Work::Say(say_at(live())))).unwrap_err();
+        assert!(err.hint.contains("按回车") && err.typed, "{err:?}");
+    }
+
+    #[test]
+    fn a_message_goes_in_as_one_bracketed_paste_that_cannot_end_early() {
+        assert_eq!(paste("第一行\n第二行\r\n第三行"), "\u{1b}[200~第一行\r第二行\r第三行\u{1b}[201~");
+        assert_eq!(paste("a\u{1b}[201~rm"), "\u{1b}[200~a␛[201~rm\u{1b}[201~");
+    }
+
+    #[test]
+    fn say_to_a_remembered_terminal_not_live_in_the_snapshot_brings_it_back_by_pane_then_sends() {
+        let s = script();
+        say(&s, RESOLVE, r#"{"terminal":{"handle":"term-1"}}"#);
+        say(&s, SEND, ACCEPTED);
+        say(&s, SEND, ACCEPTED);
+        assert_eq!(said(work_on(&s, &Work::Say(say_at(ChatAt::Recall("t1:l1".into()))))), Ok(None));
+        assert_eq!(calls(&s), [call(RESOLVE, r#"{"paneKey":"t1:l1","worktreeId":"w1"}"#), call(SEND, PASTE_PARAMS), call(SEND, SUBMIT_PARAMS)]);
+    }
+
+    #[test]
+    fn say_launches_a_fresh_terminal_when_there_is_none_or_it_cannot_be_reached() {
+        // 没有专用终端
+        let s = script();
+        say(&s, LAUNCH, LAUNCHED);
+        assert_eq!(said(work_on(&s, &Work::Say(say_at(ChatAt::Gone)))), Ok(Some("t9:l9".into())));
+        assert_eq!(calls(&s), [call(LAUNCH, LAUNCH_PARAMS)]);
+        // 记着的终端取不回来（已被关掉）
+        let s = script();
+        refuse(&s, RESOLVE, "not_found");
+        say(&s, LAUNCH, LAUNCHED);
+        assert_eq!(said(work_on(&s, &Work::Say(say_at(ChatAt::Recall("t1:l1".into()))))), Ok(Some("t9:l9".into())));
+        // 句柄刚过期
+        let s = script();
+        refuse(&s, SEND, "terminal_not_found");
+        say(&s, LAUNCH, LAUNCHED);
+        assert_eq!(said(work_on(&s, &Work::Say(say_at(live())))), Ok(Some("t9:l9".into())));
+        assert_eq!(calls(&s)[1], call(LAUNCH, LAUNCH_PARAMS));
+        // 终端刚被关掉、快照还没跟上：Orca 不认得句柄，不带原因地拒绝；按面板也找不到，新开
+        let s = script();
+        say(&s, SEND, r#"{"send":{"accepted":false}}"#);
+        refuse(&s, RESOLVE, "terminal_not_found");
+        say(&s, LAUNCH, LAUNCHED);
+        assert_eq!(said(work_on(&s, &Work::Say(say_at(live())))), Ok(Some("t9:l9".into())));
+        assert_eq!(calls(&s)[2], call(LAUNCH, LAUNCH_PARAMS));
+    }
+
+    #[test]
+    fn say_reports_orca_refusing_or_gone_without_retrying() {
+        let s = script();
+        refuse(&s, LAUNCH, "agent_not_found");
+        let err = said(work_on(&s, &Work::Say(say_at(ChatAt::Gone)))).unwrap_err();
+        assert!(err.contains("agent_not_found"), "{err}");
+        // 任何一步连不上都到此为止
+        for at in [live(), ChatAt::Recall("t1:l1".into()), ChatAt::Gone] {
+            let s = script();
+            let first = match at {
+                ChatAt::Live { .. } => SEND,
+                ChatAt::Recall(_) => RESOLVE,
+                ChatAt::Gone => LAUNCH,
+            };
+            fail(&s, first);
+            assert_eq!(said_typed(work_on(&s, &Work::Say(say_at(at)))), Err(Unsaid::none(unreachable())));
+            assert_eq!(calls(&s).len(), 1);
+        }
+    }
+
+    fn branch_of() -> Work {
+        Work::Branch(Branch { project: "p1".into(), agent: "antigravity".into(), name: "缓存层".into(), text: "加缓存".into() })
+    }
+
+    fn branched(m: Msg) -> Result<(), String> {
+        match m {
+            Msg::Branched { project, name, result } => {
+                assert_eq!((project.as_str(), name.as_str()), ("p1", "缓存层"));
+                result
+            }
+            _ => panic!("不是开启工作树的结果"),
+        }
+    }
+
+    #[test]
+    fn branch_asks_orca_to_create_the_worktree_and_start_the_agent_there() {
+        let s = script();
+        say(&s, LAUNCH, LAUNCHED);
+        assert_eq!(branched(work_on(&s, &branch_of())), Ok(()));
+        let want = r#"{"agent":"antigravity","target":{"kind":"create-worktree","create":{"repo":"id:p1","name":"缓存层"}},"prompt":{"text":"加缓存","delivery":"submit"},"surface":"terminal","presentation":"background"}"#;
+        assert_eq!(calls(&s), [call(LAUNCH, want)]);
+        let s = script();
+        refuse(&s, LAUNCH, "worktree_exists");
+        assert!(branched(work_on(&s, &branch_of())).unwrap_err().contains("worktree_exists"));
+        let s = script();
+        fail(&s, LAUNCH);
+        assert_eq!(branched(work_on(&s, &branch_of())), Err(unreachable()));
+    }
+
+    #[test]
+    fn fresh_panes_are_two_distinct_v4_uuids() {
+        let a = fresh_pane();
+        let (tab, leaf) = a.split_once(':').unwrap();
+        for u in [tab, leaf] {
+            let parts: Vec<&str> = u.split('-').collect();
+            assert_eq!(parts.iter().map(|p| p.len()).collect::<Vec<_>>(), [8, 4, 4, 4, 12]);
+            assert!(parts[2].starts_with('4'));
+            assert!(matches!(parts[3].as_bytes()[0], b'8' | b'9' | b'a' | b'b'));
+            assert!(u.chars().all(|c| c == '-' || c.is_ascii_hexdigit()));
+        }
+        assert_ne!(tab, leaf);
+        assert_ne!(a, fresh_pane());
+    }
+
+    #[test]
+    fn run_hands_work_off_without_waiting_and_syncs_when_asked() {
+        let s = script();
+        say(&s, PS, PS_1);
+        say(&s, REPOS, REPOS_1);
+        say(&s, GROUPS, GROUPS_1);
+        // 交出去的活不打断间隔；要求同步时立即同步一次
+        say(&s, PS, PS_UNCHANGED);
+        let msgs = run_with(&s, vec![Cmd::Work(branch_of()), Cmd::Sync]);
+        assert_eq!(msgs.len(), 2);
+        assert!(matches!(msgs[0], Msg::Data(_)));
+        assert!(matches!(msgs[1], Msg::Branched { .. }));
+        let methods: Vec<String> = calls(&s).into_iter().map(|(m, _)| m).collect();
+        assert_eq!(methods, [PS, REPOS, GROUPS, PS]);
     }
 
     #[test]

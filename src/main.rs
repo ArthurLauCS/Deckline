@@ -4,9 +4,14 @@
 //! 中间是 Orca 的项目和工作树列表（滚轮平滑滚动），单击一行就让 Orca 切到那个工作树和终端；底栏显示 Orca 的连接状态和提示。
 //! 项目可以按住头栏拖动排序、拖到另一个项目中间聚合成分组、拖进拖出分组；项目和分组都能折叠，分组能拆分、双击名字改名。
 //! 这些编排只记在本地设置里，重排、拆分、聚合、折叠都有过渡动画。
-//! 窗口拖到哪、拉多大，下次启动照旧（关闭和最小化时也记一次）；主题跟随系统深浅色，点顶栏的主题按钮就换成另一套并记住。
+//! 列表上方的筛选栏按状态筛（全部、待确认、完成未看、运行中，带计数），搜索框边打边筛。每张卡片里有通用对话栏：
+//! 轻量聊天发给项目主工作区里的专用终端，也能开启一个新工作树并交给代理任务（文件夹项目只能聊天）。
+//! 行里的「确认」和单击这一行一样，「详情」打开抽屉：看这个工作树的各个代理会话并跳过去，给它起简短名。
+//! 窗口拖到哪、拉多大，下次启动照旧（关闭和最小化时也记一次）；顶栏的设置弹层里换主题（默认跟随系统深浅色）、
+//! 高亮模式（柔和呼吸或静默省电）和界面语言（中文或英文），都记住。
 
 mod board;
+mod compose;
 mod config;
 mod deck;
 mod gfx;
@@ -37,12 +42,16 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
 use board::{Block, Span};
+use compose::{Draft, Outcome};
 use config::{Config, Place, WorkArea, tr};
 use deck::{Deck, Key, Target};
-use model::{Card, Jump, Snapshot};
-use sync::{Cmd, Msg, WM_APP_WAKE};
-use theme::{DRAG_START, EDGE_SPEED, EDGE_ZONE, MAKE_WAY_SECS, MOVE_SECS, RENAME_H, RENAME_PAD, ROW_H, SIZE_GROUP, STATUS_H, TOPBAR_H, Theme, WHEEL_STEP};
-use view::{Dragging, Fonts, Hit, Scene};
+use model::{Card, Counts, Filter, Jump, Snapshot};
+use sync::{Cmd, Msg, WM_APP_WAKE, Work};
+use theme::{
+    DRAG_START, DRAWER_SECS, EDGE_SPEED, EDGE_ZONE, MAKE_WAY_SECS, MOVE_SECS, NAME_BOX_H, RENAME_H, RENAME_PAD, ROW_BTN_PAD_X, ROW_H, SEARCH_ICON, SEARCH_ICON_GAP, SEARCH_PAD_X, SIZE_GROUP,
+    SIZE_INFO, SIZE_SOFT, STATUS_H, TOOLBAR_H, TOPBAR_H, Theme, WHEEL_STEP,
+};
+use view::{Dragging, Drawer, Fonts, Hit, Opt, Scene};
 
 /// 窗口类名；再次启动时按它找到已开的窗口
 const CLASS: PCWSTR = w!("DecklineMain");
@@ -55,8 +64,8 @@ const EDGE: f32 = 6.0;
 const DEFAULT_W: f32 = 580.0;
 /// 最窄宽度（DIP）
 const MIN_W: f32 = 420.0;
-/// 最矮高度（DIP）：顶栏、底栏和一行。再矮底栏就会盖到顶栏的按钮上
-const MIN_H: f32 = TOPBAR_H + STATUS_H + ROW_H;
+/// 最矮高度（DIP）：顶栏、筛选栏、底栏和一行。再矮底栏就会盖到顶栏的按钮上
+const MIN_H: f32 = TOPBAR_H + TOOLBAR_H + STATUS_H + ROW_H;
 /// 每分钟刷新相对时间的定时器编号和间隔（毫秒）
 const MINUTE_TIMER: usize = 1;
 const MINUTE_MS: u32 = 60_000;
@@ -95,12 +104,33 @@ pub struct App {
     drag: Option<Drag>,
     /// 已向节拍要了一拍、还没送到：滚动、过渡动画和拖动时的自动滚动共用一串节拍，同一时刻最多要着一拍
     beat_out: bool,
-    /// 改名的输入框开着
+    /// 改名（分组名、简短名）的输入框开着
     renaming: bool,
     /// 怎么开改名的输入框：正式运行是 `input::ask`（另起一个进程），测试里换成只记下请求的
     ask: fn(&input::Request, input::Done) -> bool,
-    /// 往界面送结果的通道的另一头：改名输入框的结果从这里送回
+    /// 怎么开边打边送的搜索框：正式运行是 `input::ask_live`，测试里换成只记下请求的
+    ask_live: fn(&input::Request, input::Typed, input::Closed) -> bool,
+    /// 怎么开通用对话栏的输入区：正式运行是 `compose::ask`，测试里换成只记下请求的
+    ask_compose: fn(&compose::Request, compose::Done) -> bool,
+    /// 往界面送结果的通道的另一头：输入框、输入区的结果从这里送回
     tx: Sender<Msg>,
+    /// 列表的筛选和搜索（不存进设置）；筛选栏上的计数（全部卡片的，不随筛选变）
+    filter: Filter,
+    counts: Counts,
+    /// 搜索框开着
+    searching: bool,
+    /// 设置弹层开着
+    popover: bool,
+    /// 详情抽屉开着：哪个工作树，和开始滑出的时刻
+    drawer: Option<(String, Instant)>,
+    /// 详情抽屉还在滑出：每次显示器刷新画一帧，滑到头为止
+    drawer_moving: bool,
+    /// 开着输入区的项目
+    composing: Option<String>,
+    /// 各项目输入区里没发出去的内容（不存进设置）
+    drafts: HashMap<String, Draft>,
+    /// 发话、开启工作树还没有结果的项目：结果回来之前这个项目的输入区不再打开
+    sending: Vec<String>,
     /// Orca 在线与否（一启动先当作在线，第一次同步失败时后台会通知）
     online: bool,
     /// 已请后台跳转、结果还没回来；这期间单击行不再发请求
@@ -131,11 +161,14 @@ pub struct App {
     trace: Option<Trace>,
 }
 
-/// 双击要认的单击对象：一行（按工作树编号认）或一个分组名（按分组编号认）
+/// 双击要认的单击对象：一行（按工作树编号认）、一个项目的通用对话栏（按项目编号认）、一个分组名（按分组编号认），
+/// 或打开、关上了详情抽屉的那一下（画面换了：双击的第二下落在换过的画面上，不算）
 #[derive(Clone, Debug, PartialEq)]
 enum Clicked {
     Row(String),
+    Bar(String),
     Name(String),
+    Overlay,
 }
 
 /// 一次过渡动画：开始的时刻、走多久（秒），和各块在开始时的位置
@@ -370,7 +403,17 @@ impl App {
             self.gfx.dc.BeginDraw();
             let p = view::P { dc: &self.gfx.dc, br: &self.gfx.brush, theme: &self.theme, fonts: &self.fonts };
             let dragging = self.dragging();
-            let scene = Scene { blocks: &self.blocks, tween: self.tween.as_ref().map(|t| (&t.from, t.progress())), drag: dragging.as_ref() };
+            let drawer = self.drawer_row().map(|(project, row)| Drawer { project, row, slide: self.drawer_slide() });
+            let scene = Scene {
+                blocks: &self.blocks,
+                tween: self.tween.as_ref().map(|t| (&t.from, t.progress())),
+                drag: dragging.as_ref(),
+                filter: &self.filter,
+                counts: self.counts,
+                popover: self.popover,
+                calm: self.cfg.calm,
+                drawer,
+            };
             let frame = view::draw(&p, &scene, self.online, self.notice.as_deref(), self.scroll, cursor, size);
             if self.gfx.dc.EndDraw(None, None).is_err() {
                 return self.reset_gfx();
@@ -403,6 +446,17 @@ impl App {
                 trace.frame(start, start.elapsed().as_secs_f64() * 1e3, raster.as_secs_f64() * 1e3, !self.blocks.is_empty());
             }
         }
+    }
+
+    /// 详情抽屉里的那一行和它所在的项目名；抽屉没开、那个工作树已经不在时为空
+    fn drawer_row(&self) -> Option<(&str, &model::Row)> {
+        let (id, _) = self.drawer.as_ref()?;
+        self.cards.iter().find_map(|c| c.rows.iter().find(|r| r.id == *id).map(|r| (c.name.as_str(), r)))
+    }
+
+    /// 详情抽屉滑出到哪了（已缓动，0 到 1）；没开时为 0
+    fn drawer_slide(&self) -> f32 {
+        self.drawer.as_ref().map_or(0.0, |(_, at)| board::ease(at.elapsed().as_secs_f32() / DRAWER_SECS))
     }
 
     /// 设备丢失（驱动更新、显卡重置）后重建
@@ -454,7 +508,7 @@ impl App {
 
     /// 一次单击：先清掉底栏提示；点在行上就请后台跳到它的终端，Orca 不在线、上一次跳转还没结束，或这是同一行在双击间隔内的第二下时不跳；
     /// 双击分组名就改名；点在折叠按钮、「拆分分组」「移出组」「新建分组」上就改编排（Orca 不在线时不改）；
-    /// 点在主题按钮上就换成另一套主题并记住；点在最小化、关闭按钮上就最小化、退出；点在别处不做别的。
+    /// 对话栏、详情抽屉、设置弹层、筛选栏上的各处见各分支；点在最小化、关闭按钮上就最小化、退出；点在别处不做别的。
     /// `target` 是点到的可点区域，点在别处（空白处、底栏、顶栏拖动区、四边四角）为空；`at` 是这一下的时间（窗口消息的毫秒数）
     fn click(&mut self, target: Option<Hit>, at: u32) {
         if self.notice.take().is_some() {
@@ -464,17 +518,75 @@ impl App {
         // 消息时间约 49.7 天绕回一次，按差值比
         let previous = self.last_click.take();
         let second = |me: &Clicked| previous.as_ref().is_some_and(|(it, t)| it == me && at.wrapping_sub(*t) <= unsafe { GetDoubleClickTime() });
+        if second(&Clicked::Overlay) {
+            return;
+        }
         match target {
-            // 同一行按工作树认：Orca 回得快时，第二下之前这一行的跳转目标可能已经变了。请求送到了后台线程才算在跳转
-            Some(Hit::Row(to)) => {
+            // 同一行按工作树认：Orca 回得快时，第二下之前这一行的跳转目标可能已经变了。请求送到了后台线程才算在跳转。
+            // 行里的「确认」和单击这一行一样
+            Some(Hit::Row(to) | Hit::Confirm(to)) => {
                 let (Jump::Focus { worktree, .. } | Jump::Open { worktree, .. }) = &to;
                 let me = Clicked::Row(worktree.clone());
                 let again = second(&me);
                 self.last_click = Some((me, at));
-                if self.online && !self.jumping && !again {
-                    self.jumping = self.cmd.send(Cmd::Jump(to)).is_ok();
+                if !again {
+                    self.jump(to);
                 }
             }
+            // 详情抽屉里的代理会话、「跳转到 Orca」：跳过去，抽屉关上
+            Some(Hit::Term(to)) => {
+                if self.jump(to) {
+                    self.close_drawer();
+                    self.last_click = Some((Clicked::Overlay, at));
+                }
+            }
+            // 通用对话栏：有专用终端就跳过去，还没有就打开输入区
+            Some(Hit::Bar(pid)) => {
+                let me = Clicked::Bar(pid.clone());
+                let again = second(&me);
+                self.last_click = Some((me, at));
+                let to = self.cards.iter().find(|c| c.id == pid).and_then(|c| c.bar.as_ref()).and_then(|b| b.jump.clone());
+                match to {
+                    Some(to) if !again => {
+                        self.jump(to);
+                    }
+                    Some(_) => {}
+                    None => self.compose(&pid),
+                }
+            }
+            Some(Hit::Compose(pid)) => self.compose(&pid),
+            Some(Hit::Detail(id)) if self.online => {
+                self.last_click = Some((Clicked::Overlay, at));
+                self.drawer = Some((id, Instant::now()));
+                self.drawer_moving = true;
+                self.cancel_drag();
+                self.invalidate();
+                self.want_beat();
+            }
+            Some(Hit::DrawerClose | Hit::Mask) => {
+                self.close_drawer();
+                self.last_click = Some((Clicked::Overlay, at));
+            }
+            Some(Hit::NameField(id)) => self.edit_name(&id),
+            Some(Hit::ClearName(id)) => {
+                if self.cfg.set_name(&id, "") {
+                    config::save(&self.data, &self.cfg);
+                    self.refresh_cards();
+                }
+            }
+            Some(Hit::Settings) => {
+                self.popover = !self.popover;
+                self.invalidate();
+            }
+            Some(Hit::Dismiss) => {
+                self.popover = false;
+                self.invalidate();
+            }
+            Some(Hit::Opt(o)) => self.toggle(o),
+            Some(Hit::Tab(state)) => self.set_filter(Filter { state, ..self.filter.clone() }),
+            Some(Hit::ClearSearch) => self.set_filter(Filter { query: String::new(), ..self.filter.clone() }),
+            Some(Hit::ClearFilter) => self.set_filter(Filter::default()),
+            Some(Hit::Search) => self.search(),
             // 第二下开始改名，之后重新数：紧接着的第三下不算又一次双击
             Some(Hit::Name(g)) => {
                 let me = Clicked::Name(g.clone());
@@ -484,10 +596,12 @@ impl App {
                     self.rename(&g);
                 }
             }
+            // 筛选或搜索时只收看得见的项目
             Some(Hit::NewGroup) if self.online => {
-                let shown: Vec<String> = self.cards.iter().map(|c| c.id.clone()).collect();
+                let shown: Vec<String> = model::filter_cards(&self.cards, &self.filter).iter().map(|c| c.id.clone()).collect();
                 if !self.reshape(|d| d.new_group(&|id| shown.iter().any(|s| s == id)).is_some()) {
-                    self.notice = Some(tr("所有项目都已在分组中", "Every project is already in a group").to_string());
+                    let all = if self.filter.active() { tr("筛选出的项目都已在分组中", "Every project shown is already in a group") } else { tr("所有项目都已在分组中", "Every project is already in a group") };
+                    self.notice = Some(all.to_string());
                     self.invalidate();
                 }
             }
@@ -509,14 +623,209 @@ impl App {
             Some(Hit::Close) => unsafe {
                 let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             },
-            // 记下与现在相反的那一套，之后不再跟随系统
-            Some(Hit::Theme) => {
-                self.cfg.theme = Some(!self.theme.dark);
-                config::save(&self.data, &self.cfg);
-                self.retheme();
-            }
             // 头栏、托盘、空白处，和 Orca 不在线时的编排按钮
             _ => {}
+        }
+    }
+
+    /// 请后台跳到 `to`：Orca 不在线、上一次跳转还没结束时不跳。请求送到了后台线程返回真
+    fn jump(&mut self, to: Jump) -> bool {
+        if self.online && !self.jumping {
+            self.jumping = self.cmd.send(Cmd::Jump(to)).is_ok();
+            return self.jumping;
+        }
+        false
+    }
+
+    /// 关掉详情抽屉（开着时）
+    fn close_drawer(&mut self) {
+        self.drawer_moving = false;
+        if self.drawer.take().is_some() {
+            self.invalidate();
+        }
+    }
+
+    /// Esc：关掉设置弹层、详情抽屉，放弃正在进行的拖动
+    fn escape(&mut self) {
+        if std::mem::take(&mut self.popover) {
+            self.invalidate();
+        }
+        self.close_drawer();
+        self.cancel_drag();
+    }
+
+    /// 设置弹层里的一项换成另一个值并存进设置：主题换成另一套（之后不再跟随系统），高亮在柔和呼吸和静默省电之间换，
+    /// 语言在中文和英文之间换（列表里的文字随之重算）
+    fn toggle(&mut self, o: Opt) {
+        match o {
+            Opt::Theme => self.cfg.theme = Some(!self.theme.dark),
+            Opt::Motion => self.cfg.calm = !self.cfg.calm,
+            Opt::Lang => {
+                let en = !config::is_en();
+                self.cfg.lang = Some(en);
+                config::set_lang(Some(en));
+                self.refresh_cards();
+            }
+        }
+        config::save(&self.data, &self.cfg);
+        self.retheme();
+        self.invalidate();
+    }
+
+    /// 换一个筛选：列表照它重排，滚回顶上
+    fn set_filter(&mut self, f: Filter) {
+        if f == self.filter {
+            return;
+        }
+        self.filter = f;
+        self.cancel_drag();
+        self.rebuild();
+        (self.scroll, self.scroll_to, self.scroll_at) = (0.0, 0.0, None);
+        self.invalidate();
+    }
+
+    /// 窗口客户区里 DIP 矩形 `rc` 换成屏幕像素的左、上、宽、高（整个窗口都是客户区）
+    fn screen_rect(&self, rc: &D2D_RECT_F) -> (i32, i32, i32, i32) {
+        let s = scale(self.hwnd);
+        let mut origin = POINT::default();
+        unsafe {
+            let _ = ClientToScreen(self.hwnd, &mut origin);
+        }
+        let px = |v: f32| (v * s).round() as i32;
+        (origin.x + px(rc.left), origin.y + px(rc.top), px(rc.right - rc.left), px(rc.bottom - rc.top))
+    }
+
+    /// 这一帧里 `want` 那个可点区域的位置；这一帧里没有它时为空
+    fn rect_of(&self, want: &Hit) -> Option<D2D_RECT_F> {
+        self.hits.iter().find(|(_, hit)| hit == want).map(|(rc, _)| *rc)
+    }
+
+    /// 打开搜索框：在搜索框里放大镜右边盖一个边打边送的输入框，打一个字筛一次；关掉时按回车、点到别处留着关键词，Esc 清掉。
+    /// 已经开着、这一帧里看不到搜索框时什么都不做
+    fn search(&mut self) {
+        if self.searching {
+            return;
+        }
+        let Some(rc) = self.rect_of(&Hit::Search) else { return };
+        let s = scale(self.hwnd);
+        let left = rc.left + SEARCH_PAD_X + SEARCH_ICON + SEARCH_ICON_GAP - input::text_inset(SIZE_SOFT);
+        let inner = D2D_RECT_F { left, top: rc.top + 1.0, right: rc.right - 1.0, bottom: rc.bottom - 1.0 };
+        let req = input::Request {
+            rect: self.screen_rect(&inner),
+            font_px: (SIZE_SOFT * s).round() as i32,
+            bold: false,
+            colors: [rgb(self.theme.surface), rgb(self.theme.text), rgb(self.theme.surface)],
+            text: self.filter.query.clone(),
+            live: true,
+        };
+        let (tx, hwnd) = (self.tx.clone(), self.hwnd.0 as usize);
+        let tx2 = tx.clone();
+        self.searching = (self.ask_live)(
+            &req,
+            Box::new(move |text| {
+                sync::deliver(&tx, Msg::Typed(text), hwnd);
+            }),
+            Box::new(move |keep| {
+                sync::deliver(&tx2, Msg::SearchClosed(keep), hwnd);
+            }),
+        );
+    }
+
+    /// 改工作树 `id` 的简短名：在详情抽屉的简短名那一格上盖一个输入框，里面是现在的简短名（没改过时是空的）；
+    /// 改好的名字经通道送回来再存。输入框已经开着、这一帧里看不到那一格时什么都不做
+    fn edit_name(&mut self, id: &str) {
+        if self.renaming {
+            return;
+        }
+        let Some(rc) = self.rect_of(&Hit::NameField(id.into())) else { return };
+        let mid = (rc.top + rc.bottom) / 2.0;
+        let cell = D2D_RECT_F { left: rc.left, top: mid - NAME_BOX_H / 2.0, right: rc.right, bottom: mid + NAME_BOX_H / 2.0 };
+        let s = scale(self.hwnd);
+        let req = input::Request {
+            rect: self.screen_rect(&D2D_RECT_F { left: cell.left + ROW_BTN_PAD_X - input::text_inset(SIZE_INFO), ..cell }),
+            font_px: (SIZE_INFO * s).round() as i32,
+            bold: false,
+            colors: [rgb(self.theme.raised), rgb(self.theme.text), rgb(self.theme.accent)],
+            text: self.cfg.names.get(id).cloned().unwrap_or_default(),
+            live: false,
+        };
+        let (tx, hwnd, wid) = (self.tx.clone(), self.hwnd.0 as usize, id.to_string());
+        self.renaming = (self.ask)(
+            &req,
+            Box::new(move |text| {
+                sync::deliver(&tx, Msg::Named(wid, text), hwnd);
+            }),
+        );
+    }
+
+    /// 打开项目 `pid` 的通用对话栏输入区：盖在对话栏上（底下放不下时往上挪），带上上次没发出去的内容和此刻不能聊天的代理。
+    /// Orca 不在线、输入区已经开着、这个项目上一次发话还没结果、这一帧里看不到对话栏时什么都不做
+    fn compose(&mut self, pid: &str) {
+        if !self.online || self.composing.is_some() || self.sending.iter().any(|p| p == pid) {
+            return;
+        }
+        let Some(card) = self.cards.iter().find(|c| c.id == pid) else { return };
+        let Some(bar) = self.rect_of(&Hit::Bar(pid.into())) else { return };
+        let h = if card.folder { compose::H_FOLDER } else { compose::H_GIT };
+        let (list_top, bottom) = view::list_area(self.client_h());
+        let top = bar.top.min(bottom - h).max(list_top);
+        let area = D2D_RECT_F { left: bar.left, top, right: bar.right, bottom: top + h };
+        let busy = card.bar.as_ref().map_or(Vec::new(), |b| b.busy.iter().map(|k| model::agent_id(*k).to_string()).collect());
+        let draft = self.drafts.get(pid).cloned().unwrap_or_else(|| Draft { agent: card.bar.as_ref().and_then(|b| b.agent).map_or("claude", model::agent_id).to_string(), ..Draft::default() });
+        let t = &self.theme;
+        let req = compose::Request {
+            rect: self.screen_rect(&area),
+            scale: scale(self.hwnd),
+            colors: [rgb(t.surface), rgb(t.text), rgb(t.border_strong), rgb(t.accent), rgb(t.muted), rgb(t.raised)],
+            en: config::is_en(),
+            folder: card.folder,
+            agent: draft.agent,
+            busy,
+            name: draft.name,
+            text: draft.text,
+        };
+        let (tx, hwnd, id) = (self.tx.clone(), self.hwnd.0 as usize, pid.to_string());
+        if (self.ask_compose)(
+            &req,
+            Box::new(move |out| {
+                sync::deliver(&tx, Msg::Composed(id, out), hwnd);
+            }),
+        ) {
+            self.composing = Some(pid.to_string());
+        }
+    }
+
+    /// 输入区交回了结果：草稿留着下次接着写；轻量聊天发给专用终端（没有就新开）；开启工作树交给 Orca。
+    /// 发出去的那个项目在结果回来之前不再打开输入区
+    fn composed(&mut self, pid: String, out: Option<Outcome>) {
+        self.composing = None;
+        let Some(out) = out else {
+            self.drafts.remove(&pid);
+            return;
+        };
+        let (work, draft) = match out {
+            Outcome::Draft(draft) => {
+                self.drafts.insert(pid, draft);
+                return;
+            }
+            Outcome::Chat { agent, text } => {
+                let Some(card) = self.cards.iter().find(|c| c.id == pid) else { return };
+                let Some(worktree) = card.main_wt.clone() else { return };
+                let at = self.snap.as_ref().map_or(model::ChatAt::Gone, |snap| model::chat_at(snap, &pid, self.cfg.chat_pane(&pid, &agent)));
+                let draft = Draft { agent: agent.clone(), name: String::new(), text: text.clone() };
+                (Work::Say(sync::Say { project: pid.clone(), worktree, agent, text, at, pane: sync::fresh_pane() }), draft)
+            }
+            Outcome::Tree { agent, name, text } => {
+                let draft = Draft { agent: agent.clone(), name: name.clone(), text: text.clone() };
+                (Work::Branch(sync::Branch { project: pid.clone(), agent, name, text }), draft)
+            }
+        };
+        // 有结果之前草稿留着：没发出去时再打开输入区，话还在（发出去了、或已放进代理的输入框时才去掉）
+        self.drafts.insert(pid.clone(), draft);
+        if self.cmd.send(Cmd::Work(work)).is_ok() {
+            self.sending.push(pid);
+            self.notice = Some(tr("正在发给 Orca…", "Sending to Orca…").to_string());
+            self.invalidate();
         }
     }
 
@@ -532,12 +841,23 @@ impl App {
         true
     }
 
-    /// 按卡片和编排重排各块；变了返回真
+    /// 按卡片、筛选和编排重排各块，重数筛选栏上的计数；变了返回真
     fn rebuild(&mut self) -> bool {
-        let blocks = board::arrange(&self.cards, &self.cfg.deck);
-        let changed = blocks != self.blocks;
+        let counts = model::counts(&self.cards);
+        let blocks = board::arrange(&model::filter_cards(&self.cards, &self.filter), &self.cfg.deck);
+        let changed = blocks != self.blocks || counts != self.counts;
         self.blocks = blocks;
+        self.counts = counts;
         changed
+    }
+
+    /// 由 Orca 最近一次交来的完整状态重算卡片（简短名、专用终端、语言、时间变了之后），变了就重画
+    fn refresh_cards(&mut self) {
+        let Some(snap) = &self.snap else { return };
+        self.cards = model::build_cards(snap, now_ms(), &self.cfg.names, &self.cfg.chats);
+        if self.rebuild() {
+            self.invalidate();
+        }
     }
 
     /// 各块此刻画在哪：拖动时让出的空隙、过渡动画走到的位置都算上
@@ -567,8 +887,26 @@ impl App {
         self.tick_scroll(refreshed);
         self.tick_tween();
         self.tick_edge();
+        self.tick_drawer();
         if self.drag_active() {
             self.invalidate();
+        }
+    }
+
+    /// 详情抽屉滑出的一步：重画；还没滑到头就要下一拍。滑到头就停：最后一帧当场画掉，没有别的动画时交回连续绘制攒下的缓冲
+    fn tick_drawer(&mut self) {
+        let Some((_, at)) = &self.drawer else { return };
+        if !self.drawer_moving {
+            return;
+        }
+        self.invalidate();
+        if at.elapsed().as_secs_f32() < DRAWER_SECS {
+            return self.want_beat();
+        }
+        self.drawer_moving = false;
+        self.paint();
+        if self.tween.is_none() && self.scroll_at.is_none() && !self.drag_active() {
+            self.gfx.trim();
         }
     }
 
@@ -704,23 +1042,17 @@ impl App {
         if self.renaming {
             return;
         }
-        let find = |want: Hit| self.hits.iter().find(|(_, hit)| *hit == want).map(|(rc, _)| *rc);
-        let (Some(name), Some(split)) = (find(Hit::Name(id.into())), find(Hit::Split(id.into()))) else { return };
+        let (Some(name), Some(split)) = (self.rect_of(&Hit::Name(id.into())), self.rect_of(&Hit::Split(id.into()))) else { return };
         let Some(group) = self.cfg.deck.groups().find(|g| g.id == id) else { return };
-        let s = scale(self.hwnd);
-        let px = |v: f32| (v * s).round() as i32;
         let mid = (name.top + name.bottom) / 2.0;
-        let (left, right) = (name.left - RENAME_PAD, split.left - RENAME_PAD);
-        // 整个窗口都是客户区：客户区原点在屏幕上的位置
-        let mut origin = POINT::default();
-        unsafe {
-            let _ = ClientToScreen(self.hwnd, &mut origin);
-        }
+        let area = D2D_RECT_F { left: name.left - RENAME_PAD, top: mid - RENAME_H / 2.0, right: split.left - RENAME_PAD, bottom: mid + RENAME_H / 2.0 };
         let req = input::Request {
-            rect: (origin.x + px(left), origin.y + px(mid - RENAME_H / 2.0), px(right - left), px(RENAME_H)),
-            font_px: px(SIZE_GROUP),
+            rect: self.screen_rect(&area),
+            font_px: (SIZE_GROUP * scale(self.hwnd)).round() as i32,
+            bold: true,
             colors: [rgb(self.theme.raised), rgb(self.theme.text), rgb(self.theme.accent)],
             text: group.name.clone(),
+            live: false,
         };
         let (tx, hwnd, gid) = (self.tx.clone(), self.hwnd.0 as usize, id.to_string());
         self.renaming = (self.ask)(
@@ -743,11 +1075,15 @@ impl App {
                 Msg::Data(snap) => {
                     let ids: Vec<&str> = snap.projects.iter().map(|p| p.id.as_str()).collect();
                     self.cfg.deck.adopt(&ids);
-                    self.cards = model::build_cards(&snap, now_ms());
+                    self.cards = model::build_cards(&snap, now_ms(), &self.cfg.names, &self.cfg.chats);
                     changed |= self.rebuild() || !self.online;
                     self.redrag();
                     self.online = true;
                     self.snap = Some(snap);
+                    // 详情抽屉里的工作树不在了：抽屉关上
+                    if self.drawer.is_some() && self.drawer_row().is_none() {
+                        self.close_drawer();
+                    }
                 }
                 // 断线后保留最后的内容，由绘制整体变弱；底栏提示随断开消失，只显示「Orca 未运行」。正在拖的放弃
                 Msg::Offline => {
@@ -762,6 +1098,60 @@ impl App {
                     if let Some(text) = text {
                         self.reshape(|d| d.rename(&id, &text));
                     }
+                }
+                // 改简短名的输入框关了：改了就存，行和抽屉里的标题随之换（改成空的就回到自动的标题）
+                Msg::Named(id, text) => {
+                    self.renaming = false;
+                    if let Some(text) = text
+                        && self.cfg.set_name(&id, &text)
+                    {
+                        config::save(&self.data, &self.cfg);
+                        self.refresh_cards();
+                    }
+                }
+                Msg::Typed(text) => self.set_filter(Filter { query: text, ..self.filter.clone() }),
+                // 搜索框关了：Esc 清掉关键词
+                Msg::SearchClosed(keep) => {
+                    self.searching = false;
+                    if !keep {
+                        self.set_filter(Filter { query: String::new(), ..self.filter.clone() });
+                    }
+                }
+                Msg::Composed(pid, out) => self.composed(pid, out),
+                // 发完一句话：新开了专用终端就记下它（它的会话从此归通用对话栏）；成功了马上同步一次，失败在底栏说原因
+                Msg::Said { project, agent, result } => {
+                    self.sending.retain(|p| *p != project);
+                    match result {
+                        Ok(pane) => {
+                            self.drafts.remove(&project);
+                            if let Some(pane) = pane {
+                                self.cfg.set_chat(&project, &agent, &pane);
+                                config::save(&self.data, &self.cfg);
+                                self.refresh_cards();
+                            }
+                            self.notice = None;
+                            let _ = self.cmd.send(Cmd::Sync);
+                        }
+                        Err(unsaid) => {
+                            if unsaid.typed {
+                                self.drafts.remove(&project);
+                            }
+                            self.notice = Some(unsaid.hint);
+                        }
+                    }
+                    changed = true;
+                }
+                Msg::Branched { project, name, result } => {
+                    self.sending.retain(|p| *p != project);
+                    self.notice = Some(match result {
+                        Ok(()) => {
+                            self.drafts.remove(&project);
+                            format!("{}{name}", tr("已开启工作树 ", "Started worktree "))
+                        }
+                        Err(hint) => hint,
+                    });
+                    let _ = self.cmd.send(Cmd::Sync);
+                    changed = true;
                 }
                 Msg::Jumped(result) => {
                     if let Some(pid) = self.jumped(result) {
@@ -861,15 +1251,6 @@ impl App {
         }
     }
 
-    /// 每分钟重算一次相对时间，文字变了才重画
-    fn tick_minute(&mut self) {
-        let Some(snap) = &self.snap else { return };
-        self.cards = model::build_cards(snap, now_ms());
-        if self.rebuild() {
-            self.invalidate();
-        }
-    }
-
     /// 记住窗口现在在哪块显示器上、占它工作区的哪一部分，写进设置文件
     fn save_rect(&mut self) {
         let mut r = RECT::default();
@@ -943,9 +1324,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     sys::raise(orca);
                 }
             }
-            WM_TIMER if wp.0 == MINUTE_TIMER => app().tick_minute(),
+            // 每分钟重算一次相对时间，文字变了才重画
+            WM_TIMER if wp.0 == MINUTE_TIMER => app().refresh_cards(),
             gfx::WM_APP_FRAME => app().beat(wp.0 != 0),
-            WM_MOUSEWHEEL => app().wheel((wp.0 >> 16) as i16 as f32 / 120.0),
+            // 弹层、抽屉开着时列表被盖住，不滚
+            WM_MOUSEWHEEL if !app().popover && app().drawer.is_none() => app().wheel((wp.0 >> 16) as i16 as f32 / 120.0),
             WM_MOUSEMOVE => {
                 let a = app();
                 // 要收到鼠标离开窗口的消息，得先申请跟踪（每次离开后失效）；离开的消息是投递来的，不会嵌套
@@ -959,8 +1342,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 let hit = if a.drag_move(pt) { None } else { a.hit_at(pt).cloned() };
                 a.hover(hit);
             }
-            // Esc 放弃正在进行的拖动
-            WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => app().cancel_drag(),
+            // Esc 关掉弹层、抽屉，放弃正在进行的拖动
+            WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => app().escape(),
             WM_MOUSELEAVE => {
                 let a = app();
                 a.tracking = false;
@@ -1052,7 +1435,7 @@ fn dump(out: &str) -> i32 {
     let code = match msg {
         Some(Msg::Data(snap)) => {
             let t = Instant::now();
-            let cards = model::build_cards(&snap, now_ms());
+            let cards = model::build_cards(&snap, now_ms(), &Default::default(), &[]);
             s += &format!("{:<20} {:>7.2} ms\n", "build_cards", t.elapsed().as_secs_f64() * 1e3);
             let rows: usize = cards.iter().map(|c| c.rows.len()).sum();
             let agents: usize = cards.iter().flat_map(|c| &c.rows).map(|r| r.marks.len()).sum();
@@ -1101,9 +1484,12 @@ fn main() {
         let _ = std::fs::write(std::env::temp_dir().join("deckline-crash.txt"), format!("{info}\n{}", std::backtrace::Backtrace::force_capture()));
     }));
     let args: Vec<String> = std::env::args().collect();
-    // 改名用的输入框进程（见 `input`）：不建界面、不关输入法，放在单实例检查之前
+    // 改名、搜索用的输入框进程（见 `input`）和通用对话栏的输入区进程（见 `compose`）：不建主界面、不关输入法，放在单实例检查之前
     if args.get(1).map(String::as_str) == Some(input::ARG) {
         std::process::exit(input::run(&args[2..]));
+    }
+    if args.get(1).map(String::as_str) == Some(compose::ARG) {
+        std::process::exit(compose::run(&args[2..]));
     }
     // 不开窗口的验证：--dump <文件>。放在单实例检查之前，窗口开着时也能用
     if let Some(out) = config::arg(&args, "--dump") {
@@ -1122,7 +1508,6 @@ fn main() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // 界面没有输入框：关掉本线程的输入法。否则窗口一拿到焦点，系统就把输入法（如搜狗拼音）加载进本进程，私有内存约 +34 MB
         let _ = windows::Win32::UI::Input::Ime::ImmDisableIME(windows::Win32::System::Threading::GetCurrentThreadId());
-        config::set_lang(None);
 
         let d2d: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).expect("D2D 初始化失败");
         let gfx = gfx::Gfx::new(&d2d).expect("D3D 初始化失败");
@@ -1141,6 +1526,8 @@ fn main() {
         // 读回上次的设置：窗口回到记住的位置和尺寸，没有记住过、或记住的那块显示器不在了就贴主屏右缘；主题用手动选过的那套，没选过跟随系统
         let data = config::data_dir(&args);
         let cfg = config::load(&data);
+        // 界面语言：手动选过就用选的，没选过跟随系统界面语言
+        config::set_lang(cfg.lang);
         let s = GetDpiForSystem() as f32 / 96.0;
         let mut wa = RECT::default();
         let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut wa as *mut _ as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
@@ -1187,7 +1574,18 @@ fn main() {
             beat_out: false,
             renaming: false,
             ask: input::ask,
+            ask_live: input::ask_live,
+            ask_compose: compose::ask,
             tx,
+            filter: Filter::default(),
+            counts: Counts::default(),
+            searching: false,
+            popover: false,
+            drawer: None,
+            drawer_moving: false,
+            composing: None,
+            drafts: HashMap::new(),
+            sending: Vec::new(),
             online: true,
             jumping: false,
             last_click: None,
@@ -1268,8 +1666,8 @@ mod tests {
     fn a_remembered_size_below_the_minimum_grows_to_it_from_the_same_top_left_corner() {
         // 记住时那块显示器更大，现在分辨率小了：按比例算出来只有 128x49，比最窄、最矮还小
         let small = place(r"\\.\DISPLAY2", [0.5, 0.5, 0.6, 0.55]);
-        assert_eq!(start_rect(Some(&small), &displays(), PRIMARY, 1.0), (-640, 492, 420, 152));
-        assert_eq!(start_rect(Some(&small), &displays(), PRIMARY, 1.5), (-640, 492, 630, 228));
+        assert_eq!(start_rect(Some(&small), &displays(), PRIMARY, 1.0), (-640, 492, 420, 194));
+        assert_eq!(start_rect(Some(&small), &displays(), PRIMARY, 1.5), (-640, 492, 630, 291));
     }
 
     #[test]
@@ -1299,11 +1697,11 @@ mod tests {
     }
 
     #[test]
-    fn window_keeps_topbar_statusbar_and_one_row() {
-        // 最窄 420、最矮 152（顶栏 44 + 底栏 28 + 一行 80），按缩放换算成像素，不足一像素的进位
-        assert_eq!(min_size(1.0), (420, 152));
-        assert_eq!(min_size(1.5), (630, 228));
-        assert_eq!(min_size(1.25), (525, 190));
+    fn window_keeps_topbar_toolbar_statusbar_and_one_row() {
+        // 最窄 420、最矮 194（顶栏 44 + 筛选栏 42 + 底栏 28 + 一行 80），按缩放换算成像素，不足一像素的进位
+        assert_eq!(min_size(1.0), (420, 194));
+        assert_eq!(min_size(1.5), (630, 291));
+        assert_eq!(min_size(1.25), (525, 243));
     }
 
     #[test]
@@ -1345,6 +1743,17 @@ mod tests {
                 beat_out: false,
                 renaming: false,
                 ask: fake_ask,
+                ask_live: fake_ask_live,
+                ask_compose: fake_ask_compose,
+                filter: Filter::default(),
+                counts: Counts::default(),
+                searching: false,
+                popover: false,
+                drawer: None,
+                drawer_moving: false,
+                composing: None,
+                drafts: HashMap::new(),
+                sending: Vec::new(),
                 tx: tx.clone(),
                 online: true,
                 jumping: false,
@@ -1582,7 +1991,7 @@ mod tests {
         app.drain();
         app.hits = frame(&app.cards);
         let (theme, minimize) = (POINT { x: 270, y: 20 }, POINT { x: 320, y: 20 });
-        app.hits.push((D2D_RECT_F { left: 250.0, top: 0.0, right: 290.0, bottom: 40.0 }, Hit::Theme));
+        app.hits.push((D2D_RECT_F { left: 250.0, top: 0.0, right: 290.0, bottom: 40.0 }, Hit::Opt(Opt::Theme)));
         app.hits.push((D2D_RECT_F { left: 300.0, top: 0.0, right: 340.0, bottom: 40.0 }, Hit::Minimize));
         // 点主题按钮、最小化按钮、Orca 不在线时点行、上一次跳转没结束时点行：提示都清掉，都不发跳转
         let cases = [(theme, true, false), (minimize, true, false), (row_point(0), false, false), (row_point(0), true, true)];
@@ -1673,7 +2082,7 @@ mod tests {
         let _data = config::TempDir(app.data.clone());
         app.hwnd = offscreen_window(400, 300);
         let button = POINT { x: 270, y: 20 };
-        app.hits.push((D2D_RECT_F { left: 250.0, top: 0.0, right: 290.0, bottom: 40.0 }, Hit::Theme));
+        app.hits.push((D2D_RECT_F { left: 250.0, top: 0.0, right: 290.0, bottom: 40.0 }, Hit::Opt(Opt::Theme)));
         // 一直跟随系统，现在是系统的那一套；已经记着一个窗口位置
         app.theme = Theme::new(sys::system_dark());
         app.cfg.place = Some(place(r"\\.\DISPLAY1", [0.7, 0.0, 1.0, 1.0]));
@@ -1824,8 +2233,8 @@ mod tests {
     fn wheel_notches_add_up_to_where_the_list_is_heading_and_stay_inside_the_content() {
         let (mut app, _cmds, _tx) = test_app();
         app.hwnd = hidden_window((0, 0, 400, 600));
-        // 内容比列表区（窗口高减去顶栏和底栏）高出 100
-        app.content_h = 600.0 - TOPBAR_H - STATUS_H + 100.0;
+        // 内容比列表区（窗口高减去顶栏、筛选栏和底栏）高出 100
+        app.content_h = 600.0 - TOPBAR_H - TOOLBAR_H - STATUS_H + 100.0;
         // 向下连滚：每格 40 累加在要滚到的位置上，到底就停在底；画面先不动，由滚动动画滚过去
         for want in [40.0, 80.0, 100.0, 100.0] {
             app.wheel(-1.0);
@@ -1842,7 +2251,7 @@ mod tests {
     fn a_list_that_fits_does_not_scroll_and_starts_no_animation() {
         let (mut app, _cmds, _tx) = test_app();
         put_on(&mut app, offscreen_window(400, 300));
-        // 窗口高 300，列表区 228；内容只有 100
+        // 窗口高 300，列表区 186；内容只有 100
         app.content_h = 100.0;
         painted(&app);
         app.wheel(-1.0);
@@ -1963,8 +2372,10 @@ mod tests {
     #[test]
     fn when_the_list_gets_shorter_mid_scroll_both_positions_come_back_inside_and_the_next_beat_ends_the_animation() {
         let (mut app, _cmds, tx) = test_app();
-        put_on(&mut app, offscreen_window(400, 300));
-        let list_h = 300.0 - TOPBAR_H - STATUS_H;
+        // 窗口高 300 再加上筛选栏（项目没有主工作区，没有对话栏）：列表区比项目的内容矮多少，和 300 高、没有筛选栏时一样
+        let h = 300.0 + TOOLBAR_H;
+        put_on(&mut app, offscreen_window(400, h as i32));
+        let list_h = h - TOPBAR_H - TOOLBAR_H - STATUS_H;
         // 后台送来一个有 6 行的项目，画一帧
         show(&mut app, &tx, &[6]);
         let bottom = app.content_h - list_h;
@@ -2141,6 +2552,34 @@ mod tests {
     /// 上次取过以来要过的改名输入框
     fn asked() -> Vec<input::Request> {
         ASKED.with(|a| a.take())
+    }
+
+    thread_local! {
+        /// 这个测试线程里开过的搜索框、对话框
+        static LIVE: std::cell::RefCell<Vec<input::Request>> = const { std::cell::RefCell::new(Vec::new()) };
+        static COMPOSED: std::cell::RefCell<Vec<compose::Request>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// 测试用的「开搜索框」：只记下请求，当作开成了。打的字、关掉由用例自己经通道送回
+    fn fake_ask_live(req: &input::Request, _typed: input::Typed, _closed: input::Closed) -> bool {
+        LIVE.with(|a| a.borrow_mut().push(req.clone()));
+        true
+    }
+
+    /// 测试用的「开对话框」：只记下请求，当作开成了
+    fn fake_ask_compose(req: &compose::Request, _done: compose::Done) -> bool {
+        COMPOSED.with(|a| a.borrow_mut().push(req.clone()));
+        true
+    }
+
+    /// 上次取过以来开过的搜索框
+    fn searched() -> Vec<input::Request> {
+        LIVE.with(|a| a.take())
+    }
+
+    /// 上次取过以来开过的对话框
+    fn composed() -> Vec<compose::Request> {
+        COMPOSED.with(|a| a.take())
     }
 
     /// 项目 `id` 这一块
@@ -2343,6 +2782,23 @@ mod tests {
     }
 
     #[test]
+    fn new_group_while_filtering_takes_the_first_project_that_is_shown() {
+        let (mut app, _cmds, _tx) = board_app(&[1, 1]);
+        let _data = config::TempDir(app.data.clone());
+        // 搜第二个项目：新建分组收的是它，不是看不见的第一个
+        app.set_filter(Filter { query: "demo-app-1".into(), ..Filter::default() });
+        app.paint();
+        click_on(&mut app, &Hit::NewGroup, apart(0));
+        let members: Vec<Vec<String>> = app.cfg.deck.groups().map(|g| g.members.clone()).collect();
+        assert_eq!(members, [["p-1"]]);
+        // 看得见的都在分组里了：说明说的是筛选出的项目
+        settle(&mut app);
+        click_on(&mut app, &Hit::NewGroup, apart(1));
+        assert_eq!(app.cfg.deck.groups().count(), 1);
+        assert!(app.notice.as_deref().is_some_and(|n| n.contains("筛选出的项目")), "{:?}", app.notice);
+    }
+
+    #[test]
     fn a_double_click_on_a_group_name_opens_one_input_box_over_it_and_the_typed_name_is_kept() {
         let (mut app, _cmds, tx) = board_app(&[1, 1]);
         let _data = config::TempDir(app.data.clone());
@@ -2387,6 +2843,329 @@ mod tests {
     }
 
     #[test]
+    fn tabs_and_search_narrow_the_list_while_the_counts_stay_whole_and_clear_filter_brings_it_back() {
+        let (mut app, _cmds, tx) = board_app(&[2, 1]);
+        let all = keys(&app);
+        let counts = app.counts;
+        assert_eq!(counts.all, 3);
+        // 搜索框：开一个边打边送的输入框，里面是现在的关键词；开着时再点不开第二个
+        click_on(&mut app, &Hit::Search, apart(0));
+        let req = searched();
+        assert_eq!(req.len(), 1);
+        assert!(req[0].live);
+        assert_eq!(req[0].text, "");
+        click_on(&mut app, &Hit::Search, apart(1));
+        assert!(searched().is_empty());
+        // 打一个字筛一次：只剩有匹配的卡片，计数不变，滚回顶上
+        (app.scroll, app.scroll_to) = (30.0, 30.0);
+        tx.send(Msg::Typed("wt-1".into())).unwrap();
+        app.drain();
+        assert_eq!(keys(&app), [project("p-1")]);
+        assert_eq!(app.counts, counts);
+        assert_eq!((app.scroll, app.scroll_to), (0.0, 0.0));
+        // 回车或点到别处关掉：关键词留着；清除按钮清掉
+        tx.send(Msg::SearchClosed(true)).unwrap();
+        app.drain();
+        assert!(!app.searching);
+        assert_eq!(app.filter.query, "wt-1");
+        app.paint();
+        click_on(&mut app, &Hit::ClearSearch, apart(2));
+        assert_eq!(keys(&app), all);
+        // Esc 关掉：关键词清掉
+        app.paint();
+        click_on(&mut app, &Hit::Search, apart(3));
+        assert_eq!(searched().len(), 1);
+        tx.send(Msg::Typed("zzz".into())).unwrap();
+        tx.send(Msg::SearchClosed(false)).unwrap();
+        app.drain();
+        assert_eq!(app.filter, Filter::default());
+        assert_eq!(keys(&app), all);
+        // 页签：一个待确认的也没有，列表空了，中间给出「清除筛选」；点它回到全部
+        app.paint();
+        click_on(&mut app, &Hit::Tab(Some(model::RowState::Confirm)), apart(4));
+        assert_eq!(app.filter.state, Some(model::RowState::Confirm));
+        assert!(app.blocks.is_empty());
+        app.paint();
+        click_on(&mut app, &Hit::ClearFilter, apart(5));
+        assert_eq!(app.filter, Filter::default());
+        assert_eq!(keys(&app), all);
+    }
+
+    #[test]
+    fn the_settings_popover_switches_highlight_and_language_remembers_them_and_blocks_the_list() {
+        let (mut app, cmds, _tx) = board_app(&[1]);
+        let _data = config::TempDir(app.data.clone());
+        let row = spot(&app, &Hit::Row(open("wt-0-0")));
+        click_on(&mut app, &Hit::Settings, apart(0));
+        assert!(app.popover);
+        app.paint();
+        // 高亮：柔和呼吸换成静默省电，存进设置；弹层还开着，可以接着换
+        click_on(&mut app, &Hit::Opt(Opt::Motion), apart(1));
+        assert!(app.cfg.calm && app.popover);
+        assert_eq!(config::load(&app.data), app.cfg);
+        // 语言：换成英文，列表里的文字跟着换
+        let summary = |app: &App| app.cards[0].rows[0].summary.clone();
+        let before = summary(&app);
+        click_on(&mut app, &Hit::Opt(Opt::Lang), apart(2));
+        assert!(config::is_en());
+        assert_eq!(app.cfg.lang, Some(true));
+        assert_ne!(summary(&app), before);
+        assert_eq!(config::load(&app.data), app.cfg);
+        // 弹层开着时点列表里的行：只收起弹层，不跳
+        app.paint();
+        click_at(&mut app, row, apart(3));
+        assert!(!app.popover);
+        assert!(jumps_sent(&cmds).is_empty());
+        // 再点设置按钮也收起；Esc 也收起
+        click_on(&mut app, &Hit::Settings, apart(4));
+        app.paint();
+        click_on(&mut app, &Hit::Settings, apart(5));
+        assert!(!app.popover);
+        app.popover = true;
+        app.escape();
+        assert!(!app.popover);
+    }
+
+    /// 一个项目 p-0：主工作区 wt-main 上有这些代理会话，另有一个工作树 wt-feat
+    fn main_snap(agents: Vec<model::Agent>) -> Snapshot {
+        let mut s = snap(&[&["wt-main", "wt-feat"]]);
+        let w = &mut s.projects[0].rows[0];
+        w.main = true;
+        w.agents = agents;
+        s
+    }
+
+    /// 开在面板 `pane` 的终端（句柄 `handle`）里的 Claude 会话，一轮结束
+    fn claude_at(pane: &str, handle: &str) -> model::Agent {
+        model::Agent {
+            kind: model::AgentKind::Claude,
+            state: model::AgentState::Done,
+            live: true,
+            chat: false,
+            unread: false,
+            prompt: "你好".into(),
+            reply: String::new(),
+            since: 0,
+            handle: Some(handle.into()),
+            pane: pane.into(),
+        }
+    }
+
+    /// 上次取过以来交给后台的发话、开启工作树
+    fn work_sent(cmds: &Receiver<Cmd>) -> Vec<Work> {
+        cmds.try_iter().filter_map(|c| if let Cmd::Work(w) = c { Some(w) } else { None }).collect()
+    }
+
+    /// 当作详情抽屉已经滑到头，画一帧
+    fn slid(app: &mut App) {
+        if let Some((_, at)) = &mut app.drawer {
+            *at -= std::time::Duration::from_secs(1);
+        }
+        app.drawer_moving = false;
+        app.paint();
+    }
+
+    #[test]
+    fn the_dialog_bar_opens_the_form_keeps_a_draft_and_sends_a_chat_to_a_fresh_terminal_then_reuses_it() {
+        let (mut app, cmds, tx) = test_app();
+        let _data = config::TempDir(app.data.clone());
+        put_on(&mut app, hidden_window((0, 0, 400, 900)));
+        tx.send(Msg::Data(main_snap(vec![]))).unwrap();
+        app.drain();
+        app.paint();
+        let (bar, compose) = (Hit::Bar("p-0".into()), Hit::Compose("p-0".into()));
+        // 还没有专用终端：点对话栏打开输入区，盖在对话栏上（窗口不缩放、贴在屏幕原点），默认 Claude，没有草稿
+        click_on(&mut app, &bar, apart(0));
+        let req = composed();
+        assert_eq!(req.len(), 1);
+        assert_eq!((req[0].agent.as_str(), req[0].folder, req[0].text.as_str(), req[0].busy.len()), ("claude", false, "", 0));
+        let rc = rect_of(&app, &bar);
+        assert_eq!((req[0].rect.0, req[0].rect.1, req[0].rect.2), (rc.left.round() as i32, rc.top.round() as i32, (rc.right - rc.left).round() as i32));
+        // 开着时再点不开第二个
+        click_on(&mut app, &compose, apart(1));
+        assert!(composed().is_empty());
+        // 点到别处：没写完的留作草稿，下次带上
+        tx.send(Msg::Composed("p-0".into(), Some(Outcome::Draft(Draft { agent: "antigravity".into(), name: String::new(), text: "半句".into() })))).unwrap();
+        app.drain();
+        click_on(&mut app, &compose, apart(2));
+        let req = composed();
+        assert_eq!((req[0].agent.as_str(), req[0].text.as_str()), ("antigravity", "半句"));
+        // 发一句话：交给后台，新开终端时用一个新的面板标识；结果回来之前这个项目不再打开输入区，草稿换成这句话留着
+        tx.send(Msg::Composed("p-0".into(), Some(Outcome::Chat { agent: "claude".into(), text: "你好".into() }))).unwrap();
+        app.drain();
+        let Some(Work::Say(say)) = work_sent(&cmds).pop() else { panic!("没有发话") };
+        assert_eq!((say.project.as_str(), say.worktree.as_str(), say.agent.as_str(), say.text.as_str(), &say.at), ("p-0", "wt-main", "claude", "你好", &model::ChatAt::Gone));
+        assert_eq!(app.drafts.get("p-0").map(|d| d.text.as_str()), Some("你好"));
+        assert!(app.notice.is_some());
+        click_on(&mut app, &compose, apart(3));
+        assert!(composed().is_empty());
+        // 新开了终端：记下它（存进设置），马上同步
+        tx.send(Msg::Said { project: "p-0".into(), agent: "claude".into(), result: Ok(Some(say.pane.clone())) }).unwrap();
+        app.drain();
+        assert!(app.drafts.is_empty());
+        assert_eq!(app.cfg.chat_pane("p-0", "claude"), Some(say.pane.as_str()));
+        assert_eq!(config::load(&app.data).chats, app.cfg.chats);
+        assert!(cmds.try_iter().any(|c| matches!(c, Cmd::Sync)));
+        assert_eq!(app.notice, None);
+        // 同步回来那个终端里的会话：归对话栏，不算进主工作区那一行；单击对话栏改成跳到它
+        tx.send(Msg::Data(main_snap(vec![claude_at(&say.pane, "term-9")]))).unwrap();
+        app.drain();
+        app.paint();
+        let card = &app.cards[0];
+        assert_eq!(card.bar.as_ref().and_then(|b| b.agent), Some(model::AgentKind::Claude));
+        assert!(card.rows.iter().find(|r| r.id == "wt-main").is_some_and(|r| r.terminals.is_empty()));
+        click_on(&mut app, &bar, apart(4));
+        assert_eq!(jumps_sent(&cmds), [Jump::Focus { handle: "term-9".into(), worktree: "wt-main".into() }]);
+        assert!(composed().is_empty());
+        // 下一句直接发给这个终端
+        tx.send(Msg::Composed("p-0".into(), Some(Outcome::Chat { agent: "claude".into(), text: "再来".into() }))).unwrap();
+        app.drain();
+        let Some(Work::Say(say)) = work_sent(&cmds).pop() else { panic!("没有发话") };
+        assert_eq!(say.at, model::ChatAt::Live { handle: "term-9".into(), pane: app.cfg.chat_pane("p-0", "claude").unwrap().to_string() });
+        // 没发出去：底栏说原因，输入区又能打开，那句话还在
+        let unsaid = |hint: &str, typed: bool| Msg::Said { project: "p-0".into(), agent: "claude".into(), result: Err(sync::Unsaid { hint: hint.into(), typed }) };
+        tx.send(unsaid("代理正忙", false)).unwrap();
+        app.drain();
+        assert_eq!(app.notice.as_deref(), Some("代理正忙"));
+        click_on(&mut app, &compose, apart(5));
+        assert_eq!(composed().iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), ["再来"]);
+        // Esc 取消：草稿也不留
+        tx.send(Msg::Composed("p-0".into(), None)).unwrap();
+        app.drain();
+        assert!(app.composing.is_none() && app.drafts.is_empty());
+        // 话已放进代理的输入框、只是没提交：不留草稿，免得再发一遍
+        tx.send(Msg::Composed("p-0".into(), Some(Outcome::Chat { agent: "claude".into(), text: "第三句".into() }))).unwrap();
+        app.drain();
+        tx.send(unsaid("请在 Orca 里按回车", true)).unwrap();
+        app.drain();
+        assert!(app.drafts.is_empty());
+    }
+
+    #[test]
+    fn opening_a_worktree_from_the_dialog_bar_goes_to_orca_and_says_how_it_went() {
+        let (mut app, cmds, tx) = test_app();
+        put_on(&mut app, hidden_window((0, 0, 400, 900)));
+        tx.send(Msg::Data(main_snap(vec![]))).unwrap();
+        app.drain();
+        app.paint();
+        tx.send(Msg::Composed("p-0".into(), Some(Outcome::Tree { agent: "antigravity".into(), name: "缓存层".into(), text: "加缓存".into() }))).unwrap();
+        app.drain();
+        let want = sync::Branch { project: "p-0".into(), agent: "antigravity".into(), name: "缓存层".into(), text: "加缓存".into() };
+        assert_eq!(work_sent(&cmds), [Work::Branch(want)]);
+        assert_eq!(app.sending, ["p-0"]);
+        tx.send(Msg::Branched { project: "p-0".into(), name: "缓存层".into(), result: Ok(()) }).unwrap();
+        app.drain();
+        assert_eq!(app.notice.as_deref(), Some("已开启工作树 缓存层"));
+        assert!(app.sending.is_empty() && app.drafts.is_empty());
+        assert!(cmds.try_iter().any(|c| matches!(c, Cmd::Sync)));
+        // 没开成：底栏说原因，名字和任务留作草稿
+        tx.send(Msg::Composed("p-0".into(), Some(Outcome::Tree { agent: "claude".into(), name: "缓存层".into(), text: "加缓存".into() }))).unwrap();
+        app.drain();
+        tx.send(Msg::Branched { project: "p-0".into(), name: "缓存层".into(), result: Err("Orca 没能开启工作树（worktree_exists）".into()) }).unwrap();
+        app.drain();
+        assert!(app.notice.as_deref().is_some_and(|n| n.contains("worktree_exists")));
+        assert_eq!(app.drafts.get("p-0").map(|d| (d.agent.as_str(), d.name.as_str(), d.text.as_str())), Some(("claude", "缓存层", "加缓存")));
+        // Orca 不在线：输入区不开
+        app.online = false;
+        click_on(&mut app, &Hit::Compose("p-0".into()), apart(0));
+        assert!(composed().is_empty());
+    }
+
+    #[test]
+    fn the_detail_drawer_renames_its_worktree_jumps_to_a_session_and_closes_on_mask_close_escape_or_when_it_is_gone() {
+        let (mut app, cmds, tx) = test_app();
+        let _data = config::TempDir(app.data.clone());
+        put_on(&mut app, hidden_window((0, 0, 400, 900)));
+        tx.send(Msg::Data(main_snap(vec![claude_at("t1:l1", "term-1")]))).unwrap();
+        app.drain();
+        app.paint();
+        let (detail, name) = (Hit::Detail("wt-main".into()), Hit::NameField("wt-main".into()));
+        // 「详情」只开抽屉，不跳
+        click_on(&mut app, &detail, apart(0));
+        assert_eq!(app.drawer.as_ref().map(|(id, _)| id.as_str()), Some("wt-main"));
+        assert!(jumps_sent(&cmds).is_empty());
+        slid(&mut app);
+        // 改简短名：输入框盖在简短名那一格上，里面是空的（没改过）；改好了存进设置，行的标题随之换
+        click_on(&mut app, &name, apart(1));
+        let req = asked();
+        assert_eq!(req.len(), 1);
+        assert_eq!(req[0].text, "");
+        tx.send(Msg::Named("wt-main".into(), Some(" 缓存层 \r\n".into()))).unwrap();
+        app.drain();
+        assert_eq!(app.cfg.names.get("wt-main").map(String::as_str), Some("缓存层"));
+        assert_eq!(config::load(&app.data).names, app.cfg.names);
+        let row = |app: &App| app.cards[0].rows.iter().find(|r| r.id == "wt-main").cloned().unwrap();
+        assert!(row(&app).named && row(&app).title == "缓存层");
+        // 再开输入框时里面是现在的简短名；清除简短名回到自动的标题
+        app.paint();
+        click_on(&mut app, &name, apart(2));
+        assert_eq!(asked()[0].text, "缓存层");
+        tx.send(Msg::Named("wt-main".into(), None)).unwrap();
+        app.drain();
+        app.paint();
+        click_on(&mut app, &Hit::ClearName("wt-main".into()), apart(3));
+        assert!(app.cfg.names.is_empty());
+        assert!(!row(&app).named);
+        // 点代理会话：跳到它的终端，抽屉关上
+        app.paint();
+        let term = Hit::Term(Jump::Focus { handle: "term-1".into(), worktree: "wt-main".into() });
+        click_on(&mut app, &term, apart(4));
+        assert_eq!(jumps_sent(&cmds).len(), 1);
+        assert!(app.drawer.is_none());
+        // 暗罩、「关闭」、Esc 都关上
+        for how in 0..3 {
+            app.paint();
+            click_on(&mut app, &detail, apart(5 + how));
+            slid(&mut app);
+            match how {
+                0 => click_on(&mut app, &Hit::Mask, apart(10)),
+                1 => click_on(&mut app, &Hit::DrawerClose, apart(10)),
+                _ => app.escape(),
+            }
+            assert!(app.drawer.is_none(), "第 {how} 种");
+        }
+        // 那个工作树没了：抽屉关上
+        app.paint();
+        click_on(&mut app, &detail, apart(11));
+        tx.send(Msg::Data(snap(&[&["wt-feat"]]))).unwrap();
+        app.drain();
+        assert!(app.drawer.is_none());
+    }
+
+    #[test]
+    fn the_second_click_of_a_double_click_that_opened_or_closed_the_drawer_does_nothing_and_offline_details_stay_shut() {
+        let (mut app, cmds, tx) = test_app();
+        put_on(&mut app, hidden_window((0, 0, 400, 900)));
+        tx.send(Msg::Data(main_snap(vec![claude_at("t1:l1", "term-1")]))).unwrap();
+        app.drain();
+        app.paint();
+        let (detail, half) = (Hit::Detail("wt-main".into()), double_click_ms() / 2);
+        // 双击「详情」：第一下开抽屉，第二下落在暗罩上，抽屉不关
+        click_on(&mut app, &detail, apart(1));
+        slid(&mut app);
+        click_on(&mut app, &Hit::Mask, apart(1) + half);
+        assert!(app.drawer.is_some());
+        // 双击抽屉里的代理会话：第一下跳过去、抽屉关上，第二下落在下面那一行上，不再跳
+        let term = Hit::Term(Jump::Focus { handle: "term-1".into(), worktree: "wt-main".into() });
+        click_on(&mut app, &term, apart(2));
+        assert!(app.drawer.is_none());
+        assert_eq!(jumps_sent(&cmds).len(), 1);
+        answer(&mut app, &tx);
+        app.paint();
+        let row = app.cards[0].rows.iter().find(|r| r.id == "wt-main").map(|r| Hit::Row(r.jump.clone())).unwrap();
+        click_on(&mut app, &row, apart(2) + half);
+        assert!(jumps_sent(&cmds).is_empty());
+        // 之后照常：再点这一行就跳
+        click_on(&mut app, &row, apart(3));
+        assert_eq!(jumps_sent(&cmds).len(), 1);
+        // Orca 不在线时「详情」不开抽屉
+        answer(&mut app, &tx);
+        app.online = false;
+        click_on(&mut app, &detail, apart(4));
+        assert!(app.drawer.is_none());
+    }
+
+    #[test]
     fn projects_new_in_orca_join_the_end_of_the_board_and_the_arrangement_is_kept() {
         let (mut app, _cmds, tx) = board_app(&[1, 1]);
         // 用户把第二个项目拖到了最前面
@@ -2422,7 +3201,7 @@ mod tests {
         let target = app.drag.as_ref().and_then(|d| d.target.clone());
         // 当作离上一步过了 0.1 秒
         let mut steps = 0;
-        while app.scroll < app.content_h - (300.0 - TOPBAR_H - STATUS_H) {
+        while app.scroll < app.content_h - (300.0 - TOPBAR_H - TOOLBAR_H - STATUS_H) {
             if let Some(d) = &mut app.drag {
                 d.edge_at = Some(Instant::now() - std::time::Duration::from_millis(100));
             }

@@ -38,15 +38,6 @@ pub const BTN_GLYPH_STROKE: f32 = 1.2;
 /// 应用名与副标题之间那道竖线：两侧的间距、竖线的高
 pub const BRAND_GAP: f32 = 9.0;
 pub const BRAND_SEP_H: f32 = 16.0;
-/// 主题按钮的太阳：中间圆的半径，光芒的道数，光芒的内端、外端到圆心的距离
-pub const SUN_R: f32 = 2.4;
-pub const SUN_RAYS: u32 = 8;
-pub const SUN_RAY_IN: f32 = 4.0;
-pub const SUN_RAY_OUT: f32 = 5.5;
-/// 主题按钮的月亮：外圆半径；外圆圆心相对按钮中心的偏移；挖去的同样大的圆，圆心相对外圆圆心的偏移
-pub const MOON_R: f32 = 4.6;
-pub const MOON_SHIFT: (f32, f32) = (-0.6, 0.6);
-pub const MOON_CUT: (f32, f32) = (3.4, -3.4);
 /// 细边框线宽
 pub const HAIRLINE: f32 = 1.0;
 
@@ -218,6 +209,71 @@ pub const RENAME_H: f32 = 26.0;
 pub const MOVE_SECS: f32 = 0.24;
 pub const MAKE_WAY_SECS: f32 = 0.13;
 
+/// 顶栏的设置按钮上的图形（取自原型，`ICON_GRID` 的格子）：图形的边长（DIP），圆的半径、线宽，八道短线各自的内外两端到中心的距离
+pub const GEAR_ICON: f32 = 13.0;
+pub const GEAR_R: f32 = 2.3;
+pub const GEAR_STROKE: f32 = 1.2;
+pub const GEAR_RAY: (f32, f32) = (4.4, 6.0);
+/// 设置弹层：宽、每项的高、上下内边距、离设置按钮多远、项的左右内边距
+pub const POP_W: f32 = 232.0;
+pub const POP_ITEM_H: f32 = 32.0;
+pub const POP_PAD: f32 = 5.0;
+pub const POP_GAP: f32 = 6.0;
+pub const POP_ITEM_PAD_X: f32 = 10.0;
+
+/// 筛选栏：高、左右内边距；状态页签的高、左右内边距、页签之间、文字与数字之间的间距、字号
+pub const TOOLBAR_H: f32 = 42.0;
+pub const TOOLBAR_PAD_X: f32 = 14.0;
+pub const TAB_H: f32 = 26.0;
+pub const TAB_PAD_X: f32 = 8.0;
+pub const TAB_GAP: f32 = 3.0;
+pub const TAB_NUM_GAP: f32 = 5.0;
+pub const SIZE_TAB: f32 = 12.0;
+/// 搜索框：高、最窄、最宽、与页签的最小间距、左右内边距、放大镜图标边长、图标与文字的间距；
+/// 放大镜（`ICON_GRID` 的格子）的圆心、半径和柄的两端，清除按钮（×）的边长
+pub const SEARCH_H: f32 = 28.0;
+pub const SEARCH_MIN_W: f32 = 96.0;
+pub const SEARCH_MAX_W: f32 = 210.0;
+pub const SEARCH_GAP: f32 = 10.0;
+pub const SEARCH_PAD_X: f32 = 9.0;
+pub const SEARCH_ICON: f32 = 13.0;
+pub const SEARCH_ICON_GAP: f32 = 6.0;
+pub const SEARCH_LENS: ((f32, f32), f32) = ((7.0, 7.0), 4.4);
+pub const SEARCH_HANDLE: [(f32, f32); 2] = [(10.5, 10.5), (13.8, 13.8)];
+pub const SEARCH_CLEAR: f32 = 16.0;
+pub const SEARCH_CLEAR_GLYPH: f32 = 3.5;
+
+/// 通用对话栏：高；「通用对话」的字号；聊天图标（`ICON_GRID` 的格子）的轮廓
+pub const BAR_H: f32 = 36.0;
+pub const SIZE_BAR_TITLE: f32 = 12.5;
+pub const BAR_ICON: f32 = 13.0;
+pub const BAR_BUBBLE: [(f32, f32); 7] = [(2.5, 3.5), (13.5, 3.5), (13.5, 10.7), (7.0, 10.7), (4.2, 13.0), (4.2, 10.7), (2.5, 10.7)];
+
+/// 行里的小文字按钮（确认、详情）：高、左右内边距、和摘要之间的间距
+pub const ROW_BTN_H: f32 = 20.0;
+pub const ROW_BTN_PAD_X: f32 = 7.0;
+pub const ROW_BTN_GAP: f32 = 6.0;
+
+/// 详情抽屉：宽、最多占窗口宽的比例、头栏高、四周内边距、卡片之间的间距、卡片内边距、卡片标题行高、
+/// 键值行的高和键那一列的宽、按钮高和左右内边距、按钮之间的间距、终端项的高；滑出用多久
+pub const DRAWER_W: f32 = 410.0;
+pub const DRAWER_MAX: f32 = 0.92;
+pub const DRAWER_HEAD_H: f32 = 44.0;
+pub const DRAWER_PAD: f32 = 14.0;
+pub const INFO_GAP: f32 = 12.0;
+pub const INFO_PAD: f32 = 12.0;
+pub const INFO_TITLE_H: f32 = 22.0;
+pub const KV_H: f32 = 22.0;
+pub const KV_KEY_W: f32 = 72.0;
+pub const SHEET_BTN_H: f32 = 28.0;
+pub const SHEET_BTN_PAD_X: f32 = 11.0;
+pub const SHEET_BTN_GAP: f32 = 6.0;
+pub const TERM_H: f32 = 48.0;
+pub const SIZE_INFO: f32 = 12.0;
+pub const DRAWER_SECS: f32 = 0.2;
+/// 输入框（改简短名）比键值行的值那一格高多少
+pub const NAME_BOX_H: f32 = 26.0;
+
 /// 不透明的色值（原型里的 #RRGGBB 写法）
 const fn hex(v: u32) -> D2D1_COLOR_F {
     rgba(v, 1.0)
@@ -275,6 +331,8 @@ pub struct Theme {
     pub group_well: D2D1_COLOR_F,
     pub group_head: D2D1_COLOR_F,
     pub group_border: D2D1_COLOR_F,
+    /// 抽屉滑出时盖在其余部分上的暗罩
+    pub mask: D2D1_COLOR_F,
 }
 
 impl Theme {
@@ -319,6 +377,7 @@ const DARK: Theme = Theme {
     group_well: hex(0x141922),
     group_head: hex(0x19202C),
     group_border: rgba(0x52BEDE, 0.28),
+    mask: rgba(0x0A0C10, 0.42),
 };
 
 /// 瓷白亮色
@@ -355,6 +414,7 @@ const LIGHT: Theme = Theme {
     group_well: hex(0xDFE5EE),
     group_head: hex(0xD5DDE9),
     group_border: rgba(0x147491, 0.34),
+    mask: rgba(0x18263A, 0.22),
 };
 
 impl Theme {

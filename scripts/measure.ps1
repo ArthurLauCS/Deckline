@@ -349,6 +349,8 @@ try {
     $fromC = Now-Ms
     Start-Sleep -Seconds $Idle
     $toC = Now-Ms
+    # 结束时再看一次：中途被还原过（别的程序把它切到前台等）的话，这一段的数不算最小化的
+    $iconicEndC = [DecklineMeasure]::IsIconic($dC.Hwnd)
     $cpuC = Cpu-Between $c0 (Cpu-Now $dC)
     $machineC = Machine-Between $m0 (Machine-Now)
     $memC = Memory-Now $dC
@@ -434,7 +436,7 @@ try {
     '| 静置 | 这一段的重画次数 | CPU（占一个核） | 私有工作集 | 私有字节（参考） | 当时 Orca 里 | 鼠标 |'
     '|---|---|---|---|---|---|---|'
     "| 可见，静置 $Idle 秒（最小化：$(& $yesNo $iconicB)） | $($idleB.N)$(Kept-Note $b) | $cpuB | $($memB.WsPrivate) | $($memB.Private) | $motionB | $(Cursor-Note $lookB) |"
-    "| 最小化，静置 $Idle 秒（最小化：$(& $yesNo $iconicC)） | $($idleC.N)$(Kept-Note $c) | $cpuC | $($memC.WsPrivate) | $($memC.Private) | $motionC | 最小化前 $(Cursor-Note $lookC) |"
+    "| 最小化，静置 $Idle 秒（最小化：开始 $(& $yesNo $iconicC)、结束 $(& $yesNo $iconicEndC)） | $($idleC.N)$(Kept-Note $c) | $cpuC | $($memC.WsPrivate) | $($memC.Private) | $motionC | 最小化前 $(Cursor-Note $lookC) |"
     ''
     '| 每帧耗时 | 帧数 | 界面线程 平均 ms | 界面线程 第 95 百分位 ms | 界面线程 最长 ms | 含光栅化（参考）平均 / 第 95 百分位 / 最长 ms | 其中等光栅化 ms（平均 / 最长） | 当时 Orca 里 | 鼠标 |'
     '|---|---|---|---|---|---|---|---|---|'

@@ -97,9 +97,14 @@ pub enum Gap {
     Member(String, usize),
 }
 
-/// 一张卡片的高：上下边框、项目头，展开时再加各行
+/// 一张卡片的高：上下边框、项目头，展开时再加通用对话栏（筛选时可能没有）和各行
 pub fn card_h(c: &Card) -> f32 {
-    CARD_FOLDED_H + if c.folded { 0.0 } else { c.rows.len() as f32 * ROW_H }
+    CARD_FOLDED_H + if c.folded { 0.0 } else { bar_h(c) + c.rows.len() as f32 * ROW_H }
+}
+
+/// 卡片里通用对话栏占的高：筛掉了的是 0
+pub fn bar_h(c: &Card) -> f32 {
+    if c.bar.is_some() { BAR_H } else { 0.0 }
 }
 
 /// 卡片折叠时的高：上下边线和项目头
@@ -294,23 +299,11 @@ fn in_group(g: &GroupView, placed: &[Placed], dragged: &Key, y: f32, span: Span)
 mod tests {
     use super::*;
     use crate::deck::Group;
-    use crate::model::{Jump, Row, RowState};
+    use crate::model::Row;
 
-    /// 项目 `id` 的卡片，有 `rows` 行空闲行
+    /// 项目 `id` 的卡片，有 `rows` 行空闲行，没有通用对话栏
     fn card(id: &str, rows: usize) -> Card {
-        let row = |k: usize| Row {
-            state: RowState::Idle,
-            main: false,
-            title: String::new(),
-            dir: String::new(),
-            branch: None,
-            summary: String::new(),
-            summary_weak: true,
-            marks: vec![],
-            ago: String::new(),
-            jump: Jump::Open { worktree: format!("{id}-{k}"), pane: None },
-        };
-        Card { id: id.into(), name: id.into(), folded: false, confirm: 0, unseen: 0, rows: (0..rows).map(row).collect() }
+        Card::sample(id, id, (0..rows).map(|k| Row::sample(&format!("{id}-{k}"))).collect())
     }
 
     fn group(id: &str, cards: Vec<Card>) -> Block {

@@ -15,7 +15,7 @@ use windows::core::PCWSTR;
 
 use crate::json::{Json, quote};
 
-/// Deckline 调用的 Orca 入口，都不写 Orca 的数据。前三个读工作树、项目和分组
+/// Deckline 调用的 Orca 入口。前三个读工作树、项目和分组
 pub const WORKTREE_PS: &str = "worktree.ps";
 pub const REPO_LIST: &str = "repo.list";
 pub const PROJECT_GROUP_LIST: &str = "projectGroup.list";
@@ -23,8 +23,11 @@ pub const PROJECT_GROUP_LIST: &str = "projectGroup.list";
 pub const TERMINAL_FOCUS: &str = "terminal.focus";
 pub const WORKTREE_ACTIVATE: &str = "worktree.activate";
 pub const TERMINAL_RESOLVE_PANE: &str = "terminal.resolvePane";
+/// 最后两个只由用户在通用对话栏里发起：往终端发一句话，启动代理（新开终端或新建工作树）
+pub const TERMINAL_SEND: &str = "terminal.send";
+pub const AGENT_LAUNCH: &str = "agent.launch";
 
-/// 一次调用最多等多久：连上、写出请求、读回回复合计
+/// 一次调用平常最多等多久：连上、写出请求、读回回复合计
 const TIMEOUT: Duration = Duration::from_secs(2);
 /// 每次从管道读多少字节；一份完整的工作树回复约 50 KB
 const CHUNK: usize = 64 * 1024;
@@ -64,6 +67,8 @@ pub struct Runtime {
     token: String,
     id: String,
     pid: u32,
+    /// 一次调用最多等多久
+    timeout: Duration,
     pub traces: Vec<Trace>,
 }
 
@@ -77,6 +82,7 @@ pub fn locate() -> Option<Runtime> {
         token: meta.get("authToken").str()?.to_string(),
         id: meta.get("runtimeId").str()?.to_string(),
         pid: meta.get("pid").u64() as u32,
+        timeout: TIMEOUT,
         traces: Vec::new(),
     })
 }
@@ -143,6 +149,11 @@ fn settle(pipe: &Owned, ov: &mut OVERLAPPED, started: windows::core::Result<()>,
 }
 
 impl Runtime {
+    /// 同一个连接，但每次调用最多等 `timeout`：给要等 Orca 好一阵的活（启动代理、建工作树）用
+    pub fn patient(self, timeout: Duration) -> Runtime {
+        Runtime { timeout, ..self }
+    }
+
     /// 记下某个入口这一次调用的字节数和耗时，每个入口只留最近一次
     fn trace(&mut self, t: Trace) {
         match self.traces.iter_mut().find(|old| old.method == t.method) {
@@ -156,7 +167,7 @@ impl Call for Runtime {
     /// 向 Orca 发一次请求并等回复；连不上、超时或对方换了一次运行都算断开
     fn call(&mut self, method: &str, params: &str) -> Result<Json, Fail> {
         let started = Instant::now();
-        let deadline = started + TIMEOUT;
+        let deadline = started + self.timeout;
         let id = format!("deckline-{}", NEXT_ID.fetch_add(1, Relaxed));
         let request = format!("{{\"id\":{},\"authToken\":{},\"method\":{},\"params\":{}}}\n", quote(&id), quote(&self.token), quote(method), params);
 
@@ -302,7 +313,7 @@ mod tests {
     #[test]
     fn call_reads_its_frame_and_gives_up_after_two_seconds() {
         let name = format!(r"\\.\pipe\deckline-test-{}", std::process::id());
-        let rt = || Runtime { pipe: name.clone(), token: "fake-token".into(), id: "rt-1".into(), pid: 0, traces: Vec::new() };
+        let rt = || Runtime { pipe: name.clone(), token: "fake-token".into(), id: "rt-1".into(), pid: 0, timeout: TIMEOUT, traces: Vec::new() };
 
         // 服务端先回保活帧和别的请求的帧，再把这次的帧拆成两段写回
         let server = serve(&name, |req| {

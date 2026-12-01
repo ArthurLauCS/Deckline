@@ -1,9 +1,11 @@
-//! 界面文字的语言；本地设置（手动选的主题、记住的窗口位置）的结构、读写与换算；命令行参数的取值和设置放在哪个目录。
-//! 全部界面文字都经 `tr` 取，中英文各写一份。
-//! 设置存在数据目录下的 config.txt 里，每行一个键和值，中间一个竖线：`theme|dark` 或 `theme|light`；
-//! `place|设备名|左|上|右|下`，是窗口四条边在那块显示器工作区里的比例；之后是项目编排的几种行（写法见 `deck`）。
+//! 界面文字的语言；本地设置（手动选的主题和语言、高亮模式、记住的窗口位置、简短名、通用对话栏的专用终端、项目编排）的结构、读写与换算；
+//! 命令行参数的取值和设置放在哪个目录。全部界面文字都经 `tr` 取，中英文各写一份。
+//! 设置存在数据目录下的 config.txt 里，每行一个键和值，中间一个竖线：`theme|dark` 或 `theme|light`；`lang|zh` 或 `lang|en`；
+//! `motion|calm`（静默省电）；`place|设备名|左|上|右|下`，是窗口四条边在那块显示器工作区里的比例；
+//! `name|工作树编号|简短名`；`chat|项目编号|代理|面板标识`；之后是项目编排的几种行（写法见 `deck`）。
 //! 键名和值的写法发布后不再改。这里不碰窗口；设置文件之外的文件不读不写。
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -13,7 +15,22 @@ use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use crate::deck::Deck;
 
 /// 界面用英文（真）还是中文（假）
+#[cfg(not(test))]
 static EN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(not(test))]
+fn with_en<T>(f: impl FnOnce(&AtomicBool) -> T) -> T {
+    f(&EN)
+}
+
+// 测试里每个线程各一份：并行的用例切换语言时互不影响
+#[cfg(test)]
+thread_local! { static EN: AtomicBool = const { AtomicBool::new(false) } }
+
+#[cfg(test)]
+fn with_en<T>(f: impl FnOnce(&AtomicBool) -> T) -> T {
+    EN.with(f)
+}
 
 /// 设置文件的名字，放在数据目录下
 const FILE: &str = "config.txt";
@@ -26,12 +43,18 @@ pub type WorkArea = (i32, i32, i32, i32);
 /// 设定界面语言：`Some` 强制中文或英文，`None` 跟随系统界面语言
 pub fn set_lang(en: Option<bool>) {
     // 主语言号在低 10 位，0x04 是中文
-    EN.store(en.unwrap_or_else(|| (unsafe { GetUserDefaultUILanguage() } & 0x3FF) != 0x04), Relaxed);
+    let en = en.unwrap_or_else(|| (unsafe { GetUserDefaultUILanguage() } & 0x3FF) != 0x04);
+    with_en(|e| e.store(en, Relaxed));
 }
 
 /// 界面文字按当前语言取中文或英文
 pub fn tr(zh: &'static str, en: &'static str) -> &'static str {
-    if EN.load(Relaxed) { en } else { zh }
+    if is_en() { en } else { zh }
+}
+
+/// 界面现在是不是英文
+pub fn is_en() -> bool {
+    with_en(|e| e.load(Relaxed))
 }
 
 /// 本地设置。没有手动切换过主题、没有拖动过窗口时，对应的项为空，文件里也没有那一行
@@ -39,10 +62,54 @@ pub fn tr(zh: &'static str, en: &'static str) -> &'static str {
 pub struct Config {
     /// 手动选的主题：真为暗色；为空时跟随系统
     pub theme: Option<bool>,
+    /// 手动选的语言：真为英文；为空时跟随系统界面语言
+    pub lang: Option<bool>,
+    /// 静默省电：待确认、运行中的高亮全部静止，不放呼吸和旋转
+    pub calm: bool,
     /// 记住的窗口位置
     pub place: Option<Place>,
+    /// 手动改的简短名，按工作树编号记
+    pub names: BTreeMap<String, String>,
+    /// 通用对话栏的专用终端：每个项目每个代理一个
+    pub chats: Vec<Chat>,
     /// 项目编排（顶层顺序、分组、折叠）；没有编排过时为空，项目照 Orca 的顺序平铺
     pub deck: Deck,
+}
+
+/// 通用对话栏的一个专用终端：Deckline 在项目主工作区里替这个代理开的那一个，按 Orca 的面板标识认
+#[derive(Clone, Debug, PartialEq)]
+pub struct Chat {
+    /// Orca 的项目编号
+    pub project: String,
+    /// Orca 的代理名：`claude` 或 `antigravity`
+    pub agent: String,
+    /// 专用终端的面板标识（Deckline 新开它时定的，见 `sync::fresh_pane`）
+    pub pane: String,
+}
+
+impl Config {
+    /// 项目 `project` 里代理 `agent` 的专用终端的面板标识
+    pub fn chat_pane(&self, project: &str, agent: &str) -> Option<&str> {
+        self.chats.iter().find(|c| c.project == project && c.agent == agent).map(|c| c.pane.as_str())
+    }
+
+    /// 记下项目 `project` 里代理 `agent` 的专用终端（换掉原来记的那个）
+    pub fn set_chat(&mut self, project: &str, agent: &str, pane: &str) {
+        self.chats.retain(|c| !(c.project == project && c.agent == agent));
+        self.chats.push(Chat { project: project.into(), agent: agent.into(), pane: pane.into() });
+    }
+
+    /// 改工作树 `id` 的简短名：去掉首尾空白和换行，空的就是清掉（回到自动的标题）。变了返回真
+    pub fn set_name(&mut self, id: &str, name: &str) -> bool {
+        let clean: String = name.chars().filter(|c| !c.is_control()).collect::<String>().trim().to_string();
+        let before = self.names.get(id).cloned();
+        if clean.is_empty() {
+            self.names.remove(id);
+        } else {
+            self.names.insert(id.to_string(), clean);
+        }
+        self.names.get(id) != before.as_ref()
+    }
 }
 
 /// 记住的窗口位置：所在显示器的设备名（如 `\\.\DISPLAY1`），和窗口左、上、右、下四条边在它工作区里的比例
@@ -67,6 +134,26 @@ impl Config {
             match (key, value) {
                 ("theme", "dark") => c.theme = Some(true),
                 ("theme", "light") => c.theme = Some(false),
+                ("lang", "en") => c.lang = Some(true),
+                ("lang", "zh") => c.lang = Some(false),
+                ("motion", "calm") => c.calm = true,
+                ("name", _) => {
+                    if let Some((id, name)) = value.split_once('|')
+                        && !id.is_empty()
+                    {
+                        c.set_name(id, name);
+                    }
+                }
+                ("chat", _) => {
+                    let mut parts = value.splitn(3, '|');
+                    if let (Some(project), Some(agent), Some(pane)) = (parts.next(), parts.next(), parts.next())
+                        && !project.is_empty()
+                        && !pane.is_empty()
+                        && c.chat_pane(project, agent).is_none()
+                    {
+                        c.set_chat(project, agent, pane);
+                    }
+                }
                 ("place", _) => {
                     let mut parts = value.split('|');
                     let mon = parts.next().unwrap_or_default();
@@ -83,14 +170,27 @@ impl Config {
         c
     }
 
-    /// 把设置写成配置文件的文字：只写手动选过的主题、记住过的位置和编排过的项目；用 `parse` 读回来与原来相等
+    /// 把设置写成配置文件的文字：只写手动选过的主题和语言、选了的静默省电、记住过的位置、改过的简短名、开过的专用终端和编排过的项目；
+    /// 用 `parse` 读回来与原来相等
     pub fn to_text(&self) -> String {
         let mut s = String::new();
         if let Some(dark) = self.theme {
             s += if dark { "theme|dark\n" } else { "theme|light\n" };
         }
+        if let Some(en) = self.lang {
+            s += if en { "lang|en\n" } else { "lang|zh\n" };
+        }
+        if self.calm {
+            s += "motion|calm\n";
+        }
         if let Some(Place { mon, frac: [l, t, r, b] }) = &self.place {
             s += &format!("place|{mon}|{l}|{t}|{r}|{b}\n");
+        }
+        for (id, name) in &self.names {
+            s += &format!("name|{id}|{name}\n");
+        }
+        for c in &self.chats {
+            s += &format!("chat|{}|{}|{}\n", c.project, c.agent, c.pane);
         }
         s + &self.deck.to_text()
     }
@@ -172,7 +272,6 @@ mod tests {
 
     #[test]
     fn language_switch() {
-        // 语言是全局状态，同一个用例里顺序检查，避免并行测试互相覆盖
         set_lang(Some(true));
         assert_eq!(tr("中文", "English"), "English");
         set_lang(Some(false));
@@ -198,11 +297,45 @@ mod tests {
             Config { theme: Some(true), ..Default::default() },
             Config { theme: Some(false), place: place(r"\\.\DISPLAY2", [-0.25, 0.0, 0.302_083_3, 1.0]), ..Default::default() },
             Config { theme: None, place: place(r"\\.\DISPLAY1", [0.697_916_7, 0.04, 1.0, 0.961_538_5]), ..Default::default() },
-            Config { theme: Some(true), place: place(r"\\.\DISPLAY1", [0.5, 0.0, 1.0, 1.0]), deck: arranged },
+            Config { theme: Some(true), place: place(r"\\.\DISPLAY1", [0.5, 0.0, 1.0, 1.0]), deck: arranged.clone(), ..Default::default() },
+            Config { lang: Some(true), calm: true, ..Default::default() },
+            Config { lang: Some(false), ..Default::default() },
         ];
         for c in samples {
             assert_eq!(Config::parse(&c.to_text()), c);
         }
+        // 简短名（可以带竖线）和专用终端也照样读回来
+        let mut c = Config { deck: arranged, ..Default::default() };
+        c.set_name("wt-1", "登录页 | 重做");
+        c.set_name("wt-2", "缓存");
+        c.set_chat("p-a", "claude", "tab-1:leaf-1");
+        c.set_chat("p-a", "antigravity", "tab-2:leaf-2");
+        assert_eq!(Config::parse(&c.to_text()), c);
+    }
+
+    #[test]
+    fn names_are_trimmed_and_an_empty_name_goes_back_to_the_automatic_title() {
+        let mut c = Config::default();
+        assert!(c.set_name("wt-1", "  登录\n页  "));
+        assert_eq!(c.names.get("wt-1").map(String::as_str), Some("登录页"));
+        assert!(!c.set_name("wt-1", "登录页"), "没变");
+        assert!(c.set_name("wt-1", "   "));
+        assert!(c.names.is_empty());
+        assert!(!c.set_name("wt-1", ""), "本来就没有");
+    }
+
+    #[test]
+    fn each_project_keeps_one_chat_terminal_per_agent() {
+        let mut c = Config::default();
+        c.set_chat("p-a", "claude", "t1:l1");
+        c.set_chat("p-a", "claude", "t2:l2");
+        c.set_chat("p-b", "claude", "t3:l3");
+        assert_eq!(c.chat_pane("p-a", "claude"), Some("t2:l2"));
+        assert_eq!(c.chat_pane("p-a", "antigravity"), None);
+        assert_eq!(c.chats.len(), 2);
+        // 手改的文件里同一个项目和代理写了两行：只认第一行
+        let read = Config::parse("chat|p-a|claude|t1:l1\nchat|p-a|claude|t2:l2\nchat||claude|t\nchat|p-c|claude|\n");
+        assert_eq!(read.chats, vec![Chat { project: "p-a".into(), agent: "claude".into(), pane: "t1:l1".into() }]);
     }
 
     #[test]
@@ -218,14 +351,19 @@ mod tests {
         // 编排过的项目接在后面
         let mut deck = Deck::default();
         deck.adopt(&["p-a"]);
-        assert_eq!(Config { theme: Some(true), place: at, deck }.to_text(), "theme|dark\nplace|\\\\.\\DISPLAY1|0.5|0|1|0.75\nproject|p-a\n");
+        assert_eq!(Config { theme: Some(true), place: at, deck, ..Default::default() }.to_text(), "theme|dark\nplace|\\\\.\\DISPLAY1|0.5|0|1|0.75\nproject|p-a\n");
+        // 语言、静默省电、简短名、专用终端
+        let mut c = Config { lang: Some(true), calm: true, ..Default::default() };
+        c.set_name("wt-1", "缓存");
+        c.set_chat("p-a", "claude", "t1:l1");
+        assert_eq!(c.to_text(), "lang|en\nmotion|calm\nname|wt-1|缓存\nchat|p-a|claude|t1:l1\n");
     }
 
     #[test]
     fn unknown_lines_and_values_are_skipped_and_missing_items_take_defaults() {
         assert_eq!(Config::parse(""), Config::default());
         // 记事本存的带 BOM、换行是回车换行；认不出的行和缺了一个比例的位置跳过，其余照读
-        let text = "\u{feff}theme|light\r\nnot a setting\r\nlang|en\r\nplace|\\\\.\\DISPLAY1|0.1|0.2|0.9\r\n";
+        let text = "\u{feff}theme|light\r\nnot a setting\r\nlang|fr\r\nplace|\\\\.\\DISPLAY1|0.1|0.2|0.9\r\nmotion|fast\r\n";
         assert_eq!(Config::parse(text), Config { theme: Some(false), ..Default::default() });
         let text = "theme|blue\nplace|\\\\.\\DISPLAY2|0.25|0|0.5|1\n";
         assert_eq!(Config::parse(text), Config { place: place(r"\\.\DISPLAY2", [0.25, 0.0, 0.5, 1.0]), ..Default::default() });
