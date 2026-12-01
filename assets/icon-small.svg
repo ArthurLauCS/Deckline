@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <!-- 小图标（16～32px，任务栏、标题栏用）：同样三张牌加粗，牌间留缝，前牌一个白方块 -->
+  <defs>
+    <mask id="cut" maskUnits="userSpaceOnUse" x="0" y="0" width="32" height="32">
+      <rect width="32" height="32" fill="#FFFFFF"/>
+      <rect x="7.5" y="2.5" width="17" height="30" rx="4.5" fill="#000000"/>
+    </mask>
+  </defs>
+  <g fill="#0D7499" mask="url(#cut)">
+    <rect x="9" y="4" width="14" height="20" rx="3" transform="rotate(-23 16 27)"/>
+    <rect x="9" y="4" width="14" height="20" rx="3" transform="rotate(23 16 27)"/>
+  </g>
+  <rect x="9" y="4" width="14" height="27" rx="3" fill="#19A9D0"/>
+  <rect x="12.6" y="14.1" width="6.8" height="6.8" rx="1" fill="#FFFFFF" transform="rotate(45 16 17.5)"/>
+</svg>

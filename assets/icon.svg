@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <!-- 应用图标（40px 及以上）：扇开的三张牌，前面一张印白色方块（牌里的方块花色，也是 Deckline 的「待确认」菱形） -->
+  <defs>
+    <linearGradient id="bg" gradientUnits="userSpaceOnUse" x1="72" y1="40" x2="184" y2="230">
+      <stop offset="0" stop-color="#8BE6F7"/>
+      <stop offset="0.5" stop-color="#17AAD2"/>
+      <stop offset="1" stop-color="#0B6A8E"/>
+    </linearGradient>
+    <linearGradient id="back" gradientUnits="userSpaceOnUse" x1="0" y1="40" x2="0" y2="220">
+      <stop offset="0" stop-color="#4FC3DF"/>
+      <stop offset="1" stop-color="#0B5F80"/>
+    </linearGradient>
+    <mask id="cut" maskUnits="userSpaceOnUse" x="0" y="0" width="256" height="256">
+      <rect width="256" height="256" fill="#FFFFFF"/>
+      <rect x="62" y="36" width="132" height="204" rx="31" fill="#000000"/>
+    </mask>
+  </defs>
+  <g fill="url(#back)" mask="url(#cut)">
+    <rect x="72" y="46" width="112" height="150" rx="22" transform="rotate(-21 128 206)"/>
+    <rect x="72" y="46" width="112" height="150" rx="22" transform="rotate(21 128 206)"/>
+  </g>
+  <rect x="72" y="46" width="112" height="184" rx="22" fill="url(#bg)"/>
+  <rect x="104" y="114" width="48" height="48" rx="8" fill="#FFFFFF" transform="rotate(45 128 138)"/>
+</svg>

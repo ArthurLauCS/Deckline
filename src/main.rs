@@ -3965,7 +3965,8 @@ mod tests {
             }
         };
         // 像量测脚本那样连续滚 15 秒：显示器 100 Hz，每 4 次刷新（40 毫秒）滚一格，每 20 格换一次方向。
-        // 之后不再滚，走到位停下。连着来三回，每回停下以后都不比滚动之前多出 1 MB 以上
+        // 之后不再滚，走到位停下。连着来三回，每回停下以后 5 秒之内回到不比滚动之前多出 1 MB 以上。
+        // 要等：清单开了段堆（用例程序也嵌着），段堆在后台把放掉的内存交回系统，停下后约 0.5–2 秒才降下来
         for round in 1..=3 {
             for k in 0..1500 {
                 if k % 4 == 0 {
@@ -3978,8 +3979,13 @@ mod tests {
             while app.scroll_at.is_some() {
                 step(&mut app);
             }
-            let after = private_bytes();
-            println!("第 {round} 回：滚动之前 {:.2} MB，停下以后 {:.2} MB", mb(before), mb(after));
+            let settle = std::time::Instant::now();
+            let mut after = private_bytes();
+            while after > before + 1048576 && settle.elapsed() < std::time::Duration::from_secs(5) {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                after = private_bytes();
+            }
+            println!("第 {round} 回：滚动之前 {:.2} MB，停下以后 {:.2} MB（等了 {} 毫秒）", mb(before), mb(after), settle.elapsed().as_millis());
             assert!(after <= before + 1048576, "第 {round} 回：滚动之前 {:.2} MB，停下以后 {:.2} MB", mb(before), mb(after));
         }
     }
