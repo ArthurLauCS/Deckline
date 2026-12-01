@@ -31,6 +31,9 @@ pub const WORKTREE_SLEEP: &str = "worktree.sleep";
 pub const WORKTREE_RM: &str = "worktree.rm";
 pub const GIT_STATUS: &str = "git.status";
 pub const CLEANUP_SCAN: &str = "workspaceCleanup.scan";
+/// 这两个自动取名用：读工作树的卡片标题和命名方式（只读）、改卡片标题
+pub const WORKTREE_SHOW: &str = "worktree.show";
+pub const WORKTREE_SET: &str = "worktree.set";
 
 /// 一次调用平常最多等多久：连上、写出请求、读回回复合计
 const TIMEOUT: Duration = Duration::from_secs(2);

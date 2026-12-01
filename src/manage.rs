@@ -201,13 +201,13 @@ impl Log {
     }
 }
 
-/// 这一条现在还能撤销（没撤销过）：取名的，名字还是那次取的（之后又改过就不撤销，免得冲掉后来的名字）；
+/// 这一条现在还能撤销（没撤销过）：手动取名的，名字还是那次取的（之后又改过就不撤销，免得冲掉后来的名字；自动取的名字不撤销）；
 /// 隐藏的，还隐藏着、也不在回收站里（在回收站里的要从回收站拿回）；显示的都能；删除的，还在回收站里（真删掉了就不能了）
 pub fn can_undo(e: &Entry, cfg: &Config) -> bool {
     let binned = cfg.bin.iter().any(|b| b.id == e.id);
     !e.undone
         && match e.act {
-            Act::Name => cfg.names.get(&e.id).map_or("", String::as_str) == e.text,
+            Act::Name => e.by != By::Auto && cfg.names.get(&e.id).map_or("", String::as_str) == e.text,
             Act::Hide => cfg.hidden.contains(&e.id) && !binned,
             Act::Show => true,
             Act::Bin => binned,
@@ -250,12 +250,13 @@ pub fn restore(cfg: &mut Config, id: &str) -> bool {
     had
 }
 
-/// 工作树真从 Orca 删掉了：回收站、隐藏、简短名、不再自动隐藏的记号里都不再留它
+/// 工作树真从 Orca 删掉了：回收站、隐藏、简短名（手动的和自动取的）、不再自动隐藏的记号里都不再留它
 pub fn forget(cfg: &mut Config, id: &str) {
     cfg.bin.retain(|b| b.id != id);
     cfg.hidden.remove(id);
     cfg.kept.remove(id);
     cfg.names.remove(id);
+    cfg.autos.remove(id);
 }
 
 /// 这个工作树现在可以删：不是主工作区，没有代理在跑或在等用户处理
@@ -293,9 +294,9 @@ pub fn busy_not_deleted() -> &'static str {
     tr("有代理在跑或在等你处理，没有删除", "an agent is running or waiting for you; not deleted")
 }
 
-/// 日志里和回复里显示的名字：项目名 · 简短名（没取过名时是目录名）
+/// 日志里和回复里显示的名字：项目名 · 简短名（手动的或自动取的；都没有时是目录名）
 pub fn label(p: &Project, w: &Worktree, cfg: &Config) -> String {
-    format!("{} · {}", p.name, cfg.names.get(&w.id).map_or(w.dir.as_str(), String::as_str))
+    format!("{} · {}", p.name, cfg.shown_name(&w.id).map_or(w.dir.as_str(), |(name, _)| name))
 }
 
 /// 闲置自动休眠该休眠的工作树（编号和它的最近活动时间）：策略开着；不是主工作区；Orca 里开着它的终端；没有代理在跑、待确认或完成未看；
@@ -375,8 +376,8 @@ pub enum Quick {
 /// 命令的用法（认不出命令时回给命令行）
 fn usage() -> String {
     tr(
-        "用法：deckline <list | name <简短名> | name --clear | hide | show | sleep | delete> [--worktree <路径、编号或名字>]\n不写 --worktree 时作用于当前目录所在的工作树",
-        "Usage: deckline <list | name <short name> | name --clear | hide | show | sleep | delete> [--worktree <path, id or name>]\nWithout --worktree it acts on the worktree that holds the current directory",
+        "用法：deckline <list | name <简短名> | name --clear | hide | show | sleep | delete> [--worktree <路径、编号或名字>]\n不写 --worktree 时作用于当前目录所在的工作树；用 name 取的名字自动取名不再改，name --clear 之后可以再自动取",
+        "Usage: deckline <list | name <short name> | name --clear | hide | show | sleep | delete> [--worktree <path, id or name>]\nWithout --worktree it acts on the worktree that holds the current directory; auto naming leaves a name set with name alone until name --clear",
     )
     .to_string()
 }
@@ -428,7 +429,8 @@ fn at_cwd<'a>(snap: &'a Snapshot, cwd: &str) -> Option<(&'a Project, &'a Worktre
         .max_by_key(|(_, w)| w.path.len())
 }
 
-/// 找命令要作用的工作树：指定了 `want` 时按编号、目录路径，再按简短名、目录名、分支名（只有一个对得上时）认；没指定时按当前目录 `cwd` 认
+/// 找命令要作用的工作树：指定了 `want` 时按编号、目录路径，再按简短名（手动的或自动取的）、目录名、分支名（只有一个对得上时）认；
+/// 没指定时按当前目录 `cwd` 认
 fn find<'a>(snap: &'a Snapshot, cfg: &Config, want: Option<&str>, cwd: &str) -> Result<(&'a Project, &'a Worktree), String> {
     let all = || snap.projects.iter().flat_map(|p| p.rows.iter().map(move |w| (p, w)));
     let Some(want) = want else {
@@ -443,7 +445,7 @@ fn find<'a>(snap: &'a Snapshot, cfg: &Config, want: Option<&str>, cwd: &str) -> 
         return Ok(found);
     }
     let key = want.to_lowercase();
-    let named: Vec<_> = all().filter(|(_, w)| cfg.names.get(&w.id).is_some_and(|n| n.to_lowercase() == key) || w.dir.to_lowercase() == key || w.branch.to_lowercase() == key).collect();
+    let named: Vec<_> = all().filter(|(_, w)| cfg.shown_name(&w.id).is_some_and(|(n, _)| n.to_lowercase() == key) || w.dir.to_lowercase() == key || w.branch.to_lowercase() == key).collect();
     match named.as_slice() {
         [one] => Ok(*one),
         [] => Err(format!("{}{}{want}", tr("找不到这个工作树", "No such worktree"), colon())),
@@ -462,7 +464,7 @@ fn state_word(s: RowState) -> &'static str {
     }
 }
 
-/// `deckline list`：每个工作树一行，状态、名字、隐藏或在回收站、目录；当前目录所在的那个标出来
+/// `deckline list`：每个工作树一行，状态、名字（自动取的标出来）、隐藏或在回收站、目录；当前目录所在的那个标出来
 pub fn list(snap: &Snapshot, cfg: &Config, cwd: &str) -> String {
     let here = at_cwd(snap, cwd).map(|(_, w)| w.id.as_str());
     let mut out = Vec::new();
@@ -471,6 +473,9 @@ pub fn list(snap: &Snapshot, cfg: &Config, cwd: &str) -> String {
             let mut line = format!("[{}] {}", state_word(model::row_state(w)), label(p, w, cfg));
             if w.main {
                 line += &format!(" ({})", tr("主", "main"));
+            }
+            if cfg.shown_name(&w.id).is_some_and(|(_, auto)| auto) {
+                line += &format!(" ({})", tr("自动取名", "auto-named"));
             }
             if cfg.bin.iter().any(|b| b.id == w.id) {
                 line += &format!(" ({})", tr("在回收站", "in bin"));
@@ -577,7 +582,7 @@ mod tests {
     }
 
     fn agent(state: AgentState, unread: bool) -> Agent {
-        Agent { kind: AgentKind::Claude, state, live: true, chat: false, unread, prompt: String::new(), reply: String::new(), since: 1, handle: None, pane: String::new() }
+        Agent { kind: AgentKind::Claude, state, live: true, chat: false, unread, prompt: String::new(), reply: String::new(), since: 1, handle: None, pane: String::new(), session: String::new() }
     }
 
     fn snap(rows: Vec<Worktree>) -> Snapshot {
@@ -660,6 +665,27 @@ mod tests {
         assert!(found(Some("nope"), "").unwrap_err().contains("nope"));
         // 空的（脚本里变量没赋值）：回用法，不拿它去对名字为空的
         assert!(found(Some(" "), "").unwrap_err().contains("deckline"));
+    }
+
+    #[test]
+    fn automatic_names_find_label_and_list_a_worktree_and_go_when_it_is_removed() {
+        let s = snap(vec![wt("a", true), wt("b", false), wt("c", false)]);
+        let mut cfg = Config::default();
+        cfg.autos.insert(id("b"), crate::config::AutoName { name: "自动的".into(), ..Default::default() });
+        cfg.autos.insert(id("c"), crate::config::AutoName { name: "被盖住的".into(), ..Default::default() });
+        cfg.set_name(&id("c"), "手动的");
+        // 按自动取的名字也能指定；手动的名字盖住自动的
+        assert_eq!(find(&s, &cfg, Some("自动的"), "").map(|(_, w)| w.dir.clone()), Ok("b".into()));
+        assert!(find(&s, &cfg, Some("被盖住的"), "").is_err());
+        let (p, w) = (&s.projects[0], &s.projects[0].rows[1]);
+        assert_eq!(label(p, w, &cfg), "demo · 自动的");
+        // 列表里自动取的标出来，手动的不标
+        let lines = list(&s, &cfg, "");
+        assert!(lines.lines().any(|l| l.contains("demo · 自动的") && l.contains("(自动取名)")), "{lines}");
+        assert!(lines.lines().any(|l| l.contains("demo · 手动的") && !l.contains("自动取名")), "{lines}");
+        // 工作树真删掉了：自动取名的记录也不留
+        forget(&mut cfg, &id("b"));
+        assert!(!cfg.autos.contains_key(&id("b")));
     }
 
     #[test]

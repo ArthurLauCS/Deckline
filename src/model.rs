@@ -3,7 +3,7 @@
 //! 只做数据，不碰 Win32，不做输入输出，可以脱离窗口测试。
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use crate::config::{Chat, tr};
 use crate::json::Json;
@@ -80,6 +80,9 @@ pub struct Agent {
     pub handle: Option<String>,
     /// Orca 的面板标识
     pub pane: String,
+    /// 认这个会话用的编号：Orca 每次启动代理时新发的会话编号；Orca 没报时用面板标识
+    /// （面板会被后来的代理接着用，只是退而求其次）。自动取名靠它认出新开的会话
+    pub session: String,
 }
 
 /// 解码中间结果：一个项目在 Orca 列表里的属性
@@ -142,6 +145,7 @@ fn agent(a: &Json) -> Agent {
         // 只有存活的终端代理带 term_ 开头的地址，它就是终端句柄；聊天会话的地址不是
         handle: address.starts_with("term_").then(|| address.to_string()),
         pane: text(a.get("paneKey")),
+        session: a.get("orcaSessionId").str().filter(|s| !s.is_empty()).map_or_else(|| text(a.get("paneKey")), String::from),
     }
 }
 
@@ -316,8 +320,10 @@ pub struct Row {
     /// 主工作区
     pub main: bool,
     pub title: String,
-    /// 主标题是用户手动改的简短名（不弱化）
+    /// 主标题是简短名（手动改的或自动取的，都不弱化）
     pub named: bool,
+    /// 主标题是 Deckline 自动取的简短名（详情抽屉里标「自动」）
+    pub auto: bool,
     /// 工作树名
     pub dir: String,
     /// 分支名；文件夹项目、游离头没有
@@ -397,6 +403,7 @@ impl Row {
             main: false,
             title: String::new(),
             named: false,
+            auto: false,
             dir: String::new(),
             branch: None,
             summary: String::new(),
@@ -481,10 +488,10 @@ fn first_sentence(text: &str, max: usize) -> String {
     out.trim_end().to_string()
 }
 
-/// 主标题和它是不是手动改的简短名：改过就用 `name`；还没有时用最近一次提问的首句，没有提问就用目录名
-fn title(w: &Worktree, name: Option<&String>) -> (String, bool) {
-    if let Some(name) = name {
-        return (name.clone(), true);
+/// 主标题和它是不是简短名：有简短名 `name`（名字和是不是自动取的）就用它；没有时用最近一次提问的首句，没有提问就用目录名
+fn title(w: &Worktree, name: Option<(&str, bool)>) -> (String, bool) {
+    if let Some((name, _)) = name {
+        return (name.to_string(), true);
     }
     let prompt = primary(&w.agents).map_or("", |a| a.prompt.as_str());
     let sentence = first_sentence(prompt, TITLE_MAX);
@@ -683,8 +690,8 @@ fn build_term(w: &Worktree, a: &Agent, now: i64) -> Term {
     Term { kind: a.kind, state: term_state(a, w.inactive), chat: a.chat, text, text_weak, ago: ago(now, a.since), jump: jump_to(&w.id, Some(a)) }
 }
 
-/// 一个工作树变成一行；`folder` 为真时不显示分支，`name` 是用户改过的简短名
-fn build_row(w: &Worktree, folder: bool, now: i64, name: Option<&String>) -> Row {
+/// 一个工作树变成一行；`folder` 为真时不显示分支，`name` 是它的简短名和是不是自动取的
+fn build_row(w: &Worktree, folder: bool, now: i64, name: Option<(&str, bool)>) -> Row {
     let first = primary(&w.agents);
     let (summary, summary_weak) = summary(w);
     let (title, named) = title(w, name);
@@ -699,6 +706,7 @@ fn build_row(w: &Worktree, folder: bool, now: i64, name: Option<&String>) -> Row
         main: w.main,
         title,
         named,
+        auto: name.is_some_and(|(_, auto)| auto),
         dir: w.dir.clone(),
         branch: (!folder && !w.branch.is_empty()).then(|| w.branch.clone()),
         summary,
@@ -728,9 +736,9 @@ fn build_bar(agents: &[Agent], main_wt: &str, inactive: bool, now: i64) -> Bar {
     }
 }
 
-/// 把完整状态变成要显示的卡片和行，并数出每个项目里待确认、完成未看的行数。`names` 是用户改过的简短名（按工作树编号），
+/// 把完整状态变成要显示的卡片和行，并数出每个项目里待确认、完成未看的行数。`names` 给出工作树（按编号）的简短名和它是不是自动取的，
 /// `chats` 是通用对话栏的专用终端：主工作区里属于它们的代理会话归通用对话栏，不算在主工作区那一行里
-pub fn build_cards(snap: &Snapshot, now: i64, names: &BTreeMap<String, String>, chats: &[Chat]) -> Vec<Card> {
+pub fn build_cards<'n>(snap: &Snapshot, now: i64, names: &dyn Fn(&str) -> Option<(&'n str, bool)>, chats: &[Chat]) -> Vec<Card> {
     let card = |p: &Project| {
         let panes: Vec<&str> = chats.iter().filter(|c| c.project == p.id).map(|c| c.pane.as_str()).collect();
         // 主工作区里开在专用终端上的代理归通用对话栏，不算进那一行
@@ -741,7 +749,7 @@ pub fn build_cards(snap: &Snapshot, now: i64, names: &BTreeMap<String, String>, 
             .rows
             .iter()
             .map(|w| {
-                let name = names.get(&w.id);
+                let name = names(&w.id);
                 if w.agents.iter().any(|a| is_chat(w, a)) {
                     let rest = w.agents.iter().filter(|a| !is_chat(w, a)).cloned().collect();
                     build_row(&Worktree { agents: rest, ..w.clone() }, p.folder, now, name)
@@ -909,7 +917,7 @@ mod tests {
             r#"{"snapshotId":"s1","worktrees":[
             {"worktreeId":"wt-main","repoId":"p-demo","path":"C:\\work\\demo-app","branch":"refs/heads/main","isMainWorktree":true,
              "isArchived":false,"status":"active","liveTerminalCount":1,"sortOrder":5,"lastActivityAt":1700000000000,
-             "agents":[{"agentType":"claude","state":"working","hasLivePty":true,"address":"term_1","paneKey":"tab1:leaf1",
+             "agents":[{"agentType":"claude","state":"working","hasLivePty":true,"address":"term_1","paneKey":"tab1:leaf1","orcaSessionId":"s-1",
                         "prompt":"Add login page","lastAssistantMessage":"Step one done","stateStartedAt":1700000001000,
                         "activity":{"listed":true,"unread":false}}]},
             {"worktreeId":"wt-old","repoId":"p-demo","path":"C:/work/old-spike","isArchived":true,"sortOrder":9},
@@ -928,7 +936,7 @@ mod tests {
         assert_eq!((a.kind, a.state), (AgentKind::Claude, AgentState::Working));
         assert!(a.live && !a.chat && !a.unread);
         assert_eq!((a.prompt.as_str(), a.reply.as_str(), a.since), ("Add login page", "Step one done", 1700000001000));
-        assert_eq!((a.handle.as_deref(), a.pane.as_str()), (Some("term_1"), "tab1:leaf1"));
+        assert_eq!((a.handle.as_deref(), a.pane.as_str(), a.session.as_str()), (Some("term_1"), "tab1:leaf1", "s-1"));
         // 字段全缺：取空值，不出错
         let (project, order, w) = &rows[1];
         assert_eq!((project.as_str(), *order), ("", 0.0));
@@ -959,6 +967,8 @@ mod tests {
         // 未激活工作树里留下的会话：没有存活终端，也没有句柄
         let left = &w.agents[0];
         assert_eq!((left.state, left.live, left.handle.as_deref()), (AgentState::Waiting, false, None));
+        // Orca 没报会话编号：用面板标识认会话
+        assert_eq!(left.session, "tab2:leaf2");
         // 聊天会话：宿主持有算存活，地址不是终端句柄
         let chat = &w.agents[1];
         assert_eq!((chat.kind, chat.chat, chat.live, chat.handle.as_deref()), (AgentKind::Agy, true, true, None));
@@ -1108,7 +1118,7 @@ mod tests {
 
     /// 测试用代理：类型 Claude，状态、存活、未读、起始时间可调，提问和回复为空
     fn ag(state: AgentState, live: bool, unread: bool, since: i64) -> Agent {
-        Agent { kind: AgentKind::Claude, state, live, chat: false, unread, prompt: String::new(), reply: String::new(), since, handle: None, pane: String::new() }
+        Agent { kind: AgentKind::Claude, state, live, chat: false, unread, prompt: String::new(), reply: String::new(), since, handle: None, pane: String::new(), session: String::new() }
     }
 
     fn wt(agents: Vec<Agent>) -> Worktree {
@@ -1383,18 +1393,24 @@ mod tests {
 
     /// 没有简短名、没有专用终端时拼出的卡片
     fn plain_cards(snap: &Snapshot, now: i64) -> Vec<Card> {
-        build_cards(snap, now, &BTreeMap::new(), &[])
+        build_cards(snap, now, &|_| None, &[])
     }
 
     #[test]
-    fn a_manual_short_name_replaces_the_automatic_title_and_is_not_weakened() {
-        let mut names = BTreeMap::new();
-        names.insert("wt-busy".to_string(), "日志重构".to_string());
-        let snap = Snapshot { projects: vec![proj("demo-app", false, vec![busy(), row("other", false)])] };
+    fn a_short_name_manual_or_automatic_replaces_the_title_and_is_not_weakened() {
+        let names = |id: &str| match id {
+            "wt-busy" => Some(("日志重构", false)),
+            "id-auto" => Some(("自动的名字", true)),
+            _ => None,
+        };
+        let snap = Snapshot { projects: vec![proj("demo-app", false, vec![busy(), row("other", false), row("auto", false)])] };
         let cards = build_cards(&snap, 0, &names, &[]);
-        assert_eq!((cards[0].rows[0].title.as_str(), cards[0].rows[0].named), ("日志重构", true));
-        // 没改过的照旧用提问首句或目录名，弱化
-        assert_eq!((cards[0].rows[1].title.as_str(), cards[0].rows[1].named), ("other", false));
+        let r = &cards[0].rows;
+        assert_eq!((r[0].title.as_str(), r[0].named, r[0].auto), ("日志重构", true, false));
+        // 没取名的照旧用提问首句或目录名，弱化
+        assert_eq!((r[1].title.as_str(), r[1].named, r[1].auto), ("other", false, false));
+        // 自动取的和手动的一样不弱化，只多一个「自动」的记号
+        assert_eq!((r[2].title.as_str(), r[2].named, r[2].auto), ("自动的名字", true, true));
     }
 
     #[test]
@@ -1434,7 +1450,7 @@ mod tests {
     #[test]
     fn the_chat_terminals_belong_to_the_general_bar_and_not_to_the_main_row() {
         let (snap, chats) = main_with_chats();
-        let c = &build_cards(&snap, 300 + 60_000, &BTreeMap::new(), &chats)[0];
+        let c = &build_cards(&snap, 300 + 60_000, &|_| None, &chats)[0];
         // 主工作区那一行只剩用户自己开的会话
         assert_eq!(c.rows[0].marks, vec![(AgentKind::Claude, false)]);
         assert_eq!((c.rows[0].state, c.rows[0].summary.as_str()), (RowState::Running, "自己的会话"));
@@ -1478,7 +1494,7 @@ mod tests {
         // 对话栏还没有回复时用提问首句
         let (snap, chats) = main_with_chats();
         let only_agy: Vec<Chat> = chats.into_iter().filter(|c| c.agent == "antigravity").collect();
-        let bar = build_cards(&snap, 0, &BTreeMap::new(), &only_agy)[0].bar.clone().unwrap();
+        let bar = build_cards(&snap, 0, &|_| None, &only_agy)[0].bar.clone().unwrap();
         assert_eq!((bar.agent, bar.summary.as_str(), bar.summary_weak), (Some(AgentKind::Agy), "看看构建为什么慢", false));
     }
 
@@ -1499,7 +1515,7 @@ mod tests {
         let mut snap = snap;
         let waiting = Worktree { id: "wt-w".into(), agents: vec![ag(AgentState::Waiting, true, false, 1)], ..row("login-fix", false) };
         snap.projects.push(proj("web-client", false, vec![row("web-client", true), waiting]));
-        let cards = build_cards(&snap, 0, &BTreeMap::new(), &chats);
+        let cards = build_cards(&snap, 0, &|_| None, &chats);
         // 不在筛选：原样
         assert!(matches!(filter_cards(&cards, &Filter::default()), Cow::Borrowed(shown) if shown == cards.as_slice()));
         // 只看待确认：第一张只剩对话栏（专用终端在等），第二张只剩那一行
@@ -1518,8 +1534,7 @@ mod tests {
     #[test]
     fn searching_matches_project_names_worktree_names_branches_titles_and_summaries_ignoring_case() {
         let snap = Snapshot { projects: vec![proj("demo-app", false, vec![busy(), row("scratch", false)]), proj("Web-Client", false, vec![row("web-client", true)])] };
-        let mut names = BTreeMap::new();
-        names.insert("id-scratch".to_string(), "缓存实验".to_string());
+        let names = |id: &str| (id == "id-scratch").then_some(("缓存实验", false));
         let cards = build_cards(&snap, 0, &names, &[]);
         let ids = |q: &str| -> Vec<String> {
             filter_cards(&cards, &Filter { state: None, query: q.into() }).iter().flat_map(|c| c.rows.iter().map(|r| r.dir.clone())).collect()
@@ -1538,7 +1553,7 @@ mod tests {
     #[test]
     fn the_filter_bar_counts_rows_and_the_three_states_include_general_bars() {
         let (snap, chats) = main_with_chats();
-        let cards = build_cards(&snap, 0, &BTreeMap::new(), &chats);
+        let cards = build_cards(&snap, 0, &|_| None, &chats);
         // 两行（主工作区在跑、feat 空闲）；对话栏在等确认
         assert_eq!(counts(&cards), Counts { all: 2, confirm: 1, unseen: 0, running: 1 });
     }

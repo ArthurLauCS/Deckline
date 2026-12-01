@@ -4,7 +4,8 @@
 //! `motion|calm`（静默省电）；`place|设备名|左|上|右|下`，是窗口四条边在那块显示器工作区里的比例；
 //! `name|工作树编号|简短名`；`chat|项目编号|代理|面板标识`；`hide|工作树编号`（隐藏）；`keep|工作树编号`（自动隐藏后用户又显示出来的，
 //! 自动隐藏不再动它）；`bin|放进回收站的时刻（毫秒）|工作树编号|显示的名字`；`sleep|小时数`（闲置自动休眠，没有这行是关）；
-//! `hidemerged|on`（已合并分支自动隐藏）；`safedelete|off`（关掉删除安全保护，没有这行是开）；之后是项目编排的几种行（写法见 `deck`）。
+//! `hidemerged|on`（已合并分支自动隐藏）；`safedelete|off`（关掉删除安全保护，没有这行是开）；`autoname|on`（自动取名，没有这行是关）；
+//! `auto|{JSON}`（一个工作树的自动取名记录，字段见 `AutoName`）；之后是项目编排的几种行（写法见 `deck`）。
 //! 键名和值的写法发布后不再改。这里不碰窗口；设置文件之外的文件不读不写。
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 
 use crate::deck::Deck;
+use crate::json::{Json, quote};
 
 /// 界面用英文（真）还是中文（假）
 #[cfg(not(test))]
@@ -85,8 +87,12 @@ pub struct Config {
     pub calm: bool,
     /// 记住的窗口位置
     pub place: Option<Place>,
-    /// 手动改的简短名，按工作树编号记
+    /// 手动改的简短名，按工作树编号记：有它的工作树锁定，自动取名跳过
     pub names: BTreeMap<String, String>,
+    /// 自动取名开着（默认关：每次取名都要用 Claude Code 调一次模型）
+    pub auto_name: bool,
+    /// 自动取名的记录，按工作树编号记
+    pub autos: BTreeMap<String, AutoName>,
     /// 通用对话栏的专用终端：每个项目每个代理一个
     pub chats: Vec<Chat>,
     /// 隐藏的工作树（按编号）：列表里不显示，底栏「显示隐藏」打开时才显示
@@ -120,6 +126,51 @@ pub struct Policy {
 impl Default for Policy {
     fn default() -> Self {
         Policy { sleep_hours: None, hide_merged: false, safe_delete: true }
+    }
+}
+
+/// 一个工作树最近一次自动取名的记录：取到的名字（模型说没有可取的为空）、什么时候取的（毫秒）、当时的分支、当时工作树里的
+/// 代理会话（Orca 的会话编号），记下的首轮提问，和 Deckline 写到 Orca 卡片标题上的名字（没写过、或卡片被用户手动改过名后为空）
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AutoName {
+    pub name: String,
+    pub at: i64,
+    pub branch: String,
+    pub sessions: Vec<String>,
+    pub first: String,
+    pub orca: Option<String>,
+}
+
+impl AutoName {
+    /// 写成设置文件里 `auto|` 后面的 JSON
+    fn to_json(&self, id: &str) -> String {
+        let sessions: Vec<String> = self.sessions.iter().map(|s| quote(s)).collect();
+        let orca = self.orca.as_deref().map_or_else(|| "null".to_string(), quote);
+        format!(
+            "{{\"id\":{},\"name\":{},\"at\":{},\"branch\":{},\"sessions\":[{}],\"first\":{},\"orca\":{orca}}}",
+            quote(id),
+            quote(&self.name),
+            self.at,
+            quote(&self.branch),
+            sessions.join(","),
+            quote(&self.first)
+        )
+    }
+
+    /// 读回 `to_json` 写的：没有工作树编号时认不出
+    fn from_json(text: &str) -> Option<(String, AutoName)> {
+        let j = Json::parse(text)?;
+        let id = j.get("id").str().filter(|id| !id.is_empty())?.to_string();
+        let text = |k: &str| j.get(k).str().unwrap_or_default().to_string();
+        let auto = AutoName {
+            name: text("name"),
+            at: j.get("at").num().unwrap_or(0.0) as i64,
+            branch: text("branch"),
+            sessions: j.get("sessions").arr().iter().filter_map(Json::str).map(String::from).collect(),
+            first: text("first"),
+            orca: j.get("orca").str().map(String::from),
+        };
+        Some((id, auto))
     }
 }
 
@@ -159,6 +210,14 @@ impl Config {
             self.names.insert(id.to_string(), clean);
         }
         self.names.get(id) != before.as_ref()
+    }
+
+    /// 工作树 `id` 显示的简短名，和它是不是自动取的：手动改的优先，其次是自动取到的（模型说没有可取的不算）；都没有时为空
+    pub fn shown_name(&self, id: &str) -> Option<(&str, bool)> {
+        if let Some(name) = self.names.get(id) {
+            return Some((name, false));
+        }
+        self.autos.get(id).filter(|a| !a.name.is_empty()).map(|a| (a.name.as_str(), true))
     }
 }
 
@@ -222,6 +281,12 @@ impl Config {
                 ("sleep", hours) => c.policy.sleep_hours = hours.parse().ok().filter(|h| SLEEP_CHOICES.contains(h)),
                 ("hidemerged", "on") => c.policy.hide_merged = true,
                 ("safedelete", "off") => c.policy.safe_delete = false,
+                ("autoname", "on") => c.auto_name = true,
+                ("auto", _) => {
+                    if let Some((id, auto)) = AutoName::from_json(value) {
+                        c.autos.entry(id).or_insert(auto);
+                    }
+                }
                 ("place", _) => {
                     let mut parts = value.split('|');
                     let mon = parts.next().unwrap_or_default();
@@ -239,7 +304,7 @@ impl Config {
     }
 
     /// 把设置写成配置文件的文字：只写手动选过的主题和语言、选了的静默省电、记住过的位置、改过的简短名、开过的专用终端、
-    /// 隐藏的、回收站里的、和默认不同的托管策略，以及编排过的项目；用 `parse` 读回来与原来相等
+    /// 隐藏的、回收站里的、和默认不同的托管策略、开了的自动取名和自动取名的记录，以及编排过的项目；用 `parse` 读回来与原来相等
     pub fn to_text(&self) -> String {
         let mut s = String::new();
         if let Some(dark) = self.theme {
@@ -277,6 +342,12 @@ impl Config {
         }
         if !self.policy.safe_delete {
             s += "safedelete|off\n";
+        }
+        if self.auto_name {
+            s += "autoname|on\n";
+        }
+        for (id, a) in &self.autos {
+            s += &format!("auto|{}\n", a.to_json(id));
         }
         s + &self.deck.to_text()
     }
@@ -403,6 +474,29 @@ mod tests {
         c.bin.push(Binned { id: r"p-a::C:\src\gone".into(), label: "旧的 | 实验".into(), at: 1_700_000_000_000 });
         c.policy = Policy { sleep_hours: Some(4), hide_merged: true, safe_delete: false };
         assert_eq!(Config::parse(&c.to_text()), c);
+        // 自动取名的开关和记录（名字、分支、提问里可以有竖线、引号、换行；没写过 Orca 卡片的为空）也照样读回来
+        c.auto_name = true;
+        let auto = AutoName { name: "缓存 | 层".into(), at: 1_796_000_000_123, branch: "feat/a|b".into(), sessions: vec!["s1".into(), "s2".into()], first: "加 \"缓存\"\n再测".into(), orca: Some("缓存层".into()) };
+        c.autos.insert(r"p-a::C:\src\feat".into(), auto);
+        c.autos.insert("wt-3".into(), AutoName::default());
+        assert_eq!(Config::parse(&c.to_text()), c);
+    }
+
+    #[test]
+    fn a_manual_name_wins_over_the_automatic_one_and_an_empty_automatic_name_shows_nothing() {
+        let mut c = Config::default();
+        assert_eq!(c.shown_name("wt-1"), None);
+        c.autos.insert("wt-1".into(), AutoName { name: "自动的".into(), ..Default::default() });
+        c.autos.insert("wt-2".into(), AutoName::default());
+        assert_eq!(c.shown_name("wt-1"), Some(("自动的", true)));
+        assert_eq!(c.shown_name("wt-2"), None, "模型说没有可取的");
+        c.set_name("wt-1", "手动的");
+        assert_eq!(c.shown_name("wt-1"), Some(("手动的", false)));
+        // 认不出的自动取名行（不是 JSON、没有编号）跳过；同一个编号两行只认第一行
+        let read = Config::parse("auto|nope\nauto|{\"name\":\"x\"}\nauto|{\"id\":\"a\",\"name\":\"一\"}\nauto|{\"id\":\"a\",\"name\":\"二\"}\nautoname|yes\n");
+        assert_eq!(read.autos.len(), 1);
+        assert_eq!(read.autos["a"].name, "一");
+        assert!(!read.auto_name);
     }
 
     #[test]

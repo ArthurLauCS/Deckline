@@ -84,6 +84,7 @@ pub enum Opt {
     Theme,
     Motion,
     Lang,
+    AutoName,
 }
 
 /// 可点击的区域
@@ -330,6 +331,8 @@ pub struct Scene<'a> {
     pub popover: bool,
     /// 静默省电：高亮都静止地画，不放动效图层
     pub calm: bool,
+    /// 自动取名开着（设置弹层里显示）
+    pub auto_name: bool,
     pub drawer: Option<Drawer<'a>>,
     pub manage: Option<Manage<'a>>,
     /// 隐藏了几个工作树（为 0 时底栏没有「显示隐藏」），和「显示隐藏」开着没有
@@ -356,6 +359,7 @@ impl<'a> Scene<'a> {
             counts: Counts::default(),
             popover: false,
             calm: false,
+            auto_name: false,
             drawer: None,
             manage: None,
             hidden: 0,
@@ -894,8 +898,8 @@ fn topbar(p: &P, w: f32, hover: Option<&Hit>, popover: bool) {
     });
 }
 
-/// 设置弹层里的三项，从上到下：界面主题、高亮模式、语言
-const OPTS: [Opt; 3] = [Opt::Theme, Opt::Motion, Opt::Lang];
+/// 设置弹层里的四项，从上到下：界面主题、高亮模式、语言、自动取名
+const OPTS: [Opt; 4] = [Opt::Theme, Opt::Motion, Opt::Lang, Opt::AutoName];
 
 /// 设置弹层的位置：顶栏下面，右缘和设置按钮对齐；`w` 是窗口宽
 fn popover_rect(w: f32) -> D2D_RECT_F {
@@ -911,11 +915,12 @@ fn opt_rect(pop: &D2D_RECT_F, i: usize) -> D2D_RECT_F {
 }
 
 /// 弹层里一项的名字和现在的值。语言一项的名字在两种语言下都是「语言/Language」，值总是本来的写法，换到看不懂的语言也找得回来
-fn opt_words(o: Opt, dark: bool, calm: bool) -> (&'static str, &'static str) {
+fn opt_words(o: Opt, dark: bool, calm: bool, auto_name: bool) -> (&'static str, &'static str) {
     match o {
         Opt::Theme => (tr("界面主题", "Theme"), if dark { tr("暗色", "Dark") } else { tr("亮色", "Light") }),
         Opt::Motion => (tr("高亮模式", "Highlight"), if calm { tr("静默省电", "Still") } else { tr("柔和呼吸", "Breathing") }),
         Opt::Lang => ("语言/Language", if crate::config::is_en() { "English" } else { "中文/Chinese" }),
+        Opt::AutoName => (tr("自动取名", "Auto names"), if auto_name { tr("开", "On") } else { tr("关", "Off") }),
     }
 }
 
@@ -929,8 +934,8 @@ fn shadow(p: &P, rc: &D2D_RECT_F) {
     }
 }
 
-/// 设置弹层：浮在列表上的小面板，三项各占一行，左边是名字，右边是现在的值（次要色）；悬停的那项抬亮
-fn popover(p: &P, w: f32, calm: bool, hover: Option<&Hit>) {
+/// 设置弹层：浮在列表上的小面板，四项各占一行，左边是名字，右边是现在的值（次要色）；悬停的那项抬亮
+fn popover(p: &P, w: f32, calm: bool, auto_name: bool, hover: Option<&Hit>) {
     let pop = popover_rect(w);
     shadow(p, &pop);
     p.fill_round(&pop, R_POP, p.theme.popover);
@@ -940,7 +945,7 @@ fn popover(p: &P, w: f32, calm: bool, hover: Option<&Hit>) {
         if hover == Some(&Hit::Opt(o)) {
             p.fill_round(&rc, R_CTRL, p.theme.raised);
         }
-        let (name, value) = opt_words(o, p.theme.dark, calm);
+        let (name, value) = opt_words(o, p.theme.dark, calm, auto_name);
         let value_w = p.fonts.width(value, &p.fonts.soft);
         let value_left = rc.right - POP_ITEM_PAD_X - value_w;
         p.put(name, &p.fonts.soft, &rect(rc.left + POP_ITEM_PAD_X, rc.top, value_left - ITEM_GAP, rc.bottom), p.theme.text);
@@ -2283,6 +2288,8 @@ struct Kv {
     value: String,
     mono: bool,
     weak: bool,
+    /// 值后面的次要色小字（自动取的简短名标「自动」）
+    tag: Option<&'static str>,
     rc: D2D_RECT_F,
 }
 
@@ -2334,15 +2341,15 @@ fn sheet(p: &P, d: &Drawer, size: (f32, f32)) -> Sheet {
     let heading = rect(il, info_top + INFO_PAD, ir, info_top + INFO_PAD + INFO_TITLE_H);
     let mut y = heading.bottom + SHEET_BTN_GAP;
     let mut kvs = Vec::new();
-    let mut kv = |key: &'static str, value: String, mono: bool, weak: bool| {
-        kvs.push(Kv { key, value, mono, weak, rc: rect(il + KV_KEY_W, y, ir, y + KV_H) });
+    let mut kv = |key: &'static str, value: String, mono: bool, weak: bool, tag: Option<&'static str>| {
+        kvs.push(Kv { key, value, mono, weak, tag, rc: rect(il + KV_KEY_W, y, ir, y + KV_H) });
         y += KV_H;
     };
     let name = if r.named { r.title.clone() } else { tr("未取名 · 单击修改", "Not named · click to rename").to_string() };
-    kv(name_key, name, false, !r.named);
-    kv(dir_key, r.dir.clone(), true, false);
+    kv(name_key, name, false, !r.named, r.auto.then(|| tr("自动", "Auto")));
+    kv(dir_key, r.dir.clone(), true, false, None);
     if let Some(branch) = &r.branch {
-        kv(branch_key, branch.clone(), true, false);
+        kv(branch_key, branch.clone(), true, false, None);
     }
     let btn_top = y + SHEET_BTN_GAP;
     let mut x = il;
@@ -2354,7 +2361,8 @@ fn sheet(p: &P, d: &Drawer, size: (f32, f32)) -> Sheet {
     };
     button(Hit::Term(r.jump.clone()), jump, true);
     button(Hit::NameField(r.id.clone()), rename, false);
-    if r.named {
+    // 只有手动取的能清掉（清掉后自动取名可以再给它取）；自动取的要换就改名
+    if r.named && !r.auto {
         button(Hit::ClearName(r.id.clone()), clear, false);
     }
     // 主工作区不能隐藏
@@ -2467,7 +2475,15 @@ fn drawer(p: &P, d: &Drawer, s: &Sheet, size: (f32, f32), hover: Option<&Hit>) {
             p.fill_round(&rect(kv.rc.left - ROW_BTN_PAD_X, kv.rc.top + 1.0, kv.rc.right, kv.rc.bottom - 1.0), R_CTRL, p.theme.raised);
         }
         let font = if kv.mono { &p.fonts.line2 } else { &p.fonts.info };
-        p.put(&kv.value, font, &kv.rc, if kv.weak { p.theme.muted } else { p.theme.text });
+        let mut value_rc = kv.rc;
+        if let Some(tag) = kv.tag {
+            // 小字紧跟在值后面；值太长时先给小字留出位置，值截短
+            let tag_w = p.fonts.width(tag, &p.fonts.tag);
+            value_rc.right -= tag_w + ITEM_GAP;
+            let x = value_rc.left + p.fonts.width(&kv.value, font).min(value_rc.right - value_rc.left) + ITEM_GAP;
+            p.put(tag, &p.fonts.tag, &rect(x, kv.rc.top, x + tag_w + TEXT_SLACK, kv.rc.bottom), p.theme.muted);
+        }
+        p.put(&kv.value, font, &value_rc, if kv.weak { p.theme.muted } else { p.theme.text });
     }
     for b in &s.buttons {
         sheet_button(p, &b.rc, b.word, b.primary, hover == Some(&b.hit));
@@ -2927,7 +2943,7 @@ pub fn draw(p: &P, scene: &Scene, online: bool, notice: Option<&str>, scroll: f3
     toolbar(p, &tabs, w, scene.filter, lit);
     statusbar(p, scene, online, notice, bottom, w, lit);
     if scene.popover {
-        popover(p, w, scene.calm, lit);
+        popover(p, w, scene.calm, scene.auto_name, lit);
     }
     if let (Some(d), Some(s)) = (&scene.drawer, &sheet) {
         drawer(p, d, s, size, lit);
@@ -3422,7 +3438,7 @@ mod tests {
             assert!(distance(gap, surface) * 2 < distance(ring, surface), "齿轮中间是按钮底色，暗色 {dark}：{gap:?} {ring:?}");
             assert!(matches!(hit_at(&frame.hits, 300.0, row_y), Some(Hit::Row(_))));
 
-            // 弹层开着：三项从上到下；设置按钮再点一下收起；别处（列表、筛选栏、最小化）都只是收起弹层
+            // 弹层开着：四项从上到下；设置按钮再点一下收起；别处（列表、筛选栏、最小化）都只是收起弹层
             let open = Scene { popover: true, ..Scene::still(&b) };
             let (frame, pixels) = render(size, dark, |p| draw(p, &open, true, None, 0.0, None, size));
             let pop = popover_rect(size.0);
@@ -3443,14 +3459,17 @@ mod tests {
 
     #[test]
     fn option_values_name_the_current_setting_and_language_stays_findable_in_both_languages() {
-        assert_eq!(opt_words(Opt::Theme, true, false), ("界面主题", "暗色"));
-        assert_eq!(opt_words(Opt::Theme, false, false).1, "亮色");
-        assert_eq!(opt_words(Opt::Motion, true, false), ("高亮模式", "柔和呼吸"));
-        assert_eq!(opt_words(Opt::Motion, true, true).1, "静默省电");
-        assert_eq!(opt_words(Opt::Lang, true, false), ("语言/Language", "中文/Chinese"));
+        assert_eq!(opt_words(Opt::Theme, true, false, false), ("界面主题", "暗色"));
+        assert_eq!(opt_words(Opt::Theme, false, false, false).1, "亮色");
+        assert_eq!(opt_words(Opt::Motion, true, false, false), ("高亮模式", "柔和呼吸"));
+        assert_eq!(opt_words(Opt::Motion, true, true, false).1, "静默省电");
+        assert_eq!(opt_words(Opt::Lang, true, false, false), ("语言/Language", "中文/Chinese"));
+        assert_eq!(opt_words(Opt::AutoName, true, false, false), ("自动取名", "关"));
+        assert_eq!(opt_words(Opt::AutoName, true, false, true).1, "开");
         crate::config::set_lang(Some(true));
-        assert_eq!(opt_words(Opt::Lang, true, false), ("语言/Language", "English"));
-        assert_eq!(opt_words(Opt::Motion, true, true), ("Highlight", "Still"));
+        assert_eq!(opt_words(Opt::Lang, true, false, false), ("语言/Language", "English"));
+        assert_eq!(opt_words(Opt::Motion, true, true, false), ("Highlight", "Still"));
+        assert_eq!(opt_words(Opt::AutoName, true, false, true), ("Auto names", "On"));
         crate::config::set_lang(Some(false));
     }
 

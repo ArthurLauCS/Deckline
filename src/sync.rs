@@ -1,7 +1,7 @@
 //! 后台同步：周期向 Orca 要工作树和项目，拼出完整状态，有变化才交给界面线程；单击一行时替界面让 Orca 跳过去。
 //! 对 Orca 的调用都在这个线程里排成一条线，界面线程从不等管道。
 //! 通用对话栏发话、开启工作树要等 Orca 启动代理、建工作树，可能要好几秒：各自另起一个线程、单独连一次 Orca 去做，不耽误同步。
-//! 托管的休眠、删除前查工作区、删除、查已合并也一样（`Work`）。
+//! 托管的休眠、删除前查工作区、删除、查已合并，和自动取名（要调模型）也一样（`Work`）。
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
@@ -16,6 +16,7 @@ use crate::compose::Outcome;
 use crate::config::{paren, tr};
 use crate::json::{Json, quote};
 use crate::model::{self, ChatAt, Group, Jump, Repo, Snapshot, Worktree};
+use crate::naming::{self, Ask, AskFail, Job, Took};
 use crate::orca::{self, Call, Fail};
 
 /// 后台线程送出结果后发给窗口的消息：只是叫醒界面线程去通道里取结果
@@ -77,6 +78,8 @@ pub enum Work {
     Remove(Tend),
     /// 查这些工作树的分支里还有没有要合并的东西（Orca 自己的清理扫描，见 `scan`）
     Scan(Vec<String>),
+    /// 给一个工作树自动取名：问模型，取到的写到 Orca 卡片上（见 `name`）
+    Name(Job),
 }
 
 /// 界面线程发给后台线程的请求
@@ -140,6 +143,8 @@ pub enum Msg {
     Merged(Vec<String>),
     /// `deckline` 命令：请求的那一行，和把回复交回给管道线程的通道
     Cli(String, Sender<String>),
+    /// 一个工作树的自动取名做完：它的依据和结果
+    AutoNamed(Job, Took),
 }
 
 /// 发话、开启工作树时 Orca 回的结果最多等多久：建工作树要跑 Git 和准备脚本
@@ -249,6 +254,7 @@ impl Work {
             Work::Clean(t) => t.clean(rt),
             Work::Remove(t) => t.remove(rt),
             Work::Scan(ids) => scan(rt, ids),
+            Work::Name(job) => name(rt, job, &naming::ask),
         }
     }
 
@@ -261,6 +267,7 @@ impl Work {
             Work::Clean(t) => Msg::Checked(t.clone(), Err(offline())),
             Work::Remove(t) => Msg::Removed(t.clone(), Err(Unremoved::Offline)),
             Work::Scan(_) => Msg::Merged(Vec::new()),
+            Work::Name(job) => Msg::AutoNamed(job.clone(), Took::Failed(offline())),
         }
     }
 }
@@ -328,6 +335,41 @@ fn scan<R: Call>(rt: &mut R, ids: &[String]) -> Msg {
         found.extend(done.filter_map(|c| c.get("worktreeId").str().map(String::from)));
     }
     Msg::Merged(found)
+}
+
+/// 给一个工作树自动取名：问模型（`ask`）读出名字；取到了就看要不要写到 Orca 卡片的标题上（见 `write_card`）
+fn name<R: Call>(rt: &mut R, job: &Job, ask: &Ask) -> Msg {
+    let took = match naming::take(job, ask) {
+        Ok(name) if name.is_empty() => Took::Named { name, orca: job.orca.clone() },
+        Ok(name) => {
+            let orca = write_card(rt, job, &name);
+            Took::Named { name, orca }
+        }
+        Err(AskFail::NoClaude) => Took::NoClaude,
+        Err(AskFail::Failed(why)) => Took::Failed(why),
+    };
+    Msg::AutoNamed(job.clone(), took)
+}
+
+/// 把自动取的名字写到 Orca 卡片的标题上，返回之后 Deckline 写在卡片上的名字。卡片已经是这个名字的，当作 Deckline 写的；
+/// 卡片是自动命名（显示分支名），或者标题还是 Deckline 上次写的，才写；否则是用户手动改过，以后不再写（为空）。
+/// 查不到、写不进时记录不变，下次取名再试
+fn write_card<R: Call>(rt: &mut R, job: &Job, name: &str) -> Option<String> {
+    let selector = quote(&format!("id:{}", job.id));
+    let Ok(shown) = rt.call(orca::WORKTREE_SHOW, &format!("{{\"worktree\":{selector}}}")) else { return job.orca.clone() };
+    let card = shown.get("worktree");
+    let current = card.get("displayName").str();
+    if current == Some(name) {
+        return Some(name.to_string());
+    }
+    let ours = card.get("displayNameMode").str() == Some("automatic") || (job.orca.is_some() && current == job.orca.as_deref());
+    if !ours {
+        return None;
+    }
+    match rt.call(orca::WORKTREE_SET, &format!("{{\"worktree\":{selector},\"displayName\":{}}}", quote(name))) {
+        Ok(_) => Some(name.to_string()),
+        Err(_) => job.orca.clone(),
+    }
 }
 
 impl Say {
@@ -1235,6 +1277,68 @@ mod tests {
         say(&s, orca::WORKTREE_SLEEP, r#"{"worktreeId":"w","failure":"terminal_worktree_sleep_still_live"}"#);
         let Msg::Slept(_, result) = work_on(&s, &Work::Sleep(tend())) else { panic!() };
         assert!(result.unwrap_err().contains("still_live"));
+    }
+
+    /// 一个取名的活：Deckline 上次写在卡片上的是 `orca`
+    fn job(orca: Option<&str>) -> Job {
+        Job { id: "wt-a".into(), project: "demo".into(), path: r"C:\src\a".into(), branch: "feat/cache".into(), first: "加缓存".into(), prompt: String::new(), reply: String::new(), sessions: vec![], orca: orca.map(String::from) }
+    }
+
+    /// Orca 卡片现在的命名方式和标题
+    fn card(s: &Rc<RefCell<Script>>, mode: &str, title: &str) {
+        say(s, orca::WORKTREE_SHOW, &format!("{{\"worktree\":{{\"displayNameMode\":{},\"displayName\":{}}}}}", quote(mode), quote(title)));
+    }
+
+    /// 给 `job` 取名，模型回 `reply`
+    fn named(s: &Rc<RefCell<Script>>, job: &Job, reply: &'static str) -> Took {
+        let Msg::AutoNamed(back, took) = name(&mut Fake(s.clone()), job, &move |_, _| Ok(reply.to_string())) else { panic!() };
+        assert_eq!(&back, job);
+        took
+    }
+
+    #[test]
+    fn the_orca_card_is_written_while_it_is_automatic_or_still_ours_and_never_after_the_user_renamed_it() {
+        // 卡片自动命名（显示分支名）：写上，记下
+        let s = script();
+        card(&s, "automatic", "feat/cache");
+        say(&s, orca::WORKTREE_SET, "{}");
+        assert_eq!(named(&s, &job(None), "缓存层\n"), Took::Named { name: "缓存层".into(), orca: Some("缓存层".into()) });
+        assert_eq!(calls(&s)[1], call(orca::WORKTREE_SET, r#"{"worktree":"id:wt-a","displayName":"缓存层"}"#));
+        // 标题还是 Deckline 上次写的：换成新名字
+        let s = script();
+        card(&s, "fixed", "旧名字");
+        say(&s, orca::WORKTREE_SET, "{}");
+        assert_eq!(named(&s, &job(Some("旧名字")), "新名字"), Took::Named { name: "新名字".into(), orca: Some("新名字".into()) });
+        // 卡片已经是这个名字（记录丢了也一样）：当作 Deckline 写的，不再写
+        let s = script();
+        card(&s, "fixed", "新名字");
+        assert_eq!(named(&s, &job(None), "新名字"), Took::Named { name: "新名字".into(), orca: Some("新名字".into()) });
+        assert_eq!(calls(&s).len(), 1);
+        // 用户手动改过：只查不写，以后也不写；Deckline 里的名字照样取
+        let s = script();
+        card(&s, "fixed", "用户起的");
+        assert_eq!(named(&s, &job(Some("旧名字")), "新名字"), Took::Named { name: "新名字".into(), orca: None });
+        assert_eq!(calls(&s).len(), 1);
+        // 查不到卡片、写不进：Deckline 的名字照取，卡片的记录不变，下次再试
+        let s = script();
+        fail(&s, orca::WORKTREE_SHOW);
+        assert_eq!(named(&s, &job(Some("旧名字")), "新名字"), Took::Named { name: "新名字".into(), orca: Some("旧名字".into()) });
+        let s = script();
+        card(&s, "automatic", "feat/cache");
+        refuse(&s, orca::WORKTREE_SET, "selector_not_found");
+        assert_eq!(named(&s, &job(None), "新名字"), Took::Named { name: "新名字".into(), orca: None });
+    }
+
+    #[test]
+    fn nothing_to_name_no_claude_and_bad_replies_leave_the_card_alone() {
+        let s = script();
+        assert_eq!(named(&s, &job(Some("x")), "无"), Took::Named { name: String::new(), orca: Some("x".into()) });
+        assert!(matches!(named(&s, &job(None), "I cannot tell"), Took::Failed(_)));
+        let Msg::AutoNamed(_, took) = name(&mut Fake(s.clone()), &job(None), &|_, _| Err(AskFail::NoClaude)) else { panic!() };
+        assert_eq!(took, Took::NoClaude);
+        assert!(calls(&s).is_empty());
+        // 连不上 Orca：算没成，过一阵再试
+        assert!(matches!(Work::Name(job(None)).unreachable(), Msg::AutoNamed(_, Took::Failed(_))));
     }
 
     #[test]

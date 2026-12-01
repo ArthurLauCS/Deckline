@@ -15,8 +15,9 @@ use std::time::{Duration, Instant};
 const HELP: &str = "deckline — manage Orca worktrees through the running Deckline / 经运行中的 Deckline 管理 Orca 工作树
 
   deckline list                 list worktrees / 列出工作树
-  deckline name <short name>    set the short name shown in Deckline / 取 Deckline 里显示的简短名
-  deckline name --clear         clear it / 清掉简短名
+  deckline name <short name>    set the short name shown in Deckline; auto naming leaves it alone from then on
+                                取 Deckline 里显示的简短名；之后自动取名不再改它
+  deckline name --clear         clear it; auto naming may name it again / 清掉简短名，自动取名可以再给它取
   deckline hide | show          hide or show it in Deckline / 在 Deckline 里隐藏、显示
   deckline sleep                ask Orca to sleep it / 请 Orca 休眠它
   deckline delete               delete it: 24 h in Deckline's bin first, then Orca removes it (no force, branch kept)

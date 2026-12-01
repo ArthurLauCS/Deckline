@@ -8,7 +8,8 @@
 //! 轻量聊天发给项目主工作区里的专用终端，也能开启一个新工作树并交给代理任务（文件夹项目只能聊天）。
 //! 行里的「确认」和单击这一行一样，「详情」打开抽屉：看这个工作树的各个代理会话并跳过去，给它起简短名。
 //! 窗口拖到哪、拉多大，下次启动照旧（关闭和最小化时也记一次）；顶栏的设置弹层里换主题（默认跟随系统深浅色）、
-//! 高亮模式（柔和呼吸或静默省电）和界面语言（中文或英文），都记住。
+//! 高亮模式（柔和呼吸或静默省电）、界面语言（中文或英文）和自动取名（默认关），都记住。
+//! 自动取名开着时，代理一轮回复结束，Deckline 用 Claude Code 给附加工作树取简短名，也写到 Orca 卡片的标题上（`naming`）；手动改的名字锁定。
 //! 托管：任何终端里的 `deckline` 命令（`src/bin/deckline-cli.rs`）经本机命名管道（`pipe`）请 Deckline 给工作树取名、隐藏、显示、
 //! 休眠、删除（先进 24 小时回收站）；顶栏「托管」抽屉里开闲置自动休眠、已合并自动隐藏，看最近操作并撤销。
 //! 隐藏的行默认不在列表里，底栏的「显示隐藏」把它们淡着显示出来；底栏右端还有 Deckline 自己的内存占用。
@@ -23,6 +24,7 @@ mod json;
 mod link;
 mod manage;
 mod model;
+mod naming;
 mod orca;
 mod pipe;
 mod sync;
@@ -192,6 +194,8 @@ pub struct App {
     flashes: Vec<(String, bool, FlashKind, Instant)>,
     /// 底栏右端的占用（每分钟更新）
     usage: String,
+    /// 自动取名：记下的首轮提问、在取的这一批、没取成的
+    namer: naming::Namer,
 }
 
 /// 双击要认的单击对象：一行（按工作树编号认）、一个项目的通用对话栏（按项目编号认）、一个分组名（按分组编号认），
@@ -486,6 +490,7 @@ impl App {
                 counts: self.counts,
                 popover: self.popover,
                 calm: self.cfg.calm,
+                auto_name: self.cfg.auto_name,
                 drawer,
                 manage: self.manage_view(),
                 hidden: self.hidden,
@@ -695,10 +700,12 @@ impl App {
                 self.last_click = Some((Clicked::Overlay, at));
             }
             Some(Hit::NameField(id)) => self.edit_name(&id),
+            // 清掉手动的简短名：之后自动取名可以再给它取
             Some(Hit::ClearName(id)) => {
                 if self.cfg.set_name(&id, "") {
                     config::save(&self.data, &self.cfg);
                     self.refresh_cards();
+                    self.name_due();
                 }
             }
             Some(Hit::Settings) => {
@@ -826,7 +833,7 @@ impl App {
     }
 
     /// 设置弹层里的一项换成另一个值并存进设置：主题换成另一套（之后不再跟随系统），高亮在柔和呼吸和静默省电之间换，
-    /// 语言在中文和英文之间换（列表里的文字随之重算）
+    /// 语言在中文和英文之间换（列表里的文字随之重算），自动取名开、关
     fn toggle(&mut self, o: Opt) {
         match o {
             Opt::Theme => self.cfg.theme = Some(!self.theme.dark),
@@ -837,10 +844,13 @@ impl App {
                 config::set_lang(Some(en));
                 self.refresh_cards();
             }
+            Opt::AutoName => self.cfg.auto_name = !self.cfg.auto_name,
         }
         config::save(&self.data, &self.cfg);
         self.retheme();
         self.invalidate();
+        // 刚打开：已经有对话、还没取过名的马上补取
+        self.name_due();
     }
 
     /// 换一个筛选：列表照它重排，滚回顶上
@@ -902,8 +912,9 @@ impl App {
         );
     }
 
-    /// 改工作树 `id` 的简短名：在详情抽屉的简短名那一格上盖一个输入框，里面是现在的简短名（没改过时是空的）；
-    /// 改好的名字经通道送回来再存。输入框已经开着、这一帧里看不到那一格时什么都不做
+    /// 改工作树 `id` 的简短名：在详情抽屉的简短名那一格上盖一个输入框，里面是现在的简短名（手动的或自动取的，都没有时是空的）；
+    /// 改好的名字经通道送回来再存；原样没改就关掉的不送（自动取的名字原样关掉不算手动改名，不锁定）。
+    /// 输入框已经开着、这一帧里看不到那一格时什么都不做
     fn edit_name(&mut self, id: &str) {
         if self.renaming {
             return;
@@ -917,14 +928,14 @@ impl App {
             font_px: (SIZE_INFO * s).round() as i32,
             bold: false,
             colors: [rgb(self.theme.raised), rgb(self.theme.text), rgb(self.theme.accent)],
-            text: self.cfg.names.get(id).cloned().unwrap_or_default(),
+            text: self.cfg.shown_name(id).map(|(name, _)| name.to_string()).unwrap_or_default(),
             live: false,
         };
-        let (tx, hwnd, wid) = (self.tx.clone(), self.hwnd.0 as usize, id.to_string());
+        let (tx, hwnd, wid, before) = (self.tx.clone(), self.hwnd.0 as usize, id.to_string(), req.text.clone());
         self.renaming = (self.ask)(
             &req,
             Box::new(move |text| {
-                sync::deliver(&tx, Msg::Named(wid, text), hwnd);
+                sync::deliver(&tx, Msg::Named(wid, text.filter(|t| t.trim() != before.trim())), hwnd);
             }),
         );
     }
@@ -1033,18 +1044,20 @@ impl App {
 
     /// 由 Orca 交来的完整状态算出卡片（简短名、专用终端、隐藏都算上），和其中隐藏的工作树有几个
     fn cards_of(&self, snap: &Snapshot) -> (Vec<Card>, usize) {
-        let mut cards = model::build_cards(snap, now_ms(), &self.cfg.names, &self.cfg.chats);
+        let mut cards = model::build_cards(snap, now_ms(), &|id| self.cfg.shown_name(id), &self.cfg.chats);
         let hidden = model::hide_rows(&mut cards, &self.cfg.hidden, self.show_hidden);
         (cards, hidden)
     }
 
-    /// 托管改了设置或日志：存下来，重算卡片，重画（抽屉里的内容也跟着变）；详情抽屉里的工作树被藏起来了就关上抽屉
+    /// 托管改了设置或日志：存下来，重算卡片，重画（抽屉里的内容也跟着变）；详情抽屉里的工作树被藏起来了就关上抽屉。
+    /// 简短名可能清掉了：看有没有该自动取名的
     fn persist(&mut self) {
         config::save(&self.data, &self.cfg);
         self.log.save(&self.data);
         self.refresh_cards();
         self.close_gone_drawer();
         self.invalidate();
+        self.name_due();
     }
 
     /// 详情抽屉里的工作树不在列表里了（被藏起来，或从 Orca 删掉了）：关上抽屉。托管抽屉不受影响
@@ -1331,6 +1344,47 @@ impl App {
         }
     }
 
+    /// 看有没有该自动取名的（Orca 每次交来新状态、每分钟、刚打开开关时）：记下首轮提问，有该取的就交给后台取一批。
+    /// Orca 不在线、还没有状态、开关关着、上一批没回来时不交
+    fn name_due(&mut self) {
+        let Some(snap) = self.snap.as_ref().filter(|_| self.online) else { return };
+        if let Some(job) = self.namer.next(snap, &self.cfg, now_ms())
+            && self.cmd.send(Cmd::Work(Work::Name(job))).is_err()
+        {
+            self.namer.abandon();
+        }
+    }
+
+    /// 一个工作树的自动取名回来了：取到的记进设置，名字变了的记日志、播扫光（这期间手动取过名的不记日志也不播）；
+    /// 这期间它从 Orca 没了、进了回收站的不记。找不到 Claude Code 时底栏说一次。之后看下一个
+    fn auto_named(&mut self, job: naming::Job, took: naming::Took) {
+        let now = now_ms();
+        match took {
+            naming::Took::Named { name, orca } => {
+                self.namer.finish(&job.id, true, now);
+                let gone = self.worktree(&job.id).is_none() || self.cfg.bin.iter().any(|b| b.id == job.id);
+                if !gone {
+                    if naming::record(&mut self.cfg, &job, &name, orca, now) && !self.cfg.names.contains_key(&job.id) {
+                        let label = self.label_of(&job.id);
+                        self.log.add(now, New { by: By::Auto, act: Act::Name, id: &job.id, label: &label, text: &name, before: None });
+                        self.sweep(&job.id);
+                    }
+                    // 存下来、重算卡片，接着看下一个
+                    return self.persist();
+                }
+            }
+            naming::Took::NoClaude => {
+                self.namer.finish(&job.id, false, now);
+                if self.namer.warn_once() {
+                    self.notice = Some(tr("没找到 Claude Code，自动取名没做", "Claude Code was not found; auto naming did nothing").to_string());
+                    self.invalidate();
+                }
+            }
+            naming::Took::Failed(_) => self.namer.finish(&job.id, false, now),
+        }
+        self.name_due();
+    }
+
     /// 底栏右端的占用：Deckline 自己的私有工作集
     fn update_usage(&mut self) {
         let usage = format!("{:.1} MB", sys::memory().private_working_set as f64 / 1_048_576.0);
@@ -1596,6 +1650,7 @@ impl App {
                     self.snap = Some(snap);
                     self.forget_vanished();
                     self.close_gone_drawer();
+                    self.name_due();
                 }
                 // 断线后保留最后的内容，由绘制整体变弱；底栏提示随断开消失，只显示「Orca 未运行」。正在拖的放弃
                 Msg::Offline => {
@@ -1611,7 +1666,8 @@ impl App {
                         self.reshape(|d| d.rename(&id, &text));
                     }
                 }
-                // 改简短名的输入框关了：改了就存，行和抽屉里的标题随之换（改成空的就回到自动的标题）
+                // 改简短名的输入框关了：改了就存成手动的名字（锁定），行和抽屉里的标题随之换；
+                // 改成空的就清掉手动的名字，回到自动取的名字（没有时是提问首句或目录名），自动取名可以再给它取
                 Msg::Named(id, text) => {
                     self.renaming = false;
                     if let Some(text) = text
@@ -1620,6 +1676,7 @@ impl App {
                         config::save(&self.data, &self.cfg);
                         self.refresh_cards();
                         self.sweep(&id);
+                        self.name_due();
                     }
                 }
                 Msg::Typed(text) => self.set_filter(Filter { query: text, ..self.filter.clone() }),
@@ -1676,6 +1733,7 @@ impl App {
                 Msg::Checked(t, result) => self.checked(t, result),
                 Msg::Removed(t, result) => self.removed(t, result),
                 Msg::Merged(ids) => self.merged(&ids),
+                Msg::AutoNamed(job, took) => self.auto_named(job, took),
             }
         }
         if changed {
@@ -1849,6 +1907,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 let a = app();
                 a.refresh_cards();
                 a.tend_policies();
+                a.name_due();
                 a.update_usage();
             }
             gfx::WM_APP_FRAME => app().beat(wp.0 != 0),
@@ -1961,7 +2020,7 @@ fn dump(out: &str) -> i32 {
     let code = match msg {
         Some(Msg::Data(snap)) => {
             let t = Instant::now();
-            let cards = model::build_cards(&snap, now_ms(), &Default::default(), &[]);
+            let cards = model::build_cards(&snap, now_ms(), &|_| None, &[]);
             s += &format!("{:<20} {:>7.2} ms\n", "build_cards", t.elapsed().as_secs_f64() * 1e3);
             let rows: usize = cards.iter().map(|c| c.rows.len()).sum();
             let agents: usize = cards.iter().flat_map(|c| &c.rows).map(|r| r.marks.len()).sum();
@@ -2141,6 +2200,7 @@ fn main() {
             tried: Vec::new(),
             flashes: Vec::new(),
             usage: String::new(),
+            namer: naming::Namer::default(),
         }));
         app().update_usage();
         SetTimer(Some(hwnd), MINUTE_TIMER, MINUTE_MS, None);
@@ -2395,6 +2455,7 @@ mod tests {
                 tried: Vec::new(),
                 flashes: Vec::new(),
                 usage: String::new(),
+                namer: naming::Namer::default(),
             };
             (app, cmd_rx, tx)
         }
@@ -2539,6 +2600,7 @@ mod tests {
             since: 1,
             handle: Some("term_1".into()),
             pane: "tab1:leaf1".into(),
+            session: "s-1".into(),
         };
         woke.projects[0].rows[0].agents.push(terminal);
         tx.send(Msg::Data(woke)).unwrap();
@@ -3221,11 +3283,14 @@ mod tests {
     thread_local! {
         /// 这个测试线程里要过的改名输入框
         static ASKED: std::cell::RefCell<Vec<input::Request>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// 这个测试线程里开过的改名输入框交回结果的办法（关框时调它）
+        static BOX_DONE: std::cell::RefCell<Vec<input::Done>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
     /// 测试用的「开改名输入框」：不开进程，只记下请求，当作开成了。结果由用例自己经通道送回
-    fn fake_ask(req: &input::Request, _done: input::Done) -> bool {
+    fn fake_ask(req: &input::Request, done: input::Done) -> bool {
         ASKED.with(|a| a.borrow_mut().push(req.clone()));
+        BOX_DONE.with(|d| d.borrow_mut().push(done));
         true
     }
 
@@ -3628,12 +3693,118 @@ mod tests {
             since: 0,
             handle: Some(handle.into()),
             pane: pane.into(),
+            session: pane.into(),
         }
     }
 
     /// 上次取过以来交给后台的发话、开启工作树
     fn work_sent(cmds: &Receiver<Cmd>) -> Vec<Work> {
         cmds.try_iter().filter_map(|c| if let Cmd::Work(w) = c { Some(w) } else { None }).collect()
+    }
+
+    /// 附加工作树 wt-feat（分支 feat/cache）里一个 Claude 会话 `session`：问过 `prompt`，状态 `state`
+    fn feat_with(session: &str, state: model::AgentState, prompt: &str) -> Snapshot {
+        let mut s = main_snap(vec![]);
+        let w = &mut s.projects[0].rows[1];
+        w.branch = "feat/cache".into();
+        w.agents = vec![model::Agent { state, prompt: prompt.into(), reply: "好了".into(), session: session.into(), ..claude_at("t1:l1", "term_1") }];
+        s
+    }
+
+    /// 上次取过以来交给后台的自动取名
+    fn name_jobs(cmds: &Receiver<Cmd>) -> Vec<naming::Job> {
+        work_sent(cmds).into_iter().filter_map(|w| if let Work::Name(job) = w { Some(job) } else { None }).collect()
+    }
+
+    #[test]
+    fn auto_naming_names_a_finished_worktree_records_logs_and_sweeps_and_a_manual_name_locks_it() {
+        let (mut app, cmds, tx) = test_app();
+        let _data = config::TempDir(app.data.clone());
+        // 开关关着：一轮结束了也不取
+        tx.send(Msg::Data(feat_with("s1", model::AgentState::Done, "加一层缓存"))).unwrap();
+        app.drain();
+        assert!(name_jobs(&cmds).is_empty());
+        // 打开开关：马上补取，开关存进设置；主工作区不取
+        app.toggle(Opt::AutoName);
+        assert!(config::load(&app.data).auto_name);
+        let jobs = name_jobs(&cmds);
+        assert_eq!(jobs.iter().map(|j| j.id.as_str()).collect::<Vec<_>>(), ["wt-feat"]);
+        assert_eq!((jobs[0].first.as_str(), jobs[0].branch.as_str()), ("加一层缓存", "feat/cache"));
+        // 这一批没回来：再来新状态也不再交
+        tx.send(Msg::Data(feat_with("s1", model::AgentState::Done, "再看看"))).unwrap();
+        app.drain();
+        assert!(name_jobs(&cmds).is_empty());
+        // 取到了：记进设置；行里和手动名一样不弱化，详情抽屉标「自动」；记一条「自动」的日志（不能撤销），播扫光
+        tx.send(Msg::AutoNamed(jobs[0].clone(), naming::Took::Named { name: "缓存层".into(), orca: Some("缓存层".into()) })).unwrap();
+        app.drain();
+        let row = app.cards[0].rows.iter().find(|r| r.id == "wt-feat").unwrap();
+        assert_eq!((row.title.as_str(), row.named, row.auto), ("缓存层", true, true));
+        assert_eq!(config::load(&app.data).autos["wt-feat"].orca.as_deref(), Some("缓存层"));
+        let e = app.log.entries.last().unwrap();
+        assert_eq!((e.by, e.act, e.text.as_str(), e.label.as_str()), (By::Auto, Act::Name, "缓存层", "demo-app-0 · 缓存层"));
+        assert!(!manage::can_undo(e, &app.cfg));
+        assert!(app.flashes.iter().any(|(id, _, kind, _)| id == "wt-feat" && *kind == FlashKind::Named));
+        // 依据没变：不再取
+        assert!(name_jobs(&cmds).is_empty());
+        // 输入框里原样留着自动取的名字关掉：不送回来，不算手动改名
+        put_on(&mut app, hidden_window((0, 0, 400, 900)));
+        app.paint();
+        click_on(&mut app, &Hit::Detail("wt-feat".into()), apart(0));
+        slid(&mut app);
+        click_on(&mut app, &Hit::NameField("wt-feat".into()), apart(1));
+        assert_eq!(asked()[0].text, "缓存层");
+        let done = BOX_DONE.with(|d| d.borrow_mut().pop()).expect("开了输入框");
+        done(Some(" 缓存层 ".into()));
+        app.drain();
+        assert!(app.cfg.names.is_empty() && !app.renaming);
+        // 手动改名：锁定，分支变了也不重取
+        tx.send(Msg::Named("wt-feat".into(), Some("我的名字".into()))).unwrap();
+        app.drain();
+        let mut moved = feat_with("s1", model::AgentState::Done, "加一层缓存");
+        moved.projects[0].rows[1].branch = "feat/other".into();
+        tx.send(Msg::Data(moved)).unwrap();
+        app.drain();
+        assert!(name_jobs(&cmds).is_empty());
+        // 命令清掉手动名：解锁，分支变了的马上重取
+        let (_, r) = cli(&mut app, &tx, &["name", "--clear", "-w", "wt-feat"], "");
+        assert!(r.is_some_and(|(ok, _)| ok));
+        let again = name_jobs(&cmds);
+        assert_eq!((again.len(), again[0].branch.as_str(), again[0].orca.as_deref()), (1, "feat/other", Some("缓存层")));
+    }
+
+    #[test]
+    fn without_claude_code_auto_naming_says_so_once_and_waits_before_trying_again() {
+        let (mut app, cmds, tx) = test_app();
+        let _data = config::TempDir(app.data.clone());
+        app.cfg.auto_name = true;
+        tx.send(Msg::Data(feat_with("s1", model::AgentState::Done, "加一层缓存"))).unwrap();
+        app.drain();
+        let jobs = name_jobs(&cmds);
+        tx.send(Msg::AutoNamed(jobs[0].clone(), naming::Took::NoClaude)).unwrap();
+        app.drain();
+        assert!(app.notice.as_deref().is_some_and(|n| n.contains("Claude Code")), "{:?}", app.notice);
+        assert!(app.cfg.autos.is_empty() && app.log.entries.is_empty());
+        // 过一阵才再试
+        app.name_due();
+        assert!(name_jobs(&cmds).is_empty());
+    }
+
+    #[test]
+    fn a_name_that_comes_back_for_a_worktree_removed_meanwhile_is_not_recorded() {
+        let (mut app, cmds, tx) = test_app();
+        let _data = config::TempDir(app.data.clone());
+        app.cfg.auto_name = true;
+        tx.send(Msg::Data(feat_with("s1", model::AgentState::Done, "加一层缓存"))).unwrap();
+        app.drain();
+        let jobs = name_jobs(&cmds);
+        // 取名期间它从 Orca 没了
+        let mut gone = main_snap(vec![]);
+        gone.projects[0].rows.retain(|w| w.id != "wt-feat");
+        tx.send(Msg::Data(gone)).unwrap();
+        app.drain();
+        tx.send(Msg::AutoNamed(jobs[0].clone(), naming::Took::Named { name: "缓存层".into(), orca: None })).unwrap();
+        app.drain();
+        assert!(app.cfg.autos.is_empty() && app.log.entries.is_empty());
     }
 
     /// 往界面送一条 `deckline` 命令（参数、当前目录）：返回等回复的那一头，和界面当场给的回复（要等 Orca 的当场没有）
