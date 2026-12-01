@@ -31,6 +31,7 @@ Uninstall Deckline from Windows **Settings → Apps**. Uninstalling removes `bin
 - **Local grouping and ordering**: Drag projects to reorder, drag one onto another to form a group, split groups, rename groups, or collapse sections. Grouping and order live locally in Deckline and do not modify Orca.
 - **General conversation bar and inline confirmation**: Each project has a **General** bar for quick chat (**Chat**) or starting a named worktree with Claude or AGY (**Chat / New tree**; folder projects offer quick chat only). Pending confirmation requests can be approved inline.
 - **Worktree details drawer**: Jump to any terminal belonging to a worktree, set or clear its short name, or hide/unhide it from the list.
+- **Auto names** (**Settings → Auto names**, Off by default): Requires Claude Code. When enabled, Deckline calls Claude Code (Haiku) after an agent finishes a turn to generate a concise Simplified Chinese short name (up to 12 characters) for linked worktrees and writes the same name to the matching Orca sidebar card title (skipping cards renamed manually in Orca). Main worktrees and folder projects are not auto-named. Renaming a worktree in the details drawer or via `deckline name <short name>` locks the name so auto naming leaves it alone; clearing it with **Clear name** or `deckline name --clear` allows auto naming again. Auto-named entries are tagged **Auto** in the details drawer.
 - **Claude automation drawer** (**Auto** in the top bar): Configure idle auto-sleep (Off / 1 / 2 / 4 / 8 h), automatic hiding of merged branches, and keeping deleted worktrees in a 24-hour bin before removal; view recent actions and undo them. Main worktrees and worktrees in **Confirm**, **Running**, or **Unread** states are never touched automatically.
 - **Themes, language, and status bar**: Light and dark themes (following the system by default), **Breathing** / **Still** highlight modes, and English / Simplified Chinese UI (the language setting always displays both languages so you can switch back easily). The bottom bar shows Deckline's own memory usage.
 
@@ -39,9 +40,9 @@ Uninstall Deckline from Windows **Settings → Apps**. Uninstalling removes `bin
 The `deckline` CLI can be run from any terminal or Claude session. It talks to the running Deckline instance over a local named pipe.
 
 ```text
-deckline list                   list worktrees
-deckline name <short name>      set the short name shown in Deckline
-deckline name --clear           clear the short name
+deckline list                   list worktrees (auto-named ones are marked "(auto-named)")
+deckline name <short name>      set the short name shown in Deckline (locks it from auto naming)
+deckline name --clear           clear the short name (allows auto naming again)
 deckline hide | show            hide or show the worktree in Deckline
 deckline sleep                  ask Orca to sleep the worktree
 deckline delete                 delete it: 24 h in Deckline's bin first, then Orca removes it (no force, branch kept)

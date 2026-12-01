@@ -31,6 +31,7 @@ Deckline 读取 Orca 本机的运行信息（`%APPDATA%\orca\orca-runtime.json`�
 - **本地编排与分组**：支持拖动排序、拖到一起成组、拆分分组、改组名与折叠；编排只保存在 Deckline 本地，不改动 Orca。
 - **通用对话栏与行内确认**：每个项目带一条**通用对话**栏，支持**快聊**，或带名字开启新工作树（**快聊 / 转树**，可选 Claude 或 AGY；文件夹项目仅支持快聊）。待确认请求支持在行内直接确认。
 - **工作树详情抽屉**：跳转到该工作树的各个终端、修改或清除简短名、隐藏或取消隐藏。
+- **自动取名**（设置中的**自动取名**，默认关闭）：需要本机已安装 Claude Code。开启后，代理结束一轮回复时，Deckline 会调用 Claude Code（Haiku）为附加工作树生成不超过 12 字的中文简短名，并同步写回 Orca 左侧卡片标题（已在 Orca 中手动改过名的卡片不覆盖）；主工作区和文件夹项目不自动取名。在详情抽屉改名或通过 `deckline name <简短名>` 设定的名字会锁定，自动取名不再改动；点**清除简短名**或运行 `deckline name --clear` 后可重新自动取名。自动取到的名字在详情抽屉中标有**自动**。
 - **Claude 托管抽屉**（顶栏**托管** / 英文界面为 **Auto**）：支持闲置自动休眠（关 / 1 / 2 / 4 / 8 小时）、已合并分支自动隐藏、删除先进 24 小时回收站，并可查看最近操作与撤销。主工作区，以及处于**待确认**、**运行中**、**完成未看**状态的工作树不会被自动处理。
 - **外观、语言与底栏**：提供暗色与亮色两套主题（默认跟随系统），支持**柔和呼吸** / **静默省电**两种高亮模式，支持中英双语（设置中入口固定显示为**语言/Language**）。底栏显示 Deckline 自身的内存占用。
 
@@ -39,9 +40,9 @@ Deckline 读取 Orca 本机的运行信息（`%APPDATA%\orca\orca-runtime.json`�
 可在任意终端或 Claude 会话中调用，通过本机命名管道交给运行中的 Deckline 执行：
 
 ```text
-deckline list                   列出工作树
-deckline name <简短名>           设置 Deckline 中显示的简短名
-deckline name --clear           清除简短名
+deckline list                   列出工作树（自动取名的标「(自动取名)」）
+deckline name <简短名>           设置 Deckline 中显示的简短名（锁定后自动取名不再改动）
+deckline name --clear           清除简短名（清除后可重新自动取名）
 deckline hide | show            在 Deckline 中隐藏或显示
 deckline sleep                  请 Orca 休眠该工作树
 deckline delete                 删除：先放入 Deckline 回收站 24 小时，再由 Orca 删除（不强删、保留分支）
