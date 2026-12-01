@@ -52,13 +52,13 @@ use compose::{Draft, Outcome};
 use config::{Config, Place, WorkArea, tr};
 use deck::{Deck, Key, Target};
 use manage::{Act, By, Command, New, Plan, Quick, Request};
-use model::{Card, Counts, Filter, Jump, Snapshot};
+use model::{Card, Counts, Filter, Jump, RowState, Snapshot};
 use sync::{Cmd, Msg, Tend, Unremoved, WM_APP_WAKE, Work};
 use theme::{
-    DRAG_START, DRAWER_SECS, EDGE_SPEED, EDGE_ZONE, MAKE_WAY_SECS, MOVE_SECS, NAME_BOX_H, RENAME_H, RENAME_PAD, ROW_BTN_PAD_X, ROW_H, SEARCH_ICON, SEARCH_ICON_GAP, SEARCH_PAD_X, SIZE_GROUP,
-    SIZE_INFO, SIZE_SOFT, STATUS_H, SWEEP_SECS, TOOLBAR_H, TOPBAR_H, Theme, WHEEL_STEP,
+    DRAG_START, DRAWER_SECS, EDGE_SPEED, EDGE_ZONE, MAKE_WAY_SECS, MOVE_SECS, NAME_BOX_H, RENAME_H, RENAME_PAD, ROW_BTN_PAD_X, ROW_H, SEARCH_PAD_X, SIZE_GROUP,
+    SIZE_INFO, SIZE_SOFT, STATUS_H, TOOLBAR_H, TOPBAR_H, Theme, WHEEL_STEP,
 };
-use view::{BinLine, Dragging, Drawer, Fonts, Hit, LogLine, Manage, Opt, Scene};
+use view::{BinLine, Dragging, Drawer, Flash, FlashKind, Fonts, Hit, LogLine, Manage, Opt, Scene};
 
 /// 窗口类名；再次启动时按它找到已开的窗口
 const CLASS: PCWSTR = w!("DecklineMain");
@@ -156,6 +156,8 @@ pub struct App {
     /// 在不在滚只看它：在滚时是滚动动画上一步的时刻，这时正好有一拍要着、还没到；没在滚时为空，上面两个位置相等。
     /// 只有 `wheel` 让它有值（开始滚），只有 `tick_scroll` 让它变空（停下）
     scroll_at: Option<Instant>,
+    /// 正按住滚动条的滑块拖：按下时鼠标离滑块上沿多远（DIP）；没在拖时为空
+    thumb_grab: Option<f32>,
     /// 跟着显示器刷新的节拍：滚动动画每一步都在显示器刷新时走
     pacer: gfx::Pacer,
     /// 列表内容的总高（DIP，来自最近一帧）
@@ -186,8 +188,8 @@ pub struct App {
     scanned: Option<Instant>,
     /// 休眠过（成功、失败都算）的工作树和当时的最近活动时间，每个工作树只留最近一次：活动变了才再自动休眠它（见 `manage::idle`）
     tried: Vec<(String, i64)>,
-    /// 正在扫光的行：工作树编号和开始的时刻
-    sweeps: Vec<(String, Instant)>,
+    /// 正在播的一闪而过的效果：工作树编号（第二项为真时是项目编号，效果在它的通用对话栏上）、种类、开始的时刻；每行只留最近一个
+    flashes: Vec<(String, bool, FlashKind, Instant)>,
     /// 底栏右端的占用（每分钟更新）
     usage: String,
 }
@@ -312,6 +314,34 @@ fn scale(hwnd: HWND) -> f32 {
 /// 托管的活交不出去时的说法：后台线程已经不在了
 fn worker_gone() -> &'static str {
     tr("Deckline 的后台线程不在了", "Deckline's worker is gone")
+}
+
+/// 状态刚变的行该播的效果：变成待确认的播到达（`Confirm`），一轮刚结束、变成完成未看的播到达（`Done`），
+/// 完成未看被看过（变成空闲或休眠）的播淡出（`Read`）。只比两次都在的行和通用对话栏；返回编号、是不是通用对话栏、种类
+fn arrivals(old: &[Card], new: &[Card]) -> Vec<(String, bool, FlashKind)> {
+    let kind = |was: RowState, now: RowState| match (was, now) {
+        (w, RowState::Confirm) if w != RowState::Confirm => Some(FlashKind::Confirm),
+        (w, RowState::Unseen) if w != RowState::Unseen => Some(FlashKind::Done),
+        (RowState::Unseen, RowState::Idle | RowState::Asleep) => Some(FlashKind::Read),
+        _ => None,
+    };
+    let mut out = Vec::new();
+    for c in new {
+        let Some(o) = old.iter().find(|o| o.id == c.id) else { continue };
+        if let (Some(was), Some(now)) = (&o.bar, &c.bar)
+            && let Some(k) = kind(was.state, now.state)
+        {
+            out.push((c.id.clone(), true, k));
+        }
+        for r in &c.rows {
+            if let Some(w) = o.rows.iter().find(|w| w.id == r.id)
+                && let Some(k) = kind(w.state, r.state)
+            {
+                out.push((r.id.clone(), false, k));
+            }
+        }
+    }
+    out
 }
 
 /// 现在的时间（毫秒，Unix 纪元起），和 Orca 给的时间同一个口径
@@ -447,7 +477,7 @@ impl App {
             let p = view::P { dc: &self.gfx.dc, br: &self.gfx.brush, theme: &self.theme, fonts: &self.fonts };
             let dragging = self.dragging();
             let drawer = self.drawer_row().map(|(project, row)| Drawer { project, row, slide: self.drawer_slide() });
-            let sweeps: Vec<(String, f32)> = self.sweeps.iter().map(|(id, at)| (id.clone(), board::ease(at.elapsed().as_secs_f32() / SWEEP_SECS))).collect();
+            let flashes: Vec<Flash> = self.flashes.iter().map(|(id, bar, kind, at)| Flash { id: id.clone(), bar: *bar, kind: *kind, secs: at.elapsed().as_secs_f32() }).collect();
             let scene = Scene {
                 blocks: &self.blocks,
                 tween: self.tween.as_ref().map(|t| (&t.from, t.progress())),
@@ -461,7 +491,8 @@ impl App {
                 hidden: self.hidden,
                 show_hidden: self.show_hidden,
                 usage: &self.usage,
-                sweeps: &sweeps,
+                flashes: &flashes,
+                thumb_held: self.thumb_grab.is_some(),
             };
             let frame = view::draw(&p, &scene, self.online, self.notice.as_deref(), self.scroll, cursor, size);
             if self.gfx.dc.EndDraw(None, None).is_err() {
@@ -481,9 +512,8 @@ impl App {
             }
             if let Some(m) = &mut self.motion {
                 let (br, theme, fonts) = (&self.gfx.brush, &self.theme, &self.fonts);
-                let rail = |dc: &ID2D1DeviceContext| view::rail_art(&view::P { dc, br, theme, fonts }, 0.0, 0.0);
-                let ring = |dc: &ID2D1DeviceContext| view::ring_art(&view::P { dc, br, theme, fonts }, 0.0, 0.0);
-                let _ = self.gfx.motion_art(m, self.theme.dark, s, &rail, &ring).and_then(|()| self.gfx.motion(m, &frame.spots, view::list_area(size.1), s));
+                let paint = |dc: &ID2D1DeviceContext, art: gfx::Art| view::art(&view::P { dc, br, theme, fonts }, art);
+                let _ = self.gfx.motion_art(m, self.theme.dark, s, &paint).and_then(|()| self.gfx.motion(m, &frame.spots, view::list_area(size.1), s));
             }
             self.hits = frame.hits;
             self.hover = frame.hover;
@@ -557,11 +587,21 @@ impl App {
         view::hit_at(&self.hits, pt.x as f32 / s, pt.y as f32 / s)
     }
 
-    /// 左键按下：记下按在哪个可点区域上（连同这一帧里它的跳转目标）。Orca 在线、按在项目头或分组头（含分组名）上时，
+    /// 左键按下：记下按在哪个可点区域上（连同这一帧里它的跳转目标）。按在滚动条的滑块上就开始拖滑块；Orca 在线、按在项目头或分组头（含分组名）上时，
     /// 再记下这可能是一次拖动的开始。按在可点区域上时返回真，要捕获鼠标等它抬起
     fn press(&mut self, pt: POINT) -> bool {
         self.pressed = self.hit_at(pt).cloned();
         self.drag = None;
+        // 按在滚动条的滑块上：正在滚的停在画着的位置（下一拍滚动动画就停下），之后滑块跟着鼠标走
+        if self.pressed == Some(Hit::Scrollbar) {
+            let (h, s) = (self.client_h(), scale(self.hwnd));
+            let shown = view::shown_scroll(self.scroll, self.content_h, h, s);
+            self.thumb_grab = view::thumb_span(self.content_h, shown, h).map(|(top, _)| pt.y as f32 / s - top);
+            self.scroll = shown;
+            self.scroll_to = shown;
+            self.invalidate();
+            return true;
+        }
         let key = match &self.pressed {
             Some(Hit::Head(k)) => Some(k.clone()),
             Some(Hit::Name(g)) => Some(Key::Group(g.clone())),
@@ -577,9 +617,13 @@ impl App {
         self.pressed.is_some()
     }
 
-    /// 左键抬起：正在拖动就放下；否则是一次单击，抬起时还在按下的那个可点区域上就是点到了它，否则算点在空白处。
+    /// 左键抬起：正在拖滑块就松开它；正在拖动就放下；否则是一次单击，抬起时还在按下的那个可点区域上就是点到了它，否则算点在空白处。
     /// `at` 是抬起的时间（窗口消息的毫秒数）
     fn release(&mut self, pt: POINT, at: u32) {
+        if self.thumb_grab.is_some() {
+            self.pressed = None;
+            return self.let_go_thumb();
+        }
         if self.drag.as_ref().is_some_and(|d| d.active) {
             self.pressed = None;
             return self.drop_drag();
@@ -835,7 +879,7 @@ impl App {
         }
         let Some(rc) = self.rect_of(&Hit::Search) else { return };
         let s = scale(self.hwnd);
-        let left = rc.left + SEARCH_PAD_X + SEARCH_ICON + SEARCH_ICON_GAP - input::text_inset(SIZE_SOFT);
+        let left = rc.left + SEARCH_PAD_X - input::text_inset(SIZE_SOFT);
         let inner = D2D_RECT_F { left, top: rc.top + 1.0, right: rc.right - 1.0, bottom: rc.bottom - 1.0 };
         let req = input::Request {
             rect: self.screen_rect(&inner),
@@ -1069,23 +1113,28 @@ impl App {
         self.persist();
     }
 
-    /// 刚取过名的行播一次扫光
-    fn sweep(&mut self, id: &str) {
-        self.sweeps.retain(|(i, _)| i != id);
-        self.sweeps.push((id.to_string(), Instant::now()));
+    /// 编号 `id` 的行（`bar` 为真时是这个项目的通用对话栏）播一次 `kind` 效果，顶掉它正在播的
+    fn flash(&mut self, id: &str, bar: bool, kind: FlashKind) {
+        self.flashes.retain(|(i, b, ..)| !(i == id && *b == bar));
+        self.flashes.push((id.to_string(), bar, kind, Instant::now()));
         self.invalidate();
         self.want_beat();
     }
 
-    /// 扫光的一步：扫完的拿掉，重画；还有在扫的就要下一拍。都扫完了、也没有别的动画时画完最后一帧，
+    /// 刚取过名的行播一次扫光
+    fn sweep(&mut self, id: &str) {
+        self.flash(id, false, FlashKind::Named);
+    }
+
+    /// 一闪而过的效果的一步：播完的拿掉，重画；还有在播的就要下一拍。都播完了、也没有别的动画时画完最后一帧，
     /// 交回绘图设备为连续绘制留着的缓冲（同 `tick_tween`）
-    fn tick_sweeps(&mut self) {
-        if self.sweeps.is_empty() {
+    fn tick_flashes(&mut self) {
+        if self.flashes.is_empty() {
             return;
         }
-        self.sweeps.retain(|(_, at)| at.elapsed().as_secs_f32() < SWEEP_SECS);
+        self.flashes.retain(|(_, _, kind, at)| at.elapsed().as_secs_f32() < kind.secs());
         self.invalidate();
-        if !self.sweeps.is_empty() {
+        if !self.flashes.is_empty() {
             self.want_beat();
         } else if self.tween.is_none() && self.scroll_at.is_none() && !self.drag_active() && !self.drawer_moving {
             self.paint();
@@ -1319,7 +1368,7 @@ impl App {
         self.tick_tween();
         self.tick_edge();
         self.tick_drawer();
-        self.tick_sweeps();
+        self.tick_flashes();
         if self.drag_active() {
             self.invalidate();
         }
@@ -1337,7 +1386,7 @@ impl App {
         }
         self.drawer_moving = false;
         self.paint();
-        if self.tween.is_none() && self.scroll_at.is_none() && !self.drag_active() && self.sweeps.is_empty() {
+        if self.tween.is_none() && self.scroll_at.is_none() && !self.drag_active() && self.flashes.is_empty() {
             self.gfx.trim();
         }
     }
@@ -1351,7 +1400,7 @@ impl App {
             return self.want_beat();
         }
         self.tween = None;
-        if self.scroll_at.is_none() && !self.drag_active() && self.sweeps.is_empty() {
+        if self.scroll_at.is_none() && !self.drag_active() && self.flashes.is_empty() {
             self.paint();
             self.gfx.trim();
         }
@@ -1398,6 +1447,33 @@ impl App {
         self.retarget();
         self.want_beat();
         true
+    }
+
+    /// 按住滚动条的滑块移动：滑块跟着鼠标上下走（按下时抓在滑块的哪一点就一直是那一点），列表直接滚到对应的位置，不走滚动动画；
+    /// 画面上的位置变了才重画。在拖滑块时返回真（这时没有悬停）
+    fn thumb_move(&mut self, pt: POINT) -> bool {
+        let Some(grab) = self.thumb_grab else { return false };
+        let (h, s) = (self.client_h(), scale(self.hwnd));
+        let to = view::thumb_scroll(self.content_h, pt.y as f32 / s - grab, h);
+        if view::shown_scroll(to, self.content_h, h, s) != view::shown_scroll(self.scroll, self.content_h, h, s) {
+            self.invalidate();
+        }
+        self.scroll = to;
+        self.scroll_to = to;
+        true
+    }
+
+    /// 松开滚动条的滑块（左键抬起、鼠标被别的窗口抢走）：滑块回到平时的样子；没有别的动画时画完这一帧，
+    /// 交回这一阵连续绘制攒下的缓冲（同 `tick_scroll`）
+    fn let_go_thumb(&mut self) {
+        if self.thumb_grab.take().is_none() {
+            return;
+        }
+        self.invalidate();
+        if self.scroll_at.is_none() && self.tween.is_none() && !self.drag_active() && self.flashes.is_empty() {
+            self.paint();
+            self.gfx.trim();
+        }
     }
 
     /// 按鼠标此刻的位置重算拖动的落点（编排不会变的落点不算）；落点变了，插入处的空隙就从此刻画着的位置滑过去
@@ -1507,7 +1583,13 @@ impl App {
                 Msg::Data(snap) => {
                     let ids: Vec<&str> = snap.projects.iter().map(|p| p.id.as_str()).collect();
                     self.cfg.deck.adopt(&ids);
-                    (self.cards, self.hidden) = self.cards_of(&snap);
+                    let (cards, hidden) = self.cards_of(&snap);
+                    // 头一次拿到状态时、断开后重连拿到的第一份状态不播：断开期间变的不是刚变的，一起播会闪一片
+                    let came = if self.snap.is_some() && self.online { arrivals(&self.cards, &cards) } else { Vec::new() };
+                    (self.cards, self.hidden) = (cards, hidden);
+                    for (id, bar, kind) in came {
+                        self.flash(&id, bar, kind);
+                    }
                     changed |= self.rebuild() || !self.online;
                     self.redrag();
                     self.online = true;
@@ -1661,7 +1743,7 @@ impl App {
             self.paint();
         }
         // 过渡动画还在走、正在拖时还要接着画，等它们停下再交回
-        if self.tween.is_none() && !self.drag_active() && self.sweeps.is_empty() {
+        if self.tween.is_none() && !self.drag_active() && self.flashes.is_empty() {
             self.gfx.trim();
         }
     }
@@ -1708,7 +1790,8 @@ impl App {
         }
     }
 
-    /// 鼠标（屏幕坐标 `lp`）在窗口的哪个部位：八个方向的缩放边、顶栏空白处的拖动区，或普通内容
+    /// 鼠标（屏幕坐标 `lp`）在窗口的哪个部位：八个方向的缩放边、顶栏空白处的拖动区，或普通内容。
+    /// 滚动条的滑块贴着右边，压在右边的缩放边上：按在滑块上是拖滑块，右边别处照样能缩放
     fn nc_hit(&self, lp: LPARAM) -> LRESULT {
         let p = lparam_pt(lp);
         let mut r = RECT::default();
@@ -1716,7 +1799,10 @@ impl App {
             let _ = GetWindowRect(self.hwnd, &mut r);
         }
         let s = scale(self.hwnd);
+        // 整个窗口都是客户区，窗口左上角就是客户区原点
+        let c = POINT { x: p.x - r.left, y: p.y - r.top };
         let code = match edge_of((p.x, p.y), (r.left, r.top, r.right, r.bottom), (EDGE * s) as i32) {
+            Edge::Right if self.hit_at(c) == Some(&Hit::Scrollbar) => HTCLIENT,
             Edge::TopLeft => HTTOPLEFT,
             Edge::TopRight => HTTOPRIGHT,
             Edge::BottomLeft => HTBOTTOMLEFT,
@@ -1725,9 +1811,7 @@ impl App {
             Edge::Right => HTRIGHT,
             Edge::Top => HTTOP,
             Edge::Bottom => HTBOTTOM,
-            // 整个窗口都是客户区，窗口左上角就是客户区原点
             Edge::None => {
-                let c = POINT { x: p.x - r.left, y: p.y - r.top };
                 if (c.y as f32) < TOPBAR_H * s && self.hit_at(c).is_none() { HTCAPTION } else { HTCLIENT }
             }
         };
@@ -1778,9 +1862,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     let _ = TrackMouseEvent(&mut track);
                     a.tracking = true;
                 }
-                // 拖动时没有悬停
+                // 拖滑块、拖动时没有悬停
                 let pt = lparam_pt(lp);
-                let hit = if a.drag_move(pt) { None } else { a.hit_at(pt).cloned() };
+                let hit = if a.thumb_move(pt) || a.drag_move(pt) { None } else { a.hit_at(pt).cloned() };
                 a.hover(hit);
             }
             // Esc 关掉弹层、抽屉，放弃正在进行的拖动
@@ -1834,11 +1918,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             // 按在顶栏拖动区或四边四角：系统接着拖动或缩放窗口，抬起不会再送来，按下就算一次单击
             WM_NCLBUTTONDOWN => app().click(None, GetMessageTime() as u32),
-            // 按住期间鼠标被别的窗口抢走（弹窗、Alt+Tab）：放弃这次单击或拖动
+            // 按住期间鼠标被别的窗口抢走（弹窗、Alt+Tab）：放弃这次单击或拖动，松开滑块（列表留在拖到的位置）
             WM_CAPTURECHANGED if lp.0 != hwnd.0 as isize => {
                 let a = app();
                 a.pressed = None;
                 a.cancel_drag();
+                a.let_go_thumb();
             }
             // 后台同步线程可能正在等管道：只通知它退出，不等它；等刷新的线程没人要节拍时停着不醒。
             // 消息循环结束后进程直接退出，两个线程随之结束；带 --trace 启动时先写下占用记录
@@ -2036,6 +2121,7 @@ fn main() {
             scroll: 0.0,
             scroll_to: 0.0,
             scroll_at: None,
+            thumb_grab: None,
             pacer: gfx::Pacer::new(hwnd.0 as usize),
             content_h: 0.0,
             hover: None,
@@ -2053,7 +2139,7 @@ fn main() {
             scanning: false,
             scanned: None,
             tried: Vec::new(),
-            sweeps: Vec::new(),
+            flashes: Vec::new(),
             usage: String::new(),
         }));
         app().update_usage();
@@ -2071,6 +2157,79 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_one_off_effect_ends_after_its_own_length_and_then_no_more_beats_are_asked_for() {
+        let (mut app, _cmds, tx) = test_app();
+        put_on(&mut app, offscreen_window(400, 400));
+        show(&mut app, &tx, &[2]);
+        let ago = |secs: f32| Instant::now() - std::time::Duration::from_secs_f32(secs);
+        // 待确认 0.72 秒（扫光比轻弹长），完成未看 0.85 秒，取名的扫光 0.9 秒，点过之后的淡出 0.32 秒
+        app.flashes = vec![
+            ("a".into(), false, FlashKind::Confirm, ago(0.6)),
+            ("b".into(), false, FlashKind::Done, ago(0.8)),
+            ("c".into(), false, FlashKind::Named, ago(0.95)),
+            ("d".into(), true, FlashKind::Read, ago(0.35)),
+        ];
+        app.tick_flashes();
+        assert_eq!(app.flashes.iter().map(|(id, ..)| id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert!(gfx::next_beat(app.hwnd).is_some(), "还有在播的却没要下一拍");
+        // 都播完了：拿掉，画完最后一帧，不再要节拍
+        app.flashes = vec![("a".into(), false, FlashKind::Confirm, ago(0.73)), ("b".into(), false, FlashKind::Done, ago(0.86))];
+        app.tick_flashes();
+        assert!(app.flashes.is_empty());
+        assert!(!app.redraw_pending());
+        assert!(gfx::no_beat(app.hwnd), "播完了还在要节拍");
+        // 同一行再来一个效果：顶掉它正在播的那个
+        app.flash("a", false, FlashKind::Confirm);
+        app.flash("a", false, FlashKind::Read);
+        app.flash("a", true, FlashKind::Done);
+        assert_eq!(app.flashes.iter().map(|(id, bar, kind, _)| (id.as_str(), *bar, *kind)).collect::<Vec<_>>(), [("a", false, FlashKind::Read), ("a", true, FlashKind::Done)]);
+    }
+
+    #[test]
+    fn after_orca_comes_back_the_first_state_plays_no_arrivals() {
+        let (mut app, _cmds, tx) = test_app();
+        put_on(&mut app, offscreen_window(400, 400));
+        show(&mut app, &tx, &[2]);
+        // 断开期间一行变成了待确认：重连后的第一份状态里它已经是待确认，不播；之后再变才播
+        tx.send(Msg::Offline).unwrap();
+        app.drain();
+        let waiting = || model::Agent { state: model::AgentState::Waiting, ..claude_at("1", "h1") };
+        let mut s = snap(&[&["wt-0-0", "wt-0-1"]]);
+        s.projects[0].rows[0].agents = vec![waiting()];
+        tx.send(Msg::Data(s)).unwrap();
+        app.drain();
+        assert_eq!(app.cards[0].rows[0].state, model::RowState::Confirm);
+        assert!(app.flashes.is_empty(), "{:?}", app.flashes.iter().map(|(id, ..)| id).collect::<Vec<_>>());
+        let mut s = snap(&[&["wt-0-0", "wt-0-1"]]);
+        s.projects[0].rows[0].agents = vec![waiting()];
+        s.projects[0].rows[1].agents = vec![waiting()];
+        tx.send(Msg::Data(s)).unwrap();
+        app.drain();
+        assert_eq!(app.flashes.iter().map(|(id, _, kind, _)| (id.as_str(), *kind)).collect::<Vec<_>>(), [("wt-0-1", FlashKind::Confirm)]);
+    }
+
+    #[test]
+    fn a_row_that_just_turned_confirm_or_unseen_arrives_and_an_unseen_row_that_was_read_fades() {
+        use RowState::*;
+        // 一张卡片：通用对话栏和两行，状态依次给出
+        let card = |bar: RowState, rows: [RowState; 2]| {
+            let mut c = Card::sample("p", "p", rows.iter().enumerate().map(|(i, _)| model::Row::sample(&format!("w{i}"))).collect());
+            for (r, s) in c.rows.iter_mut().zip(rows) {
+                r.state = s;
+            }
+            c.bar = Some(model::Bar { state: bar, agent: None, summary: String::new(), summary_weak: true, ago: String::new(), jump: None, busy: Vec::new() });
+            c
+        };
+        let came = |old: Card, new: Card| arrivals(&[old], &[new]);
+        assert_eq!(came(card(Running, [Running, Idle]), card(Confirm, [Unseen, Confirm])), [("p".to_string(), true, FlashKind::Confirm), ("w0".to_string(), false, FlashKind::Done), ("w1".to_string(), false, FlashKind::Confirm)]);
+        assert_eq!(came(card(Unseen, [Unseen, Unseen]), card(Idle, [Asleep, Running])), [("p".to_string(), true, FlashKind::Read), ("w0".to_string(), false, FlashKind::Read)]);
+        // 没变的、待确认变成别的（运行中、空闲）都不播
+        assert_eq!(came(card(Confirm, [Confirm, Running]), card(Running, [Idle, Running])), []);
+        // 新出现的行、新出现的项目不播：那不是刚变的
+        assert_eq!(arrivals(&[], &[card(Confirm, [Confirm, Unseen])]), []);
+    }
 
     #[test]
     fn first_rect_is_full_height_at_right_edge() {
@@ -2121,8 +2280,8 @@ mod tests {
     fn a_remembered_size_below_the_minimum_grows_to_it_from_the_same_top_left_corner() {
         // 记住时那块显示器更大，现在分辨率小了：按比例算出来只有 128x49，比最窄、最矮还小
         let small = place(r"\\.\DISPLAY2", [0.5, 0.5, 0.6, 0.55]);
-        assert_eq!(start_rect(Some(&small), &displays(), PRIMARY, 1.0), (-640, 492, 420, 194));
-        assert_eq!(start_rect(Some(&small), &displays(), PRIMARY, 1.5), (-640, 492, 630, 291));
+        assert_eq!(start_rect(Some(&small), &displays(), PRIMARY, 1.0), (-640, 492, 420, 170));
+        assert_eq!(start_rect(Some(&small), &displays(), PRIMARY, 1.5), (-640, 492, 630, 255));
     }
 
     #[test]
@@ -2153,10 +2312,10 @@ mod tests {
 
     #[test]
     fn window_keeps_topbar_toolbar_statusbar_and_one_row() {
-        // 最窄 420、最矮 194（顶栏 44 + 筛选栏 42 + 底栏 28 + 一行 80），按缩放换算成像素，不足一像素的进位
-        assert_eq!(min_size(1.0), (420, 194));
-        assert_eq!(min_size(1.5), (630, 291));
-        assert_eq!(min_size(1.25), (525, 243));
+        // 最窄 420、最矮 170（顶栏 36 + 筛选栏 34 + 底栏 28 + 一行 72），按缩放换算成像素，不足一像素的进位
+        assert_eq!(min_size(1.0), (420, 170));
+        assert_eq!(min_size(1.5), (630, 255));
+        assert_eq!(min_size(1.25), (525, 213));
     }
 
     #[test]
@@ -2217,6 +2376,7 @@ mod tests {
                 scroll: 0.0,
                 scroll_to: 0.0,
                 scroll_at: None,
+            thumb_grab: None,
                 pacer: gfx::Pacer::new(hwnd.0 as usize),
                 content_h: 0.0,
                 hover: None,
@@ -2233,7 +2393,7 @@ mod tests {
                 scanning: false,
                 scanned: None,
                 tried: Vec::new(),
-                sweeps: Vec::new(),
+                flashes: Vec::new(),
                 usage: String::new(),
             };
             (app, cmd_rx, tx)
@@ -2696,6 +2856,60 @@ mod tests {
     }
 
     #[test]
+    fn dragging_the_scrollbar_thumb_scrolls_the_list_along_and_letting_go_is_no_click() {
+        let (mut app, _cmds, tx) = test_app();
+        put_on(&mut app, offscreen_window(400, 400));
+        show(&mut app, &tx, &[6]);
+        let (h, s) = (app.client_h(), scale(app.hwnd));
+        let most = view::clamp_scroll(f32::MAX, app.content_h, h);
+        assert!(most > 100.0, "6 行时能滚 {most}");
+        let grab = rect_of(&app, &Hit::Scrollbar);
+        let from = POINT { x: (((grab.left + grab.right) / 2.0) * s).round() as i32, y: (((grab.top + grab.bottom) / 2.0) * s).round() as i32 };
+        assert!(app.press(from));
+        // 往下拖：滑块抓着的那一点跟着鼠标走，列表直接滚到对应的位置，不走滚动动画
+        let dy = (30.0 * s).round() as i32;
+        assert!(app.thumb_move(POINT { x: from.x, y: from.y + dy }));
+        let want = view::thumb_scroll(app.content_h, grab.top + dy as f32 / s, h);
+        assert!(want > 0.0 && (app.scroll - want).abs() < 1e-3, "滚到 {}，应为 {want}", app.scroll);
+        assert_eq!((app.scroll_to, app.scroll_at), (app.scroll, None));
+        assert!(app.redraw_pending());
+        // 鼠标横着离开滑块、拖过底：照样跟着，停在底
+        assert!(app.thumb_move(POINT { x: from.x - (200.0 * s) as i32, y: from.y + (10_000.0 * s) as i32 }));
+        assert_eq!(app.scroll, most);
+        // 松开不算单击：底栏提示还在；之后移动鼠标不再滚
+        app.notice = Some("提示".into());
+        app.release(POINT { x: from.x, y: from.y + dy }, 0);
+        assert_eq!((app.thumb_grab, app.notice.as_deref()), (None, Some("提示")));
+        assert!(!app.thumb_move(from));
+        assert_eq!(app.scroll, most);
+        // 拖着时鼠标被别的窗口抢走：同样松开，列表留在拖到的位置
+        app.paint();
+        assert!(app.press(spot(&app, &Hit::Scrollbar)));
+        app.let_go_thumb();
+        assert_eq!((app.thumb_grab, app.scroll), (None, most));
+    }
+
+    #[test]
+    fn on_the_right_edge_the_scrollbar_thumb_is_grabbed_and_the_rest_of_the_edge_still_resizes() {
+        let (mut app, _cmds, tx) = test_app();
+        put_on(&mut app, offscreen_window(400, 400));
+        show(&mut app, &tx, &[6]);
+        let s = scale(app.hwnd);
+        let mut r = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(app.hwnd, &mut r);
+        }
+        let grab = rect_of(&app, &Hit::Scrollbar);
+        // 最右一列像素（缩放边里），屏幕坐标
+        let at = |y: f32| {
+            let (x, y) = (r.right - 1, r.top + (y * s).round() as i32);
+            app.nc_hit(LPARAM((((y as u16) as isize) << 16) | (x as u16) as isize)).0 as u32
+        };
+        assert_eq!(at((grab.top + grab.bottom) / 2.0), HTCLIENT);
+        assert_eq!(at(grab.bottom + 40.0), HTRIGHT);
+    }
+
+    #[test]
     fn wheel_notches_add_up_to_where_the_list_is_heading_and_stay_inside_the_content() {
         let (mut app, _cmds, _tx) = test_app();
         app.hwnd = hidden_window((0, 0, 400, 600));
@@ -2838,8 +3052,8 @@ mod tests {
     #[test]
     fn when_the_list_gets_shorter_mid_scroll_both_positions_come_back_inside_and_the_next_beat_ends_the_animation() {
         let (mut app, _cmds, tx) = test_app();
-        // 窗口高 300 再加上筛选栏（项目没有主工作区，没有对话栏）：列表区比项目的内容矮多少，和 300 高、没有筛选栏时一样
-        let h = 300.0 + TOOLBAR_H;
+        // 窗口高 238 再加上筛选栏（项目没有主工作区，没有对话栏）：列表区高 174，2 行的项目（项目头 30 + 2 行 144 + 底部留白 20）比它高 20
+        let h = 238.0 + TOOLBAR_H;
         put_on(&mut app, offscreen_window(400, h as i32));
         let list_h = h - TOPBAR_H - TOOLBAR_H - STATUS_H;
         // 后台送来一个有 6 行的项目，画一帧
@@ -3449,7 +3663,7 @@ mod tests {
         assert!(r.as_ref().is_some_and(|(ok, text)| *ok && text.contains("缓存层")), "{r:?}");
         assert_eq!(app.cfg.names.get("wt-feat").map(String::as_str), Some("缓存层"));
         assert_eq!(config::load(&app.data).names, app.cfg.names);
-        assert_eq!(app.sweeps.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["wt-feat"]);
+        assert_eq!(app.flashes.iter().map(|(id, bar, kind, _)| (id.as_str(), *bar, *kind)).collect::<Vec<_>>(), [("wt-feat", false, FlashKind::Named)]);
         // 按简短名指定、隐藏：列表里没有它了；底栏「显示隐藏」打开后它回来，标着隐藏
         let (_, r) = cli(&mut app, &tx, &["hide", "-w", "缓存层"], "");
         assert!(r.is_some_and(|(ok, _)| ok));

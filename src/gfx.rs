@@ -8,11 +8,13 @@
 //! D2D 和 WARP 会为加快后面的绘制自己留着内部缓冲，连续画一阵（比如滚十几秒）以后私有内存多出好几 MB，静置时也不会自己放掉；
 //! 连续绘制停下时由 `Gfx::trim` 交回，什么时候算停下由调用方定。
 //!
-//! 呼吸和旋转交给系统合成器播放，不重画主画面：主画面的图层下面挂一个裁成列表区的容器（子图层画在父图层的内容之上），
-//! 每个要动的位置在容器里放一个小图层。竖轨和圆环各画成一小块图，同种的图层共用这块图，也共用同一段动画。
+//! 状态动效交给系统合成器播放，不重画主画面：主画面的图层下面挂一个裁成列表区的容器（子图层画在父图层的内容之上），
+//! 每个要动的位置在容器里放一个小图层。每种动效的图（竖轨、圆环、菱形、微环、光段，外框和微光沿边的一小截）各画一块，
+//! 同种的图层共用这块图，也共用同一段动画；外框上流动的光是沿边拉长的那一截加上随时间移动的裁剪，微光沿边拉长后整体呼吸。
 //!
 //! 滚动动画跟着显示器的刷新走（`Pacer`）：刷新的时刻取自系统合成器的时钟。
 
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Sender};
 
 use windows::Win32::Foundation::*;
@@ -27,7 +29,7 @@ use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObj
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows::core::*;
 
-use crate::theme::{BAR_H, BREATHE_MIN, BREATHE_SECS, RAIL_CORNER, RAIL_W, RING_ART, ROW_H, SPIN_SECS};
+use crate::theme::*;
 
 /// 绘图设备：画东西用的上下文 `dc`、一支反复换色的纯色画刷，以及建交换链和图层用的设备
 pub struct Gfx {
@@ -46,36 +48,125 @@ pub struct Surface {
     visual: IDCompositionVisual,
 }
 
-/// 动效的种类：呼吸的竖轨，旋转的圆环
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum SpotKind {
-    Rail,
-    Ring,
+/// 状态外框和内缘微光的色调：待确认、完成未看
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Tone {
+    Confirm,
+    Done,
 }
 
-/// 一个要放动效图层的位置：那块图左上角的窗口坐标（DIP）；`round` 为真时左下角按卡片圆角裁掉（卡片最后一行的竖轨），
-/// `short` 为真时竖轨只留通用对话栏那么高
+/// 一行的哪条边，按顺时针
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Side {
+    Top,
+    Right,
+    Bottom,
+    Left,
+}
+
+const SIDES: [Side; 4] = [Side::Top, Side::Right, Side::Bottom, Side::Left];
+
+impl Side {
+    /// 横着的边（上、下）
+    pub fn across(self) -> bool {
+        matches!(self, Side::Top | Side::Bottom)
+    }
+}
+
+/// 动效图层用到的一块图，同种的图层共用一块
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Art {
+    /// 待确认的竖轨：宽 `RAIL_W`、高一行
+    Rail,
+    /// 运行中的圆环
+    Ring,
+    /// 待确认的菱形
+    Diamond,
+    /// 完成未看圆点外扩散的微环
+    Halo,
+    /// 运行中竖轨上流动的光段；为真时是对话栏竖轨上的（矮一些）
+    Flow(bool),
+    /// 外框上流动的光：沿边 1 DIP 长的一截，拉长到边长
+    Beam(Tone, Side),
+    /// 内缘微光呼吸到最浓时多出的那层：沿边 1 DIP 长的一截，拉长到边长
+    Glow(Tone, Side),
+}
+
+impl Art {
+    /// 所有的图
+    pub fn all() -> Vec<Art> {
+        let mut out = vec![Art::Rail, Art::Ring, Art::Diamond, Art::Halo, Art::Flow(false), Art::Flow(true)];
+        for tone in [Tone::Confirm, Tone::Done] {
+            out.extend(SIDES.map(|side| Art::Beam(tone, side)));
+            out.extend(SIDES.map(|side| Art::Glow(tone, side)));
+        }
+        out
+    }
+
+    /// 图的宽和高（DIP）。沿边拉长的图沿边只有 1 DIP，画的时候沿边一律画满
+    pub fn size(self) -> (f32, f32) {
+        let strip = |side: Side, thick: f32| if side.across() { (1.0, thick) } else { (thick, 1.0) };
+        match self {
+            Art::Rail => (RAIL_W, ROW_H),
+            Art::Ring | Art::Diamond => (RING_ART, RING_ART),
+            Art::Halo => (HALO_ART, HALO_ART),
+            Art::Flow(short) => (RAIL_W, FLOW_LEN * if short { BAR_H } else { ROW_H }),
+            Art::Beam(_, side) => strip(side, BEAM_ART),
+            Art::Glow(_, side) => strip(side, GLOW_HI_DEPTH),
+        }
+    }
+}
+
+/// 动效的种类
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum SpotKind {
+    /// 待确认的竖轨呼吸
+    Rail,
+    /// 运行中的圆环旋转
+    Ring,
+    /// 待确认的菱形和竖轨同频呼吸
+    Diamond,
+    /// 完成未看的圆点外间隔扩散微环
+    Halo,
+    /// 运行中的竖轨上光段自上而下流动；为真时是对话栏的竖轨（光段矮一些）
+    Flow(bool),
+    /// 整行外框上的光段绕一圈流动
+    Frame(Tone),
+    /// 整行内缘微光呼吸
+    Glow(Tone),
+}
+
+/// 一个要放动效图层的位置：左上角的窗口坐标和宽高（DIP）。竖轨、光段、外框、微光按这个宽高；圆环、菱形、微环就是图的大小
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Spot {
     pub kind: SpotKind,
     pub x: f32,
     pub y: f32,
-    pub round: bool,
-    pub short: bool,
+    pub w: f32,
+    pub h: f32,
 }
 
-/// 动效图层：挂在主画面图层下的容器，竖轨和圆环两块共用的图（各是一条小交换链），呼吸、旋转两段动画，竖轨左下角的圆角裁剪，
-/// 摆在各位置上的图层（带着各自的位置），以及两块图是按哪套主题（是否暗色）和缩放画的、图层是按哪个列表区和缩放摆的。
+/// 动效图层：挂在主画面图层下的容器，各块共用的图（各是一条小交换链），各段共用的动画，按尺寸（像素）建的裁剪、拉长和流动，
+/// 摆在各位置上的图层（带着各自的位置），以及图是按哪套主题（是否暗色）和缩放画的、图层是按哪个列表区和缩放摆的。
 /// 主画面的交换链重建时整个丢掉重建
 pub struct Motion {
     container: IDCompositionVisual,
-    rail: IDXGISwapChain1,
-    ring: IDXGISwapChain1,
+    arts: HashMap<Art, IDXGISwapChain1>,
+    /// 竖轨、菱形的呼吸；圆环的旋转；微环的放大和淡出；两种色调的微光呼吸
     breathe: IDCompositionEffectGroup,
+    glyph_breathe: IDCompositionEffectGroup,
     spin: IDCompositionRotateTransform,
-    corner: IDCompositionRectangleClip,
-    /// 通用对话栏的竖轨：裁成对话栏那么高
-    short: IDCompositionRectangleClip,
+    halo_scale: IDCompositionScaleTransform,
+    halo_fade: IDCompositionEffectGroup,
+    glow_breathe: [IDCompositionEffectGroup; 2],
+    /// 竖轨按高度（像素）的裁剪
+    rail_clips: HashMap<u32, IDCompositionRectangleClip>,
+    /// 光段按竖轨高度（像素）的流动
+    flows: HashMap<u32, IDCompositionAnimation>,
+    /// 外框流动的裁剪：按色调和行的宽高（像素），每段光一组，每组上右下左四条边各一个
+    beams: HashMap<(Tone, u32, u32), Vec<[IDCompositionRectangleClip; 4]>>,
+    /// 沿边拉长：按边长（像素）和横竖，以及那块图沿边有几个像素
+    stretch: HashMap<(u32, bool, u32), IDCompositionScaleTransform>,
     layers: Vec<(Spot, IDCompositionVisual)>,
     drawn: Option<(bool, f32)>,
     placed: Option<((f32, f32), f32)>,
@@ -264,31 +355,73 @@ impl Gfx {
         }
     }
 
-    /// 建好放动效图层的容器（叠在主画面之上），以及呼吸、旋转两段交给系统合成器播放的动画；两块图由 `motion_art` 来画
+    /// 一段按正弦来回的不透明度：在 1 和 `min` 之间，一个来回 `secs` 秒，从 1 开始
+    fn wave(&self, min: f32, secs: f32) -> Result<IDCompositionEffectGroup> {
+        unsafe {
+            let group = self.dcomp.CreateEffectGroup()?;
+            let wave = self.dcomp.CreateAnimation()?;
+            wave.AddSinusoidal(0.0, (1.0 + min) / 2.0, (1.0 - min) / 2.0, 1.0 / secs, 90.0)?;
+            group.SetOpacity(&wave)?;
+            Ok(group)
+        }
+    }
+
+    /// 内缘微光的呼吸：不透明度按正弦在 0 和 1 之间来回，一个来回 `secs` 秒，从 0 开始（平常只有主画面里那层静止的微光）
+    fn glow_wave(&self, secs: f32) -> Result<IDCompositionEffectGroup> {
+        unsafe {
+            let group = self.dcomp.CreateEffectGroup()?;
+            let wave = self.dcomp.CreateAnimation()?;
+            wave.AddSinusoidal(0.0, 0.5, 0.5, 1.0 / secs, -90.0)?;
+            group.SetOpacity(&wave)?;
+            Ok(group)
+        }
+    }
+
+    /// 建好放动效图层的容器（叠在主画面之上），以及各段交给系统合成器播放的动画；各块图由 `motion_art` 来画
     pub fn motion_new(&self, s: &Surface) -> Result<Motion> {
         unsafe {
             // 子图层画在父图层的内容之上：容器挂在主画面的图层下面，就叠在主画面上
             let container = self.dcomp.CreateVisual()?;
             s.visual.AddVisual(&container, false, None::<&IDCompositionVisual>)?;
-            // 呼吸：不透明度按正弦在 1 和最低值之间来回，从 1 开始
-            let breathe = self.dcomp.CreateEffectGroup()?;
-            let wave = self.dcomp.CreateAnimation()?;
-            wave.AddSinusoidal(0.0, (1.0 + BREATHE_MIN) / 2.0, (1.0 - BREATHE_MIN) / 2.0, 1.0 / BREATHE_SECS, 90.0)?;
-            breathe.SetOpacity(&wave)?;
             // 旋转：匀速转一圈，再从头重复
             let spin = self.dcomp.CreateRotateTransform()?;
             let turn = self.dcomp.CreateAnimation()?;
             turn.AddCubic(0.0, 0.0, 360.0 / SPIN_SECS, 0.0, 0.0)?;
             turn.AddRepeat(SPIN_SECS as f64, SPIN_SECS as f64)?;
             spin.SetAngle(&turn)?;
+            // 微环：先放大（越来越慢）、同时变淡，扩散完了停在看不见的样子，等下一轮
+            let spread = HALO_SPREAD * HALO_SECS;
+            let d = HALO_TO - HALO_FROM;
+            let grow = self.dcomp.CreateAnimation()?;
+            grow.AddCubic(0.0, HALO_FROM, 2.0 * d / spread, -d / (spread * spread), 0.0)?;
+            grow.AddCubic(spread as f64, HALO_TO, 0.0, 0.0, 0.0)?;
+            grow.AddRepeat(HALO_SECS as f64, HALO_SECS as f64)?;
+            let halo_scale = self.dcomp.CreateScaleTransform()?;
+            halo_scale.SetScaleX(&grow)?;
+            halo_scale.SetScaleY(&grow)?;
+            let fade = self.dcomp.CreateAnimation()?;
+            fade.AddCubic(0.0, HALO_ALPHA, -HALO_ALPHA / spread, 0.0, 0.0)?;
+            fade.AddCubic(spread as f64, 0.0, 0.0, 0.0, 0.0)?;
+            fade.AddRepeat(HALO_SECS as f64, HALO_SECS as f64)?;
+            let halo_fade = self.dcomp.CreateEffectGroup()?;
+            halo_fade.SetOpacity(&fade)?;
+            let mut arts = HashMap::new();
+            for art in Art::all() {
+                arts.insert(art, self.swap_chain(1, 1)?);
+            }
             Ok(Motion {
                 container,
-                rail: self.swap_chain(1, 1)?,
-                ring: self.swap_chain(1, 1)?,
-                breathe,
+                arts,
+                breathe: self.wave(BREATHE_MIN, BREATHE_SECS)?,
+                glyph_breathe: self.wave(GLYPH_BREATHE_MIN, BREATHE_SECS)?,
                 spin,
-                corner: self.dcomp.CreateRectangleClip()?,
-                short: self.dcomp.CreateRectangleClip()?,
+                halo_scale,
+                halo_fade,
+                glow_breathe: [self.glow_wave(CONFIRM_GLOW_SECS)?, self.glow_wave(DONE_GLOW_SECS)?],
+                rail_clips: HashMap::new(),
+                flows: HashMap::new(),
+                beams: HashMap::new(),
+                stretch: HashMap::new(),
                 layers: Vec::new(),
                 drawn: None,
                 placed: None,
@@ -296,68 +429,216 @@ impl Gfx {
         }
     }
 
-    /// 把竖轨和圆环各画成一小块图，同一种动效的所有图层共用一块：`rail`、`ring` 从画布左上角画起，
-    /// 画布按缩放 `scale` 换算 DIP。主题（`dark`）和缩放都没变时什么都不做
-    pub fn motion_art(&self, m: &mut Motion, dark: bool, scale: f32, rail: &dyn Fn(&ID2D1DeviceContext), ring: &dyn Fn(&ID2D1DeviceContext)) -> Result<()> {
+    /// 把每种动效的图各画成一小块，同种的图层共用一块：`paint` 从画布左上角画起，画布按缩放 `scale` 换算 DIP。
+    /// 主题（`dark`）和缩放都没变时什么都不做；缩放变了，按像素建的裁剪、拉长、流动和已经摆好的图层都作废，下一次摆时重建
+    pub fn motion_art(&self, m: &mut Motion, dark: bool, scale: f32, paint: &dyn Fn(&ID2D1DeviceContext, Art)) -> Result<()> {
         if m.drawn == Some((dark, scale)) {
             return Ok(());
         }
         let px = |dip: f32| (dip * scale).ceil() as u32;
-        for (swap, (w, h), paint) in [(&m.rail, (RAIL_W, ROW_H), rail), (&m.ring, (RING_ART, RING_ART), ring)] {
+        for (art, swap) in &m.arts {
+            let (w, h) = art.size();
             self.resize(swap, px(w), px(h))?;
             self.bind(swap, scale * 96.0)?;
             unsafe {
                 self.dc.BeginDraw();
                 self.dc.Clear(None);
-                paint(&self.dc);
+                paint(&self.dc, *art);
                 self.dc.EndDraw(None, None)?;
             }
             self.present(swap)?;
         }
-        // 竖轨左下角的圆角和圆环的旋转中心都跟着图的像素尺寸
-        unsafe {
-            m.corner.SetLeft2(0.0)?;
-            m.corner.SetTop2(0.0)?;
-            m.corner.SetRight2(RAIL_W * scale)?;
-            m.corner.SetBottom2(ROW_H * scale)?;
-            m.corner.SetBottomLeftRadiusX2(RAIL_CORNER * scale)?;
-            m.corner.SetBottomLeftRadiusY2(RAIL_CORNER * scale)?;
-            m.short.SetLeft2(0.0)?;
-            m.short.SetTop2(0.0)?;
-            m.short.SetRight2(RAIL_W * scale)?;
-            m.short.SetBottom2((BAR_H * scale).round())?;
-            m.spin.SetCenterX2(RING_ART / 2.0 * scale)?;
-            m.spin.SetCenterY2(RING_ART / 2.0 * scale)?;
+        if m.drawn.is_none_or(|(_, before)| before != scale) {
+            unsafe {
+                for (_, v) in m.layers.drain(..) {
+                    m.container.RemoveVisual(&v)?;
+                }
+                // 圆环的旋转中心、微环的放大中心都在图里画的圆心上
+                m.spin.SetCenterX2(art_center(RING_ART, scale))?;
+                m.spin.SetCenterY2(art_center(RING_ART, scale))?;
+                m.halo_scale.SetCenterX2(art_center(HALO_ART, scale))?;
+                m.halo_scale.SetCenterY2(art_center(HALO_ART, scale))?;
+            }
+            m.rail_clips.clear();
+            m.flows.clear();
+            m.beams.clear();
+            m.stretch.clear();
+            m.placed = None;
         }
         m.drawn = Some((dark, scale));
         Ok(())
     }
 
-    /// 一个新的动效图层：竖轨用共用的竖轨图和呼吸，`round` 时左下角裁成圆角；圆环用共用的圆环图和旋转
-    fn layer(&self, m: &Motion, spot: &Spot) -> Result<IDCompositionVisual> {
+    /// 竖轨的裁剪：竖轨图那么宽、`h` 像素高
+    fn rail_clip(&self, m: &mut Motion, h: f32, scale: f32) -> Result<IDCompositionRectangleClip> {
+        if let Some(c) = m.rail_clips.get(&(h as u32)) {
+            return Ok(c.clone());
+        }
+        unsafe {
+            let c = self.dcomp.CreateRectangleClip()?;
+            c.SetLeft2(0.0)?;
+            c.SetTop2(0.0)?;
+            c.SetRight2((RAIL_W * scale).ceil())?;
+            c.SetBottom2(h)?;
+            m.rail_clips.insert(h as u32, c.clone());
+            Ok(c)
+        }
+    }
+
+    /// 光段在 `h` 像素高的竖轨上的流动：从竖轨上方整段藏着，流到竖轨下方，两头慢中间快，再从头重复
+    fn flow(&self, m: &mut Motion, h: f32) -> Result<IDCompositionAnimation> {
+        if let Some(a) = m.flows.get(&(h as u32)) {
+            return Ok(a.clone());
+        }
+        let (from, to) = (-FLOW_LEN * h, (1.0 + FLOW_PAST) * h);
+        let (d, t) = (to - from, FLOW_SECS);
+        unsafe {
+            let a = self.dcomp.CreateAnimation()?;
+            a.AddCubic(0.0, from, 0.0, 3.0 * d / (t * t), -2.0 * d / (t * t * t))?;
+            a.AddRepeat(t as f64, t as f64)?;
+            m.flows.insert(h as u32, a.clone());
+            Ok(a)
+        }
+    }
+
+    /// 把沿边 1 DIP 长的图拉成 `len` 像素长；`across` 为真时横着拉
+    fn stretch(&self, m: &mut Motion, across: bool, len: f32, scale: f32) -> Result<IDCompositionScaleTransform> {
+        let art = scale.ceil();
+        let key = (len as u32, across, art as u32);
+        if let Some(t) = m.stretch.get(&key) {
+            return Ok(t.clone());
+        }
+        unsafe {
+            let t = self.dcomp.CreateScaleTransform()?;
+            t.SetScaleX2(if across { len / art } else { 1.0 })?;
+            t.SetScaleY2(if across { 1.0 } else { len / art })?;
+            m.stretch.insert(key, t.clone());
+            Ok(t)
+        }
+    }
+
+    /// 一段按段匀速变的动画：`pieces` 按周长量（见 `beam_pieces`），周长 `p` 像素走 `secs` 秒；取第 `end` 端，转完一圈从头重复
+    fn piecewise(&self, p: f32, pieces: &[Piece], end: usize, secs: f32) -> Result<IDCompositionAnimation> {
+        let speed = p / secs;
+        unsafe {
+            let a = self.dcomp.CreateAnimation()?;
+            for (s, value, slope) in pieces {
+                a.AddCubic((s / speed) as f64, value[end], slope[end] * speed, 0.0, 0.0)?;
+            }
+            a.AddRepeat(secs as f64, secs as f64)?;
+            Ok(a)
+        }
+    }
+
+    /// 外框流动的裁剪：色调 `tone`、`w`×`h` 像素的行，每段光一组，每组上右下左四条边各一个（裁剪按各条边自己的坐标）
+    fn beam_clips(&self, m: &mut Motion, tone: Tone, w: f32, h: f32, scale: f32) -> Result<Vec<[IDCompositionRectangleClip; 4]>> {
+        let key = (tone, w as u32, h as u32);
+        if let Some(c) = m.beams.get(&key) {
+            return Ok(c.clone());
+        }
+        let (n, frac, secs) = match tone {
+            Tone::Confirm => (CONFIRM_BEAMS, CONFIRM_BEAM_LEN, CONFIRM_BEAM_SECS),
+            Tone::Done => (DONE_BEAMS, DONE_BEAM_LEN, DONE_BEAM_SECS),
+        };
+        let thick = (BEAM_ART * scale).ceil();
+        let mut out = Vec::new();
+        for k in 0..n {
+            let mut set = Vec::new();
+            for side in SIDES {
+                let (p, pieces) = beam_pieces(side, w, h, frac, k as f32 / n as f32);
+                let (lo, hi) = (self.piecewise(p, &pieces, 0, secs)?, self.piecewise(p, &pieces, 1, secs)?);
+                unsafe {
+                    let clip = self.dcomp.CreateRectangleClip()?;
+                    if side.across() {
+                        clip.SetLeft(&lo)?;
+                        clip.SetRight(&hi)?;
+                        clip.SetTop2(0.0)?;
+                        clip.SetBottom2(thick)?;
+                    } else {
+                        clip.SetTop(&lo)?;
+                        clip.SetBottom(&hi)?;
+                        clip.SetLeft2(0.0)?;
+                        clip.SetRight2(thick)?;
+                    }
+                    set.push(clip);
+                }
+            }
+            out.push(<[IDCompositionRectangleClip; 4]>::try_from(set).map_err(|_| Error::from(E_UNEXPECTED))?);
+        }
+        m.beams.insert(key, out.clone());
+        Ok(out)
+    }
+
+    /// 一个新的动效图层，宽高按缩放 `scale` 换成像素；位置由调用方摆
+    fn layer(&self, m: &mut Motion, spot: &Spot, scale: f32) -> Result<IDCompositionVisual> {
+        let px = |dip: f32| (dip * scale).round();
+        let (w, h) = (px(spot.w), px(spot.h));
         unsafe {
             let v = self.dcomp.CreateVisual()?;
             match spot.kind {
                 SpotKind::Rail => {
-                    v.SetContent(&m.rail)?;
+                    v.SetContent(&m.arts[&Art::Rail])?;
                     v.SetEffect(&m.breathe)?;
-                    if spot.short {
-                        v.SetClip(&m.short)?;
-                    } else if spot.round {
-                        v.SetClip(&m.corner)?;
-                    }
+                    v.SetClip(&self.rail_clip(m, h, scale)?)?;
                 }
                 SpotKind::Ring => {
-                    v.SetContent(&m.ring)?;
+                    v.SetContent(&m.arts[&Art::Ring])?;
                     v.SetTransform(&m.spin)?;
+                }
+                SpotKind::Diamond => {
+                    v.SetContent(&m.arts[&Art::Diamond])?;
+                    v.SetEffect(&m.glyph_breathe)?;
+                }
+                SpotKind::Halo => {
+                    v.SetContent(&m.arts[&Art::Halo])?;
+                    v.SetTransform(&m.halo_scale)?;
+                    v.SetEffect(&m.halo_fade)?;
+                }
+                SpotKind::Flow(bar) => {
+                    v.SetClip(&self.rail_clip(m, h, scale)?)?;
+                    let seg = self.dcomp.CreateVisual()?;
+                    seg.SetContent(&m.arts[&Art::Flow(bar)])?;
+                    seg.SetOffsetY(&self.flow(m, h)?)?;
+                    v.AddVisual(&seg, false, None::<&IDCompositionVisual>)?;
+                }
+                SpotKind::Frame(tone) => {
+                    let thick = (BEAM_ART * scale).ceil();
+                    for set in self.beam_clips(m, tone, w, h, scale)? {
+                        for (side, clip) in SIDES.into_iter().zip(set) {
+                            let edge = self.dcomp.CreateVisual()?;
+                            let (x, y) = side_origin(side, w, h, thick);
+                            edge.SetOffsetX2(x)?;
+                            edge.SetOffsetY2(y)?;
+                            edge.SetClip(&clip)?;
+                            let strip = self.dcomp.CreateVisual()?;
+                            strip.SetContent(&m.arts[&Art::Beam(tone, side)])?;
+                            strip.SetTransform(&self.stretch(m, side.across(), if side.across() { w } else { h }, scale)?)?;
+                            edge.AddVisual(&strip, false, None::<&IDCompositionVisual>)?;
+                            v.AddVisual(&edge, false, None::<&IDCompositionVisual>)?;
+                        }
+                    }
+                }
+                SpotKind::Glow(tone) => {
+                    let deep = (GLOW_HI_DEPTH * scale).ceil();
+                    v.SetEffect(&m.glow_breathe[tone as usize])?;
+                    for side in SIDES {
+                        let strip = self.dcomp.CreateVisual()?;
+                        strip.SetContent(&m.arts[&Art::Glow(tone, side)])?;
+                        let (x, y) = side_origin(side, w, h, deep);
+                        strip.SetOffsetX2(x)?;
+                        strip.SetOffsetY2(y)?;
+                        strip.SetTransform(&self.stretch(m, side.across(), if side.across() { w } else { h }, scale)?)?;
+                        v.AddVisual(&strip, false, None::<&IDCompositionVisual>)?;
+                    }
                 }
             }
             Ok(v)
         }
     }
 
-    /// 把动效图层摆到这一帧的位置 `spots` 上：同一序号上种类相同的图层挪过去，不同的换成新的，多的撤掉、少的补上。
+    /// 把动效图层摆到这一帧的位置 `spots` 上：同一序号上种类和像素宽高都相同的图层挪过去，不同的换成新的，多的撤掉、少的补上。
     /// 容器裁成列表区 `area`（上沿、下沿，窗口坐标 DIP），露出列表区的部分不显示；位置按缩放 `scale` 换成整像素。
+    /// 按像素尺寸缓存的裁剪、拉长和流动只留这一帧的图层还在用的（拖窗口边改宽度时每个宽度一份，不留就一直攒着）。
     /// 位置、列表区和缩放都和上一帧一样时什么都不做
     pub fn motion(&self, m: &mut Motion, spots: &[Spot], area: (f32, f32), scale: f32) -> Result<()> {
         if m.placed == Some((area, scale)) && m.layers.iter().map(|(spot, _)| spot).eq(spots) {
@@ -370,8 +651,9 @@ impl Gfx {
                 m.container.RemoveVisual(&v)?;
             }
             for (i, spot) in spots.iter().enumerate() {
-                if !m.layers.get(i).is_some_and(|(old, _)| (old.kind, old.round, old.short) == (spot.kind, spot.round, spot.short)) {
-                    let v = self.layer(m, spot)?;
+                let same = m.layers.get(i).is_some_and(|(old, _)| old.kind == spot.kind && (px(old.w), px(old.h)) == (px(spot.w), px(spot.h)));
+                if !same {
+                    let v = self.layer(m, spot, scale)?;
                     m.container.AddVisual(&v, false, None::<&IDCompositionVisual>)?;
                     match m.layers.get_mut(i) {
                         Some(old) => {
@@ -389,8 +671,105 @@ impl Gfx {
             self.dcomp.Commit()?;
         }
         m.placed = Some((area, scale));
+        m.keep_used(scale);
         Ok(())
     }
+}
+
+impl Motion {
+    /// 按像素尺寸缓存的裁剪、拉长和流动，只留摆着的图层还在用的那些尺寸（撤掉的图层自己还引用着的，随图层一起释放）
+    fn keep_used(&mut self, scale: f32) {
+        let px = |dip: f32| (dip * scale).round() as u32;
+        let art = scale.ceil() as u32;
+        let (mut beams, mut stretch, mut rails) = (HashSet::new(), HashSet::new(), HashSet::new());
+        for (spot, _) in &self.layers {
+            let (w, h) = (px(spot.w), px(spot.h));
+            if let SpotKind::Frame(tone) = spot.kind {
+                beams.insert((tone, w, h));
+            }
+            match spot.kind {
+                SpotKind::Frame(_) | SpotKind::Glow(_) => {
+                    stretch.insert((w, true, art));
+                    stretch.insert((h, false, art));
+                }
+                SpotKind::Rail | SpotKind::Flow(_) => {
+                    rails.insert(h);
+                }
+                SpotKind::Ring | SpotKind::Diamond | SpotKind::Halo => {}
+            }
+        }
+        self.beams.retain(|key, _| beams.contains(key));
+        self.stretch.retain(|key, _| stretch.contains(key));
+        self.rail_clips.retain(|h, _| rails.contains(h));
+        self.flows.retain(|h, _| rails.contains(h));
+    }
+}
+
+/// 一块边长 `side` DIP 的图里画的圆心，在按缩放 `scale` 画成的像素图里的位置（两个方向一样）。
+/// 图按像素向上取整，圆心不一定在像素图的正中
+fn art_center(side: f32, scale: f32) -> f32 {
+    side / 2.0 * scale
+}
+
+/// 一行（`w`×`h` 像素）的一条边那一窄条（厚 `thick` 像素）的左上角，在行里的位置
+fn side_origin(side: Side, w: f32, h: f32, thick: f32) -> (f32, f32) {
+    match side {
+        Side::Top | Side::Left => (0.0, 0.0),
+        Side::Right => (w - thick, 0.0),
+        Side::Bottom => (0.0, h - thick),
+    }
+}
+
+/// 按段匀速变的一段：起点（沿周长走过的像素）、两端在起点时的值、两端每走 1 像素变多少
+type Piece = (f32, [f32; 2], [f32; 2]);
+
+/// 外框上一段光在一条边上露出多少，随光段绕行怎么变。光段顺时针绕行（上边从左往右、右边从上往下、下边从右往左、左边从下往上），
+/// 长度是周长的 `frac`，起步时已经走过周长的 `phase`。`s` 是从起步起沿周长走过的像素；露出的部分用这条边自己的坐标
+/// （横边从左往右、竖边从上往下量）的两端表示，露不出来时缩成光段进入这条边的那一点。`w`、`h` 是行的宽高（像素）。
+/// 返回周长和各段（见 `Piece`），各段按起点排好，第一段从 0 起；每段里两端随 `s` 匀速变
+fn beam_pieces(side: Side, w: f32, h: f32, frac: f32, phase: f32) -> (f32, Vec<Piece>) {
+    let p = 2.0 * (w + h);
+    let len = frac * p;
+    // 这条边在周长上从哪起、多长，沿边坐标和绕行方向同向没有
+    let (a, n, forward) = match side {
+        Side::Top => (0.0, w, true),
+        Side::Right => (w, h, true),
+        Side::Bottom => (w + h, w, false),
+        Side::Left => (2.0 * w + h, h, false),
+    };
+    let shown = |s: f32| -> [f32; 2] {
+        let start = (s + phase * p).rem_euclid(p);
+        // 光段可能跨过周长的起点，所以前后各多看一圈；同一时刻最多一份落在这条边上
+        for c in [start - p, start, start + p] {
+            let (lo, hi) = (c.max(a), (c + len).min(a + n));
+            if hi > lo {
+                let (u0, u1) = (lo - a, hi - a);
+                return if forward { [u0, u1] } else { [n - u1, n - u0] };
+            }
+        }
+        let entry = if forward { 0.0 } else { n };
+        [entry, entry]
+    };
+    // 光段的头、尾经过这条边的两端时，露出的部分换一种变法
+    let mut cuts = vec![0.0, p];
+    for e in [a - len, a, a + n - len, a + n] {
+        cuts.push((e - phase * p).rem_euclid(p));
+    }
+    cuts.sort_by(f32::total_cmp);
+    cuts.dedup_by(|x, y| (*x - *y).abs() < 1e-3);
+    let mut pieces = Vec::new();
+    for pair in cuts.windows(2) {
+        let (s0, s1) = (pair[0], pair[1]);
+        if s1 - s0 < 1e-3 {
+            continue;
+        }
+        let mid = (s0 + s1) / 2.0;
+        let d = ((s1 - s0) / 4.0).min(0.5);
+        let (before, after, at) = (shown(mid - d), shown(mid + d), shown(mid));
+        let slope = [((after[0] - before[0]) / (2.0 * d)).round(), ((after[1] - before[1]) / (2.0 * d)).round()];
+        pieces.push((s0, [at[0] - slope[0] * (mid - s0), at[1] - slope[1] * (mid - s0)], slope));
+    }
+    (p, pieces)
 }
 
 #[cfg(test)]
@@ -510,17 +889,18 @@ mod tests {
     #[test]
     fn motion_art_is_drawn_once_per_theme_and_scale() {
         with_motion(|gfx, m| {
-            let (rails, rings) = (Cell::new(0), Cell::new(0));
+            let drawn = Cell::new(0);
             let mut art = |dark: bool, scale: f32| {
-                gfx.motion_art(m, dark, scale, &|_| rails.set(rails.get() + 1), &|_| rings.set(rings.get() + 1)).unwrap();
-                (rails.get(), rings.get())
+                gfx.motion_art(m, dark, scale, &|_, _| drawn.set(drawn.get() + 1)).unwrap();
+                drawn.get()
             };
-            // 第一次两块都画；主题和缩放都没变时不再画；换了主题或缩放，两块各重画一次
-            assert_eq!(art(true, 1.0), (1, 1));
-            assert_eq!(art(true, 1.0), (1, 1));
-            assert_eq!(art(false, 1.0), (2, 2));
-            assert_eq!(art(false, 1.5), (3, 3));
-            assert_eq!(art(false, 1.5), (3, 3));
+            // 第一次每块都画；主题和缩放都没变时不再画；换了主题或缩放，每块各重画一次
+            let n = Art::all().len();
+            assert_eq!(art(true, 1.0), n);
+            assert_eq!(art(true, 1.0), n);
+            assert_eq!(art(false, 1.0), 2 * n);
+            assert_eq!(art(false, 1.5), 3 * n);
+            assert_eq!(art(false, 1.5), 3 * n);
         });
     }
 
@@ -528,14 +908,15 @@ mod tests {
     fn motion_layers_follow_the_spots_of_each_frame() {
         // 同一组动效图层先后摆到几帧的位置上，看图层的增减和复用
         with_motion(|gfx, m| {
-            gfx.motion_art(m, true, 1.0, &|_| {}, &|_| {}).unwrap();
-            let rail = |y: f32, round: bool| Spot { kind: SpotKind::Rail, x: 15.0, y, round, short: false };
-            let ring = |y: f32| Spot { kind: SpotKind::Ring, x: 32.5, y, round: false, short: false };
-            let area = (44.0, 172.0);
+            gfx.motion_art(m, true, 1.0, &|_, _| {}).unwrap();
+            let rail = |y: f32| Spot { kind: SpotKind::Rail, x: 0.0, y, w: RAIL_W, h: ROW_H - HAIRLINE };
+            let ring = |y: f32| Spot { kind: SpotKind::Ring, x: 12.0, y, w: RING_ART, h: RING_ART };
+            let frame = |y: f32, w: f32| Spot { kind: SpotKind::Frame(Tone::Done), x: 0.0, y, w, h: ROW_H - HAIRLINE };
+            let area = (70.0, 400.0);
             let placed = |m: &Motion| m.layers.iter().map(|(spot, _)| *spot).collect::<Vec<_>>();
             let visuals = |m: &Motion| m.layers.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>();
 
-            let first = [rail(99.0, false), ring(191.0), rail(259.0, true)];
+            let first = [rail(99.0), ring(191.0), frame(259.0, 580.0)];
             gfx.motion(m, &first, area, 1.0).unwrap();
             assert_eq!(placed(m), first);
             let before = visuals(m);
@@ -547,20 +928,85 @@ mod tests {
             gfx.motion(m, &scrolled, area, 1.0).unwrap();
             assert_eq!(placed(m), scrolled);
             assert_eq!(visuals(m), before);
+            // 窗口变窄了：外框那块的宽变了，换成新图层；其余照旧
+            let narrower = [scrolled[0], scrolled[1], frame(219.0, 480.0)];
+            gfx.motion(m, &narrower, area, 1.0).unwrap();
+            let after = visuals(m);
+            assert_eq!(after[..2], before[..2]);
+            assert_ne!(after[2], before[2]);
             // 一行从运行中变成待确认、最后一行不见了：种类不同的那个换成新图层，多的撤掉
-            let changed = [scrolled[0], rail(151.0, false)];
+            let changed = [narrower[0], rail(151.0)];
             gfx.motion(m, &changed, area, 1.0).unwrap();
             assert_eq!(placed(m), changed);
-            let after = visuals(m);
-            assert_eq!(after[0], before[0]);
-            assert_ne!(after[1], before[1]);
-            // 少的补上
-            let more = [changed[0], changed[1], ring(231.0)];
-            gfx.motion(m, &more, area, 1.0).unwrap();
-            assert_eq!(placed(m), more);
+            assert_eq!(visuals(m)[0], before[0]);
+            assert_ne!(visuals(m)[1], before[1]);
             // Orca 断开：一个都不留
             gfx.motion(m, &[], area, 1.0).unwrap();
             assert!(m.layers.is_empty());
         });
+    }
+
+    #[test]
+    fn while_the_window_is_dragged_wider_only_the_sizes_on_screen_stay_cached() {
+        with_motion(|gfx, m| {
+            gfx.motion_art(m, true, 1.0, &|_, _| {}).unwrap();
+            let h = ROW_H - HAIRLINE;
+            let row = |w: f32| [Spot { kind: SpotKind::Frame(Tone::Confirm), x: 0.0, y: 100.0, w, h }, Spot { kind: SpotKind::Glow(Tone::Confirm), x: 0.0, y: 100.0, w, h }, Spot { kind: SpotKind::Rail, x: 0.0, y: 100.0, w: RAIL_W, h }];
+            // 拖窗口边一像素一像素地变宽：每一帧外框、微光都换成新宽度的
+            for w in 500..560 {
+                gfx.motion(m, &row(w as f32), (70.0, 900.0), 1.0).unwrap();
+            }
+            // 缓存里只剩最后那个宽度（外框的一组裁剪，横竖两种拉长，竖轨的一个裁剪）
+            assert_eq!(m.beams.keys().copied().collect::<Vec<_>>(), [(Tone::Confirm, 559, h as u32)]);
+            let mut stretch = m.stretch.keys().copied().collect::<Vec<_>>();
+            stretch.sort();
+            assert_eq!(stretch, [(h as u32, false, 1), (559, true, 1)]);
+            assert_eq!(m.rail_clips.len(), 1);
+            // 都撤掉了：缓存也空了
+            gfx.motion(m, &[], (70.0, 900.0), 1.0).unwrap();
+            assert!(m.beams.is_empty() && m.stretch.is_empty() && m.rail_clips.is_empty() && m.flows.is_empty());
+        });
+    }
+
+    #[test]
+    fn the_ring_spins_and_the_halo_grows_around_the_circle_drawn_in_their_art_at_any_scale() {
+        // 图里的圆心在 DIP 坐标的正中，按缩放画成像素；像素图向上取整，所以不总是像素图的正中（125% 时 13 DIP 的圆环图是 17 像素，圆心在 8.125）
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            assert_eq!(art_center(RING_ART, scale), RING_ART / 2.0 * scale);
+            assert_eq!(art_center(HALO_ART, scale), HALO_ART / 2.0 * scale);
+        }
+        assert_ne!(art_center(RING_ART, 1.25), (RING_ART * 1.25).ceil() / 2.0);
+    }
+
+    /// 光段起点走到 `s` 时，`pieces` 给出的露出部分的两端
+    fn shown_at(pieces: &[Piece], s: f32) -> [f32; 2] {
+        let (start, value, slope) = pieces.iter().rev().find(|(start, ..)| *start <= s).unwrap();
+        [value[0] + slope[0] * (s - start), value[1] + slope[1] * (s - start)]
+    }
+
+    #[test]
+    fn a_frame_beam_always_shows_its_full_length_spread_over_the_four_sides_and_moves_clockwise() {
+        for (w, h) in [(580.0, 71.0), (577.0, 35.0), (300.0, 71.0)] {
+            for (frac, phase) in [(DONE_BEAM_LEN, 0.0), (CONFIRM_BEAM_LEN, 0.0), (CONFIRM_BEAM_LEN, 0.5)] {
+                let sides = SIDES.map(|side| beam_pieces(side, w, h, frac, phase));
+                let p = sides[0].0;
+                let mut s = 0.0;
+                while s < p {
+                    let parts = sides.each_ref().map(|(_, pieces)| shown_at(pieces, s));
+                    // 四条边上露出的加起来正好是一段光的长度，每条边上都在边内
+                    let total: f32 = parts.iter().map(|[lo, hi]| hi - lo).sum();
+                    assert!((total - frac * p).abs() < 0.05, "{w}×{h} 走到 {s}：露出 {total}，应为 {}", frac * p);
+                    for ([lo, hi], side) in parts.iter().zip(SIDES) {
+                        let n = if side.across() { w } else { h };
+                        assert!(-0.01 <= *lo && lo <= hi && *hi <= n + 0.01, "{side:?} 露出 {lo}..{hi} 出了边");
+                    }
+                    s += 7.3;
+                }
+            }
+        }
+        // 刚起步（没有起步偏移）：光段从左上角沿上边往右走
+        let (_, top) = beam_pieces(Side::Top, 580.0, 71.0, DONE_BEAM_LEN, 0.0);
+        assert_eq!(shown_at(&top, 0.0), [0.0, DONE_BEAM_LEN * 2.0 * 651.0]);
+        assert_eq!(shown_at(&top, 10.0)[0], 10.0);
     }
 }

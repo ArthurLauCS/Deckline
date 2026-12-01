@@ -97,7 +97,7 @@ pub enum Gap {
     Member(String, usize),
 }
 
-/// 一张卡片的高：上下边框、项目头，展开时再加通用对话栏（筛选时可能没有）和各行
+/// 一张卡片的高：项目头（含下边线），展开时再加通用对话栏（筛选时可能没有）和各行；最后一行的下边线就是卡片的下边线
 pub fn card_h(c: &Card) -> f32 {
     CARD_FOLDED_H + if c.folded { 0.0 } else { bar_h(c) + c.rows.len() as f32 * ROW_H }
 }
@@ -107,25 +107,22 @@ pub fn bar_h(c: &Card) -> f32 {
     if c.bar.is_some() { BAR_H } else { 0.0 }
 }
 
-/// 卡片折叠时的高：上下边线和项目头
-pub const CARD_FOLDED_H: f32 = 2.0 * HAIRLINE + HEAD_H;
+/// 卡片折叠时的高：只有项目头（它的下边线就是卡片的下边线）
+pub const CARD_FOLDED_H: f32 = HEAD_H;
 
 /// 比折叠时高出这么多才算展开着：过渡动画停在终点时的浮点误差不算
 pub const OPEN_SLACK: f32 = 0.5;
 
-/// 分组折叠时的高：上下外框和分组头
-pub const GROUP_FOLDED_H: f32 = 2.0 * GROUP_BORDER + GROUP_HEAD_H;
+/// 分组折叠时的高：只有分组头
+pub const GROUP_FOLDED_H: f32 = HEAD_H;
 
-/// 排出每一块的位置，按画的先后：顶层的块一块接一块，中间隔卡片间距；分组后面紧跟它的各张卡片。
+/// 排出每一块的位置，按画的先后：顶层的块一块紧接一块（块之间只有细线，没有间距）；分组后面紧跟它的各张卡片。
 /// 组内卡片总按展开的分组排（折叠的分组只露出分组头，卡片被它裁掉；展开、折叠的动画就是把裁的高度慢慢放开、收起），
 /// 折叠的卡片同样只有项目头的高，它的行被卡片裁掉。`gap` 处多让出一段空隙
 pub fn place(blocks: &[Block], gap: Option<&Gap>) -> Vec<Placed> {
     let mut out = Vec::new();
-    let mut y = LIST_PAD_TOP;
+    let mut y = 0.0;
     for (i, b) in blocks.iter().enumerate() {
-        if i > 0 {
-            y += CARD_GAP;
-        }
         if gap == Some(&Gap::Root(i)) {
             y += INSERT_GAP;
         }
@@ -138,11 +135,8 @@ pub fn place(blocks: &[Block], gap: Option<&Gap>) -> Vec<Placed> {
                 let at = out.len();
                 out.push(Placed { key: b.key(), group: None, span: Span { y, h: 0.0 } });
                 let opens = |k: usize| gap == Some(&Gap::Member(g.id.clone(), k));
-                let mut m = y + GROUP_BORDER + GROUP_HEAD_H + GROUP_PAD_T;
+                let mut m = y + HEAD_H;
                 for (k, c) in g.cards.iter().enumerate() {
-                    if k > 0 {
-                        m += GROUP_GAP;
-                    }
                     if opens(k) {
                         m += INSERT_GAP;
                     }
@@ -152,7 +146,7 @@ pub fn place(blocks: &[Block], gap: Option<&Gap>) -> Vec<Placed> {
                 if opens(g.cards.len()) {
                     m += INSERT_GAP;
                 }
-                let h = if g.folded { GROUP_FOLDED_H } else { m + GROUP_PAD_B + GROUP_BORDER - y };
+                let h = if g.folded { GROUP_FOLDED_H } else { m - y };
                 out[at].span.h = h;
                 y += h;
             }
@@ -220,15 +214,15 @@ pub fn line_at(placed: &[Placed], gap: &Gap) -> Option<(f32, bool)> {
         Gap::Root(i) => {
             let tops: Vec<&Placed> = placed.iter().filter(|p| p.group.is_none()).collect();
             let y = match tops.get(*i) {
-                Some(next) => next.span.y - (if *i > 0 { CARD_GAP + INSERT_GAP } else { INSERT_GAP }) / 2.0,
-                None => tops.last()?.span.bottom() + CARD_GAP / 2.0,
+                Some(next) => next.span.y - INSERT_GAP / 2.0,
+                None => tops.last()?.span.bottom(),
             };
             Some((y, false))
         }
         Gap::Member(group, k) => {
             let members: Vec<&Placed> = placed.iter().filter(|p| p.group.as_deref() == Some(group)).collect();
             let y = match members.get(*k) {
-                Some(next) => next.span.y - (if *k > 0 { GROUP_GAP + INSERT_GAP } else { INSERT_GAP }) / 2.0,
+                Some(next) => next.span.y - INSERT_GAP / 2.0,
                 None => members.last()?.span.bottom() + INSERT_GAP / 2.0,
             };
             Some((y, true))
@@ -236,11 +230,11 @@ pub fn line_at(placed: &[Placed], gap: &Gap) -> Option<(f32, bool)> {
     }
 }
 
-/// 拖着 `dragged` 时，鼠标在内容坐标 `y` 处松手会放到哪；放不了（在被拖的那一块自己身上）时为空。`placed` 是不让空隙、不带动画的排法。
-/// 拖分组：只在顶层换位置，落在一块的上半算放在它前面，下半算后面。拖项目：
-/// 两块之间的空隙里算放在下一块前面；顶层项目卡片的上、下 26% 算放在它前、后，中间算和它聚合成新分组；
-/// 分组头（和折叠的分组）算放进这个分组的末尾，托盘里落在组内卡片的上半、下半算放在它前、后，卡片之间的空隙算放在下一张前面，
-/// 卡片下面的留白算放在最后一张后面；最后一块下面算放在顶层最后
+/// 拖着 `dragged` 时，鼠标在内容坐标 `y` 处松手会放到哪；放不了（在被拖的那一块自己身上）时为空。`placed` 是不让空隙、不带动画的排法
+/// （各块、组内各卡片紧挨着）。拖分组：只在顶层换位置，落在一块的上半算放在它前面，下半算后面。拖项目：
+/// 顶层项目卡片的上、下 26% 算放在它前、后，中间算和它聚合成新分组；分组头的上 26% 算放在这个分组前面（两个分组紧挨着时，
+/// 放到它们之间的顶层只有这里），分组头的其余地方（和折叠的分组）算放进这个分组的末尾，托盘里落在组内卡片的上半、下半算放在它前、后；
+/// 最后一块下面算放在顶层最后
 pub fn target_at(blocks: &[Block], placed: &[Placed], dragged: &Key, y: f32) -> Option<Target> {
     let tops: Vec<&Placed> = placed.iter().filter(|p| p.group.is_none()).collect();
     let last = tops.last()?;
@@ -264,6 +258,7 @@ pub fn target_at(blocks: &[Block], placed: &[Placed], dragged: &Key, y: f32) -> 
             Block::Card(_) if rel < MERGE_EDGE => root(false),
             Block::Card(_) if rel > 1.0 - MERGE_EDGE => root(true),
             Block::Card(c) => Some(Target::Merge(c.id.clone())),
+            Block::Group(_) if y < span.y + HEAD_H * MERGE_EDGE => root(false),
             Block::Group(g) => in_group(g, placed, dragged, y, span),
         };
     }
@@ -273,7 +268,7 @@ pub fn target_at(blocks: &[Block], placed: &[Placed], dragged: &Key, y: f32) -> 
 /// 拖着项目落在分组 `g`（占 `span`）里：放进它的哪里（见 `target_at`）
 fn in_group(g: &GroupView, placed: &[Placed], dragged: &Key, y: f32, span: Span) -> Option<Target> {
     let into = |anchor: Option<(String, bool)>| Some(Target::Into { group: g.id.clone(), anchor });
-    if g.folded || y < span.y + GROUP_BORDER + GROUP_HEAD_H {
+    if g.folded || y < span.y + HEAD_H {
         return into(None);
     }
     let members: Vec<&Placed> = placed.iter().filter(|p| p.group.as_deref() == Some(g.id.as_str())).collect();
@@ -348,20 +343,20 @@ mod tests {
     }
 
     #[test]
-    fn blocks_stack_with_gaps_and_group_members_sit_inside_the_tray() {
+    fn blocks_stack_edge_to_edge_and_group_members_sit_under_the_group_head() {
         let blocks = [Block::Card(card("a", 2)), group("g1", vec![card("b", 1), card("c", 0)]), Block::Card(card("d", 0))];
         let placed = place(&blocks, None);
         let at = |k: &str| placed.iter().find(|p| p.key == key(k)).map(|p| p.span).unwrap();
-        let a = Span { y: LIST_PAD_TOP, h: 2.0 * HAIRLINE + HEAD_H + 2.0 * ROW_H };
+        let a = Span { y: 0.0, h: HEAD_H + 2.0 * ROW_H };
         assert_eq!(at("a"), a);
         let g = at("g1");
-        assert_eq!(g.y, a.bottom() + CARD_GAP);
+        assert_eq!(g.y, a.bottom());
         let b = at("b");
-        assert_eq!(b, Span { y: g.y + GROUP_BORDER + GROUP_HEAD_H + GROUP_PAD_T, h: card_h(&card("b", 1)) });
+        assert_eq!(b, Span { y: g.y + HEAD_H, h: card_h(&card("b", 1)) });
         let c = at("c");
-        assert_eq!(c.y, b.bottom() + GROUP_GAP);
-        assert_eq!(g.h, c.bottom() + GROUP_PAD_B + GROUP_BORDER - g.y);
-        assert_eq!(at("d").y, g.bottom() + CARD_GAP);
+        assert_eq!(c.y, b.bottom());
+        assert_eq!(g.h, c.bottom() - g.y);
+        assert_eq!(at("d").y, g.bottom());
         assert_eq!(content_height(&placed), at("d").bottom() + LIST_PAD_BOTTOM);
         assert_eq!(content_height(&[]), 0.0);
         // 组内卡片记着分组，顶层的没有
@@ -372,13 +367,13 @@ mod tests {
     fn folded_cards_and_groups_keep_only_their_heads() {
         let mut a = card("a", 3);
         a.folded = true;
-        assert_eq!(card_h(&a), 2.0 * HAIRLINE + HEAD_H);
+        assert_eq!(card_h(&a), HEAD_H);
         let blocks = [Block::Group(GroupView { id: "g1".into(), name: String::new(), color: 0, folded: true, cards: vec![card("b", 2)] }), Block::Card(card("c", 0))];
         let placed = place(&blocks, None);
         assert_eq!(placed[0].span.h, GROUP_FOLDED_H);
         // 折叠的分组里，卡片照展开时的位置排，由分组裁掉
-        assert_eq!(placed[1].span.y, placed[0].span.y + GROUP_BORDER + GROUP_HEAD_H + GROUP_PAD_T);
-        assert_eq!(placed[2].span.y, placed[0].span.bottom() + CARD_GAP);
+        assert_eq!(placed[1].span.y, placed[0].span.y + HEAD_H);
+        assert_eq!(placed[2].span.y, placed[0].span.bottom());
     }
 
     #[test]
@@ -393,8 +388,8 @@ mod tests {
         assert_eq!(line_at(&open, &Gap::Root(2)), Some(((g_bottom + y(&open, "d")) / 2.0, false)));
         // 第一块之前、最后一块之后
         let first = place(&blocks, Some(&Gap::Root(0)));
-        assert_eq!(line_at(&first, &Gap::Root(0)), Some((LIST_PAD_TOP + INSERT_GAP / 2.0, false)));
-        assert_eq!(line_at(&plain, &Gap::Root(3)), Some((plain[4].span.bottom() + CARD_GAP / 2.0, false)));
+        assert_eq!(line_at(&first, &Gap::Root(0)), Some((INSERT_GAP / 2.0, false)));
+        assert_eq!(line_at(&plain, &Gap::Root(3)), Some((plain[4].span.bottom(), false)));
         // 组内第 1 张之前：c 和后面的都下移，分组变高
         let inside = place(&blocks, Some(&Gap::Member("g1".into(), 1)));
         assert_eq!((y(&inside, "b"), y(&inside, "c"), y(&inside, "d")), (y(&plain, "b"), y(&plain, "c") + INSERT_GAP, y(&plain, "d") + INSERT_GAP));
@@ -427,23 +422,44 @@ mod tests {
         let span = |k: &str| placed.iter().find(|p| p.key == key(k)).map(|p| p.span).unwrap();
         let at = |y: f32| target_at(&blocks, &placed, &key("x"), y);
         let (a, g, b, c, d) = (span("a"), span("g1"), span("b"), span("c"), span("d"));
-        // 第一块上面、两块之间的空隙、最后一块下面
+        // 各块紧挨着：第一块的最上面，最后一块下面
         assert_eq!(at(1.0), root("a", false));
-        assert_eq!(at(a.bottom() + 1.0), root("g1", false));
         assert_eq!(at(d.bottom() + 5.0), root("d", true));
         // 顶层卡片：上 26% 前、下 26% 后、中间聚合
         assert_eq!(at(a.y + a.h * 0.2), root("a", false));
         assert_eq!(at(a.y + a.h * 0.8), root("a", true));
         assert_eq!(at(a.y + a.h * 0.5), Some(Target::Merge("a".into())));
-        // 分组头：放进组末；托盘里按组内卡片的上下半，卡片之间的空隙算下一张前，下面的留白算最后一张后
-        assert_eq!(at(g.y + 5.0), into("g1", None));
-        assert_eq!(at(b.y - 2.0), into("g1", Some(("b", false))));
+        // 分组头的上沿一小段（紧接在上一块下面）：放在分组前面；其余地方放进组末；托盘里按组内卡片的上下半
+        assert_eq!(at(a.bottom() + 1.0), root("g1", false));
+        assert_eq!(at(g.y + HEAD_H * MERGE_EDGE + 1.0), into("g1", None));
+        assert_eq!(at(g.y + HEAD_H - 2.0), into("g1", None));
+        assert_eq!(at(b.y + 2.0), into("g1", Some(("b", false))));
         assert_eq!(at(b.y + b.h * 0.7), into("g1", Some(("b", true))));
         assert_eq!(at(b.bottom() + 2.0), into("g1", Some(("c", false))));
-        assert_eq!(at(c.bottom() + 2.0), into("g1", Some(("c", true))));
+        assert_eq!(at(c.bottom() - 2.0), into("g1", Some(("c", true))));
+        assert_eq!(c.bottom(), g.bottom());
         // 落在被拖的卡片自己身上：放不了
         assert_eq!(target_at(&blocks, &placed, &key("a"), a.y + 10.0), None);
         assert_eq!(target_at(&blocks, &placed, &key("c"), c.y + 10.0), None);
+    }
+
+    #[test]
+    fn a_project_can_be_dropped_on_the_top_level_between_two_groups_that_touch() {
+        let blocks = [group("g1", vec![card("b", 1)]), group("g2", vec![card("c", 1)]), Block::Card(card("d", 1))];
+        let placed = place(&blocks, None);
+        let span = |k: &str| placed.iter().find(|p| p.key == key(k)).map(|p| p.span).unwrap();
+        let (g1, g2) = (span("g1"), span("g2"));
+        assert_eq!(g1.bottom(), g2.y, "两个分组紧挨着");
+        // 组内的项目和顶层的项目，拖到第二个分组头的上沿：放在两个分组之间
+        for dragged in ["b", "d"] {
+            let at = |y: f32| target_at(&blocks, &placed, &key(dragged), y);
+            assert_eq!(at(g2.y + 2.0), root("g2", false), "拖 {dragged}");
+            assert_eq!(gap_of(&blocks, &at(g2.y + 2.0).unwrap()), Some(Gap::Root(1)));
+            // 再往下一点是放进第二个分组
+            assert_eq!(at(g2.y + HEAD_H / 2.0), into("g2", None), "拖 {dragged}");
+        }
+        // 第一个分组头的上沿：放在最前面
+        assert_eq!(target_at(&blocks, &placed, &key("d"), g1.y + 2.0), root("g1", false));
     }
 
     #[test]
@@ -481,7 +497,7 @@ mod tests {
         // 动画开始时还没有的块直接在排好的位置
         let mut fresh = place(&[Block::Card(card("new", 1))], None);
         tween(&mut fresh, &from, 0.3);
-        assert_eq!(fresh[0].span.y, LIST_PAD_TOP);
+        assert_eq!(fresh[0].span.y, 0.0);
         // 缓动：两端不变，先快后慢
         assert_eq!((ease(0.0), ease(1.0), ease(2.0)), (0.0, 1.0, 1.0));
         assert!(ease(0.2) > 0.6 && ease(0.5) > 0.95);
