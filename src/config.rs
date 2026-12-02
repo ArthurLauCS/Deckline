@@ -7,7 +7,9 @@
 //! 自动隐藏不再动它）；`bin|放进回收站的时刻（毫秒）|工作树编号|显示的名字`；`sleep|小时数`（闲置自动休眠，没有这行是关）；
 //! `hidemerged|on`（已合并分支自动隐藏）；`safedelete|off`（关掉删除安全保护，没有这行是开）；`autoname|on`（自动取名，没有这行是关）；
 //! `auto|{JSON}`（一个工作树的自动取名记录，字段见 `AutoName`）；`editor|cursor`（默认打开编辑器，没有这行是 VS Code）；
-//! 之后是项目编排的几种行（写法见 `deck`）。
+//! `tz|beijing` 或 `tz|utc`（显示时刻的时区，没有这行是本机）；`alert|90` 或 `alert|off`（额度提醒线，没有这行是 80%）；
+//! `ping|on`（本机空闲自动打卡）；`cacheread|on`（Token 合计算缓存读取）；`weekly|on`（热力图按周）；
+//! `claudetile|migrated`（已从 ClaudeTile 迁入过，见 `migrate`）；之后是项目编排的几种行（写法见 `deck`）。
 //! 键名和值的写法发布后不再改。这里不碰窗口；设置文件之外的文件不读不写。
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,9 +18,11 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 
+use crate::clock::Tz;
 use crate::deck::Deck;
 use crate::editors::Editor;
 use crate::json::{Json, quote};
+use crate::meter::Alert;
 
 /// 界面用英文（真）还是中文（假）
 #[cfg(not(test))]
@@ -109,6 +113,16 @@ pub struct Config {
     pub deck: Deck,
     /// 默认打开编辑器：没开编辑器的工作树行里点一下用它打开
     pub editor: Editor,
+    /// 额度、唤醒时刻用哪个时区显示；额度用到多少变琥珀色
+    pub tz: Tz,
+    pub alert: Alert,
+    /// 本机空闲自动打卡（配对了 VPS 时由 VPS 接管，不打）
+    pub ping: bool,
+    /// Token 合计算不算缓存读取；热力图按周显示
+    pub cache_read: bool,
+    pub weekly: bool,
+    /// 已从 ClaudeTile 迁入过
+    pub migrated: bool,
 }
 
 /// 回收站里的一个工作树：编号、放进来时显示的名字（工作树没了也认得出），和放进来的时刻（毫秒）
@@ -294,6 +308,12 @@ impl Config {
                 ("safedelete", "off") => c.policy.safe_delete = false,
                 ("autoname", "on") => c.auto_name = true,
                 ("editor", "cursor") => c.editor = Editor::Cursor,
+                ("tz", _) => c.tz = Tz::from_key(value).unwrap_or_default(),
+                ("alert", _) => c.alert = Alert::from_key(value).unwrap_or_default(),
+                ("ping", "on") => c.ping = true,
+                ("cacheread", "on") => c.cache_read = true,
+                ("weekly", "on") => c.weekly = true,
+                ("claudetile", "migrated") => c.migrated = true,
                 ("auto", _) => {
                     if let Some((id, auto)) = AutoName::from_json(value) {
                         c.autos.entry(id).or_insert(auto);
@@ -317,7 +337,8 @@ impl Config {
     }
 
     /// 把设置写成配置文件的文字：只写手动选过的主题和语言、选了的静默省电、记住过的位置、改过的简短名、开过的专用终端、
-    /// 隐藏的、回收站里的、和默认不同的托管策略、开了的自动取名和自动取名的记录，以及编排过的项目；用 `parse` 读回来与原来相等
+    /// 隐藏的、回收站里的、和默认不同的托管策略、开了的自动取名和自动取名的记录、和默认不同的编辑器、时区和提醒线、开了的三个开关、
+    /// 迁入过的记号，以及编排过的项目；用 `parse` 读回来与原来相等
     pub fn to_text(&self) -> String {
         let mut s = String::new();
         if let Some(dark) = self.theme {
@@ -367,6 +388,17 @@ impl Config {
         }
         if self.editor != Editor::default() {
             s += &format!("editor|{}\n", self.editor.key());
+        }
+        if self.tz != Tz::default() {
+            s += &format!("tz|{}\n", self.tz.key());
+        }
+        if self.alert != Alert::default() {
+            s += &format!("alert|{}\n", self.alert.key());
+        }
+        for (on, line) in [(self.ping, "ping|on\n"), (self.cache_read, "cacheread|on\n"), (self.weekly, "weekly|on\n"), (self.migrated, "claudetile|migrated\n")] {
+            if on {
+                s += line;
+            }
         }
         s + &self.deck.to_text()
     }
@@ -480,6 +512,8 @@ mod tests {
             Config { lang: Some(true), calm: true, ..Default::default() },
             Config { lang: Some(false), ..Default::default() },
             Config { editor: Editor::Cursor, ..Default::default() },
+            Config { tz: Tz::Beijing, alert: Alert::Off, ping: true, cache_read: true, weekly: true, migrated: true, ..Default::default() },
+            Config { tz: Tz::Utc, alert: Alert::At90, ..Default::default() },
         ];
         for c in samples {
             assert_eq!(Config::parse(&c.to_text()), c);

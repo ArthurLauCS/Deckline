@@ -1,4 +1,5 @@
-//! 够用的 JSON 解析：只读不写，外加把文字转成 JSON 字符串的 `quote`。读的都是本机程序返回的规整数据；
+//! 够用的 JSON 解析：只读不写，外加把文字转成 JSON 字符串的 `quote`，和找出顶层一个字段的值在原文里在哪的 `span`
+//! （原样换掉这一段，文件其余内容一字不动）。读的都是本机程序返回的规整数据；
 //! 不引 serde_json，exe 小一圈，每份内容只解析一次，速度足够。
 
 use std::collections::HashMap;
@@ -79,6 +80,27 @@ pub fn quote(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+/// 顶层对象里字段 `key` 的值在原文 `s` 里的字节范围；不是对象、没有这个字段或格式不对时为空
+pub fn span(s: &str, key: &str) -> Option<std::ops::Range<usize>> {
+    let mut p = P { b: s.as_bytes(), i: 0 };
+    p.ws();
+    p.eat("{")?;
+    loop {
+        p.ws();
+        let k = p.string()?;
+        p.ws();
+        p.eat(":")?;
+        p.ws();
+        let start = p.i;
+        p.value()?;
+        if k == key {
+            return Some(start..p.i);
+        }
+        p.ws();
+        p.eat(",")?;
+    }
 }
 
 /// 解析器：要解析的字节和当前读到的位置
@@ -214,6 +236,15 @@ mod tests {
         assert_eq!(Json::parse(r#"{"中文":"值"}"#).unwrap().get("中文").str(), Some("值"));
         assert!(Json::parse("{\"a\":1").is_none());
         assert!(Json::parse("[1,2] x").is_none());
+    }
+
+    #[test]
+    fn span_finds_a_top_level_value_in_the_original_text() {
+        let s = r#"{ "a": [1, {"b": 2}], "oauthAccount" : {"e": "x"} }"#;
+        assert_eq!(&s[span(s, "oauthAccount").unwrap()], r#"{"e": "x"}"#);
+        assert_eq!(&s[span(s, "a").unwrap()], r#"[1, {"b": 2}]"#);
+        assert!(span(s, "b").is_none());
+        assert!(span("[1]", "a").is_none());
     }
 
     #[test]

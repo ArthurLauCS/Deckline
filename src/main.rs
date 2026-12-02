@@ -18,9 +18,14 @@
 //! 托管：任何终端里的 `deckline` 命令（`src/bin/deckline-cli.rs`）经本机命名管道（`pipe`）请 Deckline 给工作树取名、隐藏、显示、
 //! 休眠、删除（先进 24 小时回收站）；顶栏「托管」抽屉里开闲置自动休眠、已合并自动隐藏，看最近操作并撤销。
 //! 隐藏的行默认不在列表里，底栏的「显示隐藏」把它们淡着显示出来；底栏右端还有 Deckline 自己的内存占用。
+//! 额度和用量（`meter`）：顶栏下的微条显示 Claude 和反重力的 5 小时、周额度和 VPS 定时唤醒，点进「用量」页看 Token 热力图、项目消耗、
+//! 各账号额度（点其他本机账号切换过去）和后台服务；没配对 VPS 时本机空闲自动打卡。第一次启动时搬来 ClaudeTile 的数据和设置（`migrate`）。
 
+mod accounts;
+mod agy;
 mod board;
 mod claude;
+mod clock;
 mod cleanup;
 mod compose;
 mod config;
@@ -32,14 +37,19 @@ mod input;
 mod json;
 mod link;
 mod manage;
+mod meter;
+mod migrate;
 mod model;
 mod naming;
 mod orca;
 mod pipe;
+mod quota;
 mod sync;
 mod sys;
 mod theme;
+mod tokens;
 mod view;
+mod waker;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -68,7 +78,7 @@ use manage::{Act, By, Command, New, Plan, Quick, Request};
 use model::{Card, Counts, Filter, Jump, RowState, Scope, Snapshot};
 use sync::{Cmd, Msg, Tend, Unremoved, WM_APP_WAKE, Work};
 use theme::{
-    DRAG_START, DRAWER_SECS, EDGE_SPEED, EDGE_ZONE, LOCATE_SECS, MAKE_WAY_SECS, MOVE_SECS, NAME_BOX_H, RENAME_H, RENAME_PAD, ROW_BTN_PAD_X, ROW_H, SEARCH_PAD_X, SIZE_GROUP,
+    BAND_TOP, DRAG_START, DRAWER_SECS, EDGE_SPEED, EDGE_ZONE, LOCATE_SECS, MAKE_WAY_SECS, MOVE_SECS, NAME_BOX_H, RENAME_H, RENAME_PAD, ROW_BTN_PAD_X, ROW_H, SEARCH_PAD_X, SIZE_GROUP,
     SIZE_INFO, SIZE_SOFT, STATUS_H, TOOLBAR_H, TOPBAR_H, Theme, WHEEL_STEP,
 };
 use view::{BinLine, Dragging, Drawer, Flash, FlashKind, Fonts, Hit, LogLine, Manage, Opt, Scene};
@@ -84,8 +94,8 @@ const EDGE: f32 = 6.0;
 const DEFAULT_W: f32 = 580.0;
 /// 最窄宽度（DIP）
 const MIN_W: f32 = 420.0;
-/// 最矮高度（DIP）：顶栏、筛选栏、底栏和一行。再矮底栏就会盖到顶栏的按钮上
-const MIN_H: f32 = TOPBAR_H + TOOLBAR_H + STATUS_H + ROW_H;
+/// 最矮高度（DIP）：顶栏、额度微条、筛选栏、底栏和一行。再矮底栏就会盖到顶栏的按钮上
+const MIN_H: f32 = BAND_TOP + TOOLBAR_H + STATUS_H + ROW_H;
 /// 每分钟刷新相对时间、跑一遍托管策略、更新底栏占用的定时器编号和间隔（毫秒）
 const MINUTE_TIMER: usize = 1;
 const MINUTE_MS: u32 = 60_000;
@@ -166,9 +176,10 @@ pub struct App {
     /// 列表的筛选和搜索（不存进设置）；筛选栏上的计数（全部卡片的，不随筛选变）
     filter: Filter,
     counts: Counts,
-    /// 项目态势条上的芯片（按全部卡片，不随筛选变），和最近一帧里态势条的高（没有态势条时是 0）
+    /// 项目态势条上的芯片（按全部卡片，不随筛选变）
     radar: Vec<board::RadarChip>,
-    radar_h: f32,
+    /// 最近一帧里列表区的上沿：工作台上随态势条的高变，「用量」页在顶栏下面
+    list_top: f32,
     /// 刚由芯片定位到的项目和定位的时刻：外面描一圈强调色，`LOCATE_SECS` 后去掉
     locate: Option<(String, Instant)>,
     /// 搜索框开着
@@ -272,6 +283,14 @@ pub struct App {
     scan: fn(&mut editors::Scanner, &HashMap<String, PathBuf>) -> Vec<editors::Win>,
     /// 「IDE」页签下「关掉空闲窗」能关几个（见 `rebuild`）
     idle: usize,
+    /// 额度、唤醒和 Token 用量（见 `meter`）
+    meter: meter::Meter,
+    /// 现在是哪一页；热力图的视角和选中的那天（按周时是那周的周一，为空是今天或本周），都不存进设置
+    page: view::Page,
+    mix: tokens::Mix,
+    sel: Option<i32>,
+    /// 在「用量」页时，工作台停在的滚动位置：回工作台时滚回这里
+    parked: f32,
 }
 
 /// 窗口要挪到的地方（左、上、宽、高，像素）、是不是吸顶（吸顶的置顶、不能拖边缘缩放），挪好之后接着做什么；在窗口过程里、放开界面状态之后挪
@@ -632,6 +651,8 @@ impl App {
                 others: &self.listed,
                 editors_open: self.wins.len(),
                 idle: self.idle,
+                page: self.page,
+                gauge: self.gauge(),
             };
             let frame = view::draw(&p, &scene, self.online, self.notice.as_deref(), self.scroll, cursor, size);
             if self.gfx.dc.EndDraw(None, None).is_err() {
@@ -657,7 +678,7 @@ impl App {
             self.hits = frame.hits;
             self.hover = frame.hover;
             self.content_h = frame.content_h;
-            self.radar_h = frame.list.0 - view::list_area(size.1, 0.0).0;
+            self.list_top = frame.list.0;
             // 正在滚的话，接着滚向收回后的目标。过渡动画中内容的高还没到终点（展开着的分组还在长高），这时不收回目标：
             // 由芯片定位时要滚到的地方可能在长高之后才有
             self.scroll = view::clamp_scroll(self.scroll, frame.content_h, frame.list);
@@ -943,6 +964,51 @@ impl App {
                 self.invalidate();
             }
             Some(Hit::Tab(scope)) => self.set_filter(Filter { scope, ..self.filter.clone() }),
+            // 微条上点哪儿进「用量」页的哪一段；「‹ 工作台」回去
+            Some(Hit::Meter(section)) => self.open_usage(section),
+            Some(Hit::Back) => self.close_usage(),
+            Some(Hit::Refresh) => self.meter.refresh(),
+            Some(Hit::Mix(mix)) => {
+                self.mix = mix;
+                self.invalidate();
+            }
+            // 日、周换了：选中的那天（那周）不再对得上，回到今天（本周）
+            Some(Hit::Weekly(weekly)) if weekly != self.cfg.weekly => {
+                self.cfg.weekly = weekly;
+                self.sel = None;
+                config::save(&self.data, &self.cfg);
+                self.invalidate();
+            }
+            Some(Hit::CacheRead) => {
+                self.cfg.cache_read = !self.cfg.cache_read;
+                config::save(&self.data, &self.cfg);
+                self.invalidate();
+            }
+            Some(Hit::Day(day)) => {
+                self.sel = Some(day);
+                self.invalidate();
+            }
+            Some(Hit::Today) => {
+                self.sel = None;
+                self.invalidate();
+            }
+            // 切换之后卡片会换位置：双击的第二下不算
+            // 切不成的原因在底栏说
+            Some(Hit::Switch(dir)) => {
+                self.last_click = Some((Clicked::Overlay, at, pt));
+                if let Err(e) = self.meter.switch(&dir) {
+                    self.notice = Some(e);
+                }
+                self.invalidate();
+            }
+            Some(Hit::AddAccount) => self.meter.add_account(),
+            Some(Hit::SshConfig) => {
+                if let Err(e) = self.meter.configure() {
+                    self.notice = Some(e);
+                    self.invalidate();
+                }
+            }
+            Some(Hit::Ping) => self.toggle(Opt::Ping),
             // 编辑器控件：点完之后控件会变样（关掉的换成弱图标），双击的第二下不算，免得关掉又打开。
             // 句柄是画那一帧时的：先核对它还是编辑器窗口
             Some(Hit::EdFocus(_, hwnd)) => {
@@ -1338,7 +1404,7 @@ impl App {
     }
 
     /// 设置弹层里的一项换成另一个值并存进设置：主题换成另一套（之后不再跟随系统），高亮在柔和呼吸和静默省电之间换，
-    /// 语言在中文和英文之间换（列表里的文字随之重算），自动取名开、关
+    /// 语言在中文和英文之间换（列表里的文字随之重算），自动取名、本机空闲自动打卡开、关，默认编辑器、时区、额度提醒线换下一个
     fn toggle(&mut self, o: Opt) {
         match o {
             Opt::Theme => self.cfg.theme = Some(!self.theme.dark),
@@ -1353,6 +1419,11 @@ impl App {
             Opt::Editor => {
                 self.cfg.editor = if self.cfg.editor == editors::Editor::Code { editors::Editor::Cursor } else { editors::Editor::Code };
             }
+            Opt::Tz => self.cfg.tz = self.cfg.tz.next(),
+            Opt::Alert => self.cfg.alert = self.cfg.alert.next(),
+            // 配对了 VPS 时由 VPS 接管：点了没用
+            Opt::Ping if self.meter.linked() => return,
+            Opt::Ping => self.cfg.ping = !self.cfg.ping,
         }
         config::save(&self.data, &self.cfg);
         self.retheme();
@@ -2341,6 +2412,15 @@ impl App {
                 Msg::Merged(ids) => self.merged(&ids),
                 Msg::AutoNamed(job, took) => self.auto_named(job, took),
                 Msg::CleanedUp(result) => self.cleaned_up(result),
+                // 额度、唤醒、用量的结果：工作台上微条看得见的变了才重画，「用量」页上有变化就重画
+                Msg::Meter(got) => {
+                    let before = view::face(&self.gauge());
+                    let fresh = self.meter.got(got, self.cfg.ping);
+                    changed |= match self.page {
+                        view::Page::Desk => view::face(&self.gauge()) != before,
+                        view::Page::Usage => fresh,
+                    };
+                }
             }
         }
         if changed {
@@ -2459,9 +2539,41 @@ impl App {
         rc.bottom as f32 / scale(self.hwnd)
     }
 
-    /// 列表区的上沿和下沿（DIP，窗口坐标）：项目态势条的高取最近一帧的
+    /// 列表区的上沿和下沿（DIP，窗口坐标）：上沿取最近一帧的
     fn list(&self) -> (f32, f32) {
-        view::list_area(self.client_h(), self.radar_h)
+        (self.list_top, self.client_h() - STATUS_H)
+    }
+
+    /// 画额度、唤醒和用量要的（见 `view::Gauge`）
+    fn gauge(&self) -> view::Gauge<'_> {
+        let c = &self.cfg;
+        view::Gauge { meter: &self.meter, tz: c.tz, alert: c.alert, cache_read: c.cache_read, weekly: c.weekly, ping: c.ping, mix: self.mix, sel: self.sel }
+    }
+
+    /// 进「用量」页，滚到 `section` 那一段（已经在这一页时只滚过去）：先记下工作台的滚动位置，收起拖动、抽屉和弹层，马上扫一次对话记录
+    fn open_usage(&mut self, section: view::Section) {
+        if self.page == view::Page::Desk {
+            self.parked = self.scroll_to;
+            self.page = view::Page::Usage;
+            self.cancel_drag();
+            self.close_drawer();
+            self.meter.scan();
+        }
+        self.popover = false;
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        let to = view::section_top(&self.gauge(), rc.right as f32 / scale(self.hwnd), section);
+        (self.scroll, self.scroll_to, self.scroll_at) = (to, to, None);
+        self.invalidate();
+    }
+
+    /// 回工作台，滚回进「用量」页之前的地方
+    fn close_usage(&mut self) {
+        self.page = view::Page::Desk;
+        (self.scroll, self.scroll_to, self.scroll_at) = (self.parked, self.parked, None);
+        self.invalidate();
     }
 
     /// 记下鼠标停在哪个可点区域上（鼠标不在任何区域上或已离开窗口时为空），画出来会变样才重画：
@@ -2580,6 +2692,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 a.tend_policies();
                 a.name_due();
                 a.update_usage();
+                // 额度、唤醒和打卡最小化时照常；对话记录只在窗口看得见时扫
+                a.meter.tick(a.cfg.ping);
+                if !IsIconic(hwnd).as_bool() && !a.dock.as_ref().is_some_and(|d| d.collapsed()) {
+                    a.meter.scan();
+                }
             }
             gfx::WM_APP_FRAME => app().beat(wp.0 != 0),
             // 用默认程序打开清理报告：打开了就不再显示它的路径，打不开在底栏说
@@ -2913,7 +3030,15 @@ fn main() {
 
         // 读回上次的设置：窗口回到记住的位置和尺寸，没有记住过、或记住的那块显示器不在了就贴主屏右缘；主题用手动选过的那套，没选过跟随系统
         let data = config::data_dir(&args);
-        let cfg = config::load(&data);
+        let mut cfg = config::load(&data);
+        // 第一次正式启动（没带 --data）：搬来 ClaudeTile 的数据和设置，只搬这边还没有的
+        if config::arg(&args, "--data").is_none() && !cfg.migrated {
+            if let Some(old) = migrate::run(&migrate::source(), &data) {
+                (cfg.cache_read, cfg.alert, cfg.ping) = (old.cache_read, meter::Alert::from_pct(old.alert), old.ping);
+            }
+            cfg.migrated = true;
+            config::save(&data, &cfg);
+        }
         // 界面语言：手动选过就用选的，没选过跟随系统界面语言
         config::set_lang(cfg.lang);
         let s = GetDpiForSystem() as f32 / 96.0;
@@ -2921,7 +3046,6 @@ fn main() {
         let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut wa as *mut _ as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
         let monitors = sys::monitors();
         // 上次关的时候吸顶着：那块显示器还在就照旧吸顶收起，只露触发条；不在了就按普通时的位置开，也不再记着吸顶
-        let mut cfg = cfg;
         let docked = cfg.dock.as_ref().and_then(|p| {
             // 触发条的高、最小尺寸按吸顶那块显示器的缩放比例算（可能和主屏不同）
             let (_, work) = monitors.iter().find(|(mon, _)| *mon == p.mon)?;
@@ -2959,6 +3083,7 @@ fn main() {
         let cmd = sync::spawn(hwnd.0 as usize, tx.clone());
         pipe::spawn(tx.clone(), hwnd.0 as usize);
         let log = manage::Log::load(&data);
+        let meter = meter::Meter::new(data.clone(), tx.clone(), hwnd.0 as usize);
         // 界面状态交给 APP 持有到进程结束；main 自己不留引用，之后只有窗口过程借它
         APP = Box::into_raw(Box::new(App {
             hwnd,
@@ -2986,7 +3111,7 @@ fn main() {
             filter: Filter::default(),
             counts: Counts::default(),
             radar: Vec::new(),
-            radar_h: 0.0,
+            list_top: view::list_area(0.0, 0.0).0,
             locate: None,
             searching: false,
             popover: false,
@@ -3042,8 +3167,15 @@ fn main() {
             scan_due: false,
             scan: editors::Scanner::scan,
             idle: 0,
+            meter,
+            page: view::Page::Desk,
+            mix: tokens::Mix::Both,
+            sel: None,
+            parked: 0.0,
         }));
         app().update_usage();
+        app().meter.tick(app().cfg.ping);
+        app().meter.scan();
         SetTimer(Some(hwnd), MINUTE_TIMER, MINUTE_MS, None);
         // 编辑器窗口开关、改标题、前台切换都有事件，行里的编辑器状态随之跟上；不往别的进程里注入（OUTOFCONTEXT），自己的窗口不报
         MAIN_HWND.store(hwnd.0 as isize, Relaxed);
@@ -3189,8 +3321,8 @@ mod tests {
     fn a_remembered_size_below_the_minimum_grows_to_it_from_the_same_top_left_corner() {
         // 记住时那块显示器更大，现在分辨率小了：按比例算出来只有 128x49，比最窄、最矮还小
         let small = place(r"\\.\DISPLAY2", [0.5, 0.5, 0.6, 0.55]);
-        assert_eq!(start_rect(Some(&small), &displays(), PRIMARY, 1.0), (-640, 492, 420, 170));
-        assert_eq!(start_rect(Some(&small), &displays(), PRIMARY, 1.5), (-640, 492, 630, 255));
+        assert_eq!(start_rect(Some(&small), &displays(), PRIMARY, 1.0), (-640, 492, 420, 198));
+        assert_eq!(start_rect(Some(&small), &displays(), PRIMARY, 1.5), (-640, 492, 630, 297));
     }
 
     #[test]
@@ -3221,10 +3353,10 @@ mod tests {
 
     #[test]
     fn window_keeps_topbar_toolbar_statusbar_and_one_row() {
-        // 最窄 420、最矮 170（顶栏 36 + 筛选栏 34 + 底栏 28 + 一行 72），按缩放换算成像素，不足一像素的进位
-        assert_eq!(min_size(1.0), (420, 170));
-        assert_eq!(min_size(1.5), (630, 255));
-        assert_eq!(min_size(1.25), (525, 213));
+        // 最窄 420、最矮 198（顶栏 36 + 额度微条 28 + 筛选栏 34 + 底栏 28 + 一行 72），按缩放换算成像素，不足一像素的进位
+        assert_eq!(min_size(1.0), (420, 198));
+        assert_eq!(min_size(1.5), (630, 297));
+        assert_eq!(min_size(1.25), (525, 248));
     }
 
     #[test]
@@ -3245,6 +3377,8 @@ mod tests {
             let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
             let (cmd, cmd_rx) = mpsc::channel();
             let (tx, rx) = mpsc::channel();
+            let data = config::temp_path();
+            let meter = meter::Meter::off(data.clone(), tx.clone(), 0, tokens::Days::new(), data.clone());
             let app = App {
                 hwnd,
                 d2d,
@@ -3253,7 +3387,7 @@ mod tests {
                 theme: Theme::new(true),
                 cfg: Config::default(),
                 // 单击主题按钮、拖动结束会写设置：写到一个临时目录，写了的用例用完删掉
-                data: config::temp_path(),
+                data,
                 surf: None,
                 motion: None,
                 hits: Vec::new(),
@@ -3271,7 +3405,7 @@ mod tests {
                 filter: Filter::default(),
                 counts: Counts::default(),
                 radar: Vec::new(),
-                radar_h: 0.0,
+                list_top: view::list_area(0.0, 0.0).0,
                 locate: None,
                 searching: false,
                 popover: false,
@@ -3327,6 +3461,11 @@ mod tests {
                 scan_due: false,
                 scan: |_, _| Vec::new(),
                 idle: 0,
+                meter,
+                page: view::Page::Desk,
+                mix: tokens::Mix::Both,
+                sel: None,
+                parked: 0.0,
             };
             (app, cmd_rx, tx)
         }
@@ -3921,8 +4060,8 @@ mod tests {
     fn wheel_notches_add_up_to_where_the_list_is_heading_and_stay_inside_the_content() {
         let (mut app, _cmds, _tx) = test_app();
         app.hwnd = hidden_window((0, 0, 400, 600));
-        // 内容比列表区（窗口高减去顶栏、筛选栏和底栏）高出 100
-        app.content_h = 600.0 - TOPBAR_H - TOOLBAR_H - STATUS_H + 100.0;
+        // 内容比列表区（窗口高减去顶栏、额度微条、筛选栏和底栏）高出 100
+        app.content_h = 600.0 - BAND_TOP - TOOLBAR_H - STATUS_H + 100.0;
         // 向下连滚：每格 40 累加在要滚到的位置上，到底就停在底；画面先不动，由滚动动画滚过去
         for want in [40.0, 80.0, 100.0, 100.0] {
             app.wheel(-1.0);
@@ -3933,6 +4072,21 @@ mod tests {
         assert_eq!(app.scroll_to, 60.0);
         app.wheel(5.0);
         assert_eq!(app.scroll_to, 0.0);
+    }
+
+    #[test]
+    fn the_usage_page_opens_at_the_clicked_section_and_back_restores_the_desk_scroll() {
+        let (mut app, _cmds, _tx) = test_app();
+        put_on(&mut app, offscreen_window(420, 900));
+        (app.scroll, app.scroll_to, app.popover) = (120.0, 120.0, true);
+        app.open_usage(view::Section::Accounts);
+        let want = view::section_top(&app.gauge(), 420.0 / scale(app.hwnd), view::Section::Accounts);
+        assert_eq!((app.page, app.scroll, app.scroll_to, app.popover), (view::Page::Usage, want, want, false));
+        // 已经在这一页：只滚到那一段，停放的工作台位置不变
+        app.open_usage(view::Section::Top);
+        assert_eq!(app.scroll, 0.0);
+        app.close_usage();
+        assert_eq!((app.page, app.scroll, app.scroll_to), (view::Page::Desk, 120.0, 120.0));
     }
 
     #[test]
@@ -4063,7 +4217,7 @@ mod tests {
         // 列表区（窗口去掉顶栏、筛选栏、一行雷达条和底栏）高 111；项目没有主工作区，没有对话栏，行都空闲（压成一行）：
         // 2 行的项目（上内边距 8 + 边框 1 + 项目头 38 + 2 行 64 + 底部留白 20）比列表区高 20
         let radar_h = theme::RADAR_PAD_Y * 2.0 + theme::CHIP_H + theme::HAIRLINE;
-        let h = 111.0 + TOPBAR_H + TOOLBAR_H + radar_h + STATUS_H;
+        let h = 111.0 + BAND_TOP + TOOLBAR_H + radar_h + STATUS_H;
         put_on(&mut app, offscreen_window(400, h as i32));
         // 后台送来一个有 10 行的项目，画一帧
         show(&mut app, &tx, &[10]);
@@ -5461,7 +5615,7 @@ mod tests {
     fn a_wheel_notch_while_the_target_waits_beyond_the_content_still_moves_the_list() {
         let (mut app, _cmds, _tx) = test_app();
         app.hwnd = hidden_window((0, 0, 400, 600));
-        app.content_h = 600.0 - TOPBAR_H - TOOLBAR_H - STATUS_H + 100.0;
+        app.content_h = 600.0 - BAND_TOP - TOOLBAR_H - STATUS_H + 100.0;
         // 过渡动画中芯片定位的目标还在内容之外（等内容长高），列表停在底：向上一格从底往回算
         (app.scroll, app.scroll_to) = (100.0, 180.0);
         app.wheel(1.0);

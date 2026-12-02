@@ -153,6 +153,8 @@ pub enum Msg {
     AutoNamed(Job, Took),
     /// 清理检查做完：报告文件的路径，或没写成的原因
     CleanedUp(Result<PathBuf, Unwritten>),
+    /// 额度、唤醒、用量在后台查完的一项（见 `meter`）
+    Meter(crate::meter::Got),
 }
 
 /// 发话、开启工作树时 Orca 回的结果最多等多久：建工作树要跑 Git 和准备脚本

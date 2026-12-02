@@ -186,6 +186,8 @@ pub fn save_file(path: &Path, text: &str) -> std::io::Result<()> {
 
 /// 子进程不开控制台窗口
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// 子进程新开一个控制台窗口（要用户在里面操作的：登录、SSH 配置）
+pub const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 
 /// 跑 `cmd`（不开控制台窗口，两路输出接回来），`input` 写进它的标准输入（没有时标准输入为空），最多等 `timeout`，超时就结束它。
 /// 输出里不是 UTF-8 的字节换成替换字符。起不来、超时、结束后标准输出迟迟读不完时返回原因

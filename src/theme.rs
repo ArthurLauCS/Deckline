@@ -415,6 +415,94 @@ pub const DRAWER_SECS: f32 = 0.2;
 /// 输入框（改简短名）比键值行的值那一格高多少
 pub const NAME_BOX_H: f32 = 24.0;
 
+/// 窗口最顶上双代理 7 日 Token 配比细条的高
+pub const RATIO_H: f32 = 2.0;
+/// 工作台顶栏下的额度·唤醒微条：高、左右内边距、两个代理之间的间距（中间一道竖线）和竖线的高、一个代理里各元素的间距、
+/// 迷你进度条的宽和高；右端唤醒标的高、左右内边距、小圆点直径
+pub const METER_H: f32 = 28.0;
+pub const METER_PAD_X: f32 = 10.0;
+pub const METER_GAP: f32 = 10.0;
+pub const METER_SEP_H: f32 = 12.0;
+pub const METER_INNER: f32 = 5.0;
+pub const MINI_BAR_W: f32 = 34.0;
+pub const MINI_BAR_H: f32 = 5.0;
+pub const WAKE_CHIP_H: f32 = 20.0;
+pub const WAKE_CHIP_PAD_X: f32 = 6.0;
+pub const WAKE_DOT: f32 = 6.0;
+/// 筛选栏的上沿：顶栏和额度·唤醒微条之下
+pub const BAND_TOP: f32 = TOPBAR_H + METER_H;
+/// 「用量」页每一段：上下、左右内边距，段标题行的高，段标题和内容、内容各块之间的间距
+pub const SEC_PAD_Y: f32 = 12.0;
+pub const SEC_PAD_X: f32 = 14.0;
+pub const SEC_HEAD_H: f32 = 22.0;
+pub const SEC_GAP: f32 = 8.0;
+/// 小切换按钮（双色 / Claude / AGY、日 / 周、缓存）：高、左右内边距、两组之间的间距；「缓存」小方框（边长同图例小格）里勾号的点
+pub const SEG_H: f32 = 21.0;
+pub const SEG_PAD_X: f32 = 7.0;
+pub const SEG_GROUP_GAP: f32 = 6.0;
+pub const CHECK_TICK: [(f32, f32); 3] = [(2.5, 5.8), (4.6, 7.9), (8.6, 3.3)];
+/// 热力图上面的统计条：高、格里的左右内边距，格里名字、数、小字三行各自的上下沿（离统计条上沿）
+pub const STAT_H: f32 = 52.0;
+pub const STAT_PAD_X: f32 = 9.0;
+pub const STAT_LINES: [(f32, f32); 3] = [(4.0, 18.0), (17.0, 35.0), (34.0, 48.0)];
+/// 热力图：框的内边距、月份行的高、星期那一列的宽、星期字和格子的间距、格间距、格子最大和最小的边长、最多几周；
+/// 按周时柱区的高、左边刻度那一列的宽、刻度字的行高；各档的不透明度（0 档只有凹槽底色）
+pub const HEAT_PAD: f32 = 10.0;
+pub const HEAT_MONTH_H: f32 = 14.0;
+pub const HEAT_DAY_W: f32 = 20.0;
+pub const HEAT_DAY_GAP: f32 = 4.0;
+pub const HEAT_GAP: f32 = 3.0;
+pub const HEAT_CELL_MAX: f32 = 15.0;
+pub const HEAT_CELL_MIN: f32 = 11.0;
+pub const HEAT_WEEKS: usize = 26;
+pub const HEAT_BARS_H: f32 = 123.0;
+pub const HEAT_AXIS_W: f32 = 38.0;
+pub const HEAT_AXIS_H: f32 = 12.0;
+pub const HEAT_ALPHA: [f32; 5] = [0.0, 0.30, 0.54, 0.78, 1.0];
+/// 按周时柱子的不透明度（选中的是 1）、最矮的高占比（没有用量时、有用量时）
+pub const BAR_ALPHA: f32 = 0.72;
+pub const BAR_MIN: [f32; 2] = [0.02, 0.04];
+/// 热力图下面选中那天（周）那一行的高、图例小格的边长和间距、代理色标那一行的高和色标的边长
+pub const FOCUS_H: f32 = 26.0;
+pub const LEGEND_CELL: f32 = 11.0;
+pub const LEGEND_GAP: f32 = 2.0;
+pub const KEY_H: f32 = 18.0;
+pub const KEY_SWATCH: f32 = 9.0;
+/// 项目消耗：每行的高和行距、名字那一列宽、合计和占比两列宽、条的高；名字前色标的宽和高；没有记录时那一行的高
+pub const PROJ_ROW_H: f32 = 24.0;
+pub const PROJ_ROW_GAP: f32 = 5.0;
+pub const PROJ_NAME_W: f32 = 140.0;
+pub const PROJ_TOTAL_W: f32 = 66.0;
+pub const PROJ_SHARE_W: f32 = 76.0;
+pub const PROJ_BAR_H: f32 = 8.0;
+pub const PROJ_SWATCH: (f32, f32) = (3.0, 11.0);
+pub const EMPTY_H: f32 = 22.0;
+/// 账号卡：上下内边距、左内边距（让出竖轨）、右内边距，头一行的高、额度行的高、额度行里标签和百分比两列宽、重置那一列的最大宽，
+/// 额度条的高、卡片之间的间距、卡片头上小标签的高和左右内边距、注脚那一行的高和字离行顶的距离
+pub const CARD_PAD: f32 = 8.0;
+pub const CARD_PAD_L: f32 = 12.0;
+pub const CARD_PAD_R: f32 = 10.0;
+pub const CARD_HEAD_H: f32 = 20.0;
+pub const QUOTA_ROW_H: f32 = 21.0;
+pub const QUOTA_LABEL_W: f32 = 50.0;
+pub const QUOTA_PCT_W: f32 = 38.0;
+pub const QUOTA_RESET_W: f32 = 116.0;
+pub const QUOTA_BAR_H: f32 = 7.0;
+pub const CARD_GAP: f32 = 8.0;
+pub const CARD_TAG_H: f32 = 17.0;
+pub const CARD_TAG_PAD_X: f32 = 5.0;
+pub const NOTE_H: f32 = 22.0;
+pub const NOTE_PAD_T: f32 = 4.0;
+/// 后台服务：唤醒框头栏的高和头栏里标题、副标题两行的上下沿（离框顶），每行的高、行左边状态点那一格的宽，
+/// 诊断块每行的高和左边色条的宽，配置同步那一行的高
+pub const WAKE_HEAD_H: f32 = 38.0;
+pub const WAKE_HEAD_LINES: [(f32, f32); 2] = [(3.0, 20.0), (19.0, 35.0)];
+pub const WAKE_ROW_H: f32 = 22.0;
+pub const WAKE_MARK_W: f32 = 14.0;
+pub const DIAG_LINE_H: f32 = 17.0;
+pub const DIAG_RAIL: f32 = 2.0;
+pub const SYNC_H: f32 = 30.0;
+
 /// 不透明的色值（原型里的 #RRGGBB 写法）
 const fn hex(v: u32) -> D2D1_COLOR_F {
     rgba(v, 1.0)
@@ -509,6 +597,11 @@ pub struct Theme {
     pub shadow: D2D1_COLOR_F,
     /// 抽屉滑出时盖在其余部分上的暗罩
     pub mask: D2D1_COLOR_F,
+    /// 额度进度条的槽、热力图里没有用量那一格的凹槽底色
+    pub bar_track: D2D1_COLOR_F,
+    pub cell_empty: D2D1_COLOR_F,
+    /// 额度用到 95% 以上的红
+    pub danger: D2D1_COLOR_F,
 }
 
 impl Theme {
@@ -584,6 +677,9 @@ const DARK: Theme = Theme {
     agent_agy: hex(0x7DB8FA),
     shadow: rgba(0x000000, 0.48),
     mask: rgba(0x070A0E, 0.48),
+    bar_track: hex(0x1D242C),
+    cell_empty: hex(0x1A2028),
+    danger: hex(0xF07070),
 };
 
 /// 白底亮色
@@ -646,6 +742,9 @@ const LIGHT: Theme = Theme {
     agent_agy: hex(0x1D5BB8),
     shadow: rgba(0x000000, 0.12),
     mask: rgba(0x111519, 0.24),
+    bar_track: hex(0xE6ECF2),
+    cell_empty: hex(0xE8EDF2),
+    danger: hex(0xC42B2B),
 };
 
 impl Theme {

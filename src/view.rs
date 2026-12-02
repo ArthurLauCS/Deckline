@@ -1,10 +1,11 @@
 //! 界面的排版和绘制。尺寸都是 DIP，绘制时由渲染目标按窗口 DPI 缩放。
-//! 窗口四周一圈细边线，从上到下：顶栏（应用名和副标题，托管、新建分组、设置、最小化、关闭按钮，空白处是窗口的拖动区）、
-//! 筛选栏（状态页签、竖线隔开的「IDE」页签和搜索框；IDE 页签下多一条「关掉空闲窗」）、可滚动的列表（顶层的项目卡片和分组，
+//! 窗口四周一圈细边线，最顶上 2 DIP 是近 7 天两个代理的 Token 配比细条。工作台从上到下：顶栏（应用名和副标题，托管、新建分组、设置、最小化、关闭按钮，
+//! 空白处是窗口的拖动区）、额度·唤醒微条、筛选栏（状态页签、竖线隔开的「IDE」页签和搜索框；IDE 页签下多一条「关掉空闲窗」）、可滚动的列表（顶层的项目卡片和分组，
 //! 分组的托盘里是组内的项目卡片；卡片里项目头之下是通用对话栏，再是各个工作树行，行的右端是编辑器控件；最下面是没加入 Orca 的
 //! 编辑器窗口块）、底栏（Orca 的连接状态和提示，右端是编辑器窗口数、「显示隐藏」和占用）。Orca 未运行时列表换成「Orca 未运行」
 //! 的头和本机全部编辑器窗口。设置弹层、详情抽屉、托管抽屉开着时浮在最上面，这时只有它们可点。
 //! 隐藏的行在「显示隐藏」打开时整行变淡、标「已隐藏」；刚取过名的行播一次扫光。
+//! 「用量」页（热力图、项目消耗、账号与额度、后台服务）和微条、配比细条在 `gauge`。
 //! 这里只负责把排好的块（见 `board`）画出来，算出可点区域、要呼吸旋转的位置和滚动动画每一步的位置，不判定状态，不排序。
 //! 拖动时画插入处的空隙和插入线、聚合和放进分组的提示、被拖那一块变淡，以及跟着鼠标的影子（它的头栏）。
 //! Orca 在线、没选静默省电、没开弹层和抽屉时，持续的动效由叠在上面的动效图层显示（见 `gfx`）：待确认的竖轨和菱形呼吸、
@@ -29,6 +30,9 @@ use crate::editors::{Editor, Win};
 use crate::gfx::{Art, Side, Spot, SpotKind, Tone};
 use crate::model::{AgentKind, Bar, Card, Counts, Filter, Jump, Row, RowState, Scope, Term};
 use crate::theme::*;
+
+mod gauge;
+pub use gauge::{Gauge, Page, Section, face, section_top};
 
 /// 顶栏上的应用名
 const APP_NAME: &str = "Deckline";
@@ -89,6 +93,10 @@ pub enum Opt {
     Lang,
     AutoName,
     Editor,
+    /// 时间显示时区、额度提醒阈值、空闲自动打卡（配对了 VPS 时变灰、点了没用）
+    Tz,
+    Alert,
+    Ping,
 }
 
 /// 可点击的区域
@@ -181,6 +189,25 @@ pub enum Hit {
     EdOpen(String, Option<Editor>),
     /// 「IDE」页签下的「关掉空闲窗」
     CloseIdle,
+    /// 额度·唤醒微条上的一处：进「用量」页的那一段
+    Meter(Section),
+    /// 「用量」页顶栏的「‹ 工作台」「刷新」
+    Back,
+    Refresh,
+    /// 热力图的视角（双色 / Claude / AGY）、日或周（为真是周）、「缓存」开关
+    Mix(crate::tokens::Mix),
+    Weekly(bool),
+    CacheRead,
+    /// 热力图的一格（天号）或一根柱子（那周周一的天号）：选中它
+    Day(i32),
+    /// 项目消耗标题行的「回到今日」
+    Today,
+    /// 其他本机 Claude 账号的卡片（账号目录）：切换过去
+    Switch(std::path::PathBuf),
+    /// 「+ 添加账号」、唤醒框的「SSH 配置」、本机打卡的开关
+    AddAccount,
+    SshConfig,
+    Ping,
 }
 
 impl Hit {
@@ -216,11 +243,23 @@ impl Hit {
                 | Hit::Report
                 | Hit::Radar(_)
                 | Hit::CloseIdle
+                | Hit::Meter(_)
+                | Hit::Back
+                | Hit::Refresh
+                | Hit::Mix(_)
+                | Hit::Weekly(_)
+                | Hit::CacheRead
+                | Hit::Day(_)
+                | Hit::Today
+                | Hit::Switch(_)
+                | Hit::AddAccount
+                | Hit::SshConfig
+                | Hit::Ping
         )
     }
 
     /// Orca 断开时还能点、悬停还会亮的：设置、最小化、关闭、筛选和搜索、抽屉的关闭和简短名、托管里只改本地设置的那些、滚动条、清理报告的路径、
-    /// 编辑器窗口的切换和关闭（列表、「新建分组」「清理」和跳转要等 Orca 连上）
+    /// 编辑器窗口的切换和关闭、额度微条和「用量」页里的一切（列表、「新建分组」「清理」和跳转要等 Orca 连上）
     pub fn works_offline(&self) -> bool {
         matches!(
             self,
@@ -251,6 +290,18 @@ impl Hit {
                 | Hit::EdFocus(..)
                 | Hit::EdClose(..)
                 | Hit::CloseIdle
+                | Hit::Meter(_)
+                | Hit::Back
+                | Hit::Refresh
+                | Hit::Mix(_)
+                | Hit::Weekly(_)
+                | Hit::CacheRead
+                | Hit::Day(_)
+                | Hit::Today
+                | Hit::Switch(_)
+                | Hit::AddAccount
+                | Hit::SshConfig
+                | Hit::Ping
         )
     }
 
@@ -298,7 +349,19 @@ impl Hit {
             | Hit::EdFocus(..)
             | Hit::EdClose(..)
             | Hit::EdOpen(..)
-            | Hit::CloseIdle => None,
+            | Hit::CloseIdle
+            | Hit::Meter(_)
+            | Hit::Back
+            | Hit::Refresh
+            | Hit::Mix(_)
+            | Hit::Weekly(_)
+            | Hit::CacheRead
+            | Hit::Day(_)
+            | Hit::Today
+            | Hit::Switch(_)
+            | Hit::AddAccount
+            | Hit::SshConfig
+            | Hit::Ping => None,
         }
     }
 
@@ -399,6 +462,9 @@ pub struct Scene<'a> {
     /// 本机开着的编辑器窗口一共几个（底栏），和「关掉空闲窗」能关几个（为 0 时「IDE」页签下没有这个按钮）
     pub editors_open: usize,
     pub idle: usize,
+    /// 哪一页；额度、唤醒、用量和它们的设置（微条、「用量」页、设置弹层里的时区、提醒线和打卡）
+    pub page: Page,
+    pub gauge: Gauge<'a>,
 }
 
 impl<'a> Scene<'a> {
@@ -406,6 +472,10 @@ impl<'a> Scene<'a> {
     #[cfg(test)]
     pub fn still(blocks: &'a [Block]) -> Scene<'a> {
         static NO_FILTER: std::sync::LazyLock<Filter> = std::sync::LazyLock::new(Filter::default);
+        static NO_METER: std::sync::LazyLock<crate::meter::Meter> = std::sync::LazyLock::new(|| {
+            let dir = crate::config::temp_path();
+            crate::meter::Meter::off(dir.clone(), std::sync::mpsc::channel().0, 0, Default::default(), dir)
+        });
         Scene {
             blocks,
             tween: None,
@@ -431,6 +501,8 @@ impl<'a> Scene<'a> {
             others: &[],
             editors_open: 0,
             idle: 0,
+            page: Page::Desk,
+            gauge: Gauge { meter: &NO_METER, tz: Default::default(), alert: Default::default(), cache_read: false, weekly: false, ping: false, mix: Default::default(), sel: None },
         }
     }
 }
@@ -941,43 +1013,89 @@ fn word_button(p: &P, rc: &D2D_RECT_F, word: &str, hovered: bool) {
     p.put(word, &p.fonts.soft, &rect(rc.left + SOFT_PAD_X, rc.top, rc.right - SOFT_PAD_X + TEXT_SLACK, rc.bottom), color);
 }
 
-/// 顶栏：强调色小方块、应用名和副标题（副标题整段放不下时不显示），右端是清理、托管、新建分组、设置、最小化、关闭六个按钮
-/// （位置来自 `button_rects`、`new_group_rect`、`manage_rect` 和 `cleanup_rect`），悬停的按钮铺上悬停色，设置弹层开着时设置按钮也是，
-/// 清理检查正在做时「清理」也是（字换成扫描中）；最小化是一横，关闭是一个叉。「清理」旁边有提示（`hint`）时，它占副标题的位置。
+/// 「用量」页顶栏左端、右端的按钮上的字
+fn back_word() -> &'static str {
+    tr("‹ 工作台", "‹ Workbench")
+}
+fn refresh_word() -> &'static str {
+    tr("刷新", "Refresh")
+}
+
+/// 「‹ 工作台」的位置：从顶栏左内边距起，和设置按钮 `settings` 一样高
+fn back_rect(p: &P, settings: &D2D_RECT_F) -> D2D_RECT_F {
+    let r = word_button_rect(p, back_word(), 0.0, settings.top, settings.bottom);
+    rect(TOPBAR_PAD, r.top, TOPBAR_PAD + r.right - r.left, r.bottom)
+}
+
+/// 「刷新」的位置：设置按钮 `settings` 左边隔一个按钮间距
+fn refresh_rect(p: &P, settings: &D2D_RECT_F) -> D2D_RECT_F {
+    word_button_rect(p, refresh_word(), settings.left - BTN_GAP, settings.top, settings.bottom)
+}
+
+/// 顶栏的按钮和点了是什么：工作台是清理、托管、新建分组，「用量」页是「‹ 工作台」和刷新，再是设置、最小化、关闭
+fn topbar_hits(p: &P, scene: &Scene, w: f32) -> Vec<(D2D_RECT_F, Hit)> {
+    let (settings, min, close) = button_rects(w);
+    let mut hits = match scene.page {
+        Page::Desk => {
+            let new_group = new_group_rect(p, &settings);
+            let manage = manage_rect(p, &new_group);
+            vec![(cleanup_rect(p, &manage, scene.cleaning), Hit::Cleanup), (manage, Hit::Manage), (new_group, Hit::NewGroup)]
+        }
+        Page::Usage => vec![(back_rect(p, &settings), Hit::Back), (refresh_rect(p, &settings), Hit::Refresh)],
+    };
+    hits.extend([(settings, Hit::Settings), (min, Hit::Minimize), (close, Hit::Close)]);
+    hits
+}
+
+/// 顶栏。工作台：强调色小方块、应用名和副标题（副标题整段放不下时不显示），右端是清理、托管、新建分组；「用量」页：左端「‹ 工作台」和这一页的名字，
+/// 右端「刷新」。再是设置、最小化、关闭（位置来自 `topbar_hits` 用的那几个函数）。悬停的按钮铺上悬停色，设置弹层开着时设置按钮也是，
+/// 清理检查正在做时「清理」也是（字换成扫描中）；最小化是一横，关闭是一个叉。「清理」旁边有提示时，它占副标题的位置。
 /// `w` 是窗口宽，`hover` 是这一帧的悬停区域
-fn topbar(p: &P, w: f32, hover: Option<&Hit>, popover: bool, cleaning: bool, hint: Option<&str>) {
+fn topbar(p: &P, scene: &Scene, w: f32, hover: Option<&Hit>) {
     p.fill(&rect(0.0, 0.0, w, TOPBAR_H), p.theme.chrome);
     p.fill(&rect(0.0, TOPBAR_H - HAIRLINE, w, TOPBAR_H), p.theme.border);
     let (settings, min, close) = button_rects(w);
-    let new_group = new_group_rect(p, &settings);
-    let manage = manage_rect(p, &new_group);
-    let cleanup = cleanup_rect(p, &manage, cleaning);
     let mid = TOPBAR_H / 2.0;
-    p.fill_round(&rect(TOPBAR_PAD, mid - BRAND_MARK / 2.0, TOPBAR_PAD + BRAND_MARK, mid + BRAND_MARK / 2.0), R_MARK, p.theme.accent);
-    let name_left = TOPBAR_PAD + BRAND_MARK + BRAND_GAP;
-    let name_end = (name_left + p.fonts.width(APP_NAME, &p.fonts.brand)).min(cleanup.left - BTN_GAP);
-    p.put(APP_NAME, &p.fonts.brand, &rect(name_left, 0.0, name_end, TOPBAR_H), p.theme.text);
-    // 副标题前有一道竖线隔开应用名
-    let sub = tr("Claude & AGY 工作树", "Claude & AGY Worktrees");
-    let sep = name_end + BRAND_GAP;
-    let sub_left = sep + HAIRLINE + BRAND_GAP;
-    let sub_right = sub_left + p.fonts.width(sub, &p.fonts.sub);
-    word_button(p, &new_group, new_group_word(), hover == Some(&Hit::NewGroup));
-    word_button(p, &manage, manage_word(), hover == Some(&Hit::Manage));
-    word_button(p, &cleanup, cleanup_word(cleaning), cleaning || hover == Some(&Hit::Cleanup));
-    if let Some(hint) = hint {
-        // 提示放不下时以省略号截断
-        p.put(hint, &p.fonts.sub, &rect(sep, 0.0, (cleanup.left - BRAND_GAP).max(sep), TOPBAR_H), p.theme.confirm);
-    } else if sub_right <= cleanup.left - BRAND_GAP {
-        p.fill(&rect(sep, mid - BRAND_SEP_H / 2.0, sep + HAIRLINE, mid + BRAND_SEP_H / 2.0), p.theme.border_strong);
-        p.put(sub, &p.fonts.sub, &rect(sub_left, 0.0, sub_right, TOPBAR_H), p.theme.muted);
+    match scene.page {
+        Page::Desk => {
+            let new_group = new_group_rect(p, &settings);
+            let manage = manage_rect(p, &new_group);
+            let cleanup = cleanup_rect(p, &manage, scene.cleaning);
+            p.fill_round(&rect(TOPBAR_PAD, mid - BRAND_MARK / 2.0, TOPBAR_PAD + BRAND_MARK, mid + BRAND_MARK / 2.0), R_MARK, p.theme.accent);
+            let name_left = TOPBAR_PAD + BRAND_MARK + BRAND_GAP;
+            let name_end = (name_left + p.fonts.width(APP_NAME, &p.fonts.brand)).min(cleanup.left - BTN_GAP);
+            p.put(APP_NAME, &p.fonts.brand, &rect(name_left, 0.0, name_end, TOPBAR_H), p.theme.text);
+            // 副标题前有一道竖线隔开应用名
+            let sub = tr("Claude & AGY 工作树", "Claude & AGY Worktrees");
+            let sep = name_end + BRAND_GAP;
+            let sub_left = sep + HAIRLINE + BRAND_GAP;
+            let sub_right = sub_left + p.fonts.width(sub, &p.fonts.sub);
+            word_button(p, &new_group, new_group_word(), hover == Some(&Hit::NewGroup));
+            word_button(p, &manage, manage_word(), hover == Some(&Hit::Manage));
+            word_button(p, &cleanup, cleanup_word(scene.cleaning), scene.cleaning || hover == Some(&Hit::Cleanup));
+            if let Some(hint) = scene.top_hint {
+                // 提示放不下时以省略号截断
+                p.put(hint, &p.fonts.sub, &rect(sep, 0.0, (cleanup.left - BRAND_GAP).max(sep), TOPBAR_H), p.theme.confirm);
+            } else if sub_right <= cleanup.left - BRAND_GAP {
+                p.fill(&rect(sep, mid - BRAND_SEP_H / 2.0, sep + HAIRLINE, mid + BRAND_SEP_H / 2.0), p.theme.border_strong);
+                p.put(sub, &p.fonts.sub, &rect(sub_left, 0.0, sub_right, TOPBAR_H), p.theme.muted);
+            }
+        }
+        Page::Usage => {
+            let back = back_rect(p, &settings);
+            let refresh = refresh_rect(p, &settings);
+            word_button(p, &back, back_word(), hover == Some(&Hit::Back));
+            word_button(p, &refresh, refresh_word(), hover == Some(&Hit::Refresh));
+            let left = back.right + BRAND_GAP;
+            p.put(tr("用量与额度", "Usage & quota"), &p.fonts.sub, &rect(left, 0.0, (refresh.left - BRAND_GAP).max(left), TOPBAR_H), p.theme.muted);
+        }
     }
     // 一个图标按钮：控件的框，中心画图形 `mark`
     let button = |rc: D2D_RECT_F, hit: Hit, lit: bool, mark: &dyn Fn((f32, f32), D2D1_COLOR_F)| {
         let color = control(p, &rc, lit || hover == Some(&hit));
         mark(center_of(&rc), color);
     };
-    button(settings, Hit::Settings, popover, &|center, color| gear_glyph(p, center, color));
+    button(settings, Hit::Settings, scene.popover, &|center, color| gear_glyph(p, center, color));
     button(min, Hit::Minimize, false, &|(cx, cy), color| p.line((cx - BTN_GLYPH, cy), (cx + BTN_GLYPH, cy), color, BTN_GLYPH_STROKE));
     button(close, Hit::Close, false, &|(cx, cy), color| {
         p.line((cx - BTN_GLYPH, cy - BTN_GLYPH), (cx + BTN_GLYPH, cy + BTN_GLYPH), color, BTN_GLYPH_STROKE);
@@ -985,8 +1103,8 @@ fn topbar(p: &P, w: f32, hover: Option<&Hit>, popover: bool, cleaning: bool, hin
     });
 }
 
-/// 设置弹层里的四项，从上到下：界面主题、高亮模式、语言、自动取名
-const OPTS: [Opt; 5] = [Opt::Theme, Opt::Motion, Opt::Lang, Opt::AutoName, Opt::Editor];
+/// 设置弹层里的各项，从上到下：界面主题、高亮模式、语言、自动取名、默认编辑器、时间显示时区、额度提醒阈值、空闲自动打卡
+const OPTS: [Opt; 8] = [Opt::Theme, Opt::Motion, Opt::Lang, Opt::AutoName, Opt::Editor, Opt::Tz, Opt::Alert, Opt::Ping];
 
 /// 设置弹层的位置：顶栏下面，右缘和设置按钮对齐；`w` 是窗口宽
 fn popover_rect(w: f32) -> D2D_RECT_F {
@@ -1001,15 +1119,31 @@ fn opt_rect(pop: &D2D_RECT_F, i: usize) -> D2D_RECT_F {
     rect(pop.left + POP_PAD, top, pop.right - POP_PAD, top + POP_ITEM_H)
 }
 
-/// 弹层里一项的名字和现在的值。语言一项的名字在两种语言下都是「语言/Language」，值总是本来的写法，换到看不懂的语言也找得回来
-fn opt_words(o: Opt, dark: bool, calm: bool, auto_name: bool, editor: Editor) -> (&'static str, &'static str) {
+/// 弹层里一项的名字和现在的值（`dark` 是暗色主题）。语言一项的名字在两种语言下都是「语言/Language」，值总是本来的写法，换到看不懂的语言也找得回来；
+/// 配对了 VPS 时空闲自动打卡的值是「由 VPS 接管」
+fn opt_words(o: Opt, scene: &Scene, dark: bool) -> (&'static str, &'static str) {
+    let on_off = |on: bool| if on { tr("开", "On") } else { tr("关", "Off") };
+    let g = &scene.gauge;
     match o {
         Opt::Theme => (tr("界面主题", "Theme"), if dark { tr("暗色", "Dark") } else { tr("亮色", "Light") }),
-        Opt::Motion => (tr("高亮模式", "Highlight"), if calm { tr("静默省电", "Still") } else { tr("柔和呼吸", "Breathing") }),
+        Opt::Motion => (tr("高亮模式", "Highlight"), if scene.calm { tr("静默省电", "Still") } else { tr("柔和呼吸", "Breathing") }),
         Opt::Lang => ("语言/Language", if crate::config::is_en() { "English" } else { "中文/Chinese" }),
-        Opt::AutoName => (tr("自动取名", "Auto names"), if auto_name { tr("开", "On") } else { tr("关", "Off") }),
-        Opt::Editor => (tr("默认编辑器", "Default editor"), editor.label()),
+        Opt::AutoName => (tr("自动取名", "Auto names"), on_off(scene.auto_name)),
+        Opt::Editor => (tr("默认编辑器", "Default editor"), scene.editor.label()),
+        Opt::Tz => (tr("时间显示时区", "Time zone"), g.tz.label()),
+        Opt::Alert => (tr("额度提醒阈值", "Quota alert at"), g.alert.label()),
+        Opt::Ping => (tr("空闲自动打卡", "Idle auto-ping"), if g.meter.linked() { tr("由 VPS 接管", "Run by the VPS") } else { on_off(g.ping) }),
     }
+}
+
+/// 设置弹层开着时的可点区域：各项、设置按钮，和弹层以外（点了只关弹层）
+fn popover_hits(w: f32, h: f32) -> Vec<(D2D_RECT_F, Hit)> {
+    let pop = popover_rect(w);
+    let (settings, ..) = button_rects(w);
+    let mut hits: Vec<(D2D_RECT_F, Hit)> = OPTS.iter().enumerate().map(|(i, o)| (opt_rect(&pop, i), Hit::Opt(*o))).collect();
+    hits.push((settings, Hit::Settings));
+    hits.push((rect(0.0, 0.0, w, h), Hit::Dismiss));
+    hits
 }
 
 /// 浮在窗口上的东西（弹层）的投影：往下偏一点、一圈圈往外淡开的几层（Direct2D 不做模糊）
@@ -1022,22 +1156,25 @@ fn shadow(p: &P, rc: &D2D_RECT_F) {
     }
 }
 
-/// 设置弹层：浮在列表上的小面板，四项各占一行，左边是名字，右边是现在的值（次要色）；悬停的那项抬亮
-fn popover(p: &P, w: f32, calm: bool, auto_name: bool, editor: Editor, hover: Option<&Hit>) {
+/// 设置弹层：浮在列表上的小面板，各项各占一行，左边是名字，右边是现在的值（次要色）；悬停的那项抬亮。
+/// 配对了 VPS 时空闲自动打卡整行变灰、悬停不亮（点了没用）
+fn popover(p: &P, scene: &Scene, w: f32, hover: Option<&Hit>) {
     let pop = popover_rect(w);
     shadow(p, &pop);
     p.fill_round(&pop, R_POP, p.theme.popover);
     p.stroke_round(&pop, R_POP, p.theme.border_strong);
     for (i, o) in OPTS.into_iter().enumerate() {
         let rc = opt_rect(&pop, i);
-        if hover == Some(&Hit::Opt(o)) {
+        let off = o == Opt::Ping && scene.gauge.meter.linked();
+        if hover == Some(&Hit::Opt(o)) && !off {
             p.fill_round(&rc, R_CTRL, p.theme.raised);
         }
-        let (name, value) = opt_words(o, p.theme.dark, calm, auto_name, editor);
+        let (name, value) = opt_words(o, scene, p.theme.dark);
         let value_w = p.fonts.width(value, &p.fonts.soft);
         let value_left = rc.right - POP_ITEM_PAD_X - value_w;
-        p.put(name, &p.fonts.soft, &rect(rc.left + POP_ITEM_PAD_X, rc.top, value_left - ITEM_GAP, rc.bottom), p.theme.text);
-        p.put(value, &p.fonts.soft, &rect(value_left, rc.top, rc.right - POP_ITEM_PAD_X + TEXT_SLACK, rc.bottom), p.theme.muted);
+        let (name_color, value_color) = if off { (p.theme.faint, p.theme.faint) } else { (p.theme.text, p.theme.muted) };
+        p.put(name, &p.fonts.soft, &rect(rc.left + POP_ITEM_PAD_X, rc.top, value_left - ITEM_GAP, rc.bottom), name_color);
+        p.put(value, &p.fonts.soft, &rect(value_left, rc.top, rc.right - POP_ITEM_PAD_X + TEXT_SLACK, rc.bottom), value_color);
     }
 }
 
@@ -1064,7 +1201,7 @@ type Tab = (Hit, &'static str, String, f32, D2D_RECT_F);
 /// 「IDE」和前面隔开一道分隔，名字前多一个小圆点。窗口宽 `w` 窄到右边留不出 `SEARCH_MIN_W` 的搜索框时，
 /// 各页签的左右内边距一起收窄，最窄 `TAB_PAD_MIN`
 fn tab_rects(p: &P, counts: Counts, filter: &Filter, w: f32) -> Vec<Tab> {
-    let mid = TOPBAR_H + TOOLBAR_H / 2.0;
+    let mid = BAND_TOP + TOOLBAR_H / 2.0;
     // 各页签前面空出的距离和内容（圆点、字、数）的宽
     let items: Vec<_> = tabs(counts)
         .into_iter()
@@ -1092,7 +1229,7 @@ fn tab_rects(p: &P, counts: Counts, filter: &Filter, w: f32) -> Vec<Tab> {
 
 /// 搜索框的位置：筛选栏右端，宽 `SEARCH_W`；页签右边放不下时变窄（页签先收窄内边距，尽量给它留出 `SEARCH_MIN_W`）
 fn search_rect(tabs_right: f32, w: f32) -> D2D_RECT_F {
-    let mid = TOPBAR_H + TOOLBAR_H / 2.0;
+    let mid = BAND_TOP + TOOLBAR_H / 2.0;
     let right = w - TOOLBAR_PAD_X;
     let width = (right - tabs_right - SEARCH_GAP).min(SEARCH_W);
     rect(right - width, mid - SEARCH_H / 2.0, right, mid + SEARCH_H / 2.0)
@@ -1107,7 +1244,7 @@ fn clear_rect(search: &D2D_RECT_F) -> D2D_RECT_F {
 /// 筛选栏：左边是五个页签（位置来自 `tab_rects`；选中的铺强调色浅底、描强调色边、字加粗；悬停的抬亮），
 /// 右边是搜索框（关键词或占位提示，有关键词时末尾是清除按钮）。`w` 是窗口宽，`hover` 是这一帧的悬停区域
 fn toolbar(p: &P, placed: &[Tab], w: f32, filter: &Filter, hover: Option<&Hit>) {
-    let band = rect(0.0, TOPBAR_H, w, TOPBAR_H + TOOLBAR_H);
+    let band = rect(0.0, BAND_TOP, w, BAND_TOP + TOOLBAR_H);
     p.fill(&band, p.theme.toolbar);
     p.fill(&rect(0.0, band.bottom - HAIRLINE, w, band.bottom), p.theme.border);
     for (hit, word, num, pad, rc) in placed {
@@ -1235,9 +1372,9 @@ fn member_span(x: f32, w: f32) -> (f32, f32) {
     (x + inset, w - 2.0 * inset)
 }
 
-/// 列表区的上沿和下沿（窗口坐标）：顶栏、筛选栏和高 `radar_h` 的项目态势条（不显示时是 0）之下，底栏之上；`win_h` 是窗口高
+/// 工作台列表区的上沿和下沿（窗口坐标）：顶栏、额度微条、筛选栏和高 `radar_h` 的项目态势条（不显示时是 0）之下，底栏之上；`win_h` 是窗口高
 pub fn list_area(win_h: f32, radar_h: f32) -> (f32, f32) {
-    (TOPBAR_H + TOOLBAR_H + radar_h, win_h - STATUS_H)
+    (BAND_TOP + TOOLBAR_H + radar_h, win_h - STATUS_H)
 }
 
 /// 列表区 `list`（上沿、下沿）的高
@@ -3527,6 +3664,16 @@ fn report_link(p: &P, scene: &Scene, online: bool, notice: Option<&str>, y: f32,
     Some((rect(slot.left, y + pad, slot.left + text_w, y + STATUS_H - pad), text))
 }
 
+/// 底栏的可点区域：「显示隐藏」和清理报告的路径（有的话）；`y` 是底栏上沿
+fn status_hits(p: &P, scene: &Scene, online: bool, notice: Option<&str>, y: f32, w: f32, out: &mut Vec<(D2D_RECT_F, Hit)>) {
+    if let (_, Some((rc, _))) = status_right(p, scene, y, w) {
+        out.push((rc, Hit::ShowHidden));
+    }
+    if let Some((rc, _)) = report_link(p, scene, online, notice, y, w) {
+        out.push((rc, Hit::Report));
+    }
+}
+
 /// 底栏：Orca 的连接状态（状态点加文字）；右端是编辑器总窗数、占用和「显示隐藏」（见 `status_right`），有提示时显示在中间，
 /// 没有提示而有清理报告时中间是报告的路径（强调色，悬停时加下划线，见 `report_link`）。
 /// `y` 是底栏的上沿，`w` 是窗口宽，`hover` 是这一帧的悬停区域
@@ -3587,7 +3734,7 @@ fn radar_layout(p: &P, chips: &[RadarChip], w: f32) -> Option<Radar> {
     if chips.is_empty() {
         return None;
     }
-    let top = TOPBAR_H + TOOLBAR_H;
+    let top = BAND_TOP + TOOLBAR_H;
     let label_w = p.fonts.width(radar_word(), &p.fonts.tool_bold);
     let label = rect(RADAR_PAD_X, top + RADAR_PAD_Y, RADAR_PAD_X + label_w, top + RADAR_PAD_Y + CHIP_H);
     let (left, right) = (label.right + RADAR_LABEL_GAP, w - RADAR_PAD_X);
@@ -3643,7 +3790,7 @@ fn radar_chip(p: &P, c: &RadarChip, rc: &D2D_RECT_F, hovered: bool) {
 
 /// 画项目态势条：顶栏底色，下边一道深一些的细线，「项目态势」和各芯片（见 `radar_chip`）
 fn radar(p: &P, r: &Radar, chips: &[RadarChip], w: f32, hover: Option<&Hit>) {
-    let top = TOPBAR_H + TOOLBAR_H;
+    let top = BAND_TOP + TOOLBAR_H;
     let band = rect(0.0, top, w, top + r.h);
     p.fill(&band, p.theme.chrome);
     p.fill(&rect(0.0, band.bottom - HAIRLINE, w, band.bottom), p.theme.border_strong);
@@ -3756,7 +3903,12 @@ fn others_hits(p: &P, wins: &[Win], span: Span, w: f32, out: &mut Vec<(D2D_RECT_
 /// Orca 在线时，那些位置上的竖轨和圆环留给动效图层画；不在线时列表里没有悬停，竖轨和圆环静止地画出来，没有要呼吸、旋转的位置。
 /// 拖动时没有悬停：插入处让出空隙并画插入线，聚合、放进分组的落点有提示，被拖的那一块变淡，影子跟着鼠标。画完丢掉这一帧没用到的排好的文字
 pub fn draw(p: &P, scene: &Scene, online: bool, notice: Option<&str>, scroll: f32, cursor: Option<(f32, f32)>, size: (f32, f32)) -> Frame {
+    if scene.page == Page::Usage {
+        return gauge::page(p, scene, online, notice, scroll, cursor, size);
+    }
     let (w, h) = size;
+    let face = face(&scene.gauge);
+    let slots = gauge::slots(p, &face, w);
     let drag = scene.drag;
     // 拖动时插入处让出空隙；过渡动画中每块在动画走到的位置
     let (gap, placed) = board::layout(scene.blocks, drag.and_then(|d| d.target.as_ref()), scene.tween);
@@ -3767,7 +3919,7 @@ pub fn draw(p: &P, scene: &Scene, online: bool, notice: Option<&str>, scroll: f3
     let ide = scene.filter.scope == Scope::Ide;
     let radar_at = radar_layout(p, scene.radar, w);
     let radar_h = radar_at.as_ref().map_or(0.0, |r| r.h);
-    let strip_top = TOPBAR_H + TOOLBAR_H + radar_h;
+    let strip_top = BAND_TOP + TOOLBAR_H + radar_h;
     let list = list_area(h, radar_h + if ide { IDE_STRIP_H } else { 0.0 });
     // 画面停在整个设备像素上：滚动动画给出的小数位置会让文字每帧落在不同的亚像素上
     let scroll = shown_scroll(scroll, content_h, list, p.scale());
@@ -3780,10 +3932,9 @@ pub fn draw(p: &P, scene: &Scene, online: bool, notice: Option<&str>, scroll: f3
         shows(t, b, area)
     };
 
-    // 可点区域：顶栏的四个按钮、筛选栏、滚动条的滑块，和露在筛选栏与底栏之间的头栏按钮、头栏、对话栏、各行（各带着它那一行的跳转目标）。按先后找，头栏上的按钮在头栏之前。
+    // 可点区域：顶栏的按钮、额度微条、底栏、筛选栏、滚动条的滑块，和露在筛选栏与底栏之间的头栏按钮、头栏、对话栏、各行（各带着它那一行的跳转目标）。按先后找，头栏上的按钮在头栏之前。
     // 后画的块盖在先画的上面（过渡动画中两块会叠在一起），列表的可点区域按画的反序排：点到的总是看得见的那一块。
     // 抽屉（详情、托管）开着时只有抽屉和它左边的暗罩；设置弹层开着时只有弹层、设置按钮和弹层以外（点了只关弹层）
-    let (settings, min, close) = button_rects(w);
     // 筛选栏的页签、抽屉各排一次，画和可点区域共用
     let tabs = tab_rects(p, scene.counts, scene.filter, w);
     let sheet = scene.drawer.as_ref().map(|d| sheet(p, d, size));
@@ -3793,11 +3944,7 @@ pub fn draw(p: &P, scene: &Scene, online: bool, notice: Option<&str>, scroll: f3
     } else if let Some(s) = &manage {
         manage_hits(s, size)
     } else if scene.popover {
-        let pop = popover_rect(w);
-        let mut hits: Vec<(D2D_RECT_F, Hit)> = OPTS.iter().enumerate().map(|(i, o)| (opt_rect(&pop, i), Hit::Opt(*o))).collect();
-        hits.push((settings, Hit::Settings));
-        hits.push((rect(0.0, 0.0, w, h), Hit::Dismiss));
-        hits
+        popover_hits(w, h)
     } else {
         let mut local = Vec::new();
         for at in views.iter().rev().filter(shown) {
@@ -3809,15 +3956,9 @@ pub fn draw(p: &P, scene: &Scene, online: bool, notice: Option<&str>, scroll: f3
         if let Some(span) = others.filter(|s| shows(s.y, s.bottom(), area)) {
             others_hits(p, scene.others, span, w, &mut local);
         }
-        let new_group = new_group_rect(p, &settings);
-        let manage = manage_rect(p, &new_group);
-        let mut hits = vec![(cleanup_rect(p, &manage, scene.cleaning), Hit::Cleanup), (manage, Hit::Manage), (new_group, Hit::NewGroup), (settings, Hit::Settings), (min, Hit::Minimize), (close, Hit::Close)];
-        if let (_, Some((rc, _))) = status_right(p, scene, bottom, w) {
-            hits.push((rc, Hit::ShowHidden));
-        }
-        if let Some((rc, _)) = report_link(p, scene, online, notice, bottom, w) {
-            hits.push((rc, Hit::Report));
-        }
+        let mut hits = topbar_hits(p, scene, w);
+        gauge::meter_hits(&slots, w, &mut hits);
+        status_hits(p, scene, online, notice, bottom, w, &mut hits);
         toolbar_hits(&tabs, w, scene.filter, &mut hits);
         if let Some(r) = &radar_at {
             hits.extend(r.chips.iter().map(|(i, rc)| (*rc, Hit::Radar(scene.radar[*i].id.clone()))));
@@ -3919,7 +4060,8 @@ pub fn draw(p: &P, scene: &Scene, online: bool, notice: Option<&str>, scroll: f3
 
     // Orca 断开时「新建分组」点了没用，悬停也不亮
     let lit = hover.as_ref().filter(|hit| online || hit.works_offline());
-    topbar(p, w, lit, scene.popover, scene.cleaning, scene.top_hint);
+    topbar(p, scene, w, lit);
+    gauge::meter_bar(p, &face, &slots, scene.gauge.alert, w, lit);
     toolbar(p, &tabs, w, scene.filter, lit);
     if let Some(r) = &radar_at {
         radar(p, r, scene.radar, w, lit);
@@ -3929,7 +4071,7 @@ pub fn draw(p: &P, scene: &Scene, online: bool, notice: Option<&str>, scroll: f3
     }
     statusbar(p, scene, online, notice, bottom, w, lit);
     if scene.popover {
-        popover(p, w, scene.calm, scene.auto_name, scene.editor, lit);
+        popover(p, scene, w, lit);
     }
     if let (Some(d), Some(s)) = (&scene.drawer, &sheet) {
         drawer(p, d, s, size, lit);
@@ -3938,6 +4080,7 @@ pub fn draw(p: &P, scene: &Scene, online: bool, notice: Option<&str>, scroll: f3
         manage_drawer(p, m, s, size, lit);
     }
     p.stroke_round(&rect(0.0, 0.0, w, h), 0.0, p.theme.win_border);
+    gauge::ratio_strip(p, face.ratio, w);
     p.fonts.forget_unused();
     Frame { hits, content_h, hover, spots, list }
 }
@@ -4133,7 +4276,7 @@ mod tests {
     fn scroll_is_clamped_inside_content() {
         let win_h = 800.0;
         let list = list_of(win_h);
-        let view_h = win_h - TOPBAR_H - TOOLBAR_H - STATUS_H;
+        let view_h = win_h - BAND_TOP - TOOLBAR_H - STATUS_H;
         // 内容比列表区矮：不能滚
         assert_eq!(max_scroll(view_h - 10.0, list), 0.0);
         assert_eq!(clamp_scroll(50.0, view_h - 10.0, list), 0.0);
@@ -4546,7 +4689,7 @@ mod tests {
             }
             assert_eq!(hit_at(&frame.hits, cx, cy), Some(&Hit::Settings));
             let (_, min, _) = button_rects(size.0);
-            for (x, y) in [(40.0, row_y), (40.0, TOPBAR_H + TOOLBAR_H / 2.0), center_of(&min)] {
+            for (x, y) in [(40.0, row_y), (40.0, BAND_TOP + TOOLBAR_H / 2.0), center_of(&min)] {
                 assert_eq!(hit_at(&frame.hits, x, y), Some(&Hit::Dismiss), "({x}, {y})");
             }
             // 弹层盖在列表上：它里面是弹层的底色，不是列表的底色
@@ -4557,20 +4700,37 @@ mod tests {
 
     #[test]
     fn option_values_name_the_current_setting_and_language_stays_findable_in_both_languages() {
-        assert_eq!(opt_words(Opt::Theme, true, false, false, Editor::Code), ("界面主题", "暗色"));
-        assert_eq!(opt_words(Opt::Theme, false, false, false, Editor::Code).1, "亮色");
-        assert_eq!(opt_words(Opt::Motion, true, false, false, Editor::Code), ("高亮模式", "柔和呼吸"));
-        assert_eq!(opt_words(Opt::Motion, true, true, false, Editor::Code).1, "静默省电");
-        assert_eq!(opt_words(Opt::Lang, true, false, false, Editor::Code), ("语言/Language", "中文/Chinese"));
-        assert_eq!(opt_words(Opt::AutoName, true, false, false, Editor::Code), ("自动取名", "关"));
-        assert_eq!(opt_words(Opt::AutoName, true, false, true, Editor::Code).1, "开");
-        assert_eq!(opt_words(Opt::Editor, true, false, false, Editor::Code), ("默认编辑器", "VS Code"));
-        assert_eq!(opt_words(Opt::Editor, true, false, false, Editor::Cursor).1, "Cursor");
+        let still = Scene::still(&[]);
+        let calm = Scene { calm: true, ..Scene::still(&[]) };
+        let set = Scene { auto_name: true, editor: Editor::Cursor, ..Scene::still(&[]) };
+        assert_eq!(opt_words(Opt::Theme, &still, true), ("界面主题", "暗色"));
+        assert_eq!(opt_words(Opt::Theme, &still, false).1, "亮色");
+        assert_eq!(opt_words(Opt::Motion, &still, true), ("高亮模式", "柔和呼吸"));
+        assert_eq!(opt_words(Opt::Motion, &calm, true).1, "静默省电");
+        assert_eq!(opt_words(Opt::Lang, &still, true), ("语言/Language", "中文/Chinese"));
+        assert_eq!(opt_words(Opt::AutoName, &still, true), ("自动取名", "关"));
+        assert_eq!(opt_words(Opt::AutoName, &set, true).1, "开");
+        assert_eq!(opt_words(Opt::Editor, &still, true), ("默认编辑器", "VS Code"));
+        assert_eq!(opt_words(Opt::Editor, &set, true).1, "Cursor");
+        assert_eq!(opt_words(Opt::Tz, &still, true), ("时间显示时区", "本机时间"));
+        assert_eq!(opt_words(Opt::Alert, &still, true), ("额度提醒阈值", "80%"));
+        assert_eq!(opt_words(Opt::Ping, &still, true), ("空闲自动打卡", "关"));
         crate::config::set_lang(Some(true));
-        assert_eq!(opt_words(Opt::Lang, true, false, false, Editor::Code), ("语言/Language", "English"));
-        assert_eq!(opt_words(Opt::Motion, true, true, false, Editor::Code), ("Highlight", "Still"));
-        assert_eq!(opt_words(Opt::AutoName, true, false, true, Editor::Code), ("Auto names", "On"));
+        assert_eq!(opt_words(Opt::Lang, &still, true), ("语言/Language", "English"));
+        assert_eq!(opt_words(Opt::Motion, &calm, true), ("Highlight", "Still"));
+        assert_eq!(opt_words(Opt::AutoName, &set, true), ("Auto names", "On"));
         crate::config::set_lang(Some(false));
+    }
+
+    #[test]
+    fn with_a_paired_vps_the_idle_ping_option_says_the_vps_runs_it() {
+        let dir = crate::config::TempDir(crate::config::temp_path());
+        std::fs::create_dir_all(&dir.0).unwrap();
+        std::fs::write(dir.0.join(crate::waker::CONFIG), "{}").unwrap();
+        let meter = crate::meter::Meter::off(dir.0.clone(), std::sync::mpsc::channel().0, 0, Default::default(), dir.0.clone());
+        let still = Scene::still(&[]);
+        let scene = Scene { gauge: Gauge { meter: &meter, ping: true, ..still.gauge }, ..Scene::still(&[]) };
+        assert_eq!(opt_words(Opt::Ping, &scene, true).1, "由 VPS 接管");
     }
 
     #[test]
@@ -5005,8 +5165,8 @@ mod tests {
         let size = (580.0, 600.0);
         let cards: Vec<Card> = (0..8).map(|i| named_card(i, &[RowState::Idle, RowState::Idle])).collect();
         let bottom = max_scroll(content_height(&cards), list_of(size.1));
-        // 每个项目块高 103（边框 1 + 项目头 38 + 两行空闲 64），块间隔 10，列表区高 502：滚动 0 时露出前五块，滚到底（420）时露出后五块
-        assert_eq!((card_h(2), list_h(list_of(size.1)), bottom), (103.0, 502.0, 420.0));
+        // 每个项目块高 103（边框 1 + 项目头 38 + 两行空闲 64），块间隔 10，列表区高 474：滚动 0 时露出前五块，滚到底（448）时露出后五块
+        assert_eq!((card_h(2), list_h(list_of(size.1)), bottom), (103.0, 474.0, 448.0));
         let shown = |fonts: &Fonts| (0..8).filter(|i| laid_out(fonts, &format!("card-{i}"))).collect::<Vec<_>>();
         render_with(&fonts, size, true, 1.0, |p| draw_cards(p, &cards, true, None, 0.0, None, size));
         assert_eq!(shown(&fonts), [0, 1, 2, 3, 4]);
