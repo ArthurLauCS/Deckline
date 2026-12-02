@@ -25,6 +25,7 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::System::Memory::{GetProcessHeap, HEAP_FLAGS, HeapCompact};
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows::core::*;
@@ -38,6 +39,8 @@ pub struct Gfx {
     dcomp: IDCompositionDevice,
     pub dc: ID2D1DeviceContext,
     pub brush: ID2D1SolidColorBrush,
+    /// 叫整理线程过一会儿整理进程堆（见 `compactor`）
+    compact: Sender<()>,
 }
 
 /// 窗口的绘制表面：画主画面的交换链，把它挂到窗口上的合成目标（只需要持有），和显示这条交换链的图层（动效的容器挂在它下面）
@@ -172,6 +175,24 @@ pub struct Motion {
     placed: Option<((f32, f32), f32)>,
 }
 
+/// 交回内部缓冲之后过多久整理进程堆：WARP 在自己的线程上陆续放掉连续绘制攒下的内存，当场整理赶不上（实测要隔一两秒）
+const COMPACT_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// 整理进程堆的线程：收到请求后安静 `COMPACT_AFTER` 才整理（其间又来请求就从那时重新计时），把放掉、还占着的页交回系统。
+/// 不整理时这些页可能一直算在进程的私有内存里；返回叫它的通道，通道丢掉时线程结束
+fn compactor() -> Sender<()> {
+    let (tx, rx) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        while rx.recv().is_ok() {
+            while rx.recv_timeout(COMPACT_AFTER).is_ok() {}
+            if let Ok(heap) = unsafe { GetProcessHeap() } {
+                unsafe { HeapCompact(heap, HEAP_FLAGS(0)) };
+            }
+        }
+    });
+    tx
+}
+
 /// 刷新节拍投递给窗口的消息。wParam 为 1：显示器刷新了一次；为 0：这一拍没等到刷新，现在没有刷新可跟（屏幕关着，或合成器的时钟一直不来）
 pub const WM_APP_FRAME: u32 = WM_APP + 2;
 
@@ -251,7 +272,7 @@ impl Gfx {
             let dxgi_dev: IDXGIDevice = d3d.cast()?;
             let dc = factory.CreateDevice(&dxgi_dev)?.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             let brush = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None)?;
-            Ok(Gfx { dxgi: CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?, dcomp: DCompositionCreateDevice(&dxgi_dev)?, d3d, dc, brush })
+            Ok(Gfx { dxgi: CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?, dcomp: DCompositionCreateDevice(&dxgi_dev)?, d3d, dc, brush, compact: compactor() })
         }
     }
 
@@ -348,7 +369,7 @@ impl Gfx {
     }
 
     /// 交回 D2D 和 WARP 为加快后面的绘制留着的内部缓冲：先等已经交出去的绘制画完（还在画的那一帧占着的缓冲丢不掉），
-    /// 再让 D2D 丢掉它缓存的资源，最后让 D3D 设备丢掉内部缓冲（D2D 放手之后它们才丢得掉）。
+    /// 再让 D2D 丢掉它缓存的资源，最后让 D3D 设备丢掉内部缓冲（D2D 放手之后它们才丢得掉），过一会儿再把进程堆里放掉的内存交回系统。
     /// 画面、交换链、动效图层和这里建的画刷都不受影响；下一次画时按需再建，所以那一帧会慢一些。
     /// 在画完最后一帧、接下来要静置时调用：交回之后紧接着又画，缓冲马上又建回来
     pub fn trim(&self) {
@@ -361,6 +382,7 @@ impl Gfx {
                 device.Trim();
             }
         }
+        let _ = self.compact.send(());
     }
 
     /// 一段按正弦来回的不透明度：在 1 和 `min` 之间，一个来回 `secs` 秒，从 1 开始
