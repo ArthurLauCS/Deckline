@@ -259,8 +259,6 @@ pub const SCROLLBAR_GRAB: f32 = ROW_PAD_R;
 /// 量文字宽度时用的排版框（足够宽、足够高，不触发截断）
 pub const TEXT_MEASURE_W: f32 = 4096.0;
 pub const TEXT_MEASURE_H: f32 = 64.0;
-/// 断线后整个列表变弱：盖在上面的底色罩的不透明度
-pub const OFFLINE_VEIL: f32 = 0.55;
 
 /// 分组：头栏左侧色条宽；分组头的拖动手柄比项目头的往右多缩多少（让出色条）
 pub const GROUP_BAR_W: f32 = 3.0;
@@ -293,6 +291,30 @@ pub const ROW_BTN_GAP: f32 = 5.0;
 pub const TOOLS_ALPHA: f32 = 0.65;
 /// 行里的「详情」不悬停时的不透明度（行内操作一直露着，只是淡些）
 pub const DETAIL_ALPHA: f32 = 0.72;
+/// 编辑器控件（行里、「其他编辑器窗口」块里，高同小按钮）：编辑器图形的边长和线宽、存活小圆点的直径、左右内边距、元素之间的间距、
+/// 「×」那一格的宽
+pub const ED_GLYPH: f32 = 12.0;
+pub const ED_STROKE: f32 = 1.3;
+pub const ED_DOT: f32 = 5.0;
+pub const ED_PAD_X: f32 = 6.0;
+pub const ED_GAP: f32 = 4.0;
+pub const ED_CLOSE_W: f32 = 19.0;
+/// 预先画好的一张编辑器图形的边长：图形的边长四周再留出线宽
+pub const ED_MARK: f32 = ED_GLYPH + 4.0;
+/// 编辑器图形的轮廓（`ICON_GRID` 的格子）：VS Code 是旗形加左边的折角，Cursor 是立方体（六边形和从中心出去的三条棱）
+pub const ED_CODE_FLAG: [(f32, f32); 5] = [(11.6, 2.2), (14.0, 3.4), (14.0, 12.6), (11.6, 13.8), (5.5, 8.0)];
+pub const ED_CODE_HOOK: [(f32, f32); 6] = [(5.5, 8.0), (2.6, 5.3), (1.8, 6.0), (4.1, 8.0), (1.8, 10.0), (2.6, 10.7)];
+pub const ED_CURSOR_HEX: [(f32, f32); 6] = [(8.0, 1.6), (13.8, 5.0), (13.8, 11.0), (8.0, 14.4), (2.2, 11.0), (2.2, 5.0)];
+pub const ED_CURSOR_EDGES: [(f32, f32); 3] = [(13.8, 5.0), (8.0, 14.4), (2.2, 5.0)];
+/// 筛选栏「IDE」页签：和前面状态页签之间的分隔（中间一道竖线）宽，名字前的小圆点直径
+pub const IDE_TAB_SEP: f32 = 12.0;
+pub const IDE_TAB_DOT: f32 = 5.0;
+/// 「IDE」页签下压在列表上面的一行（窗口数和「关掉空闲窗」）的高
+pub const IDE_STRIP_H: f32 = 30.0;
+/// 列表底部「其他编辑器窗口」块的头栏高（每个窗口一行，高同压成一行的工作树行）
+pub const OTHERS_HEAD_H: f32 = 30.0;
+/// 详情抽屉「编辑器」一段里每行的高
+pub const ED_LINE_H: f32 = 30.0;
 /// 顶栏的文字按钮（托管、新建分组）：左右内边距、字号
 pub const SOFT_PAD_X: f32 = 9.0;
 pub const SIZE_SOFT: f32 = 12.0;
@@ -349,18 +371,19 @@ pub const POP_ITEM_PAD_X: f32 = 10.0;
 pub const SHADOW_Y: f32 = 4.0;
 pub const SHADOW_STEPS: usize = 4;
 
-/// 筛选栏：高、左右内边距；状态页签的高、左右内边距、页签之间、文字与数字之间的间距、字号
+/// 筛选栏：高、左右内边距；状态页签的高、左右内边距（窗口窄时收窄，最窄多少）、页签之间、文字与数字之间的间距、字号
 pub const TOOLBAR_H: f32 = 34.0;
 pub const TOOLBAR_PAD_X: f32 = 10.0;
 pub const TAB_H: f32 = 24.0;
 pub const TAB_PAD_X: f32 = 8.0;
+pub const TAB_PAD_MIN: f32 = 4.0;
 pub const TAB_GAP: f32 = 2.0;
 pub const TAB_NUM_GAP: f32 = 4.0;
 pub const SIZE_TAB: f32 = 12.0;
-/// 搜索框：高、宽（页签右边放不下时变窄，最窄多少）、与页签的最小间距、左右内边距；清除按钮（×）的边长和图形的半边长
+/// 搜索框：高、宽（页签右边放不下时变窄）、页签收窄内边距也要给它留出的宽、与页签的最小间距、左右内边距；清除按钮（×）的边长和图形的半边长
 pub const SEARCH_H: f32 = 24.0;
 pub const SEARCH_W: f32 = 170.0;
-pub const SEARCH_MIN_W: f32 = 96.0;
+pub const SEARCH_MIN_W: f32 = 88.0;
 pub const SEARCH_GAP: f32 = 8.0;
 pub const SEARCH_PAD_X: f32 = 8.0;
 pub const SEARCH_CLEAR: f32 = 16.0;

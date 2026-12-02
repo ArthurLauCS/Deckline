@@ -3,9 +3,11 @@
 //! 只做数据，不碰 Win32，不做输入输出，可以脱离窗口测试。
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
 
 use crate::config::{Chat, tr};
+use crate::editors::Win;
 use crate::json::Json;
 use crate::theme::PROJECT_HUES;
 
@@ -352,6 +354,8 @@ pub struct Row {
     pub auto: bool,
     /// 工作树名
     pub dir: String,
+    /// 完整的目录路径（认编辑器窗口开的是哪个工作树用）
+    pub path: String,
     /// 分支名；文件夹项目、游离头没有
     pub branch: Option<String>,
     pub summary: String,
@@ -365,6 +369,8 @@ pub struct Row {
     pub jump: Jump,
     /// 这个工作树里的每个代理会话（详情抽屉里逐个直达），行跟随的那个在最前
     pub terminals: Vec<Term>,
+    /// 开着这个工作树的编辑器窗口，最前面（最近用过）的在最前（见 `attach_editors`）
+    pub editors: Vec<Win>,
 }
 
 /// 详情抽屉里的一个代理会话
@@ -418,6 +424,8 @@ pub struct Card {
     pub unseen: usize,
     /// 运行中的行数（通用对话栏运行中时也算一个）
     pub running: usize,
+    /// 开着的编辑器窗口数（藏起来的行不算），由 `hide_rows` 数
+    pub editors: usize,
     /// 通用对话栏；项目没有主工作区时、或筛选或搜索时它不匹配就为空
     pub bar: Option<Bar>,
     pub rows: Vec<Row>,
@@ -439,6 +447,7 @@ impl Card {
             _ => 0,
         }
     }
+
 
     /// 在项目头下面展开成独立一行的通用对话栏：文件夹项目一直展开，Git 项目只在运行中、待确认、完成未看时展开
     /// （空闲、休眠时收进项目头的「+ 快聊」）；没有对话栏（或筛掉了）为空
@@ -471,6 +480,7 @@ impl Row {
             named: false,
             auto: false,
             dir: String::new(),
+            path: String::new(),
             branch: None,
             summary: String::new(),
             summary_weak: true,
@@ -479,6 +489,7 @@ impl Row {
             hidden: false,
             jump: Jump::Open { worktree: id.into(), pane: None },
             terminals: vec![],
+            editors: vec![],
         }
     }
 }
@@ -487,7 +498,7 @@ impl Row {
 impl Card {
     /// 测试用：项目 `id` 的卡片，没有通用对话栏（筛掉了），各行是 `rows`
     pub fn sample(id: &str, name: &str, rows: Vec<Row>) -> Card {
-        Card { id: id.into(), name: name.into(), folder: false, main_wt: None, hue: 0, folded: false, confirm: 0, unseen: 0, running: 0, bar: None, rows }
+        Card { id: id.into(), name: name.into(), folder: false, main_wt: None, hue: 0, folded: false, confirm: 0, unseen: 0, running: 0, editors: 0, bar: None, rows }
     }
 }
 
@@ -774,6 +785,7 @@ fn build_row(w: &Worktree, folder: bool, now: i64, name: Option<(&str, bool)>) -
         named,
         auto: name.is_some_and(|(_, auto)| auto),
         dir: w.dir.clone(),
+        path: w.path.clone(),
         branch: (!folder && !w.branch.is_empty()).then(|| w.branch.clone()),
         summary,
         summary_weak,
@@ -782,6 +794,7 @@ fn build_row(w: &Worktree, folder: bool, now: i64, name: Option<(&str, bool)>) -
         hidden: false,
         jump: jump_of(w),
         terminals,
+        editors: Vec::new(),
     }
 }
 
@@ -838,6 +851,7 @@ pub fn build_cards<'n>(snap: &Snapshot, now: i64, names: &dyn Fn(&str) -> Option
             confirm: tally(&rows, bar.as_ref(), RowState::Confirm),
             unseen: tally(&rows, bar.as_ref(), RowState::Unseen),
             running: tally(&rows, bar.as_ref(), RowState::Running),
+            editors: 0,
             bar,
             rows,
         }
@@ -874,11 +888,8 @@ fn tally(rows: &[Row], bar: Option<&Bar>, state: RowState) -> usize {
 }
 
 /// 按隐藏的工作树 `hidden` 标出各行；`show` 为假（底栏「显示隐藏」没开）时把它们拿掉，但待确认的照样留着（要用户处理的不藏），
-/// 再重数项目头的待确认、完成未看、运行中。返回标成隐藏的有几行（`hidden` 里已经不在 Orca 里的不算）
+/// 再重数项目头的待确认、完成未看、运行中和编辑器窗口数（窗口已由 `attach_editors` 挂好）。返回标成隐藏的有几行（`hidden` 里已经不在 Orca 里的不算）
 pub fn hide_rows(cards: &mut [Card], hidden: &BTreeSet<String>, show: bool) -> usize {
-    if hidden.is_empty() {
-        return 0;
-    }
     let mut n = 0;
     for c in cards {
         for r in &mut c.rows {
@@ -889,8 +900,54 @@ pub fn hide_rows(cards: &mut [Card], hidden: &BTreeSet<String>, show: bool) -> u
             c.rows.retain(|r| !r.hidden || r.state == RowState::Confirm);
         }
         (c.confirm, c.unseen, c.running) = (tally(&c.rows, c.bar.as_ref(), RowState::Confirm), tally(&c.rows, c.bar.as_ref(), RowState::Unseen), tally(&c.rows, c.bar.as_ref(), RowState::Running));
+        c.editors = c.rows.iter().map(|r| r.editors.len()).sum();
     }
     n
+}
+
+/// 路径的比较用写法：斜杠统一成反斜杠、去掉末尾的、不分大小写
+fn path_key(p: &str) -> String {
+    p.replace('/', "\\").trim_end_matches('\\').to_lowercase()
+}
+
+/// 把编辑器窗口 `wins`（按 z 序从前到后）挂到各卡片里它开着的工作树行上：窗口的目录就是工作树目录或在它里面，有几个都对得上时取最里层的；
+/// 每行的窗口照 z 序，最前面的在最前。返回不属于任何一行的窗口（查不到目录的也算），按文件夹名排，顺序不随切换窗口变
+pub fn attach_editors(cards: &mut [Card], wins: &[Win]) -> Vec<Win> {
+    let mut others = Vec::new();
+    for w in wins {
+        let at = w.path.as_ref().map(|p| path_key(&p.to_string_lossy()));
+        let inside = |r: &&mut Row| {
+            let root = path_key(&r.path);
+            at.as_ref().is_some_and(|at| !root.is_empty() && (*at == root || at.starts_with(&format!("{root}\\"))))
+        };
+        match cards.iter_mut().flat_map(|c| c.rows.iter_mut()).filter(inside).max_by_key(|r| r.path.len()) {
+            Some(r) => r.editors.push(w.clone()),
+            None => others.push(w.clone()),
+        }
+    }
+    others.sort_by_cached_key(|w| (w.name.to_lowercase(), w.hwnd));
+    others
+}
+
+/// 「关掉空闲窗」要关的编辑器窗口：筛出来的 `shown` 里空闲、休眠的工作树开着的；待确认、完成未看、运行中的不动。
+/// 通用对话栏的专用终端开在主工作区里，对话栏不闲着时主工作区的也不动（`IDE` 页签筛掉了对话栏，按筛选之前的 `cards` 看）
+pub fn idle_editors(cards: &[Card], shown: &[Card]) -> Vec<isize> {
+    let mut out = Vec::new();
+    for c in shown {
+        let bar_live = cards.iter().find(|all| all.id == c.id).and_then(|all| all.bar.as_ref()).is_some_and(|b| b.state.live());
+        let quiet = |r: &&Row| !r.state.live() && !(bar_live && c.main_wt.as_deref() == Some(r.id.as_str()));
+        out.extend(c.rows.iter().filter(quiet).flat_map(|r| r.editors.iter().map(|w| w.hwnd)));
+    }
+    out
+}
+
+/// Orca 各工作树的目录名 → 目录，认编辑器窗口标题里的文件夹名用；两个工作树同名时这个名字不认（交给编辑器自己记的路径）
+pub fn worktree_dirs(snap: &Snapshot) -> HashMap<String, PathBuf> {
+    let mut out: HashMap<String, Option<PathBuf>> = HashMap::new();
+    for w in snap.projects.iter().flat_map(|p| &p.rows).filter(|w| !w.dir.is_empty()) {
+        out.entry(w.dir.clone()).and_modify(|p| *p = None).or_insert_with(|| Some(PathBuf::from(&w.path)));
+    }
+    out.into_iter().filter_map(|(dir, p)| Some((dir, p?))).collect()
 }
 
 /// 往通用对话栏的专用终端发话时，那个终端现在在哪
@@ -915,55 +972,79 @@ pub fn chat_at(snap: &Snapshot, project: &str, pane: Option<&str>) -> ChatAt {
     }
 }
 
-/// 列表的筛选：只看某种状态（为空时全部），和搜索的关键词（为空时不搜）
+/// 筛选栏选中的页签：全部、只看某种状态，或「IDE」（只看开着编辑器的工作树）
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum Scope {
+    #[default]
+    All,
+    State(RowState),
+    Ide,
+}
+
+/// 列表的筛选：选中的页签，和搜索的关键词（为空时不搜）
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Filter {
-    pub state: Option<RowState>,
+    pub scope: Scope,
     pub query: String,
 }
 
 impl Filter {
     /// 在筛选或搜索
     pub fn active(&self) -> bool {
-        self.state.is_some() || !self.query.trim().is_empty()
+        self.scope != Scope::All || !self.query.trim().is_empty()
     }
 }
 
-/// 按筛选留下要显示的：一行要状态对得上，并且关键词出现在项目名、工作树名、分支名、主标题或对话摘要里（不分大小写）；
-/// 通用对话栏按它自己的状态和摘要（及项目名）同样判断。一行都不剩、对话栏也不匹配的卡片不显示。没在筛选时原样借出，不复制
+/// 按筛选留下要显示的：一行要状态对得上（`IDE` 页签时要开着编辑器），并且关键词出现在项目名、工作树名、分支名、主标题或对话摘要里（不分大小写）；
+/// 通用对话栏按它自己的状态和摘要（及项目名）同样判断，`IDE` 页签时不显示。一行都不剩、对话栏也不匹配的卡片不显示。没在筛选时原样借出，不复制
 pub fn filter_cards<'a>(cards: &'a [Card], f: &Filter) -> Cow<'a, [Card]> {
     if !f.active() {
         return Cow::Borrowed(cards);
     }
     let q = f.query.trim().to_lowercase();
     let has = |s: &str| s.to_lowercase().contains(&q);
-    let state_ok = |s: RowState| f.state.is_none_or(|want| want == s);
+    let state_ok = |s: RowState| !matches!(f.scope, Scope::State(want) if want != s);
+    let ide = f.scope == Scope::Ide;
     cards
         .iter()
         .filter_map(|c| {
             let in_name = has(&c.name);
-            let row_ok = |r: &&Row| state_ok(r.state) && (in_name || has(&r.dir) || r.branch.as_deref().is_some_and(has) || has(&r.title) || has(&r.summary));
+            let row_ok = |r: &&Row| state_ok(r.state) && (!ide || !r.editors.is_empty()) && (in_name || has(&r.dir) || r.branch.as_deref().is_some_and(has) || has(&r.title) || has(&r.summary));
             let rows: Vec<Row> = c.rows.iter().filter(row_ok).cloned().collect();
-            let bar = c.bar.clone().filter(|b| state_ok(b.state) && (in_name || has(&b.summary)));
+            let bar = c.bar.clone().filter(|b| !ide && state_ok(b.state) && (in_name || has(&b.summary)));
             (!rows.is_empty() || bar.is_some()).then(|| Card { rows, bar, ..c.clone() })
         })
         .collect::<Vec<_>>()
         .into()
 }
 
-/// 筛选栏上的计数：全部的工作树行数，以及待确认、完成未看、运行中的数目（这三个连通用对话栏一起数）
+/// 按筛选留下列表底部块里的编辑器窗口：状态页签下一个不留；「全部」「IDE」页签下搜索时留文件夹名或分支名里有关键词的（不分大小写），不搜时原样借出
+pub fn filter_wins<'a>(wins: &'a [Win], f: &Filter) -> Cow<'a, [Win]> {
+    if matches!(f.scope, Scope::State(_)) {
+        return Cow::Borrowed(&[]);
+    }
+    let q = f.query.trim().to_lowercase();
+    if q.is_empty() {
+        return Cow::Borrowed(wins);
+    }
+    wins.iter().filter(|w| w.name.to_lowercase().contains(&q) || w.branch.to_lowercase().contains(&q)).cloned().collect::<Vec<_>>().into()
+}
+
+/// 筛选栏上的计数：全部的工作树行数，待确认、完成未看、运行中的数目（这三个连通用对话栏一起数），以及开着编辑器的工作树行数
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Counts {
     pub all: usize,
     pub confirm: usize,
     pub unseen: usize,
     pub running: usize,
+    pub ide: usize,
 }
 
 /// 数出筛选栏上的计数（见 `Counts`）
 pub fn counts(cards: &[Card]) -> Counts {
+    let rows = || cards.iter().flat_map(|c| &c.rows);
     let states = cards.iter().flat_map(|c| c.rows.iter().map(|r| r.state).chain(c.bar.as_ref().map(|b| b.state)));
-    let mut n = Counts { all: cards.iter().map(|c| c.rows.len()).sum(), ..Default::default() };
+    let mut n = Counts { all: rows().count(), ide: rows().filter(|r| !r.editors.is_empty()).count(), ..Default::default() };
     for s in states {
         match s {
             RowState::Confirm => n.confirm += 1,
@@ -1612,7 +1693,7 @@ mod tests {
         // 不在筛选：原样
         assert!(matches!(filter_cards(&cards, &Filter::default()), Cow::Borrowed(shown) if shown == cards.as_slice()));
         // 只看待确认：第一张只剩对话栏（专用终端在等），第二张只剩那一行
-        let f = Filter { state: Some(RowState::Confirm), query: String::new() };
+        let f = Filter { scope: Scope::State(RowState::Confirm), ..Default::default() };
         let shown = filter_cards(&cards, &f);
         assert_eq!(shown.len(), 2);
         assert!(shown[0].rows.is_empty() && shown[0].bar.is_some());
@@ -1621,7 +1702,7 @@ mod tests {
         // 头栏的计数照旧是整个项目的
         assert_eq!(shown[1].confirm, 1);
         // 只看完成未看：哪张都不剩
-        assert!(filter_cards(&cards, &Filter { state: Some(RowState::Unseen), query: String::new() }).is_empty());
+        assert!(filter_cards(&cards, &Filter { scope: Scope::State(RowState::Unseen), ..Default::default() }).is_empty());
     }
 
     #[test]
@@ -1630,17 +1711,17 @@ mod tests {
         let names = |id: &str| (id == "id-scratch").then_some(("缓存实验", false));
         let cards = build_cards(&snap, 0, &names, &[]);
         let ids = |q: &str| -> Vec<String> {
-            filter_cards(&cards, &Filter { state: None, query: q.into() }).iter().flat_map(|c| c.rows.iter().map(|r| r.dir.clone())).collect()
+            filter_cards(&cards, &Filter { query: q.into(), ..Default::default() }).iter().flat_map(|c| c.rows.iter().map(|r| r.dir.clone())).collect()
         };
         assert_eq!(ids("FEAT/LOG"), ["demo-app_log"], "分支名");
         assert_eq!(ids("_log"), ["demo-app_log"], "工作树名");
         assert_eq!(ids("缓存"), ["scratch"], "简短名");
         // 项目名对上：整个项目都显示，连对话栏
-        let shown = filter_cards(&cards, &Filter { state: None, query: "web-".into() });
+        let shown = filter_cards(&cards, &Filter { query: "web-".into(), ..Default::default() });
         assert_eq!((shown.len(), shown[0].name.as_str(), shown[0].bar.is_some()), (1, "Web-Client", true));
         assert!(ids("没有这个").is_empty());
         // 只有空白不算在搜
-        assert!(!Filter { state: None, query: "  ".into() }.active());
+        assert!(!Filter { query: "  ".into(), ..Default::default() }.active());
     }
 
     #[test]
@@ -1648,7 +1729,93 @@ mod tests {
         let (snap, chats) = main_with_chats();
         let cards = build_cards(&snap, 0, &|_| None, &chats);
         // 两行（主工作区在跑、feat 空闲）；对话栏在等确认
-        assert_eq!(counts(&cards), Counts { all: 2, confirm: 1, unseen: 0, running: 1 });
+        assert_eq!(counts(&cards), Counts { all: 2, confirm: 1, unseen: 0, running: 1, ide: 0 });
+    }
+
+    /// 测试用：句柄 `hwnd`（为 1 的是最前面的）、打开目录 `path` 的 VS Code 窗口
+    fn win(hwnd: isize, path: Option<&str>, name: &str) -> Win {
+        Win { hwnd, editor: crate::editors::Editor::Code, name: name.into(), path: path.map(PathBuf::from), branch: String::new(), active: hwnd == 1 }
+    }
+
+    #[test]
+    fn editor_windows_go_to_the_innermost_worktree_they_open_and_the_rest_stay_outside_sorted_by_name() {
+        let at = |id: &str, path: &str| Row { path: path.into(), ..Row::sample(id) };
+        let mut cards = vec![Card::sample("p", "repo", vec![at("main", r"C:\src\repo"), at("feat", r"C:\src\repo\.worktrees\feat"), at("x", "")])];
+        let wins = [
+            // 开的是子目录，斜杠和大小写也不同：归最里层的 feat，不归包着它的主工作区
+            win(1, Some("c:/src/repo/.worktrees/feat/sub"), "sub"),
+            win(2, Some(r"C:\src\repo"), "repo"),
+            // 名字开头一样但不在主工作区里面
+            win(3, Some(r"C:\src\repo2"), "repo2"),
+            // 远程窗口查不到目录
+            win(4, None, "remote"),
+            // 同一工作树的第二个窗口：照 z 序排在后面
+            win(5, Some(r"C:\SRC\REPO\"), "repo"),
+            win(6, Some("c:/other/alpha"), "alpha"),
+        ];
+        let others = attach_editors(&mut cards, &wins);
+        let hwnds = |r: &Row| r.editors.iter().map(|w| w.hwnd).collect::<Vec<_>>();
+        assert_eq!(hwnds(&cards[0].rows[0]), [2, 5]);
+        assert_eq!(hwnds(&cards[0].rows[1]), [1]);
+        assert!(cards[0].rows[2].editors.is_empty(), "没有路径的行不认窗口");
+        // 项目头的窗口数：藏起来的行不算，筛选不改变它
+        let hidden_id = cards[0].rows[1].id.clone();
+        hide_rows(&mut cards, &BTreeSet::from([hidden_id]), false);
+        assert_eq!(cards[0].editors, 2, "藏起来的行的窗口不算");
+        // 只看运行中时剩下的那行没开编辑器，项目头照样是整个项目的窗口数
+        cards[0].rows[1].state = RowState::Running;
+        let running = filter_cards(&cards, &Filter { scope: Scope::State(RowState::Running), ..Default::default() });
+        assert_eq!((running[0].rows.len(), running[0].editors), (1, 2));
+        assert_eq!(others.iter().map(|w| w.name.as_str()).collect::<Vec<_>>(), ["alpha", "remote", "repo2"]);
+    }
+
+    #[test]
+    fn the_bottom_block_hides_under_a_state_tab_and_a_search_keeps_windows_whose_folder_or_branch_matches() {
+        let wins = [Win { branch: "feat/Login".into(), ..win(1, None, "notes") }, win(2, None, "Alpha"), win(3, None, "beta")];
+        let names = |f: Filter| filter_wins(&wins, &f).iter().map(|w| w.name.clone()).collect::<Vec<_>>();
+        let q = |s: &str| s.to_string();
+        assert_eq!(names(Filter::default()), ["notes", "Alpha", "beta"]);
+        assert!(names(Filter { scope: Scope::State(RowState::Confirm), ..Default::default() }).is_empty());
+        assert!(names(Filter { scope: Scope::State(RowState::Running), query: q("alpha") }).is_empty());
+        // 文件夹名、分支名都认，不分大小写
+        assert_eq!(names(Filter { query: q(" ALPHA "), ..Default::default() }), ["Alpha"]);
+        assert_eq!(names(Filter { query: q("login"), ..Default::default() }), ["notes"]);
+        // IDE 页签照常显示，搜索时同样筛
+        assert_eq!(names(Filter { scope: Scope::Ide, ..Default::default() }).len(), 3);
+        assert_eq!(names(Filter { scope: Scope::Ide, query: q("bet") }), ["beta"]);
+    }
+
+    #[test]
+    fn worktree_folder_names_point_at_their_folders_and_a_name_two_worktrees_share_is_left_out() {
+        let snap = Snapshot { projects: vec![proj("a", false, vec![row("a", true), row("shared", false)]), proj("b", false, vec![Worktree { path: r"D:\b\shared".into(), ..row("shared", false) }])], ..Default::default() };
+        let dirs = worktree_dirs(&snap);
+        assert_eq!(dirs.get("a"), Some(&PathBuf::from(r"C:\src\a")));
+        assert!(!dirs.contains_key("shared"));
+    }
+
+    #[test]
+    fn the_ide_tab_keeps_rows_with_an_editor_drops_the_general_bars_and_idle_ones_are_the_quiet_rows_with_editors() {
+        let (snap, chats) = main_with_chats();
+        let mut cards = build_cards(&snap, 0, &|_| None, &chats);
+        // 两行都开着编辑器：主工作区在跑，feat 空闲
+        for (r, h) in cards[0].rows.iter_mut().zip([7, 8]) {
+            r.editors = vec![win(h, None, "x")];
+        }
+        assert_eq!(counts(&cards).ide, 2);
+        let f = Filter { scope: Scope::Ide, ..Default::default() };
+        assert!(f.active());
+        let shown = filter_cards(&cards, &f);
+        assert_eq!(shown[0].rows.len(), 2);
+        assert!(shown[0].bar.is_none(), "IDE 页签不显示通用对话栏");
+        // 关掉空闲窗只关空闲的那行：在跑的不动
+        let running = cards[0].rows.iter().find(|r| r.state == RowState::Running).map(|r| r.editors[0].hwnd);
+        assert_eq!(idle_editors(&cards, &shown), [8], "在跑的 {running:?} 不动");
+        // 主工作区自己空闲，但专用终端开在它里面、对话栏在等确认：它的窗口也不动
+        cards[0].rows[0].state = RowState::Idle;
+        assert_eq!(idle_editors(&cards, &filter_cards(&cards, &f)), [8], "对话栏不闲着时主工作区的窗口不动");
+        cards[0].rows[1].editors.clear();
+        cards[0].rows[0].editors.clear();
+        assert!(filter_cards(&cards, &f).is_empty());
     }
 
     #[test]

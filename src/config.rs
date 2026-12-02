@@ -6,7 +6,8 @@
 //! `name|工作树编号|简短名`；`chat|项目编号|代理|面板标识`；`hide|工作树编号`（隐藏）；`keep|工作树编号`（自动隐藏后用户又显示出来的，
 //! 自动隐藏不再动它）；`bin|放进回收站的时刻（毫秒）|工作树编号|显示的名字`；`sleep|小时数`（闲置自动休眠，没有这行是关）；
 //! `hidemerged|on`（已合并分支自动隐藏）；`safedelete|off`（关掉删除安全保护，没有这行是开）；`autoname|on`（自动取名，没有这行是关）；
-//! `auto|{JSON}`（一个工作树的自动取名记录，字段见 `AutoName`）；之后是项目编排的几种行（写法见 `deck`）。
+//! `auto|{JSON}`（一个工作树的自动取名记录，字段见 `AutoName`）；`editor|cursor`（默认打开编辑器，没有这行是 VS Code）；
+//! 之后是项目编排的几种行（写法见 `deck`）。
 //! 键名和值的写法发布后不再改。这里不碰窗口；设置文件之外的文件不读不写。
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 
 use crate::deck::Deck;
+use crate::editors::Editor;
 use crate::json::{Json, quote};
 
 /// 界面用英文（真）还是中文（假）
@@ -108,6 +110,8 @@ pub struct Config {
     pub policy: Policy,
     /// 项目编排（顶层顺序、分组、折叠）；没有编排过时为空，项目照 Orca 的顺序平铺
     pub deck: Deck,
+    /// 默认打开编辑器：没开编辑器的工作树行里点一下用它打开
+    pub editor: Editor,
 }
 
 /// 回收站里的一个工作树：编号、放进来时显示的名字（工作树没了也认得出），和放进来的时刻（毫秒）
@@ -292,6 +296,7 @@ impl Config {
                 ("hidemerged", "on") => c.policy.hide_merged = true,
                 ("safedelete", "off") => c.policy.safe_delete = false,
                 ("autoname", "on") => c.auto_name = true,
+                ("editor", "cursor") => c.editor = Editor::Cursor,
                 ("auto", _) => {
                     if let Some((id, auto)) = AutoName::from_json(value) {
                         c.autos.entry(id).or_insert(auto);
@@ -362,6 +367,9 @@ impl Config {
         }
         for (id, a) in &self.autos {
             s += &format!("auto|{}\n", a.to_json(id));
+        }
+        if self.editor != Editor::default() {
+            s += &format!("editor|{}\n", self.editor.key());
         }
         s + &self.deck.to_text()
     }
@@ -479,6 +487,7 @@ mod tests {
             Config { theme: Some(true), place: place(r"\\.\DISPLAY1", [0.5, 0.0, 1.0, 1.0]), deck: arranged.clone(), ..Default::default() },
             Config { lang: Some(true), calm: true, ..Default::default() },
             Config { lang: Some(false), ..Default::default() },
+            Config { editor: Editor::Cursor, ..Default::default() },
         ];
         for c in samples {
             assert_eq!(Config::parse(&c.to_text()), c);

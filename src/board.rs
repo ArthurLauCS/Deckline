@@ -56,6 +56,19 @@ pub fn arrange(cards: &[Card], deck: &Deck) -> Vec<Block> {
     out
 }
 
+/// `IDE` 页签：折叠着的项目和分组临时展开（编排不变），露出里面开着编辑器的工作树
+pub fn unfold(blocks: &mut [Block]) {
+    for b in blocks {
+        match b {
+            Block::Card(c) => c.folded = false,
+            Block::Group(g) => {
+                g.folded = false;
+                g.cards.iter_mut().for_each(|c| c.folded = false);
+            }
+        }
+    }
+}
+
 /// 纵向的一段：上沿和高（DIP，列表内容坐标）
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Span {

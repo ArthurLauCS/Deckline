@@ -74,12 +74,12 @@ pub fn orca_window(pid: u32) -> Option<HWND> {
     f.1
 }
 
-/// 把一个窗口切到前台，最小化的先还原。调用方自己的窗口随之失去激活，失活的消息会在这个调用里同步送回，
-/// 所以界面线程只在没有借着界面状态时调用它
+/// 把一个窗口切到前台，最小化的先还原（不等它还原完：别的程序卡住时不跟着卡）。调用方自己的窗口随之失去激活，
+/// 失活的消息会在这个调用里同步送回，所以界面线程只在没有借着界面状态时调用它
 pub fn raise(w: HWND) -> bool {
     unsafe {
         if IsIconic(w).as_bool() {
-            let _ = ShowWindow(w, SW_RESTORE);
+            let _ = ShowWindowAsync(w, SW_RESTORE);
         }
         SetForegroundWindow(w).as_bool()
     }

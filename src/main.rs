@@ -6,10 +6,13 @@
 //! 这些编排只记在本地设置里，重排、拆分、聚合、折叠都有过渡动画。
 //! 列表上方的筛选栏按状态筛（全部、待确认、完成未看、运行中，带计数），搜索框边打边筛。每张卡片里有通用对话栏：
 //! 轻量聊天发给项目主工作区里的专用终端，也能开启一个新工作树并交给代理任务（文件夹项目只能聊天）。
-//! 行里的「确认」和单击这一行一样，「详情」打开抽屉：看这个工作树的各个代理会话并跳过去，给它起简短名。
+//! 行里的「确认」和单击这一行一样，「详情」打开抽屉：看这个工作树的各个代理会话并跳过去，给它起简短名，用哪个编辑器打开或切过去。
+//! 行的右端是编辑器控件（`editors`）：开着 VS Code / Cursor 窗口时点它切到最前面那个窗口（还有别的窗口标「+N」），「×」安全关闭；
+//! 没开时是默认编辑器的淡图标，点了用它打开这个工作树。项目头、分组头标编辑器窗口数，底栏标总数；筛选栏的「IDE」页签只列开着编辑器的行
+//! （临时展开折叠的分组和项目），还能关掉空闲、休眠行的窗口；没加入 Orca 的编辑器窗口列在最下面。Orca 未运行时列表换成本机全部编辑器窗口。
 //! 窗口拖到哪、拉多大，下次启动照旧（关闭和最小化时也记一次）；按住顶栏拖到显示器上缘松手就吸顶：窗口置顶、收成顶边一条细触发条，
 //! 鼠标停上去滑出、离开收回，向下拖离顶边解除，重开照旧吸顶（`dock`）。顶栏的设置弹层里换主题（默认跟随系统深浅色）、
-//! 高亮模式（柔和呼吸或静默省电）、界面语言（中文或英文）和自动取名（默认关），都记住。
+//! 高亮模式（柔和呼吸或静默省电）、界面语言（中文或英文）、自动取名（默认关）和默认编辑器（VS Code 或 Cursor），都记住。
 //! 自动取名开着时，代理一轮回复结束，Deckline 用 Claude Code 给附加工作树取简短名，也写到 Orca 卡片的标题上（`naming`）；手动改的名字锁定。
 //! 顶栏「清理」只读地检查各附加工作树，请 Claude Code 写一份清理建议报告存到数据目录的 reports 下，底栏给出路径，点了用默认程序打开（`cleanup`）。
 //! 托管：任何终端里的 `deckline` 命令（`src/bin/deckline-cli.rs`）经本机命名管道（`pipe`）请 Deckline 给工作树取名、隐藏、显示、
@@ -23,6 +26,7 @@ mod compose;
 mod config;
 mod deck;
 mod dock;
+mod editors;
 mod gfx;
 mod input;
 mod json;
@@ -39,6 +43,7 @@ mod view;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -49,6 +54,7 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, ReleaseCapture, SetCapture, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -59,7 +65,7 @@ use compose::{Draft, Outcome};
 use config::{Config, Place, WorkArea, tr};
 use deck::{Deck, Key, Target};
 use manage::{Act, By, Command, New, Plan, Quick, Request};
-use model::{Card, Counts, Filter, Jump, RowState, Snapshot};
+use model::{Card, Counts, Filter, Jump, RowState, Scope, Snapshot};
 use sync::{Cmd, Msg, Tend, Unremoved, WM_APP_WAKE, Work};
 use theme::{
     DRAG_START, DRAWER_SECS, EDGE_SPEED, EDGE_ZONE, LOCATE_SECS, MAKE_WAY_SECS, MOVE_SECS, NAME_BOX_H, RENAME_H, RENAME_PAD, ROW_BTN_PAD_X, ROW_H, SEARCH_PAD_X, SIZE_GROUP,
@@ -97,6 +103,16 @@ const WM_APP_DOCK: u32 = WM_APP + 4;
 const HOVER_TIMER: usize = 2;
 const LEAVE_TIMER: usize = 3;
 const LEAVE_POLL_MS: u32 = 100;
+/// 窗口事件来了之后过多久重扫编辑器窗口（编号、毫秒）：一串事件（开窗口时连着几个）只扫一次
+const SCAN_TIMER: usize = 4;
+const SCAN_DELAY_MS: u32 = 60;
+/// 底部块里有本地目录的编辑器窗口时，每隔多久重扫一次（编号、毫秒）：在终端里切分支没有窗口事件，靠它跟上块里显示的分支
+const POLL_TIMER: usize = 5;
+const POLL_MS: u32 = 2000;
+/// 窗口事件：投递给窗口过程，由它判断要不要重扫编辑器窗口（wParam 是事件，lParam 是窗口）
+const WM_APP_EDITOR: u32 = WM_APP + 5;
+/// 把一个编辑器窗口切到前台（wParam 是窗口）：切前台会把失活消息同步送回本窗口，不能借着界面状态做
+const WM_APP_RAISE: u32 = WM_APP + 6;
 
 /// 窗口该用的样式：吸顶着时去掉拖边缘缩放（吸顶着本来就不能改尺寸）。带着它时系统不让窗口比缩放边框还矮（100% 缩放下 14 像素），
 /// 收不成触发条，多出来的看不见的一截还会挡住下面窗口的点击；去掉也让系统不对吸顶的窗口做贴靠。
@@ -173,8 +189,8 @@ pub struct App {
     online: bool,
     /// 已请后台跳转、结果还没回来；这期间单击行不再发请求
     jumping: bool,
-    /// 上一下单击点在哪一行或哪个分组名上，和它的时间（窗口消息的毫秒数），用来认出双击的第二下；上一下点在别处时为空
-    last_click: Option<(Clicked, u32)>,
+    /// 上一下单击点在哪一行或哪个分组名上，它的时间（窗口消息的毫秒数）和位置（客户区像素），用来认出双击的第二下；上一下点在别处时为空
+    last_click: Option<(Clicked, u32, POINT)>,
     /// 底栏提示，留到下一次单击（窗口内任何位置）或 Orca 断开；没有提示时为空
     notice: Option<String>,
     /// 画面现在的滚动量和要滚到的位置（DIP）
@@ -244,6 +260,18 @@ pub struct App {
     leave_wait: bool,
     /// 申请过跟踪鼠标离开非客户区（吸顶展开着时顶栏的拖动区），还没离开
     nc_tracking: bool,
+    /// 扫描本机编辑器窗口的（记着扫过的进程、目录和分支位置）；最近一次扫到的编辑器窗口（z 序从前到后）
+    scanner: editors::Scanner,
+    wins: Vec<editors::Win>,
+    /// 不属于任何工作树行的编辑器窗口（见 `place_cards`）；其中照筛选显示在列表底部块里的（见 `rebuild`）
+    others: Vec<editors::Win>,
+    listed: Vec<editors::Win>,
+    /// 窗口事件来了、等着重扫的定时器开着（一串事件只扫一次）
+    scan_due: bool,
+    /// 怎么扫编辑器窗口：正式运行是 `Scanner::scan`，测试里换成一个窗口都没有
+    scan: fn(&mut editors::Scanner, &HashMap<String, PathBuf>) -> Vec<editors::Win>,
+    /// 「IDE」页签下「关掉空闲窗」能关几个（见 `rebuild`）
+    idle: usize,
 }
 
 /// 窗口要挪到的地方（左、上、宽、高，像素）、是不是吸顶（吸顶的置顶、不能拖边缘缩放），挪好之后接着做什么；在窗口过程里、放开界面状态之后挪
@@ -600,6 +628,10 @@ impl App {
                 report: self.report.as_ref().map(|(_, shown)| shown.as_str()),
                 radar: &self.radar,
                 locate: self.locate.as_ref().map(|(id, at)| (id.as_str(), at.elapsed().as_secs_f32())),
+                editor: self.cfg.editor,
+                others: &self.listed,
+                editors_open: self.wins.len(),
+                idle: self.idle,
             };
             let frame = view::draw(&p, &scene, self.online, self.notice.as_deref(), self.scroll, cursor, size);
             if self.gfx.dc.EndDraw(None, None).is_err() {
@@ -770,22 +802,25 @@ impl App {
         }
         self.drag = None;
         let target = self.pressed.take().filter(|hit| self.hit_at(pt) == Some(hit));
-        self.click(target, at);
+        self.click(target, at, pt);
     }
 
     /// 一次单击：先清掉底栏提示；点在行上就请后台跳到它的终端，Orca 不在线、上一次跳转还没结束，或这是同一行在双击间隔内的第二下时不跳；
     /// 双击分组名就改名；点在折叠按钮、「拆分分组」「移出组」「新建分组」上就改编排（Orca 不在线时不改）；
     /// 对话栏、详情抽屉、设置弹层、筛选栏上的各处见各分支；点在最小化、关闭按钮上就最小化、退出；点在别处不做别的。
-    /// `target` 是点到的可点区域，点在别处（空白处、底栏、顶栏拖动区、四边四角）为空；`at` 是这一下的时间（窗口消息的毫秒数）
-    fn click(&mut self, target: Option<Hit>, at: u32) {
+    /// `target` 是点到的可点区域，点在别处（空白处、底栏、顶栏拖动区、四边四角）为空；`at` 是这一下的时间（窗口消息的毫秒数），`pt` 是位置（客户区像素）
+    fn click(&mut self, target: Option<Hit>, at: u32, pt: POINT) {
         let hinted = self.top_hint.take().is_some();
         if self.notice.take().is_some() || hinted {
             self.invalidate();
         }
-        // 每一下只和上一下比：这一下点在别处，下一下就不是哪一行、哪个分组名的第二下。
-        // 消息时间约 49.7 天绕回一次，按差值比
+        // 每一下只和上一下比：这一下点在别处，下一下就不是哪一行、哪个分组名的第二下。第二下要在系统的双击间隔和双击范围之内：
+        // 隔开点的两个「×」各算各的。消息时间约 49.7 天绕回一次，按差值比
         let previous = self.last_click.take();
-        let second = |me: &Clicked| previous.as_ref().is_some_and(|(it, t)| it == me && at.wrapping_sub(*t) <= unsafe { GetDoubleClickTime() });
+        let (range_x, range_y) = unsafe { (GetSystemMetrics(SM_CXDOUBLECLK) / 2, GetSystemMetrics(SM_CYDOUBLECLK) / 2) };
+        let second = |me: &Clicked| {
+            previous.as_ref().is_some_and(|(it, t, p)| it == me && at.wrapping_sub(*t) <= unsafe { GetDoubleClickTime() } && (p.x - pt.x).abs() <= range_x && (p.y - pt.y).abs() <= range_y)
+        };
         if second(&Clicked::Overlay) {
             return;
         }
@@ -796,7 +831,7 @@ impl App {
                 let (Jump::Focus { worktree, .. } | Jump::Open { worktree, .. }) = &to;
                 let me = Clicked::Row(worktree.clone());
                 let again = second(&me);
-                self.last_click = Some((me, at));
+                self.last_click = Some((me, at, pt));
                 if !again {
                     self.jump(to);
                 }
@@ -805,14 +840,14 @@ impl App {
             Some(Hit::Term(to)) => {
                 if self.jump(to) {
                     self.close_drawer();
-                    self.last_click = Some((Clicked::Overlay, at));
+                    self.last_click = Some((Clicked::Overlay, at, pt));
                 }
             }
             // 通用对话栏：有专用终端就跳过去，还没有就打开输入区
             Some(Hit::Bar(pid)) => {
                 let me = Clicked::Bar(pid.clone());
                 let again = second(&me);
-                self.last_click = Some((me, at));
+                self.last_click = Some((me, at, pt));
                 let to = self.cards.iter().find(|c| c.id == pid).and_then(|c| c.bar.as_ref()).and_then(|b| b.jump.clone());
                 match to {
                     Some(to) if !again => {
@@ -825,11 +860,11 @@ impl App {
             Some(Hit::Compose(pid) | Hit::HeadChat(pid)) => self.compose(&pid),
             // 定位之后列表会挪动、展开：双击的第二下不算，免得落到挪过来的东西上
             Some(Hit::Radar(pid) | Hit::Bleed(pid)) if self.online => {
-                self.last_click = Some((Clicked::Overlay, at));
+                self.last_click = Some((Clicked::Overlay, at, pt));
                 self.locate(&pid);
             }
             Some(Hit::Detail(id)) if self.online => {
-                self.last_click = Some((Clicked::Overlay, at));
+                self.last_click = Some((Clicked::Overlay, at, pt));
                 self.drawer = Some((Panel::Detail(id), Instant::now()));
                 self.drawer_moving = true;
                 self.cancel_drag();
@@ -838,7 +873,7 @@ impl App {
             }
             Some(Hit::DrawerClose | Hit::Mask) => {
                 self.close_drawer();
-                self.last_click = Some((Clicked::Overlay, at));
+                self.last_click = Some((Clicked::Overlay, at, pt));
             }
             Some(Hit::NameField(id)) => self.edit_name(&id),
             // 清掉手动的简短名：之后自动取名可以再给它取
@@ -860,7 +895,7 @@ impl App {
             Some(Hit::Opt(o)) => self.toggle(o),
             // 打开托管抽屉
             Some(Hit::Manage) => {
-                self.last_click = Some((Clicked::Overlay, at));
+                self.last_click = Some((Clicked::Overlay, at, pt));
                 self.popover = false;
                 self.drawer = Some((Panel::Manage, Instant::now()));
                 self.drawer_moving = true;
@@ -890,16 +925,16 @@ impl App {
             }
             // 撤销、拿回、隐藏、取消隐藏之后列表或卡片会挪动：双击的第二下不算，免得落到挪过来的按钮或行上
             Some(Hit::Undo(seq)) => {
-                self.last_click = Some((Clicked::Overlay, at));
+                self.last_click = Some((Clicked::Overlay, at, pt));
                 self.undo(seq);
             }
             // 回收站里的「撤销」和详情抽屉里的「取消隐藏」：显示出来（回收站里的就不删了）
             Some(Hit::Restore(id) | Hit::Unhide(id)) => {
-                self.last_click = Some((Clicked::Overlay, at));
+                self.last_click = Some((Clicked::Overlay, at, pt));
                 self.by_hand(&Quick::Show, &id);
             }
             Some(Hit::Hide(id)) => {
-                self.last_click = Some((Clicked::Overlay, at));
+                self.last_click = Some((Clicked::Overlay, at, pt));
                 self.by_hand(&Quick::Hide, &id);
             }
             Some(Hit::ShowHidden) => {
@@ -907,7 +942,42 @@ impl App {
                 self.refresh_cards();
                 self.invalidate();
             }
-            Some(Hit::Tab(state)) => self.set_filter(Filter { state, ..self.filter.clone() }),
+            Some(Hit::Tab(scope)) => self.set_filter(Filter { scope, ..self.filter.clone() }),
+            // 编辑器控件：点完之后控件会变样（关掉的换成弱图标），双击的第二下不算，免得关掉又打开。
+            // 句柄是画那一帧时的：先核对它还是编辑器窗口
+            Some(Hit::EdFocus(_, hwnd)) => {
+                self.last_click = Some((Clicked::Overlay, at, pt));
+                if self.scanner.is_editor(hwnd) {
+                    unsafe {
+                        let _ = PostMessageW(Some(self.hwnd), WM_APP_RAISE, WPARAM(hwnd as usize), LPARAM(0));
+                    }
+                }
+            }
+            Some(Hit::EdClose(_, hwnd)) => {
+                self.last_click = Some((Clicked::Overlay, at, pt));
+                if self.scanner.is_editor(hwnd) {
+                    editors::close(hwnd);
+                }
+            }
+            // 用编辑器（没指定时用默认的）打开工作树；起不来在底栏说
+            Some(Hit::EdOpen(id, ed)) => {
+                self.last_click = Some((Clicked::Overlay, at, pt));
+                let ed = ed.unwrap_or(self.cfg.editor);
+                let dir = self.worktree(&id).map(|(_, w)| PathBuf::from(&w.path));
+                if !dir.is_some_and(|d| self.scanner.launch(ed, &d)) {
+                    self.notice = Some(format!("{}{}", tr("打不开 ", "Could not start "), ed.label()));
+                    self.invalidate();
+                }
+            }
+            // 「IDE」页签下看得见的、空闲和休眠的工作树开着的编辑器窗口都关掉
+            Some(Hit::CloseIdle) => {
+                self.last_click = Some((Clicked::Overlay, at, pt));
+                for hwnd in model::idle_editors(&self.cards, &model::filter_cards(&self.cards, &self.filter)) {
+                    if self.scanner.is_editor(hwnd) {
+                        editors::close(hwnd);
+                    }
+                }
+            }
             Some(Hit::ClearSearch) => self.set_filter(Filter { query: String::new(), ..self.filter.clone() }),
             Some(Hit::ClearFilter) => self.set_filter(Filter::default()),
             Some(Hit::Search) => self.search(),
@@ -915,7 +985,7 @@ impl App {
             Some(Hit::Name(g)) => {
                 let me = Clicked::Name(g.clone());
                 if !second(&me) {
-                    self.last_click = Some((me, at));
+                    self.last_click = Some((me, at, pt));
                 } else if self.online {
                     self.rename(&g);
                 }
@@ -929,7 +999,8 @@ impl App {
                     self.invalidate();
                 }
             }
-            Some(Hit::Fold(key)) if self.online => {
+            // 「IDE」页签下折叠的都临时展开着，折叠按钮不改编排
+            Some(Hit::Fold(key)) if self.online && self.filter.scope != Scope::Ide => {
                 // 在吸顶的项目头上折叠：列表跟着滚，让折好的项目头留在列表顶（上面露出内边距），
                 // 免得它缩回滚出去的原位、下一个项目滑到鼠标底下
                 let pinned = self.pinned_top(&key);
@@ -1279,6 +1350,9 @@ impl App {
                 self.refresh_cards();
             }
             Opt::AutoName => self.cfg.auto_name = !self.cfg.auto_name,
+            Opt::Editor => {
+                self.cfg.editor = if self.cfg.editor == editors::Editor::Code { editors::Editor::Cursor } else { editors::Editor::Code };
+            }
         }
         config::save(&self.data, &self.cfg);
         self.retheme();
@@ -1466,32 +1540,94 @@ impl App {
         true
     }
 
-    /// 按卡片、筛选和编排重排各块，重数筛选栏上的计数，重排项目态势条（按全部卡片：筛选不改变它）；变了返回真
+    /// 按卡片、筛选和编排重排各块（「IDE」页签时折叠的临时展开），按筛选定底部块里的编辑器窗口，重数筛选栏上的计数和「关掉空闲窗」能关几个，
+    /// 重排项目态势条（按全部卡片：筛选不改变它）；变了返回真
     fn rebuild(&mut self) -> bool {
         let counts = model::counts(&self.cards);
-        let blocks = board::arrange(&model::filter_cards(&self.cards, &self.filter), &self.cfg.deck);
+        let shown = model::filter_cards(&self.cards, &self.filter);
+        let ide = self.filter.scope == Scope::Ide;
+        let idle = if ide { model::idle_editors(&self.cards, &shown).len() } else { 0 };
+        let mut blocks = board::arrange(&shown, &self.cfg.deck);
+        if ide {
+            board::unfold(&mut blocks);
+        }
         let radar = if self.filter.active() { board::radar(&board::arrange(&self.cards, &self.cfg.deck)) } else { board::radar(&blocks) };
-        let changed = blocks != self.blocks || counts != self.counts || radar != self.radar;
+        let listed = model::filter_wins(&self.others, &self.filter).into_owned();
+        let changed = blocks != self.blocks || counts != self.counts || radar != self.radar || idle != self.idle || listed != self.listed;
         self.blocks = blocks;
         self.counts = counts;
         self.radar = radar;
+        self.idle = idle;
+        self.listed = listed;
         changed
     }
 
-    /// 由 Orca 最近一次交来的完整状态重算卡片（简短名、专用终端、语言、时间变了之后），变了就重画
+    /// 重算卡片和底部的编辑器窗口块（简短名、专用终端、语言、时间、编辑器窗口变了之后，见 `place_cards`），重排各块，变了就重画
     fn refresh_cards(&mut self) {
-        let Some(snap) = &self.snap else { return };
-        (self.cards, self.hidden) = self.cards_of(snap);
-        if self.rebuild() {
+        if self.place_cards() | self.rebuild() {
             self.invalidate();
         }
     }
 
-    /// 由 Orca 交来的完整状态算出卡片（简短名、专用终端、隐藏都算上），和其中隐藏的工作树有几个
-    fn cards_of(&self, snap: &Snapshot) -> (Vec<Card>, usize) {
-        let mut cards = model::build_cards(snap, now_ms(), &|id| self.cfg.shown_name(id), &self.cfg.chats);
-        let hidden = model::hide_rows(&mut cards, &self.cfg.hidden, self.show_hidden);
-        (cards, hidden)
+    /// 由 Orca 最近一次交来的状态算出卡片（简短名、专用终端、各行开着的编辑器窗口、隐藏都算上）和其中隐藏的工作树有几个，
+    /// 再定列表底部块里的编辑器窗口：不属于任何工作树的那些（隐藏的工作树的窗口跟着它藏起来，不进块里）。
+    /// Orca 断开时没有卡片，块里是全部编辑器窗口；刚启动还没拿到状态时块先空着，免得窗口先进块里、状态到了再跳回各行。
+    /// 块里有本地目录的窗口时开着定时重扫（`POLL_TIMER`），没有了就停。块里变了返回真
+    fn place_cards(&mut self) -> bool {
+        let mut cards = match self.snap.as_ref().filter(|_| self.online) {
+            Some(snap) => model::build_cards(snap, now_ms(), &|id| self.cfg.shown_name(id), &self.cfg.chats),
+            None => Vec::new(),
+        };
+        let others = model::attach_editors(&mut cards, &self.wins);
+        let others = if self.online && self.snap.is_none() { Vec::new() } else { others };
+        self.hidden = model::hide_rows(&mut cards, &self.cfg.hidden, self.show_hidden);
+        self.cards = cards;
+        let local = |wins: &[editors::Win]| wins.iter().any(|w| w.path.is_some());
+        if local(&others) != local(&self.others) {
+            unsafe {
+                if local(&others) {
+                    SetTimer(Some(self.hwnd), POLL_TIMER, POLL_MS, None);
+                } else {
+                    let _ = KillTimer(Some(self.hwnd), POLL_TIMER);
+                }
+            }
+        }
+        let moved = others != self.others;
+        self.others = others;
+        moved
+    }
+
+    /// 重扫本机的编辑器窗口（认文件夹名时先认 Orca 工作树的目录名）；变了返回真
+    fn scan_wins(&mut self) -> bool {
+        let dirs = self.snap.as_ref().map(model::worktree_dirs).unwrap_or_default();
+        let wins = (self.scan)(&mut self.scanner, &dirs);
+        let changed = wins != self.wins;
+        self.wins = wins;
+        changed
+    }
+
+    /// 重扫本机的编辑器窗口；变了就重新挂到各行、重排底部块，重画（底栏的总窗数也跟着变）
+    fn rescan(&mut self) {
+        if self.scan_wins() {
+            self.refresh_cards();
+            self.invalidate();
+        }
+    }
+
+    /// 系统的窗口事件：和编辑器窗口有关时（编辑器窗口到了前台、出现或改了标题，扫到过的窗口关了或藏了）稍后重扫。
+    /// 浏览器等别的 Electron 程序的窗口不算：它们的标题一直在变
+    fn editor_event(&mut self, ev: u32, w: HWND) {
+        let relevant = match ev {
+            // 窗口没了时问不到它是谁：只看是不是扫到过的
+            EVENT_OBJECT_DESTROY | EVENT_OBJECT_HIDE => self.wins.iter().any(|x| x.hwnd == w.0 as isize),
+            _ => self.scanner.is_editor(w.0 as isize),
+        };
+        if relevant && !self.scan_due {
+            self.scan_due = true;
+            unsafe {
+                SetTimer(Some(self.hwnd), SCAN_TIMER, SCAN_DELAY_MS, None);
+            }
+        }
     }
 
     /// 托管改了设置或日志：存下来，重算卡片，重画（抽屉里的内容也跟着变）；详情抽屉里的工作树被藏起来了就关上抽屉。
@@ -2049,7 +2185,7 @@ impl App {
         }
         if d.active {
             let list = self.list();
-            self.content_h = board::content_height(&placed);
+            self.content_h = view::content_height(&placed, self.listed.len());
             self.scroll = view::clamp_scroll(self.scroll, self.content_h, list);
             self.scroll_to = view::clamp_scroll(self.scroll_to, self.content_h, list);
             self.retarget();
@@ -2098,30 +2234,36 @@ impl App {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 // Orca 里新出现的项目收进编排，排到顶层末尾（不写设置：下次启动照样会收进来）
+                // 工作树变了，编辑器窗口标题里的文件夹名可能认得出新的了：先重扫
                 Msg::Data(snap) => {
                     let ids: Vec<&str> = snap.projects.iter().map(|p| p.id.as_str()).collect();
                     self.cfg.deck.adopt(&ids);
-                    let (cards, hidden) = self.cards_of(&snap);
                     // 头一次拿到状态时、断开后重连拿到的第一份状态不播：断开期间变的不是刚变的，一起播会闪一片
-                    let came = if self.snap.is_some() && self.online { arrivals(&self.cards, &cards) } else { Vec::new() };
-                    (self.cards, self.hidden) = (cards, hidden);
+                    let fresh = self.snap.is_some() && self.online;
+                    changed |= !self.online;
+                    self.online = true;
+                    self.snap = Some(snap);
+                    changed |= self.scan_wins();
+                    let old = std::mem::take(&mut self.cards);
+                    changed |= self.place_cards();
+                    let came = if fresh { arrivals(&old, &self.cards) } else { Vec::new() };
                     for (id, bar, kind) in came {
                         self.flash(&id, bar, kind);
                     }
-                    changed |= self.rebuild() || !self.online;
+                    changed |= self.rebuild();
                     self.redrag();
-                    self.online = true;
-                    self.snap = Some(snap);
                     self.forget_untried();
                     self.close_gone_drawer();
                     self.name_due();
                 }
-                // 断线后保留最后的内容，由绘制整体变弱；底栏提示随断开消失，只显示「Orca 未运行」。正在拖的放弃
+                // 断线后列表只剩本机全部编辑器窗口（见 `place_cards`），详情抽屉关上；底栏提示随断开消失，只显示「Orca 未运行」。正在拖的放弃
                 Msg::Offline => {
                     changed |= self.online || self.notice.is_some();
                     self.online = false;
                     self.notice = None;
                     self.cancel_drag();
+                    changed |= self.place_cards() | self.rebuild();
+                    self.close_gone_drawer();
                 }
                 // 改名的输入框关了：改好了就改编排
                 Msg::Renamed(id, text) => {
@@ -2265,7 +2407,7 @@ impl App {
         });
         let placed = board::place(&self.blocks, None);
         if let Some(span) = placed.iter().find(|p| p.key == project).map(|p| p.span) {
-            let to = view::reveal_scroll(span, self.scroll_to, board::content_height(&placed), self.list());
+            let to = view::reveal_scroll(span, self.scroll_to, view::content_height(&placed, self.listed.len()), self.list());
             self.scroll_toward(to);
         }
         self.locate = Some((pid.to_string(), Instant::now()));
@@ -2420,6 +2562,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             // 每分钟重算一次相对时间，文字变了才重画
             WM_TIMER if wp.0 == HOVER_TIMER => app().hovered(),
             WM_TIMER if wp.0 == LEAVE_TIMER => app().check_leave(),
+            WM_TIMER if wp.0 == SCAN_TIMER => {
+                let _ = KillTimer(Some(hwnd), SCAN_TIMER);
+                let a = app();
+                a.scan_due = false;
+                a.rescan();
+            }
+            WM_TIMER if wp.0 == POLL_TIMER => app().rescan(),
+            WM_APP_EDITOR => app().editor_event(wp.0 as u32, HWND(lp.0 as _)),
+            WM_APP_RAISE => {
+                sys::raise(HWND(wp.0 as _));
+            }
             WM_TIMER if wp.0 == MINUTE_TIMER => {
                 let a = app();
                 a.refresh_cards();
@@ -2598,7 +2751,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 let _ = ReleaseCapture();
             }
             // 按在顶栏拖动区或四边四角：系统接着拖动或缩放窗口，抬起不会再送来，按下就算一次单击
-            WM_NCLBUTTONDOWN => app().click(None, GetMessageTime() as u32),
+            WM_NCLBUTTONDOWN => {
+                let mut pt = lparam_pt(lp);
+                let _ = ScreenToClient(hwnd, &mut pt);
+                app().click(None, GetMessageTime() as u32, pt);
+            }
             // 按住期间鼠标被别的窗口抢走（弹窗、Alt+Tab）：放弃这次单击或拖动，松开滑块（列表留在拖到的位置）
             WM_CAPTURECHANGED if lp.0 != hwnd.0 as isize => {
                 let a = app();
@@ -2639,8 +2796,10 @@ fn dump(out: &str) -> i32 {
     for (step, d) in &poller.timings {
         s += &format!("{step:<20} {:>7.2} ms\n", d.as_secs_f64() * 1e3);
     }
+    let mut dirs = HashMap::new();
     let code = match msg {
         Some(Msg::Data(snap)) => {
+            dirs = model::worktree_dirs(&snap);
             let t = Instant::now();
             let cards = model::build_cards(&snap, now_ms(), &|_| None, &[]);
             s += &format!("{:<20} {:>7.2} ms\n", "build_cards", t.elapsed().as_secs_f64() * 1e3);
@@ -2678,10 +2837,30 @@ fn dump(out: &str) -> i32 {
             1
         }
     };
+    // 本机的编辑器窗口：扫一次花多久，每个窗口的编辑器、文件夹名、目录、分支，最前面的标「最前」
+    let t = Instant::now();
+    let wins = editors::Scanner::default().scan(&dirs);
+    s += &format!("\n编辑器窗口 {} 个，扫描 {:.2} ms\n", wins.len(), t.elapsed().as_secs_f64() * 1e3);
+    for w in &wins {
+        let path = w.path.as_ref().map_or("（查不到目录）".to_string(), |p| p.display().to_string());
+        s += &format!("  {} | {} | {path} | {}{}\n", w.editor.label(), w.name, w.branch, if w.active { " | 最前" } else { "" });
+    }
     if std::fs::write(out, s).is_err() {
         return 1;
     }
     code
+}
+
+/// 主窗口，给窗口事件的回调投递消息用（回调里不碰界面状态）
+static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// 系统的窗口事件（在界面线程上回调）：只要窗口本身的（OBJID_WINDOW、CHILDID_SELF 都是 0），不要窗口里控件的，投递给窗口过程
+unsafe extern "system" fn win_event(_: HWINEVENTHOOK, ev: u32, w: HWND, obj: i32, child: i32, _: u32, _: u32) {
+    if obj == 0 && child == 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(MAIN_HWND.load(Relaxed) as _)), WM_APP_EDITOR, WPARAM(ev as usize), LPARAM(w.0 as isize));
+        }
+    }
 }
 
 /// 程序入口：只允许一个实例，已经开着时把已开的窗口切到前台后退出；读回上次的窗口位置、尺寸和主题，建窗口，启动后台同步，进入消息循环
@@ -2856,9 +3035,23 @@ fn main() {
             hover_wait: false,
             leave_wait: false,
             nc_tracking: false,
+            scanner: editors::Scanner::default(),
+            wins: Vec::new(),
+            others: Vec::new(),
+            listed: Vec::new(),
+            scan_due: false,
+            scan: editors::Scanner::scan,
+            idle: 0,
         }));
         app().update_usage();
         SetTimer(Some(hwnd), MINUTE_TIMER, MINUTE_MS, None);
+        // 编辑器窗口开关、改标题、前台切换都有事件，行里的编辑器状态随之跟上；不往别的进程里注入（OUTOFCONTEXT），自己的窗口不报
+        MAIN_HWND.store(hwnd.0 as isize, Relaxed);
+        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        for (lo, hi) in [(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND), (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE), (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE)] {
+            SetWinEventHook(lo, hi, None, Some(win_event), 0, 0, flags);
+        }
+        app().rescan();
         // 吸顶收起着开：不抢激活（激活会让它滑出）
         let _ = ShowWindow(hwnd, if app().dock.is_some() { SW_SHOWNOACTIVATE } else { SW_SHOWNORMAL });
 
@@ -3127,6 +3320,13 @@ mod tests {
                 hover_wait: false,
             leave_wait: false,
             nc_tracking: false,
+                scanner: editors::Scanner::default(),
+                wins: Vec::new(),
+                others: Vec::new(),
+                listed: Vec::new(),
+                scan_due: false,
+                scan: |_, _| Vec::new(),
+                idle: 0,
             };
             (app, cmd_rx, tx)
         }
@@ -3283,14 +3483,89 @@ mod tests {
         assert_eq!(jumps_sent(&cmds), [open("wt-a")]);
     }
 
+    /// 测试用：句柄 `hwnd`、打开目录 `path` 的 VS Code 窗口（文件夹名是路径最后一段）
+    fn ed_win(hwnd: isize, path: &str) -> editors::Win {
+        let name = path.rsplit(std::path::MAIN_SEPARATOR).next().unwrap_or(path).to_string();
+        editors::Win { hwnd, editor: editors::Editor::Code, name, path: Some(PathBuf::from(path)), branch: String::new(), active: hwnd == 1 }
+    }
+
+    #[test]
+    fn editor_windows_sit_on_their_rows_the_rest_go_to_the_bottom_block_and_without_orca_all_of_them_do() {
+        let (mut app, _cmds, tx) = test_app();
+        app.scan = |_, _| vec![ed_win(1, r"C:\src\wt-a"), ed_win(2, r"C:\src\wt-b"), ed_win(3, r"C:\elsewhere\notes")];
+        // 还没拿到 Orca 的状态：块先空着，底栏照样数全部窗口
+        app.rescan();
+        assert_eq!(app.wins.len(), 3);
+        assert!(app.others.is_empty());
+        app.cfg.hidden.insert("wt-b".into());
+        tx.send(Msg::Data(snap(&[&["wt-a", "wt-b"]]))).unwrap();
+        app.drain();
+        // wt-a 那行挂着窗口 1；隐藏的 wt-b 连同它的窗口一起藏起来，不进块里；不在 Orca 里的进块
+        assert_eq!(app.cards[0].rows.iter().map(|r| (r.id.as_str(), r.editors.len())).collect::<Vec<_>>(), [("wt-a", 1)]);
+        assert_eq!(app.others.iter().map(|w| w.hwnd).collect::<Vec<_>>(), [3]);
+        assert_eq!(app.counts.ide, 1);
+        // Orca 断开：列表里没有项目了，块里是全部编辑器窗口
+        tx.send(Msg::Offline).unwrap();
+        app.drain();
+        assert!(app.blocks.is_empty());
+        assert_eq!(app.others.len(), 3);
+        // 回来后照旧
+        tx.send(Msg::Data(snap(&[&["wt-a", "wt-b"]]))).unwrap();
+        app.drain();
+        assert_eq!(app.others.iter().map(|w| w.hwnd).collect::<Vec<_>>(), [3]);
+    }
+
+    #[test]
+    fn the_bottom_block_follows_the_filter_so_a_filter_with_no_match_leaves_the_list_empty() {
+        let (mut app, _cmds, tx) = test_app();
+        app.scan = |_, _| vec![ed_win(1, r"C:\src\wt-a"), ed_win(3, r"C:\elsewhere\notes")];
+        tx.send(Msg::Data(snap(&[&["wt-a"]]))).unwrap();
+        app.drain();
+        assert_eq!(app.listed.iter().map(|w| w.hwnd).collect::<Vec<_>>(), [3]);
+        // 只看待确认：块不显示，列表空着（出「没有匹配」和「清除筛选」）
+        app.set_filter(Filter { scope: Scope::State(RowState::Confirm), ..Default::default() });
+        assert!(app.blocks.is_empty() && app.listed.is_empty());
+        // 搜文件夹名：块里留对得上的那个窗口
+        app.set_filter(Filter { query: "note".into(), ..Default::default() });
+        assert!(app.blocks.is_empty());
+        assert_eq!(app.listed.iter().map(|w| w.hwnd).collect::<Vec<_>>(), [3]);
+        // IDE 页签照常显示
+        app.set_filter(Filter { scope: Scope::Ide, ..Default::default() });
+        assert_eq!(app.listed.len(), 1);
+    }
+
+    #[test]
+    fn the_ide_tab_shows_only_rows_with_an_editor_and_opens_folded_projects_for_the_moment() {
+        let (mut app, _cmds, tx) = test_app();
+        app.scan = |_, _| vec![ed_win(1, r"C:\src\wt-1-0")];
+        tx.send(Msg::Data(snap(&[&["wt-0-0"], &["wt-1-0", "wt-1-1"]]))).unwrap();
+        app.drain();
+        app.cfg.deck.toggle(&project("p-1"));
+        app.click(Some(Hit::Tab(Scope::Ide)), apart(0), POINT::default());
+        assert_eq!(app.filter.scope, Scope::Ide);
+        // 只剩 p-1，折叠着的临时展开，只剩开着编辑器的那一行；那一行空闲，「关掉空闲窗」能关它
+        let [Block::Card(c)] = &app.blocks[..] else { panic!("只剩一个项目块：{:?}", keys(&app)) };
+        assert!(!c.folded);
+        assert_eq!(c.rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["wt-1-0"]);
+        assert_eq!(app.idle, 1);
+        assert!(app.cfg.deck.folded.contains(&"p-1".to_string()), "编排里照旧折叠着");
+        // 点回状态页签：不再只看开着编辑器的，折叠的照旧折叠
+        app.click(Some(Hit::Tab(Scope::All)), apart(1), POINT::default());
+        assert_eq!(app.filter.scope, Scope::All);
+        assert_eq!(app.idle, 0);
+        assert!(app.blocks.iter().any(|b| matches!(b, Block::Card(c) if c.id == "p-1" && c.folded)));
+    }
+
     #[test]
     fn rows_cannot_be_clicked_while_orca_is_offline() {
         let (mut app, cmds, tx) = test_app();
         tx.send(Msg::Data(snap(&[&["wt-a"]]))).unwrap();
-        tx.send(Msg::Offline).unwrap();
         app.drain();
         app.hits = frame(&app.cards);
-        // 断开后保留的那一行点了不发，也不算在跳转
+        tx.send(Msg::Offline).unwrap();
+        app.drain();
+        // 断开后列表里没有行了；断开前那一帧里的行点了也不发，也不算在跳转
+        assert!(app.cards.is_empty() && app.blocks.is_empty());
         click_at(&mut app, row_point(0), apart(0));
         assert!(jumps_sent(&cmds).is_empty());
         assert!(!app.jumping);
@@ -3383,7 +3658,7 @@ mod tests {
         }
         // 按在顶栏拖动区或四边四角：系统接着拖动或缩放，按下就算单击
         app.notice = hint();
-        app.click(None, apart(2));
+        app.click(None, apart(2), POINT::default());
         assert_eq!(app.notice, None);
         assert!(jumps_sent(&cmds).is_empty());
     }
@@ -4139,8 +4414,12 @@ mod tests {
             }
             assert!(app.drag.is_none() && app.dragging().is_none(), "断开 {offline}");
             assert!(app.tween.is_some(), "让出的空隙收回去");
-            // 之后抬起不放下，也不算单击
+            // 之后抬起不放下，也不算单击；断开时列表里没有项目块，重新连上再看编排
             app.release(below, apart(offline as u32));
+            if offline {
+                tx.send(Msg::Data(app.snap.clone().unwrap())).unwrap();
+                app.drain();
+            }
             assert_eq!(keys(&app), [project("p-0"), project("p-1"), project("p-2")], "断开 {offline}");
         }
         assert!(!app.data.exists());
@@ -4156,6 +4435,10 @@ mod tests {
         drag(&mut app, head, &[below], apart(0));
         click_at(&mut app, fold, apart(1));
         click_at(&mut app, new_group, apart(2));
+        // 断开时列表里没有项目块（按的是断开前那一帧里的位置）；重新连上后编排照旧
+        assert!(app.blocks.is_empty());
+        tx.send(Msg::Data(app.snap.clone().unwrap())).unwrap();
+        app.drain();
         assert_eq!(keys(&app), [project("p-0"), project("p-1")]);
         assert!(app.cfg.deck.folded.is_empty());
         assert!(!app.data.exists());
@@ -4301,8 +4584,8 @@ mod tests {
         assert_eq!(keys(&app), all);
         // 页签：一个待确认的也没有，列表空了，中间给出「清除筛选」；点它回到全部
         app.paint();
-        click_on(&mut app, &Hit::Tab(Some(model::RowState::Confirm)), apart(4));
-        assert_eq!(app.filter.state, Some(model::RowState::Confirm));
+        click_on(&mut app, &Hit::Tab(Scope::State(model::RowState::Confirm)), apart(4));
+        assert_eq!(app.filter.scope, Scope::State(model::RowState::Confirm));
         assert!(app.blocks.is_empty());
         app.paint();
         click_on(&mut app, &Hit::ClearFilter, apart(5));
@@ -4809,15 +5092,15 @@ mod tests {
         let _ = cmds.try_iter().count();
         // 没有 Claude Code：「清理」旁边说一声，不交给后台；下一次单击清掉
         app.has_claude = || false;
-        app.click(Some(Hit::Cleanup), apart(1));
+        app.click(Some(Hit::Cleanup), apart(1), POINT::default());
         assert_eq!(app.top_hint, Some("没找到 Claude Code"));
         assert!(!app.cleaning && work_sent(&cmds).is_empty());
-        app.click(None, apart(2));
+        app.click(None, apart(2), POINT::default());
         assert_eq!(app.top_hint, None);
         // 有：Git 项目里的附加工作树交给后台（主工作区、文件夹项目不算），按钮显示扫描中，这期间再点不再交
         app.has_claude = || true;
-        app.click(Some(Hit::Cleanup), apart(3));
-        app.click(Some(Hit::Cleanup), apart(4));
+        app.click(Some(Hit::Cleanup), apart(3), POINT::default());
+        app.click(Some(Hit::Cleanup), apart(4), POINT::default());
         let sent = work_sent(&cmds);
         let [Work::Cleanup(survey)] = &sent[..] else { panic!("{sent:?}") };
         assert!(app.cleaning);
@@ -5010,6 +5293,35 @@ mod tests {
     }
 
     #[test]
+    fn two_quick_clicks_on_buttons_apart_both_count_and_only_a_second_press_on_the_same_spot_is_dropped() {
+        let (mut app, _cmds, tx) = test_app();
+        put_on(&mut app, offscreen_window(580, 1032));
+        show(&mut app, &tx, &[3]);
+        let half = double_click_ms() / 2;
+        let (first, second) = (POINT { x: 500, y: 300 }, POINT { x: 500, y: 340 });
+        // 双击间隔之内先后点两行的「隐藏」，隔开一行：各算各的
+        app.click(Some(Hit::Hide("wt-0-0".into())), apart(1), first);
+        app.click(Some(Hit::Hide("wt-0-1".into())), apart(1) + half, second);
+        assert!(app.cfg.hidden.contains("wt-0-0") && app.cfg.hidden.contains("wt-0-1"));
+        // 落在同一处的第二下是双击的第二下：画面换过了，不算
+        app.click(Some(Hit::Hide("wt-0-2".into())), apart(1) + 2 * half, second);
+        assert!(!app.cfg.hidden.contains("wt-0-2"));
+    }
+
+    #[test]
+    fn on_the_ide_tab_folded_projects_stay_open_and_the_fold_button_leaves_the_layout_alone() {
+        let (mut app, _cmds, tx) = test_app();
+        put_on(&mut app, offscreen_window(580, 1032));
+        show(&mut app, &tx, &[2, 2]);
+        app.set_filter(Filter { scope: Scope::Ide, ..Filter::default() });
+        app.click(Some(Hit::Fold(project("p-0"))), apart(1), POINT::default());
+        assert!(!app.cfg.deck.is_folded(&project("p-0")), "IDE 页签下点折叠不改编排");
+        app.set_filter(Filter::default());
+        app.click(Some(Hit::Fold(project("p-0"))), apart(2), POINT::default());
+        assert!(app.cfg.deck.is_folded(&project("p-0")));
+    }
+
+    #[test]
     fn the_second_click_of_a_double_click_that_opened_or_closed_the_drawer_does_nothing_and_offline_details_stay_shut() {
         let (mut app, cmds, tx) = test_app();
         put_on(&mut app, hidden_window((0, 0, 400, 900)));
@@ -5017,20 +5329,22 @@ mod tests {
         app.drain();
         app.paint();
         let (detail, half) = (Hit::Detail("wt-main".into()), double_click_ms() / 2);
-        // 双击「详情」：第一下开抽屉，第二下落在暗罩上，抽屉不关
-        click_on(&mut app, &detail, apart(1));
+        // 双击「详情」：第一下开抽屉，第二下落在同一处（换成了抽屉），抽屉不关
+        let at_detail = spot(&app, &detail);
+        click_at(&mut app, at_detail, apart(1));
         slid(&mut app);
-        click_on(&mut app, &Hit::Mask, apart(1) + half);
+        click_at(&mut app, at_detail, apart(1) + half);
         assert!(app.drawer.is_some());
-        // 双击抽屉里的代理会话：第一下跳过去、抽屉关上，第二下落在下面那一行上，不再跳
+        // 双击抽屉里的代理会话：第一下跳过去、抽屉关上，第二下落在同一处（换成了列表），不再跳
         let term = Hit::Term(Jump::Focus { handle: "term-1".into(), worktree: "wt-main".into() });
-        click_on(&mut app, &term, apart(2));
+        let at_term = spot(&app, &term);
+        click_at(&mut app, at_term, apart(2));
         assert!(app.drawer.is_none());
         assert_eq!(jumps_sent(&cmds).len(), 1);
         answer(&mut app, &tx);
         app.paint();
         let row = app.cards[0].rows.iter().find(|r| r.id == "wt-main").map(|r| Hit::Row(r.jump.clone())).unwrap();
-        click_on(&mut app, &row, apart(2) + half);
+        click_at(&mut app, at_term, apart(2) + half);
         assert!(jumps_sent(&cmds).is_empty());
         // 之后照常：再点这一行就跳
         click_on(&mut app, &row, apart(3));
@@ -5079,7 +5393,7 @@ mod tests {
         app.rebuild();
         settle(&mut app);
         // 单击 p-3 的芯片：分组和它都展开，列表滚到它整块刚好露出（下面留一个内边距），高亮一圈
-        app.click(Some(Hit::Radar("p-3".into())), apart(0));
+        app.click(Some(Hit::Radar("p-3".into())), apart(0), POINT::default());
         assert!(!app.cfg.deck.is_folded(&g) && !app.cfg.deck.is_folded(&project("p-3")));
         assert_eq!(app.locate.as_ref().map(|(id, _)| id.as_str()), Some("p-3"));
         settle(&mut app);
@@ -5105,16 +5419,16 @@ mod tests {
         put_on(&mut app, offscreen_window(400, 500));
         show(&mut app, &tx, &[1, 1]);
         // 只看运行中：两个项目都被筛掉了，单击芯片先清掉筛选和搜索
-        app.set_filter(Filter { state: Some(RowState::Running), query: "demo".into() });
-        app.click(Some(Hit::Radar("p-0".into())), apart(0));
+        app.set_filter(Filter { scope: Scope::State(RowState::Running), query: "demo".into() });
+        app.click(Some(Hit::Radar("p-0".into())), apart(0), POINT::default());
         assert_eq!(app.filter, Filter::default());
         // 搜索留着 p-1：单击它的芯片不动搜索
-        app.set_filter(Filter { state: None, query: "demo-app-1".into() });
-        app.click(Some(Hit::Radar("p-1".into())), apart(2));
+        app.set_filter(Filter { query: "demo-app-1".into(), ..Filter::default() });
+        app.click(Some(Hit::Radar("p-1".into())), apart(2), POINT::default());
         assert_eq!(app.filter.query, "demo-app-1");
         // 芯片还在画面上、项目刚从 Orca 里没了：筛选不清，也不高亮
         app.locate = None;
-        app.click(Some(Hit::Radar("p-9".into())), apart(4));
+        app.click(Some(Hit::Radar("p-9".into())), apart(4), POINT::default());
         assert_eq!((app.filter.query.as_str(), app.locate.is_none()), ("demo-app-1", true));
     }
 
