@@ -1106,11 +1106,13 @@ fn topbar(p: &P, scene: &Scene, w: f32, hover: Option<&Hit>) {
 /// 设置弹层里的各项，从上到下：界面主题、高亮模式、语言、自动取名、默认编辑器、时间显示时区、额度提醒阈值、空闲自动打卡
 const OPTS: [Opt; 8] = [Opt::Theme, Opt::Motion, Opt::Lang, Opt::AutoName, Opt::Editor, Opt::Tz, Opt::Alert, Opt::Ping];
 
+/// 设置弹层的下沿（DIP）：顶栏下面隔一道缝，各项一行。窗口最矮也放得下它
+pub const POP_BOTTOM: f32 = TOPBAR_H + POP_GAP + 2.0 * POP_PAD + OPTS.len() as f32 * POP_ITEM_H;
+
 /// 设置弹层的位置：顶栏下面，右缘和设置按钮对齐；`w` 是窗口宽
 fn popover_rect(w: f32) -> D2D_RECT_F {
     let (settings, ..) = button_rects(w);
-    let top = TOPBAR_H + POP_GAP;
-    rect(settings.right - POP_W, top, settings.right, top + 2.0 * POP_PAD + OPTS.len() as f32 * POP_ITEM_H)
+    rect(settings.right - POP_W, TOPBAR_H + POP_GAP, settings.right, POP_BOTTOM)
 }
 
 /// 弹层里第 `i` 项的位置

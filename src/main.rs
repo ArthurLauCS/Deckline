@@ -78,7 +78,7 @@ use manage::{Act, By, Command, New, Plan, Quick, Request};
 use model::{Card, Counts, Filter, Jump, RowState, Scope, Snapshot};
 use sync::{Cmd, Msg, Tend, Unremoved, WM_APP_WAKE, Work};
 use theme::{
-    BAND_TOP, DRAG_START, DRAWER_SECS, EDGE_SPEED, EDGE_ZONE, LOCATE_SECS, MAKE_WAY_SECS, MOVE_SECS, NAME_BOX_H, RENAME_H, RENAME_PAD, ROW_BTN_PAD_X, ROW_H, SEARCH_PAD_X, SIZE_GROUP,
+    BAND_TOP, DRAG_START, DRAWER_SECS, EDGE_SPEED, EDGE_ZONE, LOCATE_SECS, MAKE_WAY_SECS, MOVE_SECS, NAME_BOX_H, POP_GAP, RENAME_H, RENAME_PAD, ROW_BTN_PAD_X, ROW_H, SEARCH_PAD_X, SIZE_GROUP,
     SIZE_INFO, SIZE_SOFT, STATUS_H, TOOLBAR_H, TOPBAR_H, Theme, WHEEL_STEP,
 };
 use view::{BinLine, Dragging, Drawer, Flash, FlashKind, Fonts, Hit, LogLine, Manage, Opt, Scene};
@@ -94,8 +94,9 @@ const EDGE: f32 = 6.0;
 const DEFAULT_W: f32 = 580.0;
 /// 最窄宽度（DIP）
 const MIN_W: f32 = 420.0;
-/// 最矮高度（DIP）：顶栏、额度微条、筛选栏、底栏和一行。再矮底栏就会盖到顶栏的按钮上
-const MIN_H: f32 = BAND_TOP + TOOLBAR_H + STATUS_H + ROW_H;
+/// 最矮高度（DIP）：放得下顶栏、额度微条、筛选栏、底栏和一行（再矮底栏就会盖到顶栏的按钮上），
+/// 也放得下整个设置弹层，弹层下面和上面一样留一道缝
+const MIN_H: f32 = (BAND_TOP + TOOLBAR_H + STATUS_H + ROW_H).max(view::POP_BOTTOM + POP_GAP);
 /// 每分钟刷新相对时间、跑一遍托管策略、更新底栏占用的定时器编号和间隔（毫秒）
 const MINUTE_TIMER: usize = 1;
 const MINUTE_MS: u32 = 60_000;
@@ -3321,8 +3322,8 @@ mod tests {
     fn a_remembered_size_below_the_minimum_grows_to_it_from_the_same_top_left_corner() {
         // 记住时那块显示器更大，现在分辨率小了：按比例算出来只有 128x49，比最窄、最矮还小
         let small = place(r"\\.\DISPLAY2", [0.5, 0.5, 0.6, 0.55]);
-        assert_eq!(start_rect(Some(&small), &displays(), PRIMARY, 1.0), (-640, 492, 420, 198));
-        assert_eq!(start_rect(Some(&small), &displays(), PRIMARY, 1.5), (-640, 492, 630, 297));
+        assert_eq!(start_rect(Some(&small), &displays(), PRIMARY, 1.0), (-640, 492, 420, 292));
+        assert_eq!(start_rect(Some(&small), &displays(), PRIMARY, 1.5), (-640, 492, 630, 438));
     }
 
     #[test]
@@ -3352,11 +3353,12 @@ mod tests {
     }
 
     #[test]
-    fn window_keeps_topbar_toolbar_statusbar_and_one_row() {
-        // 最窄 420、最矮 198（顶栏 36 + 额度微条 28 + 筛选栏 34 + 底栏 28 + 一行 72），按缩放换算成像素，不足一像素的进位
-        assert_eq!(min_size(1.0), (420, 198));
-        assert_eq!(min_size(1.5), (630, 297));
-        assert_eq!(min_size(1.25), (525, 248));
+    fn the_shortest_window_still_holds_the_whole_settings_popover() {
+        // 最窄 420、最矮 292：设置弹层（顶栏 36 + 缝 4 + 上下内边距 8 + 八项 240）下面再留一道缝 4，
+        // 比顶栏、额度微条、筛选栏、底栏加一行（198）高。按缩放换算成像素，不足一像素的进位
+        assert_eq!(min_size(1.0), (420, 292));
+        assert_eq!(min_size(1.5), (630, 438));
+        assert_eq!(min_size(1.25), (525, 365));
     }
 
     #[test]
