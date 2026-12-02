@@ -11,7 +11,6 @@
 //! 键名和值的写法发布后不再改。这里不碰窗口；设置文件之外的文件不读不写。
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
@@ -41,8 +40,6 @@ fn with_en<T>(f: impl FnOnce(&AtomicBool) -> T) -> T {
 
 /// 设置文件的名字，放在数据目录下
 const FILE: &str = "config.txt";
-/// 写设置时先写到这个临时文件
-const TEMP_FILE: &str = "config.txt.tmp";
 
 /// 显示器的工作区（能放窗口的区域）：左、上、右、下，像素
 pub type WorkArea = (i32, i32, i32, i32);
@@ -414,15 +411,10 @@ fn decode(bytes: &[u8]) -> String {
     }
 }
 
-/// 把设置写进数据目录 `dir` 下的设置文件：目录不在就建，写不了时不报错。
-/// 先写到旁边的临时文件、落到盘上，再整个换过去：写到一半断电、崩溃时，原来的设置文件还是完整的
+/// 把设置写进数据目录 `dir` 下的设置文件：目录不在就建，写不了时不报错；写到一半断电、崩溃时原来的还是完整的（见 `sys::save_file`）
 pub fn save(dir: &Path, cfg: &Config) {
     let _ = std::fs::create_dir_all(dir);
-    let tmp = dir.join(TEMP_FILE);
-    let written = std::fs::File::create(&tmp).and_then(|mut f| f.write_all(cfg.to_text().as_bytes()).and_then(|()| f.sync_all()));
-    if written.is_ok() {
-        let _ = std::fs::rename(&tmp, dir.join(FILE));
-    }
+    let _ = crate::sys::save_file(&dir.join(FILE), &cfg.to_text());
 }
 
 /// 命令行 `args` 里紧跟在 `key` 后面的那一项
@@ -645,7 +637,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(data.join("config.txt")).unwrap_or_default(), first.to_text());
         assert_eq!(load(&data), first);
         // 写完不留临时文件
-        assert!(!data.join(TEMP_FILE).exists());
+        assert!(!data.join("config.txt.tmp").exists());
         // 再存一次整个换掉
         let second = Config { theme: Some(true), ..first.clone() };
         save(&data, &second);

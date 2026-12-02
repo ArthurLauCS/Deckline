@@ -8,7 +8,6 @@
 //! 主工作区、有代理在跑或等用户处理（待确认、完成未看）的工作树，托管一律不休眠、不删除、不自动隐藏。
 
 use std::collections::BTreeSet;
-use std::io::Write;
 use std::path::Path;
 
 use crate::config::{Binned, Config, colon, paren, quoted, tr};
@@ -19,7 +18,6 @@ use crate::model::{self, Project, RowState, Snapshot, Worktree};
 pub const BIN_MS: i64 = 24 * 60 * 60 * 1000;
 /// 审计日志文件
 const LOG_FILE: &str = "audit.txt";
-const LOG_TEMP: &str = "audit.txt.tmp";
 /// 审计日志只留最近这么多条
 const LOG_MAX: usize = 200;
 const HOUR_MS: i64 = 60 * 60 * 1000;
@@ -179,11 +177,8 @@ impl Log {
             );
         }
         let _ = std::fs::create_dir_all(dir);
-        let tmp = dir.join(LOG_TEMP);
-        // 先落盘再换过去：换完马上断电也不会留下空的、残缺的日志（和设置文件一样）
-        if std::fs::File::create(&tmp).and_then(|mut f| f.write_all(s.as_bytes()).and_then(|()| f.sync_all())).is_ok() {
-            let _ = std::fs::rename(&tmp, dir.join(LOG_FILE));
-        }
+        // 换完马上断电也不会留下空的、残缺的日志
+        let _ = crate::sys::save_file(&dir.join(LOG_FILE), &s);
     }
 
     /// 记一条，返回它的序号

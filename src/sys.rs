@@ -4,7 +4,7 @@
 
 use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -174,6 +174,15 @@ pub struct Ran {
 
 /// 程序结束后，等它的输出读完最多再等多久（它留下的子进程还拿着输出管道时不至于一直等）
 const PIPE_GRACE: Duration = Duration::from_secs(5);
+
+/// 把 `text` 整个写进文件 `path`：先写到旁边的「文件名.tmp」、落到盘上，再换过去。写到一半断电、崩溃时原来的文件还是完整的
+pub fn save_file(path: &Path, text: &str) -> std::io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    std::fs::File::create(&tmp).and_then(|mut f| f.write_all(text.as_bytes()).and_then(|()| f.sync_all()))?;
+    std::fs::rename(&tmp, path)
+}
 
 /// 子进程不开控制台窗口
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
