@@ -51,6 +51,9 @@ pub const BTN_GAP: f32 = 5.0;
 /// 按钮里图形的半边长和线宽
 pub const BTN_GLYPH: f32 = 4.5;
 pub const BTN_GLYPH_STROKE: f32 = 1.2;
+/// 窄窗口顶栏「⋯」上三个圆点的半径、圆心间距
+pub const MORE_DOT_R: f32 = 1.3;
+pub const MORE_DOT_GAP: f32 = 4.5;
 /// 应用名前的小方块边长；小方块、应用名、竖线、副标题之间的间距；竖线的高
 pub const BRAND_MARK: f32 = 9.0;
 pub const BRAND_GAP: f32 = 8.0;
@@ -161,6 +164,8 @@ pub const MARK_GAP: f32 = 4.0;
 pub const MARK_WEAK_ALPHA: f32 = 0.45;
 /// 相对时间的最小宽度（右对齐）
 pub const AGE_W: f32 = 28.0;
+/// 比这还窄的行、对话栏或项目头算窄：代理标只写首字母，压成一行的「详情」不再占位、分支名整个放得下才显示，项目头的「+ 快聊」「移出组」悬停时才浮现
+pub const ROW_NARROW_W: f32 = 360.0;
 /// 第二行：工作树名最宽多少；工作树名、「·」、分支图形之间的间距；分支图形与分支名的间距
 pub const DIR_MAX_W: f32 = 210.0;
 pub const LINE2_GAP: f32 = 5.0;
@@ -362,6 +367,13 @@ pub const GEAR_ICON: f32 = 14.5;
 pub const GEAR_R: f32 = 2.3;
 pub const GEAR_STROKE: f32 = 1.2;
 pub const GEAR_RAY: (f32, f32) = (4.4, 6.0);
+/// 顶栏的锁上的图形（DIP，相对按钮中心）：锁身的半宽、上沿、下沿和圆角，锁梁的半宽（也是顶上半圆的半径），
+/// 锁梁两脚在锁身上沿以上多高处转成半圆，开着时锁梁再抬起多少
+pub const LOCK_BODY: (f32, f32, f32) = (4.5, -0.5, 5.0);
+pub const LOCK_R: f32 = 1.2;
+pub const LOCK_SHACKLE: f32 = 2.8;
+pub const LOCK_RISE: f32 = 2.5;
+pub const LOCK_OPEN: f32 = 2.0;
 /// 设置弹层：宽、每项的高、内边距、离顶栏多远、项的左右内边距；投影的偏移和几层
 pub const POP_W: f32 = 210.0;
 pub const POP_ITEM_H: f32 = 30.0;
@@ -370,6 +382,8 @@ pub const POP_GAP: f32 = 4.0;
 pub const POP_ITEM_PAD_X: f32 = 10.0;
 pub const SHADOW_Y: f32 = 4.0;
 pub const SHADOW_STEPS: usize = 4;
+/// 「⋯」小菜单的宽（放得下最长的「扫描中…」「New group」）
+pub const MORE_W: f32 = 140.0;
 
 /// 筛选栏：高、左右内边距；状态页签的高、左右内边距（窗口窄时收窄，最窄多少）、页签之间、文字与数字之间的间距、字号
 pub const TOOLBAR_H: f32 = 34.0;
@@ -388,6 +402,8 @@ pub const SEARCH_GAP: f32 = 8.0;
 pub const SEARCH_PAD_X: f32 = 8.0;
 pub const SEARCH_CLEAR: f32 = 16.0;
 pub const SEARCH_CLEAR_GLYPH: f32 = 3.0;
+/// 搜索框折到筛选栏第二行时多出的高：框高，加它下面留的边距（和页签上下留的一样）
+pub const TOOLBAR_WRAP_H: f32 = SEARCH_H + (TOOLBAR_H - SEARCH_H) / 2.0;
 
 /// 通用对话栏：高；「通用对话」的字号；聊天图标（`ICON_GRID` 的格子）的边长和轮廓
 pub const BAR_H: f32 = 36.0;
@@ -441,6 +457,8 @@ pub const SEG_H: f32 = 21.0;
 pub const SEG_PAD_X: f32 = 7.0;
 pub const SEG_GROUP_GAP: f32 = 6.0;
 pub const CHECK_TICK: [(f32, f32); 3] = [(2.5, 5.8), (4.6, 7.9), (8.6, 3.3)];
+/// 「用量」页比这窄时热力图标题行的控件折到标题下面一行：中英文的标题和控件在这个宽度都排得下一行
+pub const HEAT_ONE_ROW_W: f32 = 400.0;
 /// 热力图上面的统计条：高、格里的左右内边距，格里名字、数、小字三行各自的上下沿（离统计条上沿）
 pub const STAT_H: f32 = 52.0;
 pub const STAT_PAD_X: f32 = 9.0;
@@ -468,13 +486,14 @@ pub const LEGEND_CELL: f32 = 11.0;
 pub const LEGEND_GAP: f32 = 2.0;
 pub const KEY_H: f32 = 18.0;
 pub const KEY_SWATCH: f32 = 9.0;
-/// 项目消耗：每行的高和行距、名字那一列宽、合计和占比两列宽、条的高；名字前色标的宽和高；没有记录时那一行的高
+/// 项目消耗：每行的高和行距、名字那一列宽、合计和占比两列宽、条的高和最短的长（窄窗口里名字那一列让给它）；名字前色标的宽和高；没有记录时那一行的高
 pub const PROJ_ROW_H: f32 = 24.0;
 pub const PROJ_ROW_GAP: f32 = 5.0;
 pub const PROJ_NAME_W: f32 = 140.0;
 pub const PROJ_TOTAL_W: f32 = 66.0;
 pub const PROJ_SHARE_W: f32 = 76.0;
 pub const PROJ_BAR_H: f32 = 8.0;
+pub const PROJ_BAR_MIN: f32 = 40.0;
 pub const PROJ_SWATCH: (f32, f32) = (3.0, 11.0);
 pub const EMPTY_H: f32 = 22.0;
 /// 账号卡：上下内边距、左内边距（让出竖轨）、右内边距，头一行的高、额度行的高、额度行里标签和百分比两列宽、重置那一列的最大宽，

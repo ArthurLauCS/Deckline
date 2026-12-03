@@ -1,5 +1,5 @@
 ﻿# 量 Deckline 自身的占用，输出结果表（Markdown）：
-#   - 静置 1 分钟里的重画次数、CPU、私有内存（私有工作集为主，私有字节作参考），窗口可见、最小化各一次；
+#   - 静置 1 分钟里的重画次数、CPU、私有内存（私有工作集为主，私有字节作参考），窗口显示着、藏在托盘里各一次；
 #   - 每帧的耗时：启动后的第一帧单列；启动那一段（不含第一帧）、连续滚动那一段、可见静置那一段各自的帧数，
 #     界面线程的耗时（一帧的耗时减去等光栅化的时间）的平均、第 95 百分位和最长为主，含光栅化的耗时作参考；
 #   - 连续滚动那一段相邻两帧的间隔：平均、第 95 百分位、最长；
@@ -9,7 +9,7 @@
 #   - 量的时候全机 CPU 多忙。
 # 每一项都新开一个 Deckline：deckline.exe --trace <文件> --data <临时目录>（设置是空的，窗口是首次启动的默认位置和尺寸）；
 # 不带 --trace 的那一次只有 --data，没有逐帧记录。
-# 滚动用发给窗口的滚轮消息，最小化用发给窗口的最小化命令，结束用 WM_CLOSE。
+# 滚动用发给窗口的滚轮消息，藏到托盘用 WM_CLOSE（和点 × 一样），结束用 Deckline 的退出消息（和托盘菜单的「退出」一样）。
 # Deckline 退出时写出的记录里有每一帧开始的时刻、耗时和其中等光栅化的时间；脚本记下每一段的起止时刻，只算开始于这一段之内的帧。
 # 一帧的耗时：Deckline 从开始重画，到 WARP 在它自己的线程上把这一帧光栅化完、交给系统、摆好动效图层为止，
 # 含呈现（呈现不等垂直同步）。带 --trace 时 Deckline 每帧都等光栅化画完再记；不带时不记，每帧也不等（只在滚动停下、交回绘图设备的缓冲之前等一次）。
@@ -51,7 +51,7 @@ public static class DecklineMeasure {
     [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
     [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint msg, IntPtr wp, IntPtr lp);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
-    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll")] public static extern uint GetDpiForSystem();
     [DllImport("kernel32.dll")] public static extern bool QueryProcessCycleTime(IntPtr process, out ulong cycles);
     // 全机所有核合计的空闲、内核态（含空闲）、用户态计时（100 纳秒）
@@ -95,8 +95,8 @@ public static class DecklineMeasure {
 [void][DecklineMeasure]::SetThreadDpiAwarenessContext([IntPtr](-4))
 
 $WM_CLOSE = 0x0010
-$WM_SYSCOMMAND = 0x0112
-$SC_MINIMIZE = 0xF020
+# Deckline 的退出消息：WM_APP + 9
+$WM_APP_QUIT = 0x8009
 $WM_MOUSEWHEEL = 0x020A
 
 if (Get-Process deckline -ErrorAction SilentlyContinue) {
@@ -169,10 +169,10 @@ function Wait-Watch($d, $w, [double]$secs) {
 # 这一段鼠标在窗口上的取样数
 function Cursor-Note($w) { "鼠标在窗口上 $($w.CursorOn)/$($w.Samples) 次取样" }
 
-# 发 WM_CLOSE 让它自己退出，等它退出
+# 发退出消息让它自己退出，等它退出
 function Close-Deckline($d) {
-    [void][DecklineMeasure]::PostMessageW($d.Hwnd, $WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
-    if (-not $d.P.WaitForExit(10000)) { throw "WM_CLOSE 之后 10 秒没退出（$($d.Name)）" }
+    [void][DecklineMeasure]::PostMessageW($d.Hwnd, $WM_APP_QUIT, [IntPtr]::Zero, [IntPtr]::Zero)
+    if (-not $d.P.WaitForExit(10000)) { throw "退出消息之后 10 秒没退出（$($d.Name)）" }
 }
 
 # 关掉它，读回它写的记录：汇总的几项（名字和值）和逐帧的开始时刻、耗时、其中等光栅化的时间（each）
@@ -332,25 +332,25 @@ try {
     $cpuB = Cpu-Between $c0 (Cpu-Now $dB)
     $machineB = Machine-Between $m0 (Machine-Now)
     $memB = Memory-Now $dB
-    $iconicB = [DecklineMeasure]::IsIconic($dB.Hwnd)
+    $hiddenB = -not [DecklineMeasure]::IsWindowVisible($dB.Hwnd)
     $b = Stop-Deckline $dB
 
-    # 3. 最小化，静置
-    $motionC = Count-Motion 'minimized'
-    $dC = Start-Deckline 'minimized'
+    # 3. 藏到托盘，静置
+    $motionC = Count-Motion 'hidden'
+    $dC = Start-Deckline 'hidden'
     $lookC = New-Watch
     Wait-Watch $dC $lookC $Settle
     $settledC = Now-Ms
-    [void][DecklineMeasure]::PostMessageW($dC.Hwnd, $WM_SYSCOMMAND, [IntPtr]$SC_MINIMIZE, [IntPtr]::Zero)
+    [void][DecklineMeasure]::PostMessageW($dC.Hwnd, $WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
     Start-Sleep -Seconds 2
-    $iconicC = [DecklineMeasure]::IsIconic($dC.Hwnd)
+    $hiddenC = -not [DecklineMeasure]::IsWindowVisible($dC.Hwnd)
     $c0 = Cpu-Now $dC
     $m0 = Machine-Now
     $fromC = Now-Ms
     Start-Sleep -Seconds $Idle
     $toC = Now-Ms
-    # 结束时再看一次：中途被还原过（别的程序把它切到前台等）的话，这一段的数不算最小化的
-    $iconicEndC = [DecklineMeasure]::IsIconic($dC.Hwnd)
+    # 结束时再看一次：中途被叫出来过的话，这一段的数不算藏着的
+    $hiddenEndC = -not [DecklineMeasure]::IsWindowVisible($dC.Hwnd)
     $cpuC = Cpu-Between $c0 (Cpu-Now $dC)
     $machineC = Machine-Between $m0 (Machine-Now)
     $memC = Memory-Now $dC
@@ -435,8 +435,8 @@ try {
     ''
     '| 静置 | 这一段的重画次数 | CPU（占一个核） | 私有工作集 | 私有字节（参考） | 当时 Orca 里 | 鼠标 |'
     '|---|---|---|---|---|---|---|'
-    "| 可见，静置 $Idle 秒（最小化：$(& $yesNo $iconicB)） | $($idleB.N)$(Kept-Note $b) | $cpuB | $($memB.WsPrivate) | $($memB.Private) | $motionB | $(Cursor-Note $lookB) |"
-    "| 最小化，静置 $Idle 秒（最小化：开始 $(& $yesNo $iconicC)、结束 $(& $yesNo $iconicEndC)） | $($idleC.N)$(Kept-Note $c) | $cpuC | $($memC.WsPrivate) | $($memC.Private) | $motionC | 最小化前 $(Cursor-Note $lookC) |"
+    "| 显示着，静置 $Idle 秒（藏着：$(& $yesNo $hiddenB)） | $($idleB.N)$(Kept-Note $b) | $cpuB | $($memB.WsPrivate) | $($memB.Private) | $motionB | $(Cursor-Note $lookB) |"
+    "| 藏到托盘，静置 $Idle 秒（藏着：开始 $(& $yesNo $hiddenC)、结束 $(& $yesNo $hiddenEndC)） | $($idleC.N)$(Kept-Note $c) | $cpuC | $($memC.WsPrivate) | $($memC.Private) | $motionC | 藏起前 $(Cursor-Note $lookC) |"
     ''
     '| 每帧耗时 | 帧数 | 界面线程 平均 ms | 界面线程 第 95 百分位 ms | 界面线程 最长 ms | 含光栅化（参考）平均 / 第 95 百分位 / 最长 ms | 其中等光栅化 ms（平均 / 最长） | 当时 Orca 里 | 鼠标 |'
     '|---|---|---|---|---|---|---|---|---|'
@@ -457,7 +457,7 @@ try {
     "- 启动后的第一帧，四次启动依次：界面线程 $(($firsts | ForEach-Object { '{0:N2}' -f ($_.Ms - $_.Raster) }) -join '、') ms，含光栅化 $(($firsts | ForEach-Object { '{0:N2}' -f $_.Ms }) -join '、') ms"
     "- 启动段（不含第一帧），四次启动依次：帧数 $(($starts | ForEach-Object { $_.N }) -join '、')；界面线程最长 $(($starts | ForEach-Object { $_.Ui.Max }) -join '、') ms"
     "- 连续滚动期间 CPU：带 --trace $cpuD，不带 $cpuPD（鼠标在窗口上 $($lookP.CursorOn)/$($lookP.Samples) 次取样）"
-    "- 全机 CPU（所有核平均）：可见静置 $machineB，最小化静置 $machineC，连续滚动 $machineD，滚动停下以后 $machineQ；不带 --trace 那次连续滚动 $machinePD，停下以后 $machinePQ"
+    "- 全机 CPU（所有核平均）：显示着静置 $machineB，藏着静置 $machineC，连续滚动 $machineD，滚动停下以后 $machineQ；不带 --trace 那次连续滚动 $machinePD，停下以后 $machinePQ"
     "- 冷启动到列表出现：$(Cold-Ms $a) ms（四次启动依次：$(Cold-Ms $a)、$(Cold-Ms $b)、$(Cold-Ms $c)、$(Cold-Ms $e) ms）；当时 Orca 里 $motionA"
 }
 finally {

@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 //! Deckline：个人桌面应用，竖窗常驻在屏幕右侧。窗口没有系统标题栏，整块都是客户区：
-//! 顶栏空白处拖动窗口，四边四角改尺寸，右上角有最小化和关闭按钮；任务栏有按钮，没有托盘图标。
+//! 顶栏空白处拖动窗口，四边四角改尺寸，右上角的关闭只把窗口藏到托盘。不占任务栏，入口是托盘图标：左键显示、藏起，
+//! 右键菜单里显示或隐藏、开机自启（设置弹层里也有）、退出；藏着时额度、托管、自动取名和打卡照常在后台跑。
 //! 中间是 Orca 的项目和工作树列表（滚轮平滑滚动），单击一行就让 Orca 切到那个工作树和终端；底栏显示 Orca 的连接状态和提示。
 //! 项目可以按住头栏拖动排序、拖到另一个项目中间聚合成分组、拖进拖出分组；项目和分组都能折叠，分组能拆分、双击名字改名。
 //! 这些编排只记在本地设置里，重排、拆分、聚合、折叠都有过渡动画。
@@ -10,7 +11,7 @@
 //! 行的右端是编辑器控件（`editors`）：开着 VS Code / Cursor 窗口时点它切到最前面那个窗口（还有别的窗口标「+N」），「×」安全关闭；
 //! 没开时是默认编辑器的淡图标，点了用它打开这个工作树。项目头、分组头标编辑器窗口数，底栏标总数；筛选栏的「IDE」页签只列开着编辑器的行
 //! （临时展开折叠的分组和项目），还能关掉空闲、休眠行的窗口；没加入 Orca 的编辑器窗口列在最下面。Orca 未运行时列表换成本机全部编辑器窗口。
-//! 窗口拖到哪、拉多大，下次启动照旧（关闭和最小化时也记一次）；按住顶栏拖到显示器上缘松手就吸顶：窗口置顶、收成顶边一条细触发条，
+//! 窗口拖到哪、拉多大，下次启动照旧（藏起、退出时也记一次）；按住顶栏拖到显示器上缘松手就吸顶：窗口置顶、收成顶边一条细触发条，
 //! 鼠标停上去滑出、离开收回，向下拖离顶边解除，重开照旧吸顶（`dock`）。顶栏的设置弹层里换主题（默认跟随系统深浅色）、
 //! 高亮模式（柔和呼吸或静默省电）、界面语言（中文或英文）、自动取名（默认关）和默认编辑器（VS Code 或 Cursor），都记住。
 //! 自动取名开着时，代理一轮回复结束，Deckline 用 Claude Code 给附加工作树取简短名，也写到 Orca 卡片的标题上（`naming`）；手动改的名字锁定。
@@ -42,6 +43,7 @@ mod migrate;
 mod model;
 mod naming;
 mod orca;
+mod pair;
 mod pipe;
 mod quota;
 mod sync;
@@ -66,6 +68,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Shell::{NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFY_ICON_MESSAGE, NOTIFYICONDATAW, Shell_NotifyIconW};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, ReleaseCapture, SetCapture, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
@@ -78,25 +81,25 @@ use manage::{Act, By, Command, New, Plan, Quick, Request};
 use model::{Card, Counts, Filter, Jump, RowState, Scope, Snapshot};
 use sync::{Cmd, Msg, Tend, Unremoved, WM_APP_WAKE, Work};
 use theme::{
-    BAND_TOP, DRAG_START, DRAWER_SECS, EDGE_SPEED, EDGE_ZONE, LOCATE_SECS, MAKE_WAY_SECS, MOVE_SECS, NAME_BOX_H, POP_GAP, RENAME_H, RENAME_PAD, ROW_BTN_PAD_X, ROW_H, SEARCH_PAD_X, SIZE_GROUP,
-    SIZE_INFO, SIZE_SOFT, STATUS_H, TOOLBAR_H, TOPBAR_H, Theme, WHEEL_STEP,
+    BAND_TOP, DRAG_START, DRAWER_SECS, EDGE_SPEED, EDGE_ZONE, LOCATE_SECS, MAKE_WAY_SECS, MOVE_SECS, NAME_BOX_H, POP_GAP, RENAME_H, RENAME_PAD, ROW_BTN_PAD_X, ROW_H, SEARCH_PAD_X,
+    SIZE_GROUP, SIZE_INFO, SIZE_SOFT, STATUS_H, TOOLBAR_H, TOOLBAR_WRAP_H, TOPBAR_H, Theme, WHEEL_STEP,
 };
-use view::{BinLine, Dragging, Drawer, Flash, FlashKind, Fonts, Hit, LogLine, Manage, Opt, Scene};
+use view::{BinLine, Dragging, Drawer, Flash, FlashKind, Fonts, Hit, LogLine, Manage, Opt, Pop, Scene};
 
 /// 窗口类名；再次启动时按它找到已开的窗口
 const CLASS: PCWSTR = w!("DecklineMain");
-/// 窗口样式：WS_POPUP + WS_THICKFRAME 没有系统标题栏但能拖边缘缩放；WS_MINIMIZEBOX + WS_SYSMENU 让任务栏按钮能最小化、还原和关闭。
-/// 没有 WS_MAXIMIZEBOX：窗口不能最大化，双击顶栏、Win+↑ 都不会把它变大
-const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_POPUP.0 | WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_SYSMENU.0);
+/// 窗口样式：WS_POPUP + WS_THICKFRAME 没有系统标题栏但能拖边缘缩放；WS_SYSMENU 让 Alt+F4 送来关闭（藏到托盘）。
+/// 没有 WS_MINIMIZEBOX、WS_MAXIMIZEBOX：不占任务栏的窗口最小化后会缩成屏幕左下角一截小标题栏，所以不能最小化，也不能最大化
+const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_POPUP.0 | WS_THICKFRAME.0 | WS_SYSMENU.0);
 /// 四边四角可拖动改尺寸的宽度（DIP）
 const EDGE: f32 = 6.0;
 /// 首次启动的窗口宽（DIP）
 const DEFAULT_W: f32 = 580.0;
 /// 最窄宽度（DIP）
-const MIN_W: f32 = 420.0;
-/// 最矮高度（DIP）：放得下顶栏、额度微条、筛选栏、底栏和一行（再矮底栏就会盖到顶栏的按钮上），
+const MIN_W: f32 = 300.0;
+/// 最矮高度（DIP）：放得下顶栏、额度微条、筛选栏（按窄窗口里搜索框折到第二行算）、底栏和一行（再矮底栏就会盖到顶栏的按钮上），
 /// 也放得下整个设置弹层，弹层下面和上面一样留一道缝
-const MIN_H: f32 = (BAND_TOP + TOOLBAR_H + STATUS_H + ROW_H).max(view::POP_BOTTOM + POP_GAP);
+const MIN_H: f32 = (BAND_TOP + TOOLBAR_H + TOOLBAR_WRAP_H + STATUS_H + ROW_H).max(view::POP_BOTTOM + POP_GAP);
 /// 每分钟刷新相对时间、跑一遍托管策略、更新底栏占用的定时器编号和间隔（毫秒）
 const MINUTE_TIMER: usize = 1;
 const MINUTE_MS: u32 = 60_000;
@@ -124,6 +127,26 @@ const POLL_MS: u32 = 2000;
 const WM_APP_EDITOR: u32 = WM_APP + 5;
 /// 把一个编辑器窗口切到前台（wParam 是窗口）：切前台会把失活消息同步送回本窗口，不能借着界面状态做
 const WM_APP_RAISE: u32 = WM_APP + 6;
+/// 托盘图标上的鼠标消息（lParam 的低位是哪种消息）
+const WM_APP_TRAY: u32 = WM_APP + 7;
+/// 再次启动的 Deckline 请已开着的这个显示并置前（窗口可能藏在托盘里）
+const WM_APP_SHOW: u32 = WM_APP + 8;
+/// 托盘右键菜单各项的编号
+const MENU_SHOW: usize = 1;
+const MENU_AUTOSTART: usize = 2;
+const MENU_QUIT: usize = 3;
+const MENU_LOCK: usize = 4;
+/// 外部要它退出（量测脚本）：和托盘菜单的「退出」一样
+const WM_APP_QUIT: u32 = WM_APP + 9;
+/// 点了顶栏的锁：窗口过程放开界面状态后再锁定、解除贴合 Orca（解除吸顶、挪窗口会把消息同步送回本窗口）
+const WM_APP_LOCK: u32 = WM_APP + 10;
+/// 贴合着 Orca 时 Deckline 换了缩放比例（宽跟着变了）：放开这一次摆放之后再按新的宽重新摆好（WM_APP + 11 是 `pair::WM_APP_ORCA`）
+const WM_APP_SETTLE: u32 = WM_APP + 12;
+/// 托盘图标放不上时（开机自启时通知区域可能还没准备好）隔一会儿再放的定时器（编号、间隔毫秒）
+const TRAY_TIMER: usize = 6;
+const TRAY_RETRY_MS: u32 = 2000;
+/// 资源管理器重启后广播的消息编号（启动时向系统要）：收到时重新放托盘图标
+static TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// 窗口该用的样式：吸顶着时去掉拖边缘缩放（吸顶着本来就不能改尺寸）。带着它时系统不让窗口比缩放边框还矮（100% 缩放下 14 像素），
 /// 收不成触发条，多出来的看不见的一截还会挡住下面窗口的点击；去掉也让系统不对吸顶的窗口做贴靠。
@@ -185,8 +208,8 @@ pub struct App {
     locate: Option<(String, Instant)>,
     /// 搜索框开着
     searching: bool,
-    /// 设置弹层开着
-    popover: bool,
+    /// 开着的弹层（设置、窄窗口顶栏「⋯」的小菜单）
+    pop: Option<Pop>,
     /// 抽屉开着：哪一种（详情抽屉带着工作树编号），和开始滑出的时刻
     drawer: Option<(Panel, Instant)>,
     /// 抽屉还在滑出：每次显示器刷新画一帧，滑到头为止
@@ -263,8 +286,9 @@ pub struct App {
     dock: Option<dock::Dock>,
     /// 吸顶的窗口等着改高（见 `WM_APP_DOCK`）：真是滑出前长高，假是收起后缩成触发条
     dock_grow: Option<bool>,
-    /// 正在拖动或缩放窗口（在系统的移动循环里）：开始时的窗口矩形，和这次是不是在缩放；不在时为空
-    moving: Option<(RECT, bool)>,
+    /// 正在拖动或缩放窗口（在系统的移动循环里）：开始时的窗口矩形，这次是不是在缩放，和右缘最远能到哪（见 WM_SIZING，
+    /// 没贴合 Orca 时不限）；不在时为空
+    moving: Option<(RECT, bool, i32)>,
     /// 吸顶展开着、鼠标离开窗口的时刻；鼠标在窗口里，或有弹层、抽屉、输入框开着时为空
     outside_since: Option<Instant>,
     /// 鼠标停在触发条上、等着滑出的定时器开着；看鼠标是否离开了窗口的定时器开着
@@ -292,6 +316,16 @@ pub struct App {
     sel: Option<i32>,
     /// 在「用量」页时，工作台停在的滚动位置：回工作台时滚回这里
     parked: f32,
+    /// 开机自启开着没有：启动时、打开设置弹层和托盘菜单时从注册表读，开关后再读一次
+    autostart: bool,
+    /// 托盘图标刚收到双击：紧跟着的那次左键抬起不再切换
+    tray_dbl: bool,
+    /// 窗口显示着（没藏在托盘里）：启动显示后置真，之后由系统显示、藏起窗口时告诉；藏着时不画
+    shown: bool,
+    /// 锁定贴合时盯着的 Orca（见 `pair::Pair`）：锁定着、Orca 在线（或一时没回话、主窗口还在）时才有
+    pair: Option<pair::Pair>,
+    /// 窗口是跟着 Orca（最小化、藏起）藏起来的，Orca 回来时跟着出来；藏到托盘的不算
+    tucked: bool,
 }
 
 /// 窗口要挪到的地方（左、上、宽、高，像素）、是不是吸顶（吸顶的置顶、不能拖边缘缩放），挪好之后接着做什么；在窗口过程里、放开界面状态之后挪
@@ -316,6 +350,261 @@ fn place(hwnd: HWND, p: &Placement) {
         let current = WINDOW_STYLE(GetWindowLongPtrW(hwnd, GWL_STYLE) as u32);
         SetWindowLongPtrW(hwnd, GWL_STYLE, style(current, p.docked).0 as isize);
         let _ = SetWindowPos(hwnd, Some(if p.docked { HWND_TOPMOST } else { HWND_NOTOPMOST }), x, y, w, h, SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
+}
+
+/// 下面几个都会把消息同步送回本窗口（失活、激活、显示、挪动），在窗口过程里、放开界面状态之后调。
+/// 藏起窗口：先记下位置；藏着时不画，丢掉交换链和动效图层、交回绘制攒下的缓冲，显示出来时重建
+unsafe fn conceal(hwnd: HWND) {
+    app().save_rect();
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    let a = app();
+    (a.surf, a.motion) = (None, None);
+    a.gfx.trim();
+}
+
+/// 藏到托盘（顶栏的 ×、Alt+F4、托盘）：贴合着 Orca 时 Orca 向左吃进 Deckline 的位置（见 `pair::cover`）
+unsafe fn hide(hwnd: HWND) {
+    let deck = sys::window_rect(hwnd);
+    app().tucked = false;
+    unsafe { conceal(hwnd) };
+    let a = app();
+    if let Some(p) = &mut a.pair
+        && let Some(orca) = p.win()
+    {
+        p.covered = unsafe { !IsIconic(orca).as_bool() && !IsZoomed(orca).as_bool() };
+        if p.covered {
+            let to = pair::cover(p.heading(orca), deck);
+            p.send(orca, to);
+        }
+    }
+}
+
+/// 显示并切到前台（吸顶收起着的随激活滑出）。贴合着 Orca 时当作跟着 Orca 回来：两窗摆好再显示（见 `settle`）；
+/// Orca 最小化着就还原它、切到前台，Deckline 等它还原好了跟着出来
+unsafe fn show(hwnd: HWND) {
+    let a = app();
+    if let Some(orca) = a.pair.as_ref().and_then(|p| p.win()) {
+        a.tucked = true;
+        if unsafe { IsIconic(orca).as_bool() } {
+            sys::raise(orca);
+            return;
+        }
+        unsafe { settle(hwnd) };
+        app().tucked = false;
+    }
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+    }
+    sys::raise(hwnd);
+}
+
+/// 贴合着 Orca、它的主窗口在：把两窗摆好。Orca 最小化或藏起来了，Deckline 跟着藏起；回来了跟着出来（不抢激活，紧挨在 Orca 后面），
+/// 藏到托盘时 Orca 吃进了它的位置的，Orca 让回去（见 `pair::back`）。
+/// Orca 最大化着先解除，等它还原好了铺满剩下的工作区；Orca 正被拖动、缩放时只让 Deckline 跟着（拖的是两窗的分界就改 Deckline 的宽，见 `pair::trail`）；
+/// 别的时候 Orca 放不下 Deckline 就挪、收窄它（见 `pair::fit`），Deckline 贴到它左边、上下和它一样。
+/// Deckline 藏在托盘里，或自己正被拖动、缩放（这时它带着 Orca 走，见 WM_WINDOWPOSCHANGED）时什么都不做
+unsafe fn settle(hwnd: HWND) {
+    let a = app();
+    if a.moving.is_some() || !(a.shown || a.tucked) {
+        return;
+    }
+    let Some(p) = &mut a.pair else { return };
+    let Some(orca) = p.win() else { return };
+    unsafe {
+        if IsIconic(orca).as_bool() || !IsWindowVisible(orca).as_bool() {
+            if a.shown {
+                a.tucked = true;
+                conceal(hwnd);
+            }
+            return;
+        }
+        if IsZoomed(orca).as_bool() {
+            if !std::mem::replace(&mut p.fill, true) {
+                let _ = ShowWindowAsync(orca, SW_RESTORE);
+            }
+            return;
+        }
+    }
+    let now = sys::window_rect(hwnd);
+    let w = now.2 - now.0;
+    let mut at = p.heading(orca);
+    if a.tucked && std::mem::take(&mut p.covered) {
+        at = pair::back(at, now);
+    }
+    let (to, deck) = match p.moving {
+        Some(from) => (at, pair::trail(now, from, at, min_size(scale(hwnd)).0)),
+        None => {
+            let (_, work) = sys::monitor_of(&RECT { left: at.0, top: at.1, right: at.2, bottom: at.3 });
+            let to = pair::fit(if std::mem::take(&mut p.fill) { work } else { at }, work, w);
+            (to, pair::beside(to, w))
+        }
+    };
+    p.send(orca, to);
+    let back = std::mem::take(&mut a.tucked);
+    if deck != now {
+        sys::put(hwnd, deck, true);
+    }
+    if back {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        sys::behind(hwnd, orca, true);
+    }
+}
+
+/// 锁定着、Orca 在线、盯着的主窗口不在（还没盯，或主窗口没了）时：从 Orca 的运行时文件读进程号，
+/// 没在盯这个进程（还没盯，或盯着的是退出了的旧 Orca）就换盯它（见 `pair::Pair::new`），主窗口在就贴过去
+unsafe fn track_orca(hwnd: HWND) {
+    let a = app();
+    let watching = a.pair.as_ref().and_then(|p| p.win()).is_some_and(|w| unsafe { IsWindow(Some(w)).as_bool() });
+    if a.cfg.unlocked || !a.online || watching {
+        return;
+    }
+    let Some(rt) = orca::locate() else { return };
+    let pid = orca::Call::pid(&rt);
+    if a.pair.as_ref().is_some_and(|p| p.pid() == pid) {
+        return;
+    }
+    // 先摘掉旧的：丢掉时清空回调里盯着的主窗口，后丢会清掉新盯上的
+    a.pair = None;
+    a.pair = Some(pair::Pair::new(pid, hwnd));
+    unsafe { settle(hwnd) };
+}
+
+/// 跟着 Orca 藏起的显示出来（不抢激活）：Orca 没了，或不再盯着它时
+unsafe fn untuck(hwnd: HWND) {
+    if std::mem::take(&mut app().tucked) {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+}
+
+/// 锁定、解除贴合 Orca（顶栏的锁、托盘菜单），记进设置。锁定时吸顶着的先解除吸顶（回到展开时的样子），再盯上 Orca、贴过去；
+/// 解除时不再盯着 Orca，两窗留在原地
+unsafe fn lock(hwnd: HWND, on: bool) {
+    let a = app();
+    a.cfg.unlocked = !on;
+    config::save(&a.data, &a.cfg);
+    a.invalidate();
+    if !on {
+        a.pair = None;
+        unsafe { untuck(hwnd) };
+        return;
+    }
+    if let Some(rect) = a.dock.as_ref().map(|d| d.full_rect()) {
+        let p = a.undock(rect);
+        place(hwnd, &p);
+        app().placed(p.then);
+    }
+    unsafe { track_orca(hwnd) };
+}
+
+/// Orca 主窗口的窗口事件（见 `pair`）。主窗口还没找到时，出来的是它就盯上、贴过去；它没了就不再贴（跟着它藏起的显示出来）。
+/// 它被拖动、缩放时 Deckline 只跟着，松手后再把两窗摆好；它到了前台，Deckline 跟上来、紧挨在它后面（不抢键盘焦点；藏在托盘里的不跟）；
+/// 挪了（不是请它挪的）、最小化、还原、藏起、显示都把两窗重新摆好（见 `settle`）。换过主窗口之前投递来的、别的窗口的事件不理
+unsafe fn orca_event(hwnd: HWND, ev: u32, w: HWND) {
+    let a = app();
+    let Some(p) = &mut a.pair else { return };
+    let Some(orca) = p.win() else {
+        if p.adopt(w) {
+            unsafe { settle(hwnd) };
+        }
+        return;
+    };
+    if w != orca {
+        return;
+    }
+    match ev {
+        EVENT_OBJECT_DESTROY => {
+            p.set_win(None);
+            unsafe { untuck(hwnd) };
+        }
+        EVENT_SYSTEM_MOVESIZESTART => p.dragging(true),
+        EVENT_SYSTEM_MOVESIZEEND => {
+            p.dragging(false);
+            unsafe { settle(hwnd) };
+        }
+        EVENT_SYSTEM_FOREGROUND => {
+            if a.shown {
+                sys::behind(hwnd, orca, true);
+            }
+        }
+        EVENT_OBJECT_LOCATIONCHANGE if p.ours(sys::visible(orca)) => {}
+        _ => unsafe { settle(hwnd) },
+    }
+}
+
+/// 托盘左键和菜单里的「显示 / 隐藏」：看得见时藏到托盘，藏着（吸顶收成细条也算）时显示并置前
+unsafe fn toggle(hwnd: HWND) {
+    if app().visible() {
+        unsafe { hide(hwnd) }
+    } else {
+        unsafe { show(hwnd) }
+    }
+}
+
+/// 放上托盘图标；放不上就每隔一会儿再试（见 TRAY_TIMER）
+unsafe fn put_tray(hwnd: HWND) {
+    unsafe {
+        if !tray(hwnd, NIM_ADD) {
+            SetTimer(Some(hwnd), TRAY_TIMER, TRAY_RETRY_MS, None);
+        }
+    }
+}
+
+/// 放上、改、拿掉托盘图标，成了返回真：应用图标的小尺寸，提示是应用名。从资源里共享载入的图标不用自己释放
+unsafe fn tray(hwnd: HWND, msg: NOTIFY_ICON_MESSAGE) -> bool {
+    unsafe {
+        let size = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem());
+        let module = GetModuleHandleW(None).ok().map(HINSTANCE::from);
+        let icon = LoadImageW(module, PCWSTR(1 as _), IMAGE_ICON, size, size, LR_SHARED).map(|h| HICON(h.0)).unwrap_or_default();
+        let mut nid = NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1, uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP, uCallbackMessage: WM_APP_TRAY, hIcon: icon, ..Default::default() };
+        for (dst, src) in nid.szTip.iter_mut().zip("Deckline".encode_utf16()) {
+            *dst = src;
+        }
+        Shell_NotifyIconW(msg, &nid).as_bool()
+    }
+}
+
+/// 托盘右键菜单：显示或隐藏、锁定贴合 Orca 和开机自启（打勾）、退出，按 Deckline 的主题用深浅色。菜单挂在一个不显示的小窗口上：
+/// 弹出前菜单的主人要拿到前台，点到菜单外菜单才会收起；主人是本窗口的话，它会被提到最前、吸顶收起的会滑出来。菜单开着时消息照转
+unsafe fn tray_menu(hwnd: HWND) {
+    unsafe {
+        let a = app();
+        a.autostart = sys::autostart();
+        let (visible, locked, auto, dark) = (a.visible(), !a.cfg.unlocked, a.autostart, a.theme.dark);
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let item = |flags: MENU_ITEM_FLAGS, id: usize, text: &str| AppendMenuW(menu, flags, id, &HSTRING::from(text));
+        let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
+        let _ = item(MF_STRING, MENU_SHOW, if visible { tr("隐藏", "Hide") } else { tr("显示", "Show") });
+        let _ = item(check(locked), MENU_LOCK, tr("锁定贴合 Orca", "Lock to Orca"));
+        let _ = item(check(auto), MENU_AUTOSTART, tr("开机自启", "Start at sign-in"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = item(MF_STRING, MENU_QUIT, tr("退出", "Quit"));
+        sys::menu_theme(dark);
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let mut picked = 0;
+        if let Ok(owner) = CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), PCWSTR::null(), WS_POPUP, 0, 0, 0, 0, None, None, None, None) {
+            let _ = SetForegroundWindow(owner);
+            picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, None, owner, None).0 as usize;
+            let _ = DestroyWindow(owner);
+        }
+        let _ = DestroyMenu(menu);
+        match picked {
+            MENU_SHOW => toggle(hwnd),
+            MENU_LOCK => lock(hwnd, !locked),
+            MENU_AUTOSTART => app().toggle(Opt::AutoStart),
+            // 真正退出：销毁窗口 → 退出消息循环（位置在 WM_DESTROY 里记）
+            MENU_QUIT => {
+                let _ = DestroyWindow(hwnd);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -571,6 +860,11 @@ fn rgb(c: D2D1_COLOR_F) -> u32 {
 }
 
 impl App {
+    /// 看得见：显示着，也没有吸顶收成细条
+    fn visible(&self) -> bool {
+        self.shown && !self.dock.as_ref().is_some_and(|d| d.collapsed())
+    }
+
     /// 请系统重画窗口
     fn invalidate(&self) {
         unsafe {
@@ -586,7 +880,7 @@ impl App {
     /// 画一帧，记下这一帧里各个可点区域的位置和光标下的那一个，并把呼吸、旋转的图层摆到这一帧里对应的行上。
     /// 悬停按此刻鼠标的位置画；画完把滚动量和要滚到的位置都收回到内容之内（内容变短或窗口拉高后），在滚的话接着滚向收回后的目标。
     /// 带 `--trace` 启动时记下这一帧：先等这一帧光栅化画完再呈现，耗时从开始画量到呈现完、动效图层摆好。
-    /// 最小化、客户区为空或图形设备出错时这一帧不画、不记
+    /// 藏着、最小化、客户区为空或图形设备出错时这一帧不画、不记
     fn paint(&mut self) {
         // 只在要记录时计时
         let started = self.trace.is_some().then(Instant::now);
@@ -594,8 +888,8 @@ impl App {
             let _ = ValidateRect(Some(self.hwnd), None);
             let mut rc = RECT::default();
             let _ = GetClientRect(self.hwnd, &mut rc);
-            // 最小化的窗口仍有一小块客户区，单看尺寸认不出来
-            if IsIconic(self.hwnd).as_bool() || rc.right <= 0 || rc.bottom <= 0 {
+            // 藏在托盘里时不画（动画最后一帧会直接调这里）；最小化的窗口仍有一小块客户区，单看尺寸认不出来
+            if !self.shown || IsIconic(self.hwnd).as_bool() || rc.right <= 0 || rc.bottom <= 0 {
                 return;
             }
             // 吸顶着时画面不跟着窗口变：展开（滑动中也是）按展开时的大小画，收起后只画触发条
@@ -604,10 +898,13 @@ impl App {
                 Some(d) => (d.w, d.h),
                 None => (rc.right, rc.bottom),
             };
-            // 交换链新建时，挂在旧交换链上的动效图层一起换掉
+            // 交换链新建时，挂在旧交换链上的动效图层一起换掉；吸顶展开着（滑动中也是）的画面挪到滑到的位置
             if self.surf.is_none() {
                 self.motion = None;
                 self.surf = self.gfx.surface(self.hwnd, cw as u32, ch as u32).ok();
+                if let (Some(surf), Some(d)) = (&self.surf, self.dock.as_ref().filter(|d| !d.collapsed())) {
+                    let _ = self.gfx.slide(surf, d.shift());
+                }
             }
             let Some(surf) = self.surf.clone() else { return };
             let s = scale(self.hwnd);
@@ -633,9 +930,11 @@ impl App {
                 drag: dragging.as_ref(),
                 filter: &self.filter,
                 counts: self.counts,
-                popover: self.popover,
+                pop: self.pop,
                 calm: self.cfg.calm,
                 auto_name: self.cfg.auto_name,
+                autostart: self.autostart,
+                locked: !self.cfg.unlocked,
                 drawer,
                 manage: self.manage_view(),
                 hidden: self.hidden,
@@ -677,6 +976,11 @@ impl App {
                 let _ = self.gfx.motion_art(m, self.theme.dark, s, &paint).and_then(|()| self.gfx.motion(m, &frame.spots, frame.list, s));
             }
             self.hits = frame.hits;
+            // 「⋯」菜单开着时窗口变宽、它收回成文字按钮：菜单没再画，当它关了，滚轮、动效、吸顶自动收起照常
+            if self.pop == Some(Pop::More) && !self.hits.iter().any(|(_, hit)| *hit == Hit::More) {
+                self.pop = None;
+                self.invalidate();
+            }
             self.hover = frame.hover;
             self.content_h = frame.content_h;
             self.list_top = frame.list.0;
@@ -829,11 +1133,17 @@ impl App {
 
     /// 一次单击：先清掉底栏提示；点在行上就请后台跳到它的终端，Orca 不在线、上一次跳转还没结束，或这是同一行在双击间隔内的第二下时不跳；
     /// 双击分组名就改名；点在折叠按钮、「拆分分组」「移出组」「新建分组」上就改编排（Orca 不在线时不改）；
-    /// 对话栏、详情抽屉、设置弹层、筛选栏上的各处见各分支；点在最小化、关闭按钮上就最小化、退出；点在别处不做别的。
+    /// 对话栏、详情抽屉、设置弹层、筛选栏上的各处见各分支；点在关闭按钮上就藏到托盘；点在别处不做别的。
     /// `target` 是点到的可点区域，点在别处（空白处、底栏、顶栏拖动区、四边四角）为空；`at` 是这一下的时间（窗口消息的毫秒数），`pt` 是位置（客户区像素）
     fn click(&mut self, target: Option<Hit>, at: u32, pt: POINT) {
         let hinted = self.top_hint.take().is_some();
         if self.notice.take().is_some() || hinted {
+            self.invalidate();
+        }
+        // 「⋯」小菜单：点了里面哪一项、或菜单以外，都先关掉它再照常做；点「⋯」本身是开关
+        let menu_closed = self.pop == Some(Pop::More) && target != Some(Hit::More);
+        if menu_closed {
+            self.pop = None;
             self.invalidate();
         }
         // 每一下只和上一下比：这一下点在别处，下一下就不是哪一行、哪个分组名的第二下。第二下要在系统的双击间隔和双击范围之内：
@@ -845,6 +1155,10 @@ impl App {
         };
         if second(&Clicked::Overlay) {
             return;
+        }
+        // 关掉菜单的这一下算点在弹层上：双击菜单里的一项，第二下不落到菜单底下的东西上
+        if menu_closed {
+            self.last_click = Some((Clicked::Overlay, at, pt));
         }
         match target {
             // 同一行按工作树认：Orca 回得快时，第二下之前这一行的跳转目标可能已经变了。请求送到了后台线程才算在跳转。
@@ -906,19 +1220,27 @@ impl App {
                     self.name_due();
                 }
             }
+            // 打开时重读开机自启：可能在系统设置里改过
             Some(Hit::Settings) => {
-                self.popover = !self.popover;
+                self.pop = (self.pop != Some(Pop::Settings)).then_some(Pop::Settings);
+                if self.pop.is_some() {
+                    self.autostart = sys::autostart();
+                }
+                self.invalidate();
+            }
+            Some(Hit::More) => {
+                self.pop = (self.pop != Some(Pop::More)).then_some(Pop::More);
                 self.invalidate();
             }
             Some(Hit::Dismiss) => {
-                self.popover = false;
+                self.pop = None;
                 self.invalidate();
             }
             Some(Hit::Opt(o)) => self.toggle(o),
             // 打开托管抽屉
             Some(Hit::Manage) => {
                 self.last_click = Some((Clicked::Overlay, at, pt));
-                self.popover = false;
+                self.pop = None;
                 self.drawer = Some((Panel::Manage, Instant::now()));
                 self.drawer_moving = true;
                 self.cancel_drag();
@@ -1084,14 +1406,12 @@ impl App {
             Some(Hit::Ungroup(p)) if self.online => {
                 self.reshape(|d| d.ungroup(&p));
             }
-            // 两个按钮都只投递消息、不等它处理（和任务栏的最小化、关闭走同一条路）：
-            // 最小化和销毁窗口都会把消息同步送回本窗口，不能在借着界面状态时直接做
-            Some(Hit::Minimize) => unsafe {
-                let _ = PostMessageW(Some(self.hwnd), WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0));
-            },
-            // WM_CLOSE → 销毁窗口 → 退出消息循环
+            // 只投递关闭、不等它处理（和 Alt+F4 走同一条路，见 `hide`）：藏起窗口会把消息同步送回本窗口，不能在借着界面状态时直接做
             Some(Hit::Close) => unsafe {
                 let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            },
+            Some(Hit::Lock) => unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_APP_LOCK, WPARAM(0), LPARAM(0));
             },
             // 头栏、托盘、空白处，和 Orca 不在线时的编排按钮
             _ => {}
@@ -1222,7 +1542,7 @@ impl App {
 
     /// 弹层、抽屉、输入框开着，或正在拖窗口、拖头栏、拖滚动条：吸顶展开着的不自动收回
     fn holding_open(&self) -> bool {
-        self.popover || self.drawer.is_some() || self.renaming || self.searching || self.composing.is_some() || self.moving.is_some() || self.drag.is_some() || self.thumb_grab.is_some()
+        self.pop.is_some() || self.drawer.is_some() || self.renaming || self.searching || self.composing.is_some() || self.moving.is_some() || self.drag.is_some() || self.thumb_grab.is_some()
     }
 
     /// 看一次鼠标：离开窗口够久、又没有东西让它留着（见 `holding_open`），就收起。鼠标回到窗口里（含顶栏的拖动区）、或有东西让它留着时不再看：
@@ -1301,16 +1621,16 @@ impl App {
         self.gfx.trim();
     }
 
-    /// 拖动或缩放窗口结束：缩放的照常记住位置；拖动的看松手的地方，吸顶、解除吸顶或照常记住位置（见 `dock::on_drop`）。
+    /// 拖动或缩放窗口结束：缩放的、锁定贴合 Orca 时（不吸顶）照常记住位置；拖动的看松手的地方，吸顶、解除吸顶或照常记住位置（见 `dock::on_drop`）。
     /// 要挪窗口时交回挪到哪，由窗口过程放开界面状态后挪
     fn end_move(&mut self) -> Option<Placement> {
-        let (from, sized) = self.moving.take().unwrap_or_default();
+        let (from, sized, _) = self.moving.take().unwrap_or_default();
         let (mut r, mut pt) = (RECT::default(), POINT::default());
         unsafe {
             let _ = GetWindowRect(self.hwnd, &mut r);
             let _ = GetCursorPos(&mut pt);
         }
-        if sized {
+        if sized || !self.cfg.unlocked {
             self.save_rect();
             return None;
         }
@@ -1325,16 +1645,19 @@ impl App {
                 self.dock = Some(d);
                 Some(Placement { rect, docked: true, then: Then::Collapse })
             }
-            dock::Landing::Undock => {
-                self.dock = None;
-                self.cfg.dock = None;
-                Some(Placement { rect: (r.left, r.top, r.right - r.left, r.bottom - r.top), docked: false, then: Then::Undocked })
-            }
+            dock::Landing::Undock => Some(self.undock((r.left, r.top, r.right - r.left, r.bottom - r.top))),
             dock::Landing::Nothing => {
                 self.save_rect();
                 None
             }
         }
+    }
+
+    /// 解除吸顶（向下拖离顶边、锁定贴合 Orca）：不再记着吸顶，画面按新大小重建；交回把窗口挪到 `rect`（左、上、宽、高，像素）、
+    /// 换回普通样式的摆放，由窗口过程放开界面状态后挪
+    fn undock(&mut self, rect: (i32, i32, i32, i32)) -> Placement {
+        (self.dock, self.cfg.dock, self.surf) = (None, None, None);
+        Placement { rect, docked: false, then: Then::Undocked }
     }
 
     /// 窗口挪好了：刚吸顶的记进设置（普通时的位置不动），画面按展开时的大小画好再收起；刚解除的记住放下的位置
@@ -1395,9 +1718,9 @@ impl App {
         }
     }
 
-    /// Esc：关掉设置弹层、抽屉，放弃正在进行的拖动
+    /// Esc：关掉弹层、抽屉，放弃正在进行的拖动
     fn escape(&mut self) {
-        if std::mem::take(&mut self.popover) {
+        if self.pop.take().is_some() {
             self.invalidate();
         }
         self.close_drawer();
@@ -1405,7 +1728,7 @@ impl App {
     }
 
     /// 设置弹层里的一项换成另一个值并存进设置：主题换成另一套（之后不再跟随系统），高亮在柔和呼吸和静默省电之间换，
-    /// 语言在中文和英文之间换（列表里的文字随之重算），自动取名、本机空闲自动打卡开、关，默认编辑器、时区、额度提醒线换下一个
+    /// 语言在中文和英文之间换（列表里的文字随之重算），自动取名、本机空闲自动打卡、开机自启开、关，默认编辑器、时区、额度提醒线换下一个
     fn toggle(&mut self, o: Opt) {
         match o {
             Opt::Theme => self.cfg.theme = Some(!self.theme.dark),
@@ -1425,6 +1748,11 @@ impl App {
             // 配对了 VPS 时由 VPS 接管：点了没用
             Opt::Ping if self.meter.linked() => return,
             Opt::Ping => self.cfg.ping = !self.cfg.ping,
+            // 开关后读回注册表里实际的样子（写不进时照旧）
+            Opt::AutoStart => {
+                sys::set_autostart(!self.autostart);
+                self.autostart = sys::autostart();
+            }
         }
         config::save(&self.data, &self.cfg);
         self.retheme();
@@ -2328,7 +2656,8 @@ impl App {
                     self.close_gone_drawer();
                     self.name_due();
                 }
-                // 断线后列表只剩本机全部编辑器窗口（见 `place_cards`），详情抽屉关上；底栏提示随断开消失，只显示「Orca 未运行」。正在拖的放弃
+                // 断线后列表只剩本机全部编辑器窗口（见 `place_cards`），详情抽屉关上；底栏提示随断开消失，只显示「Orca 未运行」。正在拖的放弃。
+                // Orca 退出了（盯着的主窗口不在了）就不再盯着它，重启后的新 Orca 再盯上；只是一时没回话、主窗口还在的照旧贴着
                 Msg::Offline => {
                     changed |= self.online || self.notice.is_some();
                     self.online = false;
@@ -2336,6 +2665,9 @@ impl App {
                     self.cancel_drag();
                     changed |= self.place_cards() | self.rebuild();
                     self.close_gone_drawer();
+                    if !self.pair.as_ref().and_then(|p| p.win()).is_some_and(|w| unsafe { IsWindow(Some(w)).as_bool() }) {
+                        self.pair = None;
+                    }
                 }
                 // 改名的输入框关了：改好了就改编排
                 Msg::Renamed(id, text) => {
@@ -2560,7 +2892,7 @@ impl App {
             self.close_drawer();
             self.meter.scan();
         }
-        self.popover = false;
+        self.pop = None;
         let mut rc = RECT::default();
         unsafe {
             let _ = GetClientRect(self.hwnd, &mut rc);
@@ -2663,7 +2995,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         match msg {
             WM_PAINT => app().paint(),
-            // 有跳转成功：把 Orca 的窗口切到前台（最小化的先还原），本窗口随之失去激活；Deckline 自己的窗口不动
+            // 有跳转成功：把 Orca 的窗口切到前台（最小化的先还原），本窗口随之失去激活；Deckline 自己的窗口不动。
+            // Orca 在线时（锁定着）盯上它、贴过去；Orca 退出了、不再盯着时，跟着它藏起的显示出来
             WM_APP_WAKE => {
                 let raise = app().drain();
                 if let Some(pid) = raise
@@ -2671,7 +3004,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 {
                     sys::raise(orca);
                 }
+                track_orca(hwnd);
+                if app().pair.is_none() {
+                    untuck(hwnd);
+                }
             }
+            pair::WM_APP_ORCA => orca_event(hwnd, wp.0 as u32, HWND(lp.0 as _)),
+            WM_APP_LOCK => lock(hwnd, app().cfg.unlocked),
+            WM_APP_SETTLE => settle(hwnd),
             // 每分钟重算一次相对时间，文字变了才重画
             WM_TIMER if wp.0 == HOVER_TIMER => app().hovered(),
             WM_TIMER if wp.0 == LEAVE_TIMER => app().check_leave(),
@@ -2693,9 +3033,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 a.tend_policies();
                 a.name_due();
                 a.update_usage();
-                // 额度、唤醒和打卡最小化时照常；对话记录只在窗口看得见时扫
+                // 额度、唤醒和打卡藏在托盘里时照常；对话记录只在窗口看得见时扫
                 a.meter.tick(a.cfg.ping);
-                if !IsIconic(hwnd).as_bool() && !a.dock.as_ref().is_some_and(|d| d.collapsed()) {
+                if a.visible() {
                     a.meter.scan();
                 }
             }
@@ -2715,7 +3055,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 }
             }
             // 弹层、抽屉开着时列表被盖住，不滚
-            WM_MOUSEWHEEL if !app().popover && app().drawer.is_none() => app().wheel((wp.0 >> 16) as i16 as f32 / 120.0),
+            WM_MOUSEWHEEL if app().pop.is_none() && app().drawer.is_none() => app().wheel((wp.0 >> 16) as i16 as f32 / 120.0),
             WM_MOUSEMOVE => {
                 let a = app();
                 // 要收到鼠标离开窗口的消息，得先申请跟踪（每次离开后失效）；离开的消息是投递来的，不会嵌套
@@ -2756,13 +3096,27 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 a.hover(None);
                 a.watch_leave();
             }
-            // 吸顶收起着被激活（点了任务栏按钮、再次启动 Deckline）：滑出；失去激活：展开着就看鼠标是不是已经离开了
+            // 吸顶收起着被激活（点了托盘图标、再次启动 Deckline）：滑出；失去激活：展开着就看鼠标是不是已经离开了。
+            // 贴合着 Orca 时被激活：Orca 跟上来、紧挨在 Deckline 后面
             WM_ACTIVATE => {
                 let a = app();
                 if wp.0 & 0xFFFF == 0 {
                     a.watch_leave();
                 } else {
                     a.open_dock();
+                    if let Some(orca) = a.pair.as_ref().and_then(|p| p.win()) {
+                        sys::behind(orca, hwnd, false);
+                    }
+                }
+            }
+            // 贴合着 Orca、自己正被拖动或缩放：Orca 跟着（见 `pair::follow`）；接着交给系统的默认处理（它再送来 WM_SIZE、WM_MOVE）
+            WM_WINDOWPOSCHANGED => {
+                let a = app();
+                if let (Some((_, sizing, _)), Some(p)) = (a.moving, &mut a.pair)
+                    && let Some(orca) = p.win()
+                {
+                    let to = pair::follow(sys::window_rect(hwnd), p.heading(orca), sizing);
+                    p.send(orca, to);
                 }
             }
             // 吸顶的窗口改高（滑出前长高、收起后缩成触发条）：先在借用里准备好，放开后再改，改好了接着做
@@ -2773,11 +3127,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     app().dock_resized(grow);
                 }
             }
+            // 藏到托盘时后台放慢同步，显示出来时立即同步一次
+            WM_SHOWWINDOW => {
+                let a = app();
+                a.shown = wp.0 != 0;
+                let _ = a.cmd.send(Cmd::Pace(a.shown));
+            }
             WM_SIZE => {
                 let a = app();
                 let minimized = wp.0 as u32 == SIZE_MINIMIZED;
-                // 最小化时后台放慢同步，还原时立即同步一次
-                let _ = a.cmd.send(Cmd::Pace(!minimized));
                 // 最小化时尺寸是 0x0，不改交换链，还原后再按新尺寸重画。吸顶着时交换链的大小由吸顶自己管（见 `dock_resize`），
                 // 滑动中不重画；从最小化还原成展开的，看鼠标是不是已经离开了
                 if !minimized {
@@ -2795,7 +3153,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             // 换到缩放比例不同的显示器：交换链按新尺寸重建。先丢掉旧的，再按系统给的矩形移动窗口，
             // 移动时同步送回的 WM_SIZE 就不会再去改旧的。
             // 吸顶着、正被拖着：宽、高按新比例换，照系统给的矩形（松手时再看吸顶到哪）；没在拖（改了缩放比例、显示器拔掉了）：不用系统给的矩形，
-            // 按在工作区里的比例重新贴在顶边（见 `Dock::refit`）
+            // 按在工作区里的比例重新贴在顶边（见 `Dock::refit`）。贴合着 Orca 的，放开这一次摆放之后按新的宽重新摆好：缩放比例可能就是摆放时
+            // 挪窗口换的，接着在里面摆会在两块显示器之间来回换；Orca 正被拖着时不摆，它下一次挪动时 Deckline 自然跟上
             WM_DPICHANGED => {
                 let a = app();
                 a.surf = None;
@@ -2812,44 +3171,89 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     }
                 }
                 let _ = SetWindowPos(hwnd, None, rect.0, rect.1, rect.2, rect.3, SWP_NOZORDER | SWP_NOACTIVATE);
+                if !app().pair.as_ref().is_some_and(|p| p.moving.is_some()) {
+                    let _ = PostMessageW(Some(hwnd), WM_APP_SETTLE, WPARAM(0), LPARAM(0));
+                }
             }
-            // 显示器接上、拔下，分辨率变了：吸顶着的重新贴到顶边（见 `refit_dock`）
+            // 显示器接上、拔下，分辨率变了：吸顶着的重新贴到顶边（见 `refit_dock`），贴合着 Orca 的重新摆好
             WM_DISPLAYCHANGE => {
                 let moved = app().refit_dock();
                 if let Some((x, y, w, h)) = moved {
                     let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
                 }
+                settle(hwnd);
             }
-            // 拖动或缩放开始：记下窗口原来在哪；缩放时记一笔
+            // 拖动或缩放开始：记下窗口原来在哪；贴合着 Orca 时右缘最远到 Orca 收到最窄时的左缘（Orca 缩放时右缘不动）
             WM_ENTERSIZEMOVE => {
                 let a = app();
                 let mut r = RECT::default();
                 let _ = GetWindowRect(hwnd, &mut r);
-                a.moving = Some((r, false));
+                let reach = a.pair.as_ref().and_then(|p| p.win().map(|orca| p.heading(orca).2 - sys::min_width(orca)));
+                a.moving = Some((r, false, reach.unwrap_or(i32::MAX)));
             }
+            // 缩放时记一笔；拖右缘时不越过记下的最远处：Orca 不肯再窄，会被挤出工作区
             WM_SIZING => {
                 if let Some(m) = &mut app().moving {
                     m.1 = true;
+                    if matches!(wp.0 as u32, WMSZ_RIGHT | WMSZ_TOPRIGHT | WMSZ_BOTTOMRIGHT) {
+                        let r = &mut *(lp.0 as *mut RECT);
+                        r.right = r.right.min(m.2);
+                    }
                 }
             }
-            // 拖动或缩放结束：记住位置和尺寸，拖到屏幕上缘的吸顶、向下拖离顶边的解除（见 `end_move`）。最小化不发这条消息，记下的总是正常显示时的矩形
+            // 拖动或缩放结束：记住位置和尺寸，拖到屏幕上缘的吸顶、向下拖离顶边的解除（见 `end_move`）。最小化不发这条消息，记下的总是正常显示时的矩形。
+            // 贴合着 Orca 的，按松手的地方把两窗摆好（Orca 放不下就挪、收窄它）
             WM_EXITSIZEMOVE => {
                 let moved = app().end_move();
                 if let Some(p) = moved {
                     place(hwnd, &p);
                     app().placed(p.then);
                 }
+                settle(hwnd);
             }
-            // 关闭、最小化之前也记一次：用 Win+方向键贴靠、换屏挪过的位置也能记下。已经最小化时窗口不在原处，不记
-            WM_CLOSE if !IsIconic(hwnd).as_bool() => app().save_rect(),
-            WM_SYSCOMMAND if (wp.0 & 0xFFF0) as u32 == SC_MINIMIZE && !IsIconic(hwnd).as_bool() => app().save_rect(),
+            // 顶栏的 ×、Alt+F4：只藏到托盘，不销毁窗口（退出走托盘菜单）
+            WM_CLOSE => {
+                hide(hwnd);
+                return LRESULT(0);
+            }
+            WM_APP_SHOW => show(hwnd),
+            // 托盘图标：左键显示、藏起，右键弹菜单。双击送来两次左键抬起，第二次不算：双击和单击一样只切一次
+            WM_APP_TRAY => match (lp.0 & 0xFFFF) as u32 {
+                WM_LBUTTONDBLCLK => app().tray_dbl = true,
+                WM_LBUTTONUP => {
+                    if !std::mem::take(&mut app().tray_dbl) {
+                        toggle(hwnd);
+                    }
+                }
+                WM_RBUTTONUP => tray_menu(hwnd),
+                _ => {}
+            },
+            // 资源管理器重启了：托盘图标要重新放
+            _ if msg == TASKBAR_CREATED.load(Relaxed) => put_tray(hwnd),
+            // 上次其实放上了、只是没等到回话时，再放会失败：先试着改它
+            WM_TIMER if wp.0 == TRAY_TIMER => {
+                if tray(hwnd, NIM_MODIFY) || tray(hwnd, NIM_ADD) {
+                    let _ = KillTimer(Some(hwnd), TRAY_TIMER);
+                }
+            }
+            // 外部要它退出（量测脚本），或注销、关机、安装包升级（Restart Manager 先发 WM_ENDSESSION，不退才强制结束）：
+            // 和托盘菜单的「退出」一样销毁窗口，托盘图标随之拿掉
+            WM_APP_QUIT => {
+                let _ = DestroyWindow(hwnd);
+            }
+            WM_ENDSESSION if wp.0 != 0 => {
+                let _ = DestroyWindow(hwnd);
+            }
             // 系统设置变了，可能是深浅色：没有手动选过主题时跟着换。这条广播会连发很多次，主题没变就什么都不做
-            // 任务栏挪了、改了大小（工作区变了）：吸顶着的也重新贴到顶边
+            // 任务栏挪了、改了大小（工作区变了）：吸顶着的也重新贴到顶边，贴合着 Orca 的重新摆好
             WM_SETTINGCHANGE => {
                 app().retheme();
-                let moved = if wp.0 == SPI_SETWORKAREA.0 as usize { app().refit_dock() } else { None };
-                if let Some((x, y, w, h)) = moved {
-                    let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                if wp.0 == SPI_SETWORKAREA.0 as usize {
+                    let moved = app().refit_dock();
+                    if let Some((x, y, w, h)) = moved {
+                        let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                    }
+                    settle(hwnd);
                 }
             }
             WM_NCHITTEST => return app().nc_hit(lp),
@@ -2884,8 +3288,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             // 后台同步线程可能正在等管道：只通知它退出，不等它；等刷新的线程没人要节拍时停着不醒。
             // 消息循环结束后进程直接退出，两个线程随之结束；带 --trace 启动时先写下占用记录
             WM_DESTROY => {
+                tray(hwnd, NIM_DELETE);
                 let _ = KillTimer(Some(hwnd), MINUTE_TIMER);
                 let a = app();
+                a.save_rect();
                 if let Some(trace) = &a.trace {
                     trace.write();
                 }
@@ -3002,10 +3408,13 @@ fn main() {
     unsafe {
         let _guard = CreateMutexW(None, true, w!("Deckline-single-instance"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            // 已经开着：按窗口类名找到那个窗口，切到前台（最小化的先还原），自己不开第二个窗口。
-            // 那个实例还在启动、窗口还没建好时找不到，直接退出
+            // 已经开着：按窗口类名找到那个窗口，请它显示并置前（可能藏在托盘里），自己不开第二个窗口。
+            // 置前要前台的许可：用户刚启动的这个进程有，先让给那个进程。那个实例还在启动、窗口还没建好时找不到，直接退出
             if let Ok(open) = FindWindowW(CLASS, PCWSTR::null()) {
-                sys::raise(open);
+                let mut pid = 0;
+                GetWindowThreadProcessId(open, Some(&mut pid));
+                let _ = AllowSetForegroundWindow(pid);
+                let _ = PostMessageW(Some(open), WM_APP_SHOW, WPARAM(0), LPARAM(0));
             }
             return;
         }
@@ -3046,8 +3455,8 @@ fn main() {
         let mut wa = RECT::default();
         let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut wa as *mut _ as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
         let monitors = sys::monitors();
-        // 上次关的时候吸顶着：那块显示器还在就照旧吸顶收起，只露触发条；不在了就按普通时的位置开，也不再记着吸顶
-        let docked = cfg.dock.as_ref().and_then(|p| {
+        // 上次关的时候吸顶着：那块显示器还在就照旧吸顶收起，只露触发条；不在了、或锁定贴合 Orca（锁定时不吸顶）就按普通时的位置开，也不再记着吸顶
+        let docked = cfg.dock.as_ref().filter(|_| cfg.unlocked).and_then(|p| {
             // 触发条的高、最小尺寸按吸顶那块显示器的缩放比例算（可能和主屏不同）
             let (_, work) = monitors.iter().find(|(mon, _)| *mon == p.mon)?;
             let s = sys::scale_at(work.0, work.1);
@@ -3060,11 +3469,11 @@ fn main() {
             Some(d) => d.strip_rect(),
             None => start_rect(cfg.place.as_ref(), &monitors, (wa.left, wa.top, wa.right, wa.bottom), s),
         };
-        // 普通应用窗口：不是工具窗口（任务栏有按钮）、没有所有者，吸顶着时置顶；样式见 STYLE。
+        // 工具窗口：不占任务栏按钮、不进 Alt+Tab，入口是托盘图标；没有所有者，吸顶着时置顶；样式见 STYLE。
         // WS_EX_NOREDIRECTIONBITMAP 因为内容由 DirectComposition 交换链呈现
         let topmost = if docked.is_some() { WS_EX_TOPMOST } else { WINDOW_EX_STYLE(0) };
         let hwnd = CreateWindowExW(
-            WS_EX_APPWINDOW | WS_EX_NOREDIRECTIONBITMAP | topmost,
+            WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP | topmost,
             CLASS,
             w!("Deckline"),
             style(STYLE, docked.is_some()),
@@ -3112,10 +3521,10 @@ fn main() {
             filter: Filter::default(),
             counts: Counts::default(),
             radar: Vec::new(),
-            list_top: view::list_area(0.0, 0.0).0,
+            list_top: BAND_TOP + TOOLBAR_H,
             locate: None,
             searching: false,
-            popover: false,
+            pop: None,
             drawer: None,
             drawer_moving: false,
             composing: None,
@@ -3173,6 +3582,11 @@ fn main() {
             mix: tokens::Mix::Both,
             sel: None,
             parked: 0.0,
+            autostart: sys::autostart(),
+            tray_dbl: false,
+            shown: false,
+            pair: None,
+            tucked: false,
         }));
         app().update_usage();
         app().meter.tick(app().cfg.ping);
@@ -3185,8 +3599,11 @@ fn main() {
             SetWinEventHook(lo, hi, None, Some(win_event), 0, 0, flags);
         }
         app().rescan();
-        // 吸顶收起着开：不抢激活（激活会让它滑出）
+        TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Relaxed);
+        put_tray(hwnd);
+        // 吸顶收起着开：不抢激活（激活会让它滑出）。按 SW_SHOWNORMAL 显示时系统不发 WM_SHOWWINDOW，显示着要自己记
         let _ = ShowWindow(hwnd, if app().dock.is_some() { SW_SHOWNOACTIVATE } else { SW_SHOWNORMAL });
+        app().shown = true;
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -3322,8 +3739,8 @@ mod tests {
     fn a_remembered_size_below_the_minimum_grows_to_it_from_the_same_top_left_corner() {
         // 记住时那块显示器更大，现在分辨率小了：按比例算出来只有 128x49，比最窄、最矮还小
         let small = place(r"\\.\DISPLAY2", [0.5, 0.5, 0.6, 0.55]);
-        assert_eq!(start_rect(Some(&small), &displays(), PRIMARY, 1.0), (-640, 492, 420, 292));
-        assert_eq!(start_rect(Some(&small), &displays(), PRIMARY, 1.5), (-640, 492, 630, 438));
+        assert_eq!(start_rect(Some(&small), &displays(), PRIMARY, 1.0), (-640, 492, 300, 322));
+        assert_eq!(start_rect(Some(&small), &displays(), PRIMARY, 1.5), (-640, 492, 450, 483));
     }
 
     #[test]
@@ -3354,19 +3771,19 @@ mod tests {
 
     #[test]
     fn the_shortest_window_still_holds_the_whole_settings_popover() {
-        // 最窄 420、最矮 292：设置弹层（顶栏 36 + 缝 4 + 上下内边距 8 + 八项 240）下面再留一道缝 4，
-        // 比顶栏、额度微条、筛选栏、底栏加一行（198）高。按缩放换算成像素，不足一像素的进位
-        assert_eq!(min_size(1.0), (420, 292));
-        assert_eq!(min_size(1.5), (630, 438));
-        assert_eq!(min_size(1.25), (525, 365));
+        // 最窄 300、最矮 322：设置弹层（顶栏 36 + 缝 4 + 上下内边距 8 + 九项 270）下面再留一道缝 4，
+        // 比顶栏、额度微条、搜索框折到第二行的筛选栏、底栏加一行（227）高。按缩放换算成像素，不足一像素的进位
+        assert_eq!(min_size(1.0), (300, 322));
+        assert_eq!(min_size(1.5), (450, 483));
+        assert_eq!(min_size(1.25), (375, 403));
     }
 
     #[test]
-    fn window_cannot_be_maximized() {
-        // 没有最大化按钮：双击顶栏、Win+↑ 都不会把窗口变大
-        assert!(!STYLE.contains(WS_MAXIMIZEBOX));
-        // 仍能拖边缘改尺寸、能最小化，任务栏按钮有系统菜单
-        assert!(STYLE.contains(WS_THICKFRAME) && STYLE.contains(WS_MINIMIZEBOX) && STYLE.contains(WS_SYSMENU));
+    fn window_cannot_be_minimized_or_maximized() {
+        // 没有最大化、最小化：双击顶栏、Win+↑ 不会把窗口变大，Win+↓ 不会把它缩成左下角的小标题栏（入口是托盘图标）
+        assert!(!STYLE.contains(WS_MAXIMIZEBOX) && !STYLE.contains(WS_MINIMIZEBOX));
+        // 仍能拖边缘改尺寸，Alt+F4 照样送来关闭（藏到托盘）
+        assert!(STYLE.contains(WS_THICKFRAME) && STYLE.contains(WS_SYSMENU));
     }
 
     /// 测试用的界面状态，一启动先当作在线。挂在一个只收消息、不显示的窗口上：重画请求和按钮投递的消息都落在它身上，
@@ -3407,10 +3824,10 @@ mod tests {
                 filter: Filter::default(),
                 counts: Counts::default(),
                 radar: Vec::new(),
-                list_top: view::list_area(0.0, 0.0).0,
+                list_top: BAND_TOP + TOOLBAR_H,
                 locate: None,
                 searching: false,
-                popover: false,
+                pop: None,
                 drawer: None,
                 drawer_moving: false,
                 composing: None,
@@ -3468,6 +3885,11 @@ mod tests {
                 mix: tokens::Mix::Both,
                 sel: None,
                 parked: 0.0,
+                autostart: false,
+                tray_dbl: false,
+                shown: true,
+                pair: None,
+                tucked: false,
             };
             (app, cmd_rx, tx)
         }
@@ -3765,11 +4187,11 @@ mod tests {
         tx.send(Msg::Data(snap(&[&["wt-a"]]))).unwrap();
         app.drain();
         app.hits = frame(&app.cards);
-        let (theme, minimize) = (POINT { x: 270, y: 20 }, POINT { x: 320, y: 20 });
+        let (theme, settings) = (POINT { x: 270, y: 20 }, POINT { x: 320, y: 20 });
         app.hits.push((D2D_RECT_F { left: 250.0, top: 0.0, right: 290.0, bottom: 40.0 }, Hit::Opt(Opt::Theme)));
-        app.hits.push((D2D_RECT_F { left: 300.0, top: 0.0, right: 340.0, bottom: 40.0 }, Hit::Minimize));
-        // 点主题按钮、最小化按钮、Orca 不在线时点行、上一次跳转没结束时点行：提示都清掉，都不发跳转
-        let cases = [(theme, true, false), (minimize, true, false), (row_point(0), false, false), (row_point(0), true, true)];
+        app.hits.push((D2D_RECT_F { left: 300.0, top: 0.0, right: 340.0, bottom: 40.0 }, Hit::Settings));
+        // 点主题一项、设置按钮、Orca 不在线时点行、上一次跳转没结束时点行：提示都清掉，都不发跳转
+        let cases = [(theme, true, false), (settings, true, false), (row_point(0), false, false), (row_point(0), true, true)];
         for (n, (pt, online, jumping)) in cases.into_iter().enumerate() {
             (app.notice, app.online, app.jumping) = (hint(), online, jumping);
             click_at(&mut app, pt, apart(n as u32));
@@ -3891,7 +4313,7 @@ mod tests {
         app.hover(Some(Hit::NewGroup));
         assert!(!app.redraw_pending(), "断开时移到「新建分组」上却重画");
         app.hover(None);
-        // 主题、最小化、关闭断开时照样会亮：移上去、移开都重画
+        // 设置、关闭断开时照样会亮：移上去、移开都重画
         for target in [Some(Hit::Close), None] {
             painted(&app);
             app.hover(target);
@@ -4080,10 +4502,10 @@ mod tests {
     fn the_usage_page_opens_at_the_clicked_section_and_back_restores_the_desk_scroll() {
         let (mut app, _cmds, _tx) = test_app();
         put_on(&mut app, offscreen_window(420, 900));
-        (app.scroll, app.scroll_to, app.popover) = (120.0, 120.0, true);
+        (app.scroll, app.scroll_to, app.pop) = (120.0, 120.0, Some(Pop::Settings));
         app.open_usage(view::Section::Accounts);
         let want = view::section_top(&app.gauge(), 420.0 / scale(app.hwnd), view::Section::Accounts);
-        assert_eq!((app.page, app.scroll, app.scroll_to, app.popover), (view::Page::Usage, want, want, false));
+        assert_eq!((app.page, app.scroll, app.scroll_to, app.pop), (view::Page::Usage, want, want, None));
         // 已经在这一页：只滚到那一段，停放的工作台位置不变
         app.open_usage(view::Section::Top);
         assert_eq!(app.scroll, 0.0);
@@ -4216,11 +4638,11 @@ mod tests {
     #[test]
     fn when_the_list_gets_shorter_mid_scroll_both_positions_come_back_inside_and_the_next_beat_ends_the_animation() {
         let (mut app, _cmds, tx) = test_app();
-        // 列表区（窗口去掉顶栏、筛选栏、一行雷达条和底栏）高 111；项目没有主工作区，没有对话栏，行都空闲（压成一行）：
+        // 列表区（窗口去掉顶栏、一行的筛选栏、一行雷达条和底栏）高 111；项目没有主工作区，没有对话栏，行都空闲（压成一行）：
         // 2 行的项目（上内边距 8 + 边框 1 + 项目头 38 + 2 行 64 + 底部留白 20）比列表区高 20
         let radar_h = theme::RADAR_PAD_Y * 2.0 + theme::CHIP_H + theme::HAIRLINE;
         let h = 111.0 + BAND_TOP + TOOLBAR_H + radar_h + STATUS_H;
-        put_on(&mut app, offscreen_window(400, h as i32));
+        put_on(&mut app, offscreen_window(580, h as i32));
         // 后台送来一个有 10 行的项目，画一帧
         show(&mut app, &tx, &[10]);
         let list_h = app.list().1 - app.list().0;
@@ -4352,7 +4774,7 @@ mod tests {
     }
 
     #[test]
-    fn with_a_trace_each_drawn_frame_is_recorded_and_a_minimized_window_draws_none() {
+    fn with_a_trace_each_drawn_frame_is_recorded_and_a_minimized_or_hidden_window_draws_none() {
         let (mut app, _cmds, tx) = test_app();
         app.hwnd = hidden_window((0, 0, 400, 300));
         app.trace = Some(Trace::new(PathBuf::new()));
@@ -4383,6 +4805,14 @@ mod tests {
         }
         app.paint();
         assert_eq!(recorded(&app), Some((2, Some(at))));
+        // 藏在托盘里（交换链已经丢掉）：不画，也不重建交换链
+        unsafe {
+            SetWindowPos(app.hwnd, None, 0, 0, 400, 300, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE).unwrap();
+        }
+        (app.shown, app.surf) = (false, None);
+        app.paint();
+        assert_eq!(recorded(&app), Some((2, Some(at))));
+        assert!(app.surf.is_none());
     }
 
     thread_local! {
@@ -4755,11 +5185,11 @@ mod tests {
         let _data = config::TempDir(app.data.clone());
         let row = spot(&app, &Hit::Row(open("wt-0-0")));
         click_on(&mut app, &Hit::Settings, apart(0));
-        assert!(app.popover);
+        assert_eq!(app.pop, Some(Pop::Settings));
         app.paint();
         // 高亮：柔和呼吸换成静默省电，存进设置；弹层还开着，可以接着换
         click_on(&mut app, &Hit::Opt(Opt::Motion), apart(1));
-        assert!(app.cfg.calm && app.popover);
+        assert!(app.cfg.calm && app.pop == Some(Pop::Settings));
         assert_eq!(config::load(&app.data), app.cfg);
         // 语言：换成英文，列表里的文字跟着换
         let summary = |app: &App| app.cards[0].rows[0].summary.clone();
@@ -4772,16 +5202,73 @@ mod tests {
         // 弹层开着时点列表里的行：只收起弹层，不跳
         app.paint();
         click_at(&mut app, row, apart(3));
-        assert!(!app.popover);
+        assert_eq!(app.pop, None);
         assert!(jumps_sent(&cmds).is_empty());
         // 再点设置按钮也收起；Esc 也收起
         click_on(&mut app, &Hit::Settings, apart(4));
         app.paint();
         click_on(&mut app, &Hit::Settings, apart(5));
-        assert!(!app.popover);
-        app.popover = true;
+        assert_eq!(app.pop, None);
+        app.pop = Some(Pop::Settings);
         app.escape();
-        assert!(!app.popover);
+        assert_eq!(app.pop, None);
+    }
+
+    #[test]
+    fn on_a_narrow_window_the_more_menu_opens_runs_the_item_clicked_and_closes() {
+        let (mut app, cmds, tx) = test_app();
+        put_on(&mut app, hidden_window((0, 0, 300, 900)));
+        show(&mut app, &tx, &[1]);
+        let row = spot(&app, &Hit::Row(open("wt-0-0")));
+        // 点「⋯」开、再点关；开着时点列表里的行只收起菜单，不跳；Esc 也收起
+        click_on(&mut app, &Hit::More, apart(0));
+        assert_eq!(app.pop, Some(Pop::More));
+        app.paint();
+        click_on(&mut app, &Hit::More, apart(1));
+        assert_eq!(app.pop, None);
+        app.paint();
+        click_on(&mut app, &Hit::More, apart(2));
+        app.paint();
+        click_at(&mut app, row, apart(3));
+        assert_eq!(app.pop, None);
+        assert!(jumps_sent(&cmds).is_empty());
+        app.pop = Some(Pop::More);
+        app.escape();
+        assert_eq!(app.pop, None);
+        // 点菜单里的「托管」：收起菜单，打开托管抽屉
+        app.paint();
+        click_on(&mut app, &Hit::More, apart(4));
+        app.paint();
+        click_on(&mut app, &Hit::Manage, apart(5));
+        assert_eq!(app.pop, None);
+        assert!(matches!(app.drawer, Some((Panel::Manage, _))));
+    }
+
+    #[test]
+    fn a_double_click_on_a_more_menu_item_runs_it_once_and_widening_the_window_closes_the_menu() {
+        let (mut app, cmds, tx) = test_app();
+        let _data = config::TempDir(app.data.clone());
+        put_on(&mut app, hidden_window((0, 0, 300, 900)));
+        show(&mut app, &tx, &[1, 1]);
+        // 双击菜单里的「新建分组」：第一下收起菜单、建分组；第二下落在菜单原来的地方，不点到底下的东西
+        click_on(&mut app, &Hit::More, apart(0));
+        app.paint();
+        let item = spot(&app, &Hit::NewGroup);
+        click_at(&mut app, item, apart(1));
+        assert_eq!((app.pop, app.cfg.deck.groups().count()), (None, 1));
+        app.paint();
+        let under = app.hit_at(item).cloned();
+        assert!(under.is_some(), "菜单底下要有东西才测得出");
+        click_at(&mut app, item, apart(1) + 50);
+        assert!(!app.searching && app.drawer.is_none() && jumps_sent(&cmds).is_empty(), "第二下点到了底下的 {under:?}");
+        // 菜单开着时窗口变宽、「⋯」收回成文字按钮：画一帧后当它关了，滚轮照常
+        click_on(&mut app, &Hit::More, apart(2));
+        assert_eq!(app.pop, Some(Pop::More));
+        unsafe {
+            SetWindowPos(app.hwnd, None, 0, 0, 580, 900, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE).unwrap();
+        }
+        app.paint();
+        assert_eq!(app.pop, None);
     }
 
     /// 一个项目 p-0：主工作区 wt-main 上有这些代理会话，另有一个工作树 wt-feat
@@ -5345,7 +5832,7 @@ mod tests {
         app.watch_leave();
         assert!(app.leave_wait);
         // 有东西让它留着时不收，也不再每隔一会儿看
-        app.popover = true;
+        app.pop = Some(Pop::Settings);
         app.check_leave();
         std::thread::sleep(dock::LEAVE + std::time::Duration::from_millis(20));
         app.check_leave();
@@ -5353,7 +5840,7 @@ mod tests {
         assert!(!app.leave_wait);
         app.recheck_leave();
         assert!(!app.leave_wait, "弹层还开着，画一帧也不重新看");
-        app.popover = false;
+        app.pop = None;
         app.renaming = true;
         app.check_leave();
         assert!(app.dock.as_ref().unwrap().expanded(), "输入框开着不收");

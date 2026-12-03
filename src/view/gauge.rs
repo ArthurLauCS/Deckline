@@ -206,11 +206,17 @@ fn hint_word() -> &'static str {
     tr("用量 ›", "Usage ›")
 }
 
-/// 微条的排法：左边两个代理（每个是标签、迷你条、百分比、周额度）占到哪、周额度放不放得下，唤醒标的位置，最右提示的位置和字
+/// 微条的排法（见 `slots`）
 pub(super) struct Slots {
+    /// 左边两个代理（每个是标签、迷你条、百分比、周额度）的右缘
     left_end: f32,
+    /// 带周额度
     weeks: bool,
+    /// 唤醒标的位置；没有唤醒标时为空
     chip: Option<D2D_RECT_F>,
+    /// 唤醒标带字；不带时只留状态小点
+    worded: bool,
+    /// 最右提示的位置和字
     hint: (D2D_RECT_F, &'static str),
 }
 
@@ -231,20 +237,27 @@ fn mini_w(p: &P, tag: &str, m: &Mini, weeks: bool) -> f32 {
     w
 }
 
-/// 排微条：右边先放提示和唤醒标，左边放得下就带周额度；窄到连提示的字都放不下时只留「›」。每帧排一次，画和可点区域共用
+/// 排微条：右边先放提示和唤醒标，左边放得下就带周额度；放不下时依次让出：提示的字只留「›」，再去掉周额度，最后唤醒标只留状态小点。
+/// 每帧排一次，画和可点区域共用
 pub(super) fn slots(p: &P, face: &Face, w: f32) -> Slots {
     let (top, bottom) = (TOPBAR_H, TOPBAR_H + METER_H);
     let mid = (top + bottom) / 2.0;
-    let left_w = |weeks: bool| METER_PAD_X + mini_w(p, "C", &face.claude, weeks) + 2.0 * METER_GAP + HAIRLINE + mini_w(p, "A", &face.agy, weeks);
-    let chip_w = chip_word(&face.chip).map(|word| 2.0 * WAKE_CHIP_PAD_X + WAKE_DOT + METER_INNER + p.fonts.width(&word, chip_font(p, &face.chip)));
-    let layout = |hint: &'static str, weeks: bool| {
+    // 左边的右缘：不带、带周额度
+    let lefts = [false, true].map(|weeks| METER_PAD_X + mini_w(p, "C", &face.claude, weeks) + 2.0 * METER_GAP + HAIRLINE + mini_w(p, "A", &face.agy, weeks));
+    let word_w = chip_word(&face.chip).map(|word| METER_INNER + p.fonts.width(&word, chip_font(p, &face.chip)));
+    let layout = |(hint, weeks, worded): (&'static str, bool, bool)| {
         let hint_w = p.fonts.width(hint, &p.fonts.tool) + if face.alert { GLYPH_DIAMOND + METER_INNER } else { 0.0 };
         let hint_rc = rect(w - METER_PAD_X - hint_w, top, w - METER_PAD_X, bottom);
-        let chip = chip_w.map(|cw| rect(hint_rc.left - ITEM_GAP - cw, mid - WAKE_CHIP_H / 2.0, hint_rc.left - ITEM_GAP, mid + WAKE_CHIP_H / 2.0));
-        Slots { left_end: left_w(weeks), weeks, chip, hint: (hint_rc, hint) }
+        let chip = word_w.map(|ww| {
+            let cw = 2.0 * WAKE_CHIP_PAD_X + WAKE_DOT + if worded { ww } else { 0.0 };
+            rect(hint_rc.left - ITEM_GAP - cw, mid - WAKE_CHIP_H / 2.0, hint_rc.left - ITEM_GAP, mid + WAKE_CHIP_H / 2.0)
+        });
+        Slots { left_end: lefts[weeks as usize], weeks, chip, worded, hint: (hint_rc, hint) }
     };
-    let fits = |b: &Slots| b.left_end <= b.chip.as_ref().map_or(b.hint.0.left, |c| c.left) - ITEM_GAP;
-    [(hint_word(), true), ("›", true), ("›", false)].into_iter().map(|(hint, weeks)| layout(hint, weeks)).find(fits).unwrap_or_else(|| layout("›", false))
+    let fits = |b: &Slots| b.left_end <= b.chip.map_or(b.hint.0.left, |c| c.left) - ITEM_GAP;
+    // 依次让出（提示的字、是否带周额度、唤醒标带不带字）；都放不下时用让得最多的最后一种
+    let [tries @ .., last] = [(hint_word(), true, true), ("›", true, true), ("›", false, true), ("›", false, false)];
+    tries.into_iter().map(layout).find(fits).unwrap_or_else(|| layout(last))
 }
 
 /// 画一个代理那一组，左缘在 `x`；返回右缘
@@ -307,15 +320,19 @@ pub(super) fn meter_bar(p: &P, face: &Face, lay: &Slots, alert: Alert, w: f32, h
         }
         p.stroke_round(rc, R_CTRL, if failing { p.theme.confirm } else if hot { p.theme.border_strong } else { p.theme.border });
         let dot = (rc.left + WAKE_CHIP_PAD_X + WAKE_DOT / 2.0, (rc.top + rc.bottom) / 2.0);
+        // 只留小点时「VPS 不可达」也画成异常的小菱形：空心圈和「唤醒暂停」分不出来
         let kind = match face.chip {
             Chip::Next(_) | Chip::Ping => Outcome::Good,
             Chip::Failing => Outcome::Bad,
+            Chip::Unreachable if !lay.worded => Outcome::Bad,
             _ => Outcome::None,
         };
         status_mark(p, dot, kind, p.theme.done);
-        let color = if failing { p.theme.confirm } else { p.theme.text_2 };
-        let left = dot.0 + WAKE_DOT / 2.0 + METER_INNER;
-        p.put(&word, chip_font(p, &face.chip), &rect(left, rc.top, rc.right - WAKE_CHIP_PAD_X + TEXT_SLACK, rc.bottom), color);
+        if lay.worded {
+            let color = if failing { p.theme.confirm } else { p.theme.text_2 };
+            let left = dot.0 + WAKE_DOT / 2.0 + METER_INNER;
+            p.put(&word, chip_font(p, &face.chip), &rect(left, rc.top, rc.right - WAKE_CHIP_PAD_X + TEXT_SLACK, rc.bottom), color);
+        }
     }
     let (rc, word) = &lay.hint;
     let mut left = rc.left;
@@ -428,10 +445,25 @@ struct Layout {
     end: f32,
 }
 
+/// 热力图的控件折到标题下面一行：窗口宽 `w` 比 `HEAT_ONE_ROW_W` 窄时
+fn heat_wrapped(w: f32) -> bool {
+    w < HEAT_ONE_ROW_W
+}
+
+/// 热力图标题行控件那一行的上沿：`head` 是段标题行的上沿；折到下面一行时隔半道间距（见 `heat_wrapped`）
+fn heat_ctrl_top(head: f32, w: f32) -> f32 {
+    if heat_wrapped(w) { head + SEC_HEAD_H + SEC_GAP / 2.0 } else { head }
+}
+
+/// 统计条的上沿：控件那一行下面隔一道间距；`head` 是段标题行的上沿
+fn stats_top(head: f32, w: f32) -> f32 {
+    heat_ctrl_top(head, w) + SEC_HEAD_H + SEC_GAP
+}
+
 /// 按窗口宽 `w` 和数据排「用量」页（不量字）
 fn layout(g: &Gauge, w: f32) -> Layout {
     let head = SEC_PAD_Y + SEC_HEAD_H + SEC_GAP;
-    let heat_h = head + STAT_H + SEC_GAP + heat_frame_h(g.weekly, &grid(w)) + FOCUS_H + KEY_H + SEC_PAD_Y + HAIRLINE;
+    let heat_h = stats_top(SEC_PAD_Y, w) + STAT_H + SEC_GAP + heat_frame_h(g.weekly, &grid(w)) + FOCUS_H + KEY_H + SEC_PAD_Y + HAIRLINE;
     let n = project_rows(g).len();
     let rows_h = if n == 0 { EMPTY_H } else { n as f32 * (PROJ_ROW_H + PROJ_ROW_GAP) - PROJ_ROW_GAP };
     let proj_h = head + rows_h + SEC_PAD_Y + HAIRLINE;
@@ -489,7 +521,8 @@ fn seg(p: &P, rc: &D2D_RECT_F, word: &str, on: bool, tint: Option<D2D1_COLOR_F>,
     p.put(word, if on { &p.fonts.tool_bold } else { &p.fonts.tool }, &rect(rc.left + SEG_PAD_X, rc.top, rc.right - SEG_PAD_X + TEXT_SLACK, rc.bottom), fg);
 }
 
-/// 热力图标题行右边的控件：视角三个、日周两个、缓存一个，从右往左排；返回各自的位置、字和点了是什么
+/// 热力图标题行右边（窄窗口里在标题下面一行，见 `heat_ctrl_top`）的控件：视角三个、日周两个、缓存一个，从右往左排；
+/// `top` 是它们那一行的上沿。返回各自的位置、字和点了是什么
 fn heat_controls(p: &P, top: f32, w: f32) -> Vec<(D2D_RECT_F, String, Hit)> {
     let mid = top + SEC_HEAD_H / 2.0;
     let mut right = w - SEC_PAD_X;
@@ -817,9 +850,9 @@ fn draw_projects(p: &P, g: &Gauge, top: f32, bottom: f32, w: f32, hover: Option<
     let max = rows.iter().map(|(_, c, a)| g.mix.pick(*c, *a)).max().unwrap_or(1).max(1);
     let sum = rows.iter().map(|(_, c, a)| g.mix.pick(*c, *a)).sum::<u64>().max(1);
     let (l, r) = (SEC_PAD_X, w - SEC_PAD_X);
-    let name_r = l + PROJ_NAME_W;
     let share_l = r - PROJ_SHARE_W;
     let total_l = share_l - ITEM_GAP - PROJ_TOTAL_W;
+    let name_r = (l + PROJ_NAME_W).min(total_l - 2.0 * ITEM_GAP - PROJ_BAR_MIN);
     let bar = (name_r + ITEM_GAP, total_l - ITEM_GAP);
     for (name, pc, pa) in &rows {
         let b = y + PROJ_ROW_H;
@@ -1185,9 +1218,9 @@ fn draw_services(p: &P, g: &Gauge, top: f32, bottom: f32, w: f32, hover: Option<
 /// 「用量」页的可点区域（内容坐标）：热力图标题行的控件、格子或柱子、「回到今日」、「+ 添加账号」、其他本机账号的卡片、唤醒框的按钮
 fn page_hits(p: &P, g: &Gauge, lay: &Layout, w: f32) -> Vec<(D2D_RECT_F, Hit)> {
     let head = lay.heat + SEC_PAD_Y;
-    let mut out: Vec<(D2D_RECT_F, Hit)> = heat_controls(p, head, w).into_iter().map(|(rc, _, hit)| (rc, hit)).collect();
+    let mut out: Vec<(D2D_RECT_F, Hit)> = heat_controls(p, heat_ctrl_top(head, w), w).into_iter().map(|(rc, _, hit)| (rc, hit)).collect();
     let grid = grid(w);
-    let frame_top = head + SEC_HEAD_H + SEC_GAP + STAT_H + SEC_GAP;
+    let frame_top = stats_top(head, w) + STAT_H + SEC_GAP;
     let shapes = if g.weekly { columns(&grid, SEC_PAD_X, frame_top, w) } else { cells(&grid, SEC_PAD_X, frame_top) };
     out.extend(shapes.into_iter().map(|(rc, d)| (rc, Hit::Day(d))));
     if let Some(rc) = today_rect(p, g, lay.projects + SEC_PAD_Y, w) {
@@ -1214,7 +1247,7 @@ pub(super) fn page(p: &P, scene: &Scene, online: bool, notice: Option<&str>, scr
     let content_h = lay.end;
     let scroll = shown_scroll(scroll, content_h, list, p.scale());
     let (top, bottom) = list;
-    let hits = if scene.popover {
+    let hits = if scene.pop == Some(Pop::Settings) {
         popover_hits(w, h)
     } else {
         let mut hits = topbar_hits(p, scene, w);
@@ -1237,13 +1270,17 @@ pub(super) fn page(p: &P, scene: &Scene, online: bool, notice: Option<&str>, scr
     if shows(lay.heat, lay.projects, area) {
         sec_ground(p, lay.heat, lay.projects, w, false);
         let head = lay.heat + SEC_PAD_Y;
-        let ctrls = heat_controls(p, head, w);
-        let ctrl_left = ctrls.last().map_or(w - SEC_PAD_X, |(rc, _, _)| rc.left - ITEM_GAP);
+        let ctrls = heat_controls(p, heat_ctrl_top(head, w), w);
+        // 控件折到下一行时标题行整行归标题
+        let title_right = match ctrls.last() {
+            Some((rc, ..)) if !heat_wrapped(w) => rc.left - ITEM_GAP,
+            _ => w - SEC_PAD_X,
+        };
         let grid = grid(w);
         let meta = format!("{} {} {DOT} {}", grid.weeks, tr("周", "wk"), tokens::fmt(g.value(grid.first, clock::today())));
-        sec_head(p, tr("Token 消耗热力图", "Token heatmap"), &meta, head, ctrl_left);
+        sec_head(p, tr("Token 消耗热力图", "Token heatmap"), &meta, head, title_right);
         draw_heat_controls(p, g, &ctrls, lit);
-        let stats_top = head + SEC_HEAD_H + SEC_GAP;
+        let stats_top = stats_top(head, w);
         draw_stats(p, g, &grid, stats_top, w);
         let frame_top = stats_top + STAT_H + SEC_GAP;
         draw_heat(p, g, &grid, frame_top, w, lit);
@@ -1271,7 +1308,7 @@ pub(super) fn page(p: &P, scene: &Scene, online: bool, notice: Option<&str>, scr
     }
     topbar(p, scene, w, lit);
     statusbar(p, scene, online, notice, bottom, w, lit);
-    if scene.popover {
+    if scene.pop == Some(Pop::Settings) {
         popover(p, scene, w, lit);
     }
     p.stroke_round(&rect(0.0, 0.0, w, h), 0.0, p.theme.win_border);
@@ -1373,4 +1410,73 @@ mod tests {
         m.others.push(Account::new(Some("b".into()), "b@x".into()));
         assert_eq!(layout(&gauge(&m), 554.0).services - more.services, SMALL_CARD_H + CARD_GAP);
     }
+    #[test]
+    fn on_the_narrowest_window_the_micro_bar_gives_way_until_the_wake_chip_keeps_only_its_dot() {
+        use super::super::tests::{render_with, test_fonts};
+        let fonts = test_fonts();
+        let full = Mini { five: Some((100, 2)), week: Some(100) };
+        let face = |chip: Chip| Face { ratio: None, claude: full.clone(), agy: full.clone(), chip, alert: true };
+        let chips = [Chip::None, Chip::Next("23:59".into()), Chip::Paused, Chip::Failing, Chip::Unreachable, Chip::Ping];
+        for en in [false, true] {
+            crate::config::set_lang(Some(en));
+            for chip in chips.clone() {
+                let f = face(chip.clone());
+                let (lay, _) = render_with(&fonts, (300.0, 80.0), true, 1.0, |p| slots(p, &f, 300.0));
+                let right = lay.chip.map_or(lay.hint.0.left, |rc| rc.left);
+                assert!(lay.left_end <= right - ITEM_GAP, "英文 {en}，{chip:?}：左边排到 {}，右边从 {right} 起", lay.left_end);
+            }
+            // 「VPS 不可达」最长：300 宽时去掉周额度、唤醒标只留小点；默认 580 宽时什么都不让
+            let f = face(Chip::Unreachable);
+            let (narrow, _) = render_with(&fonts, (300.0, 80.0), true, 1.0, |p| slots(p, &f, 300.0));
+            assert!(!narrow.weeks && narrow.chip.is_some() && !narrow.worded && narrow.hint.1 == "›", "英文 {en}");
+            let (wide, _) = render_with(&fonts, (580.0, 80.0), true, 1.0, |p| slots(p, &f, 580.0));
+            assert!(wide.weeks && wide.chip.is_some() && wide.worded && wide.hint.1 == hint_word(), "英文 {en}");
+        }
+        crate::config::set_lang(Some(false));
+    }
+
+    #[test]
+    fn when_the_wake_chip_keeps_only_its_dot_an_unreachable_vps_still_shows_the_warning_mark() {
+        use super::super::tests::{near, over, render_with, rgb, test_fonts};
+        let fonts = test_fonts();
+        let theme = Theme::new(true);
+        let full = Mini { five: Some((100, 2)), week: Some(100) };
+        let f = Face { ratio: None, claude: full.clone(), agy: full, chip: Chip::Unreachable, alert: true };
+        // 300 宽只留小点：不带字时空心圈和「唤醒暂停」一样，要画成琥珀小菱形才看得出是异常；580 宽带着字，照常是空心圈
+        for (w, warned) in [(300.0, true), (580.0, false)] {
+            let ((worded, rc), pixels) = render_with(&fonts, (w, TOPBAR_H + METER_H), true, 1.0, |p| {
+                let lay = slots(p, &f, w);
+                meter_bar(p, &f, &lay, Alert::from_pct(90), w, None);
+                (lay.worded, lay.chip.unwrap())
+            });
+            let center = (rc.left + WAKE_CHIP_PAD_X + WAKE_DOT / 2.0, (rc.top + rc.bottom) / 2.0);
+            let lit = near(rgb(&pixels, w, center), over(theme.confirm, 1.0, theme.surface), 40);
+            assert_eq!((worded, lit), (!warned, warned), "宽 {w}");
+        }
+    }
+
+    #[test]
+    fn on_a_narrow_usage_page_the_heatmap_controls_drop_below_the_title_and_stay_inside_the_page() {
+        use super::super::tests::{render_with, test_fonts};
+        let fonts = test_fonts();
+        for en in [false, true] {
+            crate::config::set_lang(Some(en));
+            for w in [300.0, HEAT_ONE_ROW_W - 1.0, HEAT_ONE_ROW_W, 580.0] {
+                let ((ctrls, title_w), _) = render_with(&fonts, (w, 80.0), true, 1.0, |p| {
+                    let ctrls: Vec<D2D_RECT_F> = heat_controls(p, heat_ctrl_top(0.0, w), w).into_iter().map(|(rc, ..)| rc).collect();
+                    (ctrls, p.fonts.width(tr("Token 消耗热力图", "Token heatmap"), &p.fonts.title_bold))
+                });
+                let at = format!("英文 {en}，宽 {w}");
+                let left = ctrls.iter().map(|rc| rc.left).fold(f32::MAX, f32::min);
+                assert!(left >= SEC_PAD_X && ctrls.iter().all(|rc| rc.right <= w - SEC_PAD_X + 1e-3), "{at}：控件 {ctrls:?}");
+                if w < HEAT_ONE_ROW_W {
+                    assert!(ctrls.iter().all(|rc| rc.top >= SEC_HEAD_H), "{at}：控件该在标题下面一行");
+                } else {
+                    assert!(ctrls.iter().all(|rc| rc.bottom <= SEC_HEAD_H) && SEC_PAD_X + title_w + ITEM_GAP <= left, "{at}：标题和控件该排得下一行");
+                }
+            }
+        }
+        crate::config::set_lang(Some(false));
+    }
+
 }
