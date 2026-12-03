@@ -1,4 +1,4 @@
-//! 只能问系统的事：找到 Orca 的主窗口、把一个窗口切到前台；系统现在是不是深色；接着哪些显示器、各自的工作区；自己占了多少内存；
+//! 只能问系统的事：找到 Orca 的主窗口、把一个窗口切到前台，窗口的可视外框、按可视外框挪窗口、排层级；开机自启；托盘菜单的深浅色；系统现在是不是深色；接着哪些显示器、各自的工作区；自己占了多少内存；
 //! 本地时间；用默认程序打开文件；限时跑一个命令行程序。
 //! Orca 没有把自己的窗口切到前台的入口，只能由 Deckline 按 Orca 的进程号找到窗口后来切。
 
@@ -9,16 +9,19 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{ERROR_SUCCESS, FALSE, FILETIME, HANDLE, HWND, LPARAM, POINT, RECT, SYSTEMTIME, TRUE};
+use windows::Win32::Foundation::{ERROR_SUCCESS, FALSE, FILETIME, HANDLE, HWND, LPARAM, POINT, RECT, SYSTEMTIME, TRUE, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{BOOL, HSTRING, PCWSTR, w};
+use windows::core::{BOOL, HSTRING, PCSTR, PCWSTR, w};
 
 use crate::config::WorkArea;
+use crate::dock::Rect;
 
 /// 这个进程的内存计数：PROCESS_MEMORY_COUNTERS_EX2 的布局（`windows` 里这个结构所在的特性没有开，这里自己声明）
 #[repr(C)]
@@ -82,6 +85,97 @@ pub fn raise(w: HWND) -> bool {
             let _ = ShowWindowAsync(w, SW_RESTORE);
         }
         SetForegroundWindow(w).as_bool()
+    }
+}
+
+/// 窗口矩形（左、上、右、下，像素），算上透明缩放边
+pub fn window_rect(w: HWND) -> Rect {
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(w, &mut r);
+    }
+    (r.left, r.top, r.right, r.bottom)
+}
+
+/// 窗口的可视外框（左、上、右、下，像素）：Windows 给可缩放的窗口四周留的透明缩放边不算；读不到时是窗口矩形
+pub fn visible(w: HWND) -> Rect {
+    let mut r = RECT::default();
+    let read = unsafe { DwmGetWindowAttribute(w, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut RECT as _, size_of::<RECT>() as u32) };
+    if read.is_ok() { (r.left, r.top, r.right, r.bottom) } else { window_rect(w) }
+}
+
+/// 别的进程的窗口 `w` 最窄能多窄（可视外框的宽，像素）：问它自己（WM_GETMINMAXINFO），减去两侧透明缩放边；它卡住、不答时为 0
+pub fn min_width(w: HWND) -> i32 {
+    let mut mm = MINMAXINFO::default();
+    let answered = unsafe { SendMessageTimeoutW(w, WM_GETMINMAXINFO, WPARAM(0), LPARAM(&mut mm as *mut _ as isize), SMTO_ABORTIFHUNG, 100, None) };
+    let (r, v) = (window_rect(w), visible(w));
+    if answered.0 == 0 { 0 } else { mm.ptMinTrackSize.x - (r.2 - r.0 - (v.2 - v.0)) }
+}
+
+/// 本进程的窗口照常挪（系统把消息同步送回）；别的进程的窗口只请它挪、不等它挪完：它卡住时这边不跟着卡
+fn own_or_async(own: bool) -> SET_WINDOW_POS_FLAGS {
+    if own { SET_WINDOW_POS_FLAGS(0) } else { SWP_ASYNCWINDOWPOS }
+}
+
+/// 把窗口挪到可视外框是 `to`（左、上、右、下，像素）的地方，透明缩放边照现在的宽留着；不改层级、不激活。`own`：是本进程的窗口
+pub fn put(w: HWND, to: Rect, own: bool) {
+    let (now, r) = (visible(w), window_rect(w));
+    let (x, y) = (to.0 - (now.0 - r.0), to.1 - (now.1 - r.1));
+    let (right, bottom) = (to.2 + (r.2 - now.2), to.3 + (r.3 - now.3));
+    unsafe {
+        let _ = SetWindowPos(w, None, x, y, right - x, bottom - y, SWP_NOZORDER | SWP_NOACTIVATE | own_or_async(own));
+    }
+}
+
+/// 把窗口 `w` 排到 `after` 紧后面（层级上挨着、在它下面），不挪、不激活。`own`：`w` 是本进程的窗口
+pub fn behind(w: HWND, after: HWND, own: bool) {
+    unsafe {
+        let _ = SetWindowPos(w, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | own_or_async(own));
+    }
+}
+
+/// 开机自启的注册表位置：当前用户的启动项，值名 Deckline（安装包写、删的是同一个）
+const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const RUN_NAME: PCWSTR = w!("Deckline");
+/// 在系统设置的「启动应用」或任务管理器里关掉的启动项不删，而是在这里同名记一笔 12 字节的值，首字节是奇数就是关掉了
+const APPROVED_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
+
+/// 开机自启开着没有：启动项里有 Deckline，也没在系统设置里被关掉
+pub fn autostart() -> bool {
+    let mut flag = [0u8; 12];
+    let mut n = flag.len() as u32;
+    unsafe {
+        let listed = RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_NAME, RRF_RT_REG_SZ, None, None, None) == ERROR_SUCCESS;
+        let read = RegGetValueW(HKEY_CURRENT_USER, APPROVED_KEY, RUN_NAME, RRF_RT_REG_BINARY, None, Some(flag.as_mut_ptr() as _), Some(&mut n));
+        listed && !(read == ERROR_SUCCESS && flag[0] & 1 == 1)
+    }
+}
+
+/// 开、关开机自启：开时启动项写本程序带引号的完整路径，关时删掉；系统设置里关掉的那一笔都清掉，以这里的开关为准
+pub fn set_autostart(on: bool) {
+    unsafe {
+        let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, APPROVED_KEY, RUN_NAME);
+        if on {
+            let Ok(exe) = std::env::current_exe() else { return };
+            let cmd: Vec<u16> = format!("\"{}\"", exe.display()).encode_utf16().chain([0]).collect();
+            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_NAME, REG_SZ.0, Some(cmd.as_ptr() as _), (cmd.len() * 2) as u32);
+        } else {
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_NAME);
+        }
+    }
+}
+
+/// 让本进程的系统菜单（托盘右键菜单）按 Deckline 的主题用深色或浅色。系统菜单默认不跟深色，
+/// 靠 uxtheme 没公开的两个入口：序号 135 设本进程的深浅色偏好（2 强制深色、3 强制浅色），136 让菜单按新偏好重画
+pub fn menu_theme(dark: bool) {
+    unsafe {
+        let Ok(ux) = LoadLibraryW(w!("uxtheme.dll")) else { return };
+        if let (Some(set), Some(flush)) = (GetProcAddress(ux, PCSTR(135 as _)), GetProcAddress(ux, PCSTR(136 as _))) {
+            let set: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(set);
+            let flush: unsafe extern "system" fn() = std::mem::transmute(flush);
+            set(if dark { 2 } else { 3 });
+            flush();
+        }
     }
 }
 

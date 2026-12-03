@@ -3,6 +3,7 @@
 //! 设置存在数据目录下的 config.txt 里，每行一个键和值，中间一个竖线：`theme|dark` 或 `theme|light`；`lang|zh` 或 `lang|en`；
 //! `motion|calm`（静默省电）；`place|设备名|左|上|右|下`，是窗口四条边在那块显示器工作区里的比例；
 //! `dock|设备名|左|宽|高`（吸顶着：窗口左边、宽、展开时的高在那块显示器工作区里的比例；吸顶时 `place` 不动，留着普通时的位置）；
+//! `lock|off`（不贴合 Orca，没有这行是锁定贴合）；
 //! `name|工作树编号|简短名`；`chat|项目编号|代理|面板标识`；`hide|工作树编号`（隐藏）；`keep|工作树编号`（自动隐藏后用户又显示出来的，
 //! 自动隐藏不再动它）；`bin|放进回收站的时刻（毫秒）|工作树编号|显示的名字`；`sleep|小时数`（闲置自动休眠，没有这行是关）；
 //! `hidemerged|on`（已合并分支自动隐藏）；`safedelete|off`（关掉删除安全保护，没有这行是开）；`autoname|on`（自动取名，没有这行是关）；
@@ -93,6 +94,8 @@ pub struct Config {
     pub place: Option<Place>,
     /// 吸顶着：贴在哪块显示器的顶边、在哪；没吸顶时为空
     pub dock: Option<DockPlace>,
+    /// 解除了贴合 Orca（默认锁定：贴在 Orca 主窗口左边、两窗联动，这时不吸顶）
+    pub unlocked: bool,
     /// 手动改的简短名，按工作树编号记：有它的工作树锁定，自动取名跳过
     pub names: BTreeMap<String, String>,
     /// 自动取名开着（默认关：每次取名都要用 Claude Code 调一次模型）
@@ -271,6 +274,7 @@ impl Config {
                 ("lang", "en") => c.lang = Some(true),
                 ("lang", "zh") => c.lang = Some(false),
                 ("motion", "calm") => c.calm = true,
+                ("lock", "off") => c.unlocked = true,
                 ("name", _) => {
                     if let Some((id, name)) = value.split_once('|')
                         && !id.is_empty()
@@ -336,7 +340,7 @@ impl Config {
         c
     }
 
-    /// 把设置写成配置文件的文字：只写手动选过的主题和语言、选了的静默省电、记住过的位置、改过的简短名、开过的专用终端、
+    /// 把设置写成配置文件的文字：只写手动选过的主题和语言、选了的静默省电、记住过的位置、解除了的贴合、改过的简短名、开过的专用终端、
     /// 隐藏的、回收站里的、和默认不同的托管策略、开了的自动取名和自动取名的记录、和默认不同的编辑器、时区和提醒线、开了的三个开关、
     /// 迁入过的记号，以及编排过的项目；用 `parse` 读回来与原来相等
     pub fn to_text(&self) -> String {
@@ -355,6 +359,9 @@ impl Config {
         }
         if let Some(DockPlace { mon, frac: [l, w, h] }) = &self.dock {
             s += &format!("dock|{mon}|{l}|{w}|{h}\n");
+        }
+        if self.unlocked {
+            s += "lock|off\n";
         }
         for (id, name) in &self.names {
             s += &format!("name|{id}|{name}\n");
@@ -509,7 +516,7 @@ mod tests {
             Config { theme: Some(false), place: place(r"\\.\DISPLAY2", [-0.25, 0.0, 0.302_083_3, 1.0]), ..Default::default() },
             Config { theme: None, place: place(r"\\.\DISPLAY1", [0.697_916_7, 0.04, 1.0, 0.961_538_5]), ..Default::default() },
             Config { theme: Some(true), place: place(r"\\.\DISPLAY1", [0.5, 0.0, 1.0, 1.0]), deck: arranged.clone(), ..Default::default() },
-            Config { lang: Some(true), calm: true, ..Default::default() },
+            Config { lang: Some(true), calm: true, unlocked: true, ..Default::default() },
             Config { lang: Some(false), ..Default::default() },
             Config { editor: Editor::Cursor, ..Default::default() },
             Config { tz: Tz::Beijing, alert: Alert::Off, ping: true, cache_read: true, weekly: true, migrated: true, ..Default::default() },

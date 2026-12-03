@@ -23,9 +23,9 @@ use crate::orca::{self, Call, Fail};
 
 /// 后台线程送出结果后发给窗口的消息：只是叫醒界面线程去通道里取结果
 pub const WM_APP_WAKE: u32 = WM_APP + 1;
-/// 同步间隔：窗口可见时、最小化时
+/// 同步间隔：窗口显示着时、藏在托盘里时
 const VISIBLE_EVERY: Duration = Duration::from_secs(1);
-const MINIMIZED_EVERY: Duration = Duration::from_secs(5);
+const HIDDEN_EVERY: Duration = Duration::from_secs(5);
 /// 每隔几次同步重读一次项目和分组
 const PROJECTS_EVERY: u32 = 5;
 /// 一次最多要多少个工作树：Orca 不给上限时只给 200 个，多出来的不在回复里（回复标 truncated）
@@ -96,7 +96,7 @@ pub enum Cmd {
     Work(Work),
     /// 不等间隔、马上同步一次（发话、开启工作树之后让列表快点跟上）
     Sync,
-    /// 窗口可见（真）或最小化（假）；由最小化变为可见时立即同步一次，连项目和分组一起读
+    /// 窗口显示着（真）或藏在托盘里（假）；藏着的显示出来时立即同步一次，连项目和分组一起读
     Pace(bool),
     /// 程序要退出
     Quit,
@@ -471,10 +471,10 @@ pub struct Poller<R> {
     last: Option<Snapshot>,
     /// Orca 在不在线：最近一次同步成功与否
     online: bool,
-    /// 窗口可见（没有最小化）
+    /// 窗口显示着（没藏在托盘里）
     visible: bool,
     /// 上次读项目以来同步了几次；到 `PROJECTS_EVERY` 时那次同步加读项目和分组。
-    /// 第一次同步、出现没见过的项目、从最小化还原时直接置满，那一次就读
+    /// 第一次同步、出现没见过的项目、藏着的窗口显示出来时直接置满，那一次就读
     ticks: u32,
     /// 这一次同步里解码、拼装各花了多久，只给 `--dump` 看
     pub timings: Vec<(&'static str, Duration)>,
@@ -647,9 +647,9 @@ pub fn deliver(tx: &Sender<Msg>, msg: Msg, hwnd: usize) -> bool {
     true
 }
 
-/// 两次同步之间等多久：窗口可见时 1 秒，最小化时 5 秒
+/// 两次同步之间等多久：窗口显示着时 1 秒，藏在托盘里时 5 秒
 fn interval(visible: bool) -> Duration {
-    if visible { VISIBLE_EVERY } else { MINIMIZED_EVERY }
+    if visible { VISIBLE_EVERY } else { HIDDEN_EVERY }
 }
 
 /// 后台线程的循环：到点同步一次，收到跳转请求就执行，发话、开启工作树交给 `work` 另起线程去做；有结果才唤醒界面
@@ -665,7 +665,7 @@ fn run<R: Call>(mut poller: Poller<R>, cmds: Receiver<Cmd>, tx: Sender<Msg>, hwn
         loop {
             match cmds.recv_timeout(next.saturating_duration_since(Instant::now())) {
                 Ok(Cmd::Pace(visible)) => {
-                    // 拖动改尺寸时「可见」会连着来，只有从最小化还原才立即同步，这一次连项目和分组一起读
+                    // 「显示着」可能连着来，只有藏着的显示出来才立即同步，这一次连项目和分组一起读
                     let restored = visible && !poller.visible;
                     poller.visible = visible;
                     if restored {
@@ -1518,26 +1518,26 @@ mod tests {
     }
 
     #[test]
-    fn run_syncs_at_once_only_when_restored_from_minimized() {
+    fn run_syncs_at_once_only_when_shown_from_the_tray() {
         let s = script();
         say(&s, PS, PS_1);
         say(&s, REPOS, REPOS_1);
         say(&s, GROUPS, GROUPS_1);
-        // 只有还原那一次立即同步（项目和分组一起读）；脚本里没有更多回答，多同步一次假 Orca 就会报错
+        // 只有显示出来那一次立即同步（项目和分组一起读）；脚本里没有更多回答，多同步一次假 Orca 就会报错
         say(&s, PS, PS_UNCHANGED);
         say(&s, REPOS, REPOS_1);
         say(&s, GROUPS, GROUPS_1);
         let msgs = run_with(
             &s,
             vec![
-                // 本来就可见：不同步
+                // 本来就显示着：不同步
                 Cmd::Pace(true),
-                // 最小化：不同步，重复的通知也不
+                // 藏到托盘：不同步，重复的通知也不
                 Cmd::Pace(false),
                 Cmd::Pace(false),
-                // 还原：立即同步一次
+                // 显示出来：立即同步一次
                 Cmd::Pace(true),
-                // 拖动改尺寸时连着来的「可见」：不再同步
+                // 连着来的「显示着」：不再同步
                 Cmd::Pace(true),
                 Cmd::Pace(true),
             ],
