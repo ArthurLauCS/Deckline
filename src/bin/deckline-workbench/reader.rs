@@ -6,6 +6,14 @@ use windows::core::{BOOL, Result};
 
 type Position = (usize, u32);
 
+struct Search {
+    query: String,
+    next: usize,
+    remaining: usize,
+    reverse: bool,
+    skip: Option<usize>,
+}
+
 struct Cell {
     layout: IDWriteTextLayout,
     start: u32,
@@ -19,6 +27,16 @@ struct Line {
 }
 
 impl Line {
+    // 取实际换行后的字形纵坐标，表格各列的行高可能不同。
+    fn glyph_center(&self, pos: u32) -> f32 {
+        let cell = self.cells.iter().rev().find(|c| pos >= c.start).unwrap_or(&self.cells[0]);
+        let mut hit = DWRITE_HIT_TEST_METRICS::default();
+        let (mut x,mut y) = (0.,0.);
+        let col = (pos-cell.start).min(cell.len.saturating_sub(1));
+        if unsafe { cell.layout.HitTestTextPosition(col,false,&mut x,&mut y,&mut hit) }.is_err() { return self.height/2. }
+        self.pad + hit.top + hit.height/2.
+    }
+
     fn new(kind: Kind, text: &str, fonts: &Fonts, width: f32) -> Result<Self> {
         use Kind::*;
         let (format, pad) = match kind {
@@ -119,6 +137,7 @@ pub struct Reader {
     order: Vec<(usize, usize)>,
     expanded: HashSet<usize>,
     cache: HashMap<usize, Line>,
+    nav_labels: HashMap<usize,(IDWriteTextLayout,IDWriteTextLayout)>,
     first: usize,
     offset: f32,
     pub nav_top: usize,
@@ -129,27 +148,35 @@ pub struct Reader {
     visible: Vec<(usize, f32)>,
     select: Option<(Position, Position)>,
     pub requested: Option<usize>,
-    search: Option<(String,usize,usize)>,
+    search: Option<Search>,
+    last_match: Option<(String,usize,usize)>,
+    centered: bool,
 }
 
 impl Reader {
     pub fn new(history: History) -> Self {
         let order = (0..history.rows.len()).map(|i| (i,0)).collect();
-        Self { history, order, expanded: HashSet::new(), cache: HashMap::new(), first: 0, offset: 0., nav_top: 0, nav: 0.,
-            width: 0., height: 0., end: false, visible: Vec::new(), select: None, requested: None, search: None }
+        Self { history, order, expanded: HashSet::new(), cache: HashMap::new(), nav_labels: HashMap::new(), first: 0, offset: 0., nav_top: 0, nav: 0.,
+            width: 0., height: 0., end: false, visible: Vec::new(), select: None, requested: None, search: None, last_match: None, centered: false }
     }
 
     pub fn jump(&mut self, n: usize) {
-        self.search = None;
+        self.clear_search();
         self.first = n.min(self.order.len()-1);
         self.offset = 0.;
         self.end = false;
     }
 
-    pub fn tail(&mut self) { self.search = None; self.end = true; }
+    fn clear_search(&mut self) {
+        self.search = None;
+        self.last_match = None;
+        self.centered = false;
+    }
+
+    pub fn tail(&mut self) { self.clear_search(); self.end = true; }
 
     pub fn scroll(&mut self, dy: f32) {
-        self.search = None;
+        self.clear_search();
         self.offset += dy;
         self.end = false;
     }
@@ -167,7 +194,7 @@ impl Reader {
 
     fn text(&mut self, i: usize) -> &str {
         let (n, inner) = self.order[i];
-        if inner == 0 { self.history.pages.text(&self.history.rows,n) } else { &self.row(i).text }
+        if inner == 0 { self.history.text(n) } else { &self.row(i).text }
     }
 
     fn measure(&mut self, i: usize, fonts: &Fonts) -> Result<f32> {
@@ -182,6 +209,19 @@ impl Reader {
 
     fn layout(&mut self, fonts: &Fonts) -> Result<()> {
         let last = self.order.len()-1;
+        if self.centered && let Some(((a,start),(b,end))) = self.select {
+            self.measure(a,fonts)?;
+            let top = self.cache[&a].glyph_center(start);
+            let mut bottom = 0.;
+            for i in a..b {
+                bottom += self.measure(i,fonts)?;
+                if bottom > top+self.height { break }
+            }
+            self.measure(b,fonts)?;
+            bottom += self.cache[&b].glyph_center(end.saturating_sub(1));
+            self.first = a;
+            self.offset = (if bottom-top > self.height { top } else { (top+bottom)/2. }) - self.height/2.;
+        }
         if self.end {
             self.first = last;
             self.offset = self.measure(last, fonts)? - self.height;
@@ -191,7 +231,7 @@ impl Reader {
             self.first -= 1;
             self.offset += self.measure(self.first, fonts)?;
         }
-        self.offset = self.offset.max(0.);
+        if !self.centered { self.offset = self.offset.max(0.); }
         while self.first < last {
             let h = self.measure(self.first, fonts)?;
             if self.offset < h { break }
@@ -206,7 +246,7 @@ impl Reader {
             if y >= self.height { break }
         }
         // 到底后从最后一行向上补满，不给末尾留一页空白。
-        if y < self.height && (self.first > 0 || self.offset > 0.) {
+        if !self.centered && y < self.height && (self.first > 0 || self.offset > 0.) {
             let missing = self.height-y;
             self.offset -= missing;
             let mut shift = missing;
@@ -232,6 +272,13 @@ impl Reader {
         Ok(())
     }
 
+    fn nav_count(&self) -> usize { ((self.height-44.)/36.) as usize }
+
+    pub fn nav_scroll(&mut self, delta: isize) {
+        let max = self.history.questions.len().saturating_sub(self.nav_count());
+        self.nav_top = self.nav_top.saturating_add_signed(delta).min(max);
+    }
+
     pub fn draw(&mut self, p: &Paint, w: f32, h: f32) -> Result<()> {
         self.nav = if w >= 850. { NAV } else { 0. };
         let width = (w-self.nav-48.).max(96.);
@@ -246,17 +293,33 @@ impl Reader {
             p.fill(0., HEADER, NAV, self.height, PANEL);
             p.fill(NAV-1., HEADER, 1., self.height, LINE);
             p.label(16., HEADER+12., 210., &format!("我的提问    {}",self.history.questions.len()), &p.fonts.bold, MUTED);
-            let current = self.history.questions.partition_point(|(n,_)| *n <= self.order[self.first].0);
-            for (i,(_,q)) in self.history.questions.iter().enumerate().skip(self.nav_top) {
+            let active = self.last_match.as_ref().map_or(self.first, |m| m.1);
+            let current = self.history.questions.partition_point(|(n,_)| *n <= self.order[active].0);
+            self.nav_scroll(0);
+            let visible = self.nav_top..self.nav_top+self.nav_count();
+            self.nav_labels.retain(|i,_| visible.contains(i));
+            for (i,(_,q)) in self.history.questions.iter().enumerate().skip(self.nav_top).take(self.nav_count()) {
                 let y = HEADER + 44. + (i-self.nav_top) as f32 * 36.;
-                if y+36. > h-FOOT { break }
                 let active = current == i+1;
                 if active {
                     p.fill(8.,y,NAV-16.,34.,QUESTION);
                     p.fill(8.,y,3.,34.,ACCENT);
                 }
-                p.label(17.,y+7.,36.,&format!("{:02}", i+1),&p.fonts.small, if active { ACCENT } else { MUTED });
-                p.label(52.,y+7.,NAV-68.,q,&p.fonts.bold,if active { ACCENT } else { TEXT });
+                if let std::collections::hash_map::Entry::Vacant(slot) = self.nav_labels.entry(i) {
+                    let label = |s: &str, fmt: &IDWriteTextFormat, w| unsafe {
+                        let text = p.fonts.dw.CreateTextLayout(&s.encode_utf16().collect::<Vec<_>>(),fmt,w,23.)?;
+                        text.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                        Ok::<_,windows::core::Error>(text)
+                    };
+                    slot.insert((label(&format!("{:02}",i+1),&p.fonts.small,36.)?,label(q,&p.fonts.bold,NAV-68.)?));
+                }
+                let (number,title) = &self.nav_labels[&i];
+                unsafe {
+                    p.gfx.brush.SetColor(&color(if active { ACCENT } else { MUTED }));
+                    p.gfx.dc.DrawTextLayout(windows_numerics::Vector2 { X:17., Y:y+7. },number,&p.gfx.brush,D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    p.gfx.brush.SetColor(&color(if active { ACCENT } else { TEXT }));
+                    p.gfx.dc.DrawTextLayout(windows_numerics::Vector2 { X:52., Y:y+7. },title,&p.gfx.brush,D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                }
             }
         }
         let span = self.select.map(|(a,b)| (a.min(b), a.max(b)));
@@ -288,10 +351,10 @@ impl Reader {
     }
 
     pub fn down(&mut self, x: f32, y: f32) -> bool {
-        self.search = None;
+        self.clear_search();
         self.select = None;
         if x < self.nav {
-            if y >= HEADER+44. && let Some((index,_)) = self.history.questions.get(self.nav_top+((y-HEADER-44.)/36.) as usize) {
+            if (HEADER+44. ..HEADER+44.+36.*self.nav_count() as f32).contains(&y) && let Some((index,_)) = self.history.questions.get(self.nav_top+((y-HEADER-44.)/36.) as usize) {
                 self.jump(self.order.partition_point(|&(i,_)| i < *index));
             }
             return false
@@ -302,10 +365,7 @@ impl Reader {
         if detail == 0 && let Some(rows) = &mut self.history.rows[r].details {
             if self.expanded.remove(&r) {
                 self.order.drain(i+1..i+1+rows.len());
-                if let Some(output) = self.history.outputs.get(&r) {
-                    rows.truncate(output.original);
-                    rows.shrink_to_fit();
-                }
+                if self.history.outputs.contains_key(&r) { *rows = Vec::new(); }
                 self.cache.retain(|&idx,_| idx <= i);
                 self.visible.clear();
             } else if self.history.outputs.contains_key(&r) {
@@ -320,7 +380,7 @@ impl Reader {
     }
 
     pub fn expand(&mut self, r: usize, extra: Vec<Row>) {
-        self.search = None;
+        self.clear_search();
         if !self.expanded.insert(r) { return }
         let i = self.order.partition_point(|&(n,_)| n < r);
         let rows = self.history.rows[r].details.get_or_insert_with(Vec::new);
@@ -340,42 +400,88 @@ impl Reader {
         let Some((start,end)) = self.select else { return String::new() };
         if start == end { return String::new() }
         let ((a,l),(b,r)) = (start.min(end), start.max(end));
-        let mut result = Vec::new();
+        let mut result = String::new();
         for i in a..=b {
+            if i>a && !self.row(i).continued { result.push_str("\r\n"); }
             let text = self.text(i);
             let from = if i == a { l as usize } else { 0 };
             let to = if i == b { r as usize } else { usize::MAX };
             let part: Vec<_> = text.encode_utf16().take(to).skip(from).collect();
-            result.push(String::from_utf16_lossy(&part));
+            result.push_str(&String::from_utf16_lossy(&part));
         }
-        result.join("\r\n")
+        if self.history.cache_error { String::new() } else { result }
     }
 
     pub fn start_search(&mut self, query: String) {
-        self.search = (!query.is_empty()).then_some((query,self.first+1,self.order.len()));
+        self.find(query,false);
+    }
+
+    pub fn find(&mut self, query: String, reverse: bool) {
+        if query.is_empty() {
+            if self.last_match.is_some() { self.select = None; }
+            self.clear_search();
+            return
+        }
+        let last = self.last_match.as_ref().filter(|m| m.0==query);
+        let next = last.map_or(self.first, |m| m.1);
+        let skip = last.map(|m| m.2);
+        self.search = Some(Search { query, next, remaining: self.order.len()+usize::from(skip.is_some()), reverse, skip });
+    }
+
+    fn find_in(&mut self, i: usize, s: &Search) -> Option<(usize,Position,Position)> {
+        // 只拼接可能跨越软分段的短后缀，普通行直接借用原文。
+        let mut extra = String::new();
+        let mut j = i+1;
+        while j < self.order.len() && self.row(j).continued && extra.len() < s.query.len() {
+            let part = self.text(j);
+            extra.push_str(&part[..part.ceil_char_boundary(s.query.len().min(part.len()))]);
+            j += 1;
+        }
+        let base = self.text(i);
+        let len = base.len();
+        let joined;
+        let line = if extra.is_empty() { base } else { joined = [base,&extra].concat(); &joined };
+        let at = if s.reverse {
+            let stop = s.skip.unwrap_or(line.len()).min(line.len());
+            line[..stop].rmatch_indices(&s.query).find(|(n,_)| *n<len)?.0
+        } else {
+            let from = s.skip.map_or(0, |n| n+s.query.len());
+            if from>=len { return None }
+            let at = from + line[from..].find(&s.query)?;
+            if at>=len { return None }
+            at
+        };
+        let start = line[..at].encode_utf16().count() as u32;
+        let mut end = at+s.query.len();
+        let mut k = i;
+        while end > self.text(k).len() { end -= self.text(k).len(); k += 1; }
+        Some((at,(i,start),(k,self.text(k)[..end].encode_utf16().count() as u32)))
     }
 
     pub fn searching(&self) -> bool { self.search.is_some() }
 
     // 分段查找，每段结束都把执行权交回窗口消息循环。
     pub fn search_slice(&mut self) -> Option<bool> {
-        let (query,mut next,mut left) = self.search.take()?;
+        let mut s = self.search.take()?;
         let start = std::time::Instant::now();
-        while left > 0 {
-            let i = next % self.order.len();
-            let text = self.text(i);
-            if let Some(at) = text.find(&query) {
-                let from = text[..at].encode_utf16().count() as u32;
-                self.select = Some(((i,from),(i,from+query.encode_utf16().count() as u32)));
+        while s.remaining > 0 {
+            let i = s.next;
+            let hit = self.find_in(i,&s);
+            if self.history.cache_error { return Some(false) }
+            if let Some((at,from,to)) = hit {
                 self.jump(i);
+                self.select = Some((from,to));
+                self.last_match = Some((s.query,i,at));
+                self.centered = true;
                 let current = self.history.questions.partition_point(|(n,_)| *n <= self.order[i].0);
-                self.nav_top = current.saturating_sub(3);
+                self.nav_top = current.saturating_sub(1+self.nav_count()/2);
                 return Some(true)
             }
-            next += 1;
-            left -= 1;
-            if left % 128 == 0 && start.elapsed().as_millis() >= 2 {
-                self.search = Some((query,next,left));
+            s.skip = None;
+            s.next = if s.reverse { i.checked_sub(1).unwrap_or(self.order.len()-1) } else { (i+1)%self.order.len() };
+            s.remaining -= 1;
+            if s.remaining % 128 == 0 && start.elapsed().as_millis() >= 2 {
+                self.search = Some(s);
                 return None
             }
         }
@@ -389,6 +495,52 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_continues_inside_the_same_line_and_across_wrapped_parts() {
+        let line = format!("匹配匹配{}BC","a".repeat(4083));
+        let json = format!(r#"{{"role":"assistant","content":"{line}"}}"#);
+        let mut r = Reader::new(crate::history::parse(json.as_bytes(),None).unwrap());
+        for col in [0,2,0] {
+            r.start_search("匹配".into());
+            while r.searching() { r.search_slice(); }
+            assert_eq!(r.select.unwrap().0,(1,col));
+        }
+        r.start_search("BC".into());
+        while r.searching() { r.search_slice(); }
+        assert_eq!(r.selected(),"BC");
+        r.select = Some(((1,0),(2,1)));
+        assert_eq!(r.selected(),line);
+    }
+
+    #[test]
+    fn center_uses_wrapped_glyph_after_resize_and_stops_when_user_scrolls() {
+        let fonts = Fonts::new().unwrap();
+        let data = format!(r#"{{"role":"assistant","content":"{}目标{}"}}"#, "前文".repeat(150), "后文".repeat(170));
+        let mut r = Reader::new(crate::history::parse(data.as_bytes(),None).unwrap());
+        r.start_search("目标".into());
+        while r.searching() { r.search_slice(); }
+        for (w,h) in [(720.,420.),(330.,540.),(960.,300.)] {
+            r.width = w;
+            r.height = h;
+            r.cache.clear();
+            r.layout(&fonts).unwrap();
+            let y = r.visible.iter().find(|(i,_)| *i==1).unwrap().1;
+            assert!((y+r.cache[&1].glyph_center(300)-h/2.).abs()<1.);
+        }
+        r.scroll(30.);
+        r.layout(&fonts).unwrap();
+        assert!(!r.centered);
+    }
+
+    #[test]
+    fn blank_space_below_questions_is_not_a_hidden_target() {
+        let mut r = Reader::new(History::demo(5));
+        r.height = 126.;
+        r.nav = NAV;
+        r.down(32.,HEADER+122.);
+        assert_eq!(r.first,0);
+    }
 
     #[test]
     fn viewport_selection_and_expansion() {

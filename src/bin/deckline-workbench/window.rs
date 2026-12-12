@@ -28,6 +28,7 @@ struct App {
     selecting: bool,
     seeking: bool,
     loading: Option<Receiver<std::result::Result<(History,String),String>>>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     details: Option<Receiver<(usize,std::result::Result<Vec<history::Row>,String>)>>,
 }
 
@@ -39,18 +40,21 @@ impl App {
         Ok(Self {
             gfx, surface, fonts: Fonts::new()?, size: (1,1), scale: 1.,
             reader: Reader::new(History::demo(120)), name: "排版示例 · 120 轮".into(), info: String::new(),
-            search: false, query: Vec::new(), selecting: false, seeking: false, loading: None, details: None,
+            search: false, query: Vec::new(), selecting: false, seeking: false, loading: None, details: None, cancel: Default::default(),
         })
     }
 
     fn open(&mut self, hwnd: HWND, path: PathBuf) {
+        self.cancel.store(true,std::sync::atomic::Ordering::Relaxed);
+        self.cancel = Default::default();
+        let cancel = self.cancel.clone();
         let (tx,rx) = mpsc::channel();
         self.loading = Some(rx);
         self.info = "正在读取本地记录…".into();
         let handle = hwnd.0 as usize;
         std::thread::spawn(move || {
             let t = Instant::now();
-            let result = history::read(&path).map(|h| {
+            let result = history::read(&path,&cancel).map(|h| {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 (h, format!("{name}   ·   {} ms", t.elapsed().as_millis()))
             });
@@ -116,8 +120,8 @@ impl App {
         p.fill(0.,h-FOOT,w,1.,LINE);
         let his = &self.reader.history;
         let stats = format!("{} 条提问     {} 次操作     {} 次配对", his.questions.len(),his.calls,his.paired);
-        let tip = if self.reader.searching() { "正在搜索…".into() } else if !self.info.is_empty() { self.info.clone() } else if his.invalid > 0 { format!("已跳过 {} 行损坏记录",his.invalid) }
-            else if self.search { "回车找下一条    Esc 退出".into() } else { "拖入 JSONL    ·    Ctrl+O 打开    ·    Ctrl+C 复制".into() };
+        let tip = if his.cache_error { "正文缓存读取失败，请重新打开记录".into() } else if self.reader.searching() { "正在搜索…".into() } else if !self.info.is_empty() { self.info.clone() } else if his.invalid > 0 { format!("已跳过 {} 行损坏记录",his.invalid) }
+            else if self.search { "回车下一处    Shift+回车上一处    Esc 退出".into() } else { "拖入 JSONL    ·    Ctrl+O 打开    ·    Ctrl+C 复制".into() };
         p.label(16.,h-26.,278.,&stats,&f.small,MUTED);
         p.label(292.,h-26.,w-304.,&tip,&f.small,if self.info.is_empty() && his.invalid == 0 { MUTED } else { ACCENT });
         unsafe { dc.EndDraw(None,None)?; }
@@ -154,9 +158,7 @@ impl App {
                 unsafe { let _ = ScreenToClient(hwnd,&mut pos); }
                 let ticks = (wp.0 >> 16) as i16 as f32 / 120.;
                 if (pos.x as f32) < self.reader.nav*self.scale {
-                    let fit = ((h-HEADER-FOOT-44.)/36.).max(1.) as usize;
-                    let max = self.reader.history.questions.len().saturating_sub(fit);
-                    self.reader.nav_top = self.reader.nav_top.saturating_add_signed((-ticks*3.).round() as isize).min(max);
+                    self.reader.nav_scroll((-ticks*3.).round() as isize);
                 } else { self.reader.scroll(-ticks*78.); }
             }
             WM_LBUTTONDOWN => {
@@ -170,7 +172,7 @@ impl App {
                     if self.seeking { self.reader.seek(y); }
                     else {
                         self.selecting = self.reader.down(x,y);
-                        if let Some(index) = self.reader.requested.take() {
+                        if let Some(index) = self.reader.requested.take() && self.details.is_none() {
                             let output = self.reader.history.outputs[&index].clone();
                             let (tx,rx) = mpsc::channel();
                             self.details = Some(rx);
@@ -206,7 +208,7 @@ impl App {
                     }
                     0x1b => { self.search = false; self.query.clear(); self.reader.start_search(String::new()); }
                     0x0d | 0x72 if !self.query.is_empty() => {
-                        self.reader.start_search(String::from_utf16_lossy(&self.query));
+                        self.reader.find(String::from_utf16_lossy(&self.query),unsafe { GetKeyState(VK_SHIFT.0 as i32)<0 });
                     }
                     0x24 => self.reader.jump(0),
                     0x23 => self.reader.tail(),

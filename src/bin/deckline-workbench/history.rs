@@ -1,5 +1,7 @@
 //! 本地记录的显示模型。按行读取，只保留可见消息和操作内容，不保留图片编码、系统指令或推理。
 use crate::json::Json;
+#[path = "pages.rs"]
+mod pages;
 use std::{collections::HashMap, fs::File, hash::{DefaultHasher, Hash, Hasher}, io::{BufRead, BufReader, Read, Seek, SeekFrom}, path::{Path, PathBuf}, sync::Arc};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -10,6 +12,7 @@ pub enum Kind {
 #[derive(Debug)]
 pub struct Row {
     pub kind: Kind,
+    pub continued: bool,
     pub text: String,
     pub details: Option<Vec<Row>>,
 }
@@ -17,7 +20,8 @@ pub struct Row {
 #[derive(Default)]
 pub struct History {
     pub rows: Vec<Row>,
-    pub pages: crate::pages::Pages,
+    pages: pages::Pages,
+    pub cache_error: bool,
     pub outputs: HashMap<usize, Output>,
     pub questions: Vec<(usize, String)>,
     pub calls: usize,
@@ -25,14 +29,17 @@ pub struct History {
     pub invalid: usize,
 }
 
-// 折叠的输出只存位置。原文件被覆盖后拒绝拿新内容替换旧记录。
+// 折叠时只留操作和返回值的位置，不把整份脚本或补丁常驻内存。
+#[derive(Clone,Default)]
+pub struct Output(Vec<Segment>);
+
 #[derive(Clone)]
-pub struct Output {
+struct Segment {
     path: Arc<PathBuf>,
     start: u64,
     bytes: usize,
     fingerprint: u64,
-    pub original: usize,
+    input: bool,
 }
 
 fn fingerprint(line: &str) -> u64 {
@@ -43,6 +50,14 @@ fn fingerprint(line: &str) -> u64 {
 
 impl Output {
     pub fn load(&self) -> Result<Vec<Row>, String> {
+        let mut rows = Vec::new();
+        for segment in &self.0 { rows.extend(segment.load()?); }
+        Ok(rows)
+    }
+}
+
+impl Segment {
+    fn load(&self) -> Result<Vec<Row>, String> {
         let mut file = File::open(&*self.path).map_err(|e| format!("无法打开原记录 · {e}"))?;
         let mut buf = vec![0; self.bytes];
         file.seek(SeekFrom::Start(self.start)).and_then(|_| file.read_exact(&mut buf)).map_err(|e| format!("读取输出失败 · {e}"))?;
@@ -50,6 +65,7 @@ impl Output {
         if fingerprint(s) != self.fingerprint { return Err("原记录已改变，请重新打开".into()) }
         let obj = record(s.trim_start_matches('\u{feff}').trim()).ok_or("无法解析输出")?;
         let p = if obj.get("type").str() == Some("response_item") { obj.get("payload") } else { &obj };
+        if self.input { return Ok(detail_rows("操作",p.get("input").str().or_else(|| p.get("arguments").str()).unwrap_or(""))) }
         Ok(detail_rows("返回内容",&content(p.get("output"),false)))
     }
 }
@@ -62,9 +78,15 @@ fn detail_rows(label: &str, body: &str) -> Vec<Row> {
 }
 
 impl History {
+    pub fn text(&mut self, n: usize) -> &str {
+        if let Some(text) = self.pages.text(&self.rows,n) { return text }
+        self.cache_error = true;
+        ""
+    }
+
     fn push(&mut self, kind: Kind, text: impl Into<String>) -> usize {
         let index = self.rows.len();
-        self.rows.push(Row { kind, text: text.into(), details: None });
+        self.rows.push(Row { kind, continued: false, text: text.into(), details: None });
         index
     }
 
@@ -121,12 +143,14 @@ impl History {
 
     // 避免整段超长输出交给一个 DirectWrite 布局。分界处不切断 UTF-8 字符。
     fn line(&mut self, kind: Kind, mut line: &str) {
+        let first = self.rows.len();
         while line.len() > 4096 {
             let end = line.floor_char_boundary(4096);
             self.push(kind, &line[..end]);
             line = &line[end..];
         }
         self.push(kind, line);
+        for part in &mut self.rows[first+1..] { part.continued = true; }
     }
 
     fn detail(&mut self, index: usize, label: &str, body: &str) {
@@ -181,22 +205,26 @@ fn record(s: &str) -> Option<Json> {
     Json::parse(s)
 }
 
-pub fn read(path: &Path) -> Result<History, String> {
+pub fn read(path: &Path, cancelled: &std::sync::atomic::AtomicBool) -> Result<History, String> {
     let file = File::open(path).map_err(|e| format!("无法打开文件 · {e}"))?;
-    parse(BufReader::new(file),Some(Arc::new(path.to_owned()))).map_err(|e| format!("读取失败 · {e}"))
+    parse(BufReader::new(file),Some((Arc::new(path.to_owned()),cancelled))).map_err(|e| format!("读取失败 · {e}"))
 }
 
-pub(super) fn parse(mut input: impl BufRead, path: Option<Arc<PathBuf>>) -> std::io::Result<History> {
+pub(super) fn parse(mut input: impl BufRead, source: Option<(Arc<PathBuf>, &std::sync::atomic::AtomicBool)>) -> std::io::Result<History> {
     let mut h = History::default();
     let mut pending = HashMap::new();
-    let mut line = String::new();
+    let mut raw = Vec::new();
     let mut offset = 0;
     loop {
-        line.clear();
+        if source.as_ref().is_some_and(|(_,stop)| stop.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(std::io::ErrorKind::Interrupted.into())
+        }
+        raw.clear();
         let start = offset;
-        let bytes = input.read_line(&mut line)?;
+        let bytes = input.read_until(b'\n',&mut raw)?;
         if bytes == 0 { break }
         offset += bytes as u64;
+        let Ok(line) = std::str::from_utf8(&raw) else { h.invalid += 1; continue };
         let s = line.trim_start_matches('\u{feff}').trim();
         if s.is_empty() { continue }
         let Some(obj) = record(s) else { h.invalid += 1; continue };
@@ -221,7 +249,10 @@ pub(super) fn parse(mut input: impl BufRead, path: Option<Arc<PathBuf>>) -> std:
                     _ => name,
                 };
                 let idx = h.push(Kind::Tool, format!("{title}    ·    未见返回"));
-                h.detail(idx, "操作", data);
+                if let Some((path,_)) = &source {
+                    h.rows[idx].details = Some(Vec::new());
+                    h.outputs.entry(idx).or_default().0.push(Segment { path: path.clone(), start, bytes, fingerprint: fingerprint(line), input: true });
+                } else { h.detail(idx, "操作", data); }
                 if !id.is_empty() { pending.insert(id.to_owned(), idx); }
                 h.calls += 1;
             }
@@ -232,9 +263,9 @@ pub(super) fn parse(mut input: impl BufRead, path: Option<Arc<PathBuf>>) -> std:
                     h.rows[idx].text = format!("{name}已返回");
                     idx
                 } else { h.push(Kind::Tool, "工具输出    ·    未见对应操作") };
-                if let Some(path) = &path {
-                    let original = h.rows[idx].details.get_or_insert_with(Vec::new).len();
-                    h.outputs.insert(idx,Output { path: path.clone(), start, bytes, fingerprint: fingerprint(&line), original });
+                if let Some((path,_)) = &source {
+                    h.rows[idx].details.get_or_insert_with(Vec::new);
+                    h.outputs.entry(idx).or_default().0.push(Segment { path: path.clone(), start, bytes, fingerprint: fingerprint(line), input: false });
                 } else {
                     h.detail(idx, "返回内容", &content(p.get("output"), false));
                 }
@@ -258,6 +289,13 @@ pub(super) fn parse(mut input: impl BufRead, path: Option<Arc<PathBuf>>) -> std:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn damaged_encoding_does_not_hide_other_messages() {
+        let data = b"{\"role\":\"user\",\"content\":\"one\"}\n\xff\n{\"role\":\"user\",\"content\":\"two\"}";
+        let h = parse(&data[..],None).unwrap();
+        assert_eq!((h.questions.len(),h.invalid),(2,1));
+    }
 
     #[test]
     fn pairs_interleaved_calls_and_discards_context() {

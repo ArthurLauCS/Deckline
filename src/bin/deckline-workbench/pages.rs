@@ -67,16 +67,16 @@ impl Pages {
         }
     }
 
-    pub fn text<'a>(&'a mut self, rows: &'a [Row], i: usize) -> &'a str {
+    pub fn text<'a>(&'a mut self, rows: &'a [Row], i: usize) -> Option<&'a str> {
         let n = i/ROWS;
-        let Some(Some(page)) = self.packed.get(n) else { return &rows[i].text };
-        if rows[i].kind == Kind::Tool { return &rows[i].text }
+        let Some(Some(page)) = self.packed.get(n) else { return Some(&rows[i].text) };
+        if rows[i].kind == Kind::Tool { return Some(&rows[i].text) }
         if self.hot.as_ref().map(|(j,_)| *j) != Some(n) {
-            let Some(data) = page.unpack() else { return "读取正文缓存失败，请重新打开记录" };
+            let data = page.unpack()?;
             self.hot = Some((n,data));
         }
         let k = i%ROWS;
-        &self.hot.as_ref().unwrap().1[page.offsets[k] as usize..page.offsets[k+1] as usize]
+        self.hot.as_ref()?.1.get(page.offsets[k] as usize..page.offsets[k+1] as usize)
     }
 }
 
@@ -90,13 +90,13 @@ mod tests {
         let mut rows = Vec::new();
         let text = |i| format!("第 {i} 行 · 你好 😀 {}", "中文和代码 code() ".repeat(15));
         for i in 0..(ROWS*4+3) {
-            rows.push(Row { kind: if i==5 { Kind::Tool } else { Kind::Text }, text: text(i), details: None });
+            rows.push(Row { kind: if i==5 { Kind::Tool } else { Kind::Text }, continued: false, text: text(i), details: None });
             pages.seal(&mut rows);
         }
         assert!(pages.packed.iter().all(Option::is_some));
         rows[5].text = "已返回".into();
         for i in (0..rows.len()).rev() {
-            assert_eq!(pages.text(&rows,i), if i==5 { "已返回".to_string() } else { text(i) });
+            assert_eq!(pages.text(&rows,i).unwrap(), if i==5 { "已返回".to_string() } else { text(i) });
         }
     }
 }

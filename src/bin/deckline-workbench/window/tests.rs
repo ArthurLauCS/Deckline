@@ -7,7 +7,7 @@ use std::{time::Duration, thread, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 fn local_record() {
     let file = std::env::var_os("DECKLINE_REPLAY").unwrap();
     let start = Instant::now();
-    let h = history::read(&PathBuf::from(file)).unwrap();
+    let h = history::read(&PathBuf::from(file),&AtomicBool::new(false)).unwrap();
     eprintln!("read={:?} prompts={} calls={} pairs={} invalid={} rows={}",start.elapsed(),h.questions.len(),h.calls,h.paired,h.invalid,h.rows.len());
     assert!(!h.questions.is_empty());
     let t = Instant::now();

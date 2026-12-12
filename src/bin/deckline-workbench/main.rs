@@ -10,7 +10,6 @@ mod theme;
 #[path = "../../json.rs"]
 mod json;
 mod history;
-mod pages;
 mod reader;
 mod style;
 mod window;
