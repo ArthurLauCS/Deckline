@@ -8,6 +8,7 @@ pub(super) const POLL: usize = 2;
 
 #[derive(Default)]
 struct Note {
+    next:Option<crate::codex::usage::Settings>,
     draft: String,
     query: String,
     question: Option<usize>,
@@ -18,7 +19,7 @@ pub(super) struct Chat {
     pub busy: bool,
     pub stopping: bool,
     pub status: String,
-    pub model: String,
+    pub meter: meter::Meter,
     pub temporary: bool,
     pub review: bool,
     pub tasks: tasks::Tasks,
@@ -43,7 +44,7 @@ impl Chat {
 
     pub fn new() -> Self {
         Self {
-            active:false, busy:false, stopping:false, status:"发送时连接中文版 Codex".into(), model:String::new(), client:None,
+            active:false, busy:false, stopping:false, status:"发送或查看模型时连接 Codex".into(), meter:Default::default(), client:None,
             review:false,tasks:Default::default(),
             parked:Reader::new(History::welcome(false)), draft:String::new(), query:String::new(), follow:false,
             temporary:false,menu:false,loading:false,entries:Vec::new(),top:0,id:String::new(),notes:HashMap::new(),disconnected:false,
@@ -56,14 +57,16 @@ impl Chat {
 }
 
 impl App {
-    pub(super) fn change_thread(&mut self, id: String, model: String, history: History, temporary: bool) {
+    pub(super) fn change_thread(&mut self, id: String, model: String, mut history: History, temporary: bool) {
         let chat = &mut self.chat;
         if !chat.temporary || chat.id.is_empty() {
             chat.notes.insert(chat.id.clone(),Note {
+                next:chat.meter.next.take(),
                 draft:self.draft.text(),query:self.search.text(),question:self.reader.reading_question(),
             });
         }
         let note = chat.notes.remove(&id).unwrap_or_default();
+        chat.meter.reset(std::mem::take(&mut history.last),model,note.next);
         self.draft.replace(&note.draft);
         self.search.replace(&note.query);
         self.reader = Reader::new(history);
@@ -75,7 +78,6 @@ impl App {
         chat.review=false;
         chat.tasks=Default::default();
         self.answer.clear();
-        chat.model = model;
         chat.temporary = temporary;
         chat.disconnected = false;
         chat.menu = false;
@@ -98,6 +100,7 @@ impl App {
     }
 
     pub(super) fn browse(&mut self, hwnd: HWND, id: Option<String>) {
+        self.chat.meter.close();
         self.chat.tasks.save_answer(&self.answer);
         self.chat.tasks.close();
         if self.chat.loading || self.chat.busy || self.details.is_some() {
@@ -128,6 +131,8 @@ impl App {
         };
         if !sent {
             chat.loading=false;
+            chat.meter.loading=false;
+            chat.meter.stale=true;
             chat.client=None;
             chat.disconnected=!chat.id.is_empty();
             chat.status="服务已退出，请重新打开会话列表".into();
@@ -144,6 +149,7 @@ impl App {
         }
         let chat = &mut self.chat;
         chat.menu = false;
+        chat.meter.close();
         chat.tasks.save_answer(&self.answer);
         chat.tasks.close();
         std::mem::swap(&mut self.reader,&mut chat.parked);
@@ -181,15 +187,16 @@ impl App {
             return
         }
         let client = self.chat.client.get_or_insert_with(Client::start);
-        if !client.send(prompt.clone(),self.chat.temporary,self.chat.review) {
+        if !client.send(prompt.clone(),self.chat.temporary,self.chat.review,self.chat.meter.next.clone()) {
             self.chat.client = None;
-            self.chat.model.clear();
+            self.chat.meter.loading=false;
             self.chat.disconnected = !self.chat.id.is_empty();
             self.chat.status = "连接已断开，请从会话列表恢复或新建".into();
             unsafe { let _ = KillTimer(Some(hwnd),POLL); }
             return
         }
         let first = self.chat.id.is_empty();
+        self.chat.meter.begin();
         self.chat.tasks=Default::default();
         self.reader.begin(&prompt,"Codex");
         self.chat.busy = true;
@@ -201,8 +208,8 @@ impl App {
     }
 
     pub(super) fn poll(&mut self, hwnd: HWND) -> bool {
-        if !self.chat.busy && !self.chat.loading { return false }
-        let mut update = false;
+        if !self.chat.busy && !self.chat.loading && !self.chat.meter.loading { return false }
+        let mut update = self.chat.meter.tick() && self.chat.active;
         let mut stopped = false;
         let running = self.chat.busy;
         let mut text = String::new();
@@ -216,6 +223,30 @@ impl App {
             };
             let chat = &mut self.chat;
             match event {
+                Event::Models(models) => {
+                    if matches!(chat.meter.tab,meter::Tab::Effort(_)) { chat.meter.tab=meter::Tab::Models; }
+                    chat.meter.models=models;
+                }
+                Event::Defaults(defaults) => chat.meter.defaults=defaults,
+                Event::Limits(snapshot) => {
+                    chat.meter.stale=snapshot.is_none();
+                    if let Some(limits)=snapshot { chat.meter.limits=limits; }
+                }
+                Event::Rolling(update) => chat.meter.limits.merge(update),
+                Event::Inspected => {
+                    chat.meter.loading=false;
+                    if !chat.busy && chat.id.is_empty() && !chat.loading {
+                        chat.status=if chat.meter.stale { "额度未刷新，可稍后重试" } else { "发送时新建会话" }.into();
+                    }
+                }
+                Event::Usage(usage) => chat.meter.last.tokens=Some(usage),
+                Event::Duration(ms) => chat.meter.last.duration=Some(ms),
+                Event::Rerouted(model) => chat.meter.routed=model,
+                Event::Settings(actual) => {
+                    if chat.meter.confirm(actual) && chat.active {
+                        self.info="服务返回的设置与选择不同，已显示实际设置".into();
+                    }
+                }
                 Event::Request(request,history) => {
                     chat.tasks.push(request,*history);
                 }
@@ -234,13 +265,13 @@ impl App {
                 Event::NotLoaded(e) => { chat.loading=false; chat.status=e; }
                 Event::Restored { id,model,history } => {
                     chat.loading = false;
-                    unsafe { let _ = KillTimer(Some(hwnd),POLL); }
+                    if !chat.meter.loading { unsafe { let _ = KillTimer(Some(hwnd),POLL); } }
                     self.change_thread(id,model,*history,false);
                     return true
                 }
-                Event::Ready { model,id } => {
+                Event::Ready { model,effort,id } => {
                     chat.id = id;
-                    chat.model = model;
+                    chat.meter.last.settings=crate::codex::usage::Settings { model,effort };
                     if !chat.stopping { chat.status = "已连接，正在发送…".into(); }
                 }
                 Event::Running => if !chat.stopping { chat.status = "正在处理…".into(); },
@@ -274,12 +305,13 @@ impl App {
                     if chat.busy { text.push_str(&format!("\n连接失败 · {error}")); }
                     chat.busy=false;
                     chat.client=None;
-                    chat.model.clear();
+                    chat.meter.loading=false;
+                    chat.meter.stale=true;
                     chat.status=format!("连接失败 · {error}");
                 }
             }
             update=true;
-            if !chat.busy && !chat.loading {
+            if !chat.busy && !chat.loading && !chat.meter.loading {
                 chat.stopping=false;
                 unsafe { let _ = KillTimer(Some(hwnd),POLL); }
                 break
@@ -288,6 +320,8 @@ impl App {
         let (reader,follow) = if self.chat.active { (&mut self.reader,self.follow) } else { (&mut self.chat.parked,self.chat.follow) };
         if !text.is_empty() { update |= reader.append(&text,follow); }
         if running && !self.chat.busy {
+            self.chat.meter.finish();
+            self.chat.stopping=false;
             reader.finish(stopped);
             self.chat.tasks.finish();
             self.answer.clear();

@@ -30,6 +30,7 @@ mod edit;
 mod chat;
 mod sessions;
 mod tasks;
+mod meter;
 #[cfg(test)]
 mod tests;
 thread_local! { static APP: RefCell<Option<App>> = const { RefCell::new(None) }; }
@@ -181,10 +182,13 @@ impl App {
         let result = if self.chat.menu {
             self.sessions(&p,w,h);
             Ok(())
+        } else if self.chat.meter.open() {
+            self.chat.meter.draw(&p,w,h-bar,self.chat.busy);
+            Ok(())
         } else if let Some(reader)=self.chat.tasks.reader() {
             reader.draw_rows(&p,w,h-COMPOSER-bar)
         } else { self.reader.draw(&p,w,h-COMPOSER-bar) };
-        if result.is_ok() && !self.chat.menu && !self.chat.tasks.open() { self.follow = self.reader.following(); }
+        if result.is_ok() && !self.chat.menu && !self.chat.tasks.open() && !self.chat.meter.open() { self.follow = self.reader.following(); }
         let f = &self.fonts;
         p.fill(0.,0.,w,HEADER,PANEL);
         p.fill(0.,HEADER-1.,w,1.,LINE);
@@ -200,7 +204,7 @@ impl App {
             if on { p.fill(x,38.,78.,1.,ACCENT); }
         }
         if w > 770. {
-            let title = if live { if self.chat.model.is_empty() { if self.chat.review { "逐次审批" } else if self.chat.temporary { "只读临时会话" } else { "只读会话" } } else { &self.chat.model } } else { &self.name };
+            let title = if live { if self.chat.review { "逐次审批" } else if self.chat.temporary { "只读临时会话" } else { "只读会话" } } else { &self.name };
             p.label(302.,14.,w-672.,title,&f.small,MUTED);
         }
         let searching = unsafe { GetFocus() == self.search.hwnd };
@@ -244,15 +248,20 @@ impl App {
         } else if his.operations>0 {
             format!("{} 条提问     {} 项操作     {} 次调用",his.questions.len(),his.operations,his.calls)
         } else { format!("{} 条提问     {} 次调用     {} 次配对", his.questions.len(),his.calls,his.paired) };
-        let stats = if live { format!("Codex   ·   {}     {} 条提问",if self.chat.review { "逐次审批" } else if self.chat.temporary { "只读临时" } else { "只读保存" },his.questions.len()) } else { stats };
         let reading=self.chat.tasks.reader().unwrap_or(&mut self.reader);
         let tip = if reading.history.cache_error { "正文缓存读取失败，请重新打开记录".into() } else if reading.searching() { "正在搜索…".into() } else if !self.info.is_empty() { self.info.clone() } else if reading.history.invalid > 0 { format!("已跳过 {} 行损坏记录",reading.history.invalid) }
             else if searching { "回车下一处    Shift+回车上一处    Esc 退出".into() }
             else if live { pending.unwrap_or(&self.chat.status).to_owned() }
             else if self.replay.is_some() { if self.follow { "正在回放示例回复".into() } else { "后台回放中，点「末尾」继续跟随".into() } }
             else { "Ctrl+F 搜索    ·    拖入 JSONL    ·    Ctrl+O 打开".into() };
-        p.label(16.,h-26.,278.,&stats,&f.small,MUTED);
-        p.label(292.,h-26.,w-304.,&tip,&f.small,if self.info.is_empty() && reading.history.invalid == 0 { MUTED } else { ACCENT });
+        let color=if self.info.is_empty() && reading.history.invalid==0 { MUTED } else { ACCENT };
+        if live && !self.chat.menu {
+            let mode=if self.chat.review { "逐次审批" } else if self.chat.temporary { "只读临时" } else { "只读保存" };
+            self.chat.meter.footer(&p,w,h,&tip,color,mode);
+        } else {
+            p.label(16.,h-26.,278.,&stats,&f.small,MUTED);
+            p.label(292.,h-26.,w-304.,&tip,&f.small,color);
+        }
         unsafe { dc.EndDraw(None,None)?; }
         result?;
         self.gfx.present(&swap)
@@ -318,6 +327,7 @@ impl App {
                 self.chat.tasks.reader().unwrap_or(&mut self.reader).start_search(String::new());
                 self.info.clear();
             }
+            WM_COMMAND if lp.0==self.search.hwnd.0 as isize && wp.0>>16==0x100 => self.chat.meter.close(),
             WM_COMMAND if matches!(wp.0>>16,0x100|0x200) => {}
             DETAIL => {
                 if let Some(Ok(result)) = self.details.as_ref().map(|rx| rx.try_recv()) {
@@ -356,6 +366,8 @@ impl App {
                 let ticks = (wp.0 >> 16) as i16 as f32 / 120.;
                 if self.chat.menu {
                     self.scroll_sessions(h,(-ticks*3.).round() as isize);
+                } else if self.chat.meter.open() {
+                    self.chat.meter.scroll(h-self.task_bar(),(-ticks*3.).round() as isize,self.chat.busy);
                 } else if let Some(r)=self.chat.tasks.reader() {
                     r.scroll(-ticks*78.);
                 } else if (pos.x as f32) < self.reader.nav*self.scale {
@@ -369,7 +381,7 @@ impl App {
                     let tabs = if w>=650. { 124. } else { 28. };
                     if (tabs..tabs+78.).contains(&x) { self.switch(false); }
                     if (tabs+84. ..tabs+162.).contains(&x) { self.switch(true); }
-                    if (w-if w<650. { 307. } else { 358. } ..w-186.).contains(&x) { self.search.focus(true); }
+                    if (w-if w<650. { 307. } else { 358. } ..w-186.).contains(&x) { self.chat.meter.close(); self.search.focus(true); }
                     if (w-112. ..w-16.).contains(&x) {
                         if self.chat.active { self.browse(hwnd,None); } else { request_file(hwnd); }
                     }
@@ -379,7 +391,10 @@ impl App {
                 } else if self.chat.menu && y<h-FOOT-COMPOSER {
                     self.pick_session(hwnd,x,y,h);
                 } else if (h-FOOT-COMPOSER-self.task_bar() ..h-FOOT-COMPOSER).contains(&y) {
+                    self.chat.meter.close();
                     self.click_bar(x,w);
+                } else if y<h-FOOT-COMPOSER && self.chat.meter.open() {
+                    self.pick_meter(hwnd,x,y,w,h-self.task_bar());
                 } else if y<h-FOOT-COMPOSER && self.chat.tasks.open() {
                     if !self.choose_answer(x,y) && let Some(r)=self.chat.tasks.reader() {
                         self.seeking=x>=w-14.;
@@ -408,6 +423,9 @@ impl App {
                         if self.chat.menu { self.browse(hwnd,None); } else { self.submit(hwnd); }
                     }
                     else if x>self.reader.nav { self.draft.focus(false); }
+                } else if self.chat.active && !self.chat.menu {
+                    if (12. ..214.).contains(&x) { self.open_meter(hwnd,meter::Tab::Models,false); }
+                    if (w-meter::usage_width(w) ..w-12.).contains(&x) { self.open_meter(hwnd,meter::Tab::Usage,false); }
                 }
             }
             WM_MOUSEMOVE if self.selecting => self.chat.tasks.reader().unwrap_or(&mut self.reader).drag(x,y),
@@ -421,6 +439,16 @@ impl App {
             WM_KEYDOWN => {
                 self.info.clear();
                 let page = (h-HEADER-FOOT-COMPOSER-40.).max(24.);
+                if self.chat.meter.open() && (wp.0==0x72 || wp.0==0x46 && ctrl()) { self.chat.meter.close(); }
+                if self.chat.meter.open() {
+                    match wp.0 as u16 {
+                        0x1b => self.chat.meter.close(),
+                        0x21 | 0x26 => self.chat.meter.scroll(h-self.task_bar(),-1,self.chat.busy),
+                        0x22 | 0x28 => self.chat.meter.scroll(h-self.task_bar(),1,self.chat.busy),
+                        _ => return false,
+                    }
+                    return true
+                }
                 if self.chat.tasks.open() && wp.0==0x1b {
                     self.chat.tasks.save_answer(&self.answer);
                     self.chat.tasks.close();

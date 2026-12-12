@@ -24,6 +24,7 @@ pub struct Row {
 
 #[derive(Default)]
 pub struct History {
+    pub last: crate::codex::usage::LastTurn,
     pub rows: Vec<Row>,
     pages: pages::Pages,
     pub cache_error: bool,
@@ -444,6 +445,7 @@ pub(super) fn parse(mut input: impl BufRead, source: Option<(Arc<PathBuf>, &std:
         let s = line.trim_start_matches('\u{feff}').trim();
         if s.is_empty() { continue }
         let Some(obj) = record(s) else { h.invalid += 1; continue };
+        h.last.record(&obj);
         let segment = |input| source.as_ref().map(|(path,_)| Segment { path:path.clone(),start,bytes,fingerprint:fingerprint(line),input });
         // 本地记录把执行细节放在 item_completed，外层 exec 的返回只证明调用结束。
         if let Some(j) = structured(&obj) {

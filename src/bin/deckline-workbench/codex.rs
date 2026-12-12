@@ -3,6 +3,8 @@ use crate::{history::History, json::{Json,quote}};
 use crate::history::operation::{Operation,Stream};
 use std::{collections::HashMap,sync::Arc};
 mod requests;
+pub mod usage;
+use usage::{Limits,Model,Settings,Usage};
 pub use requests::{Plan,Reply,Request,RequestKind};
 use std::{
     env, io::{BufRead,BufReader,Write}, os::windows::process::CommandExt, path::PathBuf,
@@ -16,10 +18,20 @@ pub struct Entry {
     pub updated: u64,
     path: PathBuf,
     model: String,
+    effort: String,
 }
 
 pub enum Event {
-    Ready { model: String, id: String },
+    Ready { model: String, effort:String, id: String },
+    Models(Vec<Model>),
+    Defaults(Settings),
+    Limits(Option<Limits>),
+    Rolling(Limits),
+    Inspected,
+    Settings(Settings),
+    Rerouted(String),
+    Usage(Usage),
+    Duration(u64),
     Listed(Vec<Entry>),
     Restored { model: String, id: String, history: Box<History> },
     NotLoaded(String),
@@ -37,7 +49,8 @@ pub enum Event {
 }
 
 enum Input {
-    Prompt(String,bool,bool),
+    Prompt(String,bool,bool,Option<Settings>),
+    Inspect,
     Reply(Arc<Request>,Reply),
     List,
     Resume(String),
@@ -69,7 +82,10 @@ impl Client {
         Self { input,events,worker: Some(worker) }
     }
 
-    pub fn send(&self, text: String, temporary: bool, review: bool) -> bool { self.input.send(Input::Prompt(text,temporary,review)).is_ok() }
+    pub fn send(&self, text: String, temporary: bool, review: bool, settings:Option<Settings>) -> bool {
+        self.input.send(Input::Prompt(text,temporary,review,settings)).is_ok()
+    }
+    pub fn inspect(&self) -> bool { self.input.send(Input::Inspect).is_ok() }
     pub fn reply(&self, request: Arc<Request>, reply: Reply) -> bool { self.input.send(Input::Reply(request,reply)).is_ok() }
     pub fn list(&self) -> bool { self.input.send(Input::List).is_ok() }
     pub fn resume(&self, id: String) -> bool { self.input.send(Input::Resume(id)).is_ok() }
@@ -148,7 +164,7 @@ fn entry(t: &Json, cwd: &str) -> Option<Entry> {
     let name = if name.is_empty() { field(t,"preview").trim() } else { name };
     let title = if name.is_empty() { "未命名会话".into() } else { name.lines().next()?.chars().take(100).collect() };
     Some(Entry { id:field(t,"id").into(), title, updated:t.get("updatedAt").u64(),
-        path:PathBuf::from(field(t,"path")),model:field(t,"model").into() })
+        path:PathBuf::from(field(t,"path")),model:field(t,"model").into(),effort:field(t,"reasoningEffort").into() })
 }
 
 fn release(out: &mut ChildStdin, seq: &mut usize, id: &str) -> Result<(),String> {
@@ -191,6 +207,8 @@ impl Turn {
         if id!=self.id { return None }
         let item = p.get("item");
         match name {
+            "thread/tokenUsage/updated" => Usage::parse(p.get("tokenUsage")).map(Event::Usage),
+            "model/rerouted" => p.get("toModel").str().map(|m|Event::Rerouted(m.into())),
             "turn/plan/updated" => Some(Event::Plan(Plan::parse(p))),
             "item/agentMessage/delta" => self.text(field(p,"itemId"),field(p,"delta"),false),
             "item/completed" if field(item,"type")=="agentMessage" => self.text(field(item,"id"),field(item,"text"),true),
@@ -262,9 +280,22 @@ fn session(out: &mut ChildStdin, inbox: &Receiver<Input>, events: &Sender<Event>
     let mut list_id = None;
     let mut cursor = String::new();
     let mut entries: Vec<Entry> = Vec::new();
-    while let Ok(input) = inbox.recv() {
+    let mut inspect=usage::Inspect::default();
+    let mut verify=None;
+    let mut chosen=None;
+    loop {
+        let input=if let Some(deadline)=inspect.deadline {
+            let wait=deadline.saturating_duration_since(std::time::Instant::now());
+            if wait.is_zero() { inspect.expire(&emit); continue }
+            match inbox.recv_timeout(wait) {
+                Ok(input)=>input,
+                Err(mpsc::RecvTimeoutError::Timeout)=>{ inspect.expire(&emit); continue }
+                Err(mpsc::RecvTimeoutError::Disconnected)=>break,
+            }
+        } else if let Ok(input)=inbox.recv() { input } else { break };
         match input {
             Input::Quit => break,
+            Input::Inspect => inspect.schedule(),
             Input::Eof => return Err("Codex 服务已退出，请重新连接".into()),
             Input::List => {
                 entries.clear();
@@ -289,11 +320,12 @@ fn session(out: &mut ChildStdin, inbox: &Receiver<Input>, events: &Sender<Event>
                 }
                 // 浏览只打开选中的本地记录，直到实际发送才让服务重新加载上下文。
                 match History::from_rollout(&selected.path) {
-                    Ok(history) => {
+                    Ok(mut history) => {
                         release(out,&mut seq,&thread_id)?;
                         thread_id.clear();
                         resume = id.clone();
                         temporary = false;
+                        if !selected.effort.is_empty() { history.last.settings.effort=selected.effort.clone(); }
                         emit(Event::Restored { model:selected.model.clone(),id,history:Box::new(history) });
                     }
                     Err(e) => emit(Event::NotLoaded(e)),
@@ -304,11 +336,13 @@ fn session(out: &mut ChildStdin, inbox: &Receiver<Input>, events: &Sender<Event>
                     write(out,&line)?;
                 }
             }
-            Input::Prompt(text,temp,allow_review) => {
+            Input::Prompt(text,temp,allow_review,settings) => {
                 if prompt.is_some() || starting.is_some() || !turn.id.is_empty() { continue }
                 if !thread_id.is_empty() && review!=allow_review { return Err("审批方式已改变，请新建会话".into()) }
                 review=allow_review && resume.is_empty();
                 temporary = temp;
+                chosen=settings;
+                verify=None;
                 prompt = Some(text);
             }
             Input::Stop if prompt.is_some() => {
@@ -332,7 +366,12 @@ fn session(out: &mut ChildStdin, inbox: &Receiver<Input>, events: &Sender<Event>
                             write(out,&format!(r#"{{"id":{tag},"error":{{"code":-32601,"message":"Unsupported or inactive request"}}}}"#))?;
                             if ours && !stopping { emit(Event::Activity("不支持该请求或涉及敏感信息，未授权".into())); }
                         }
+                    } else if method=="account/rateLimits/updated" {
+                        if let Some(limits)=Limits::parse(p) { emit(Event::Rolling(limits)); }
                     } else if !thread_id.is_empty() && field(p,"threadId")==thread_id {
+                        if method=="thread/settings/updated" {
+                            emit(Event::Settings(Settings::from_thread(p.get("threadSettings"))));
+                        }
                         if method=="turn/started" && starting.is_some() && turn.id.is_empty() {
                             turn.id = field(p.get("turn"),"id").into();
                         }
@@ -352,6 +391,10 @@ fn session(out: &mut ChildStdin, inbox: &Receiver<Input>, events: &Sender<Event>
                                 }
                             }
                         }
+                        if method=="turn/completed" && !turn.id.is_empty() && field(p.get("turn"),"id")==turn.id
+                            && let Some(ms)=p.get("turn").get("durationMs").num().filter(|n|*n>=0.) {
+                            emit(Event::Duration(ms as u64));
+                        }
                         if let Some(mut event) = turn.notification(method,p) {
                             if method=="item/completed" && let Event::Tool(op)=&mut event { op.pack(&line); }
                             if turn.id.is_empty() { starting = None; stopping = false; interrupt = None; }
@@ -361,6 +404,15 @@ fn session(out: &mut ChildStdin, inbox: &Receiver<Input>, events: &Sender<Event>
                 } else if let Some(n) = id.num().map(|n|n as usize) {
                     let err = field(j.get("error"),"message");
                     let result = j.get("result");
+                    if inspect.handle(out,&mut seq,n,result,!matches!(j.get("error"),Json::Null),&emit)? { continue }
+                    if verify==Some(n) {
+                        verify=None;
+                        let t=result.get("thread");
+                        if !thread_id.is_empty() && field(t,"id")==thread_id {
+                            emit(Event::Settings(Settings::from_thread(t)));
+                        }
+                        continue
+                    }
                     if !matches!(j.get("error"),Json::Null) {
                         if n==1 { return Err(format!("Codex 初始化失败 · {err}")) }
                         if list_id==Some(n) {
@@ -421,17 +473,24 @@ fn session(out: &mut ChildStdin, inbox: &Receiver<Input>, events: &Sender<Event>
                         }
                         resume.clear();
                         thread_id = id.clone();
-                        emit(Event::Ready { model,id });
+                        emit(Event::Ready { model,effort:field(result,"reasoningEffort").into(),id });
                     } else if starting==Some(n) {
                         starting = None;
                         turn.id = field(result.get("turn"),"id").into();
                         if turn.id.is_empty() { return Err("服务未返回本轮编号".into()) }
                         emit(Event::Running);
+                        // 本机服务不一定推送 settings/updated。只读回元数据，不下载历史正文。
+                        if chosen.is_some() {
+                            seq+=1;
+                            verify=Some(seq);
+                            request(out,seq,"thread/read",&format!(r#"{{"threadId":{},"includeTurns":false}}"#,quote(&thread_id)))?;
+                        }
                     }
                 }
             }
         }
         if !initialized { continue }
+        if inspect.requested { inspect.start(out,&mut seq,cwd)?; }
         if listing && list_id.is_none() {
             seq += 1;
             list_id = Some(seq);
@@ -452,7 +511,8 @@ fn session(out: &mut ChildStdin, inbox: &Receiver<Input>, events: &Sender<Event>
             turn = Turn::default();
             seq += 1;
             starting = Some(seq);
-            request(out,seq,"turn/start",&format!(r#"{{"threadId":{},"input":[{{"type":"text","text":{},"text_elements":[]}}]}}"#,quote(&thread_id),quote(&text)))?;
+            let options=chosen.as_ref().map(Settings::overrides).unwrap_or_default();
+            request(out,seq,"turn/start",&format!(r#"{{"threadId":{}{options},"input":[{{"type":"text","text":{},"text_elements":[]}}]}}"#,quote(&thread_id),quote(&text)))?;
         }
         if stopping && !turn.id.is_empty() && interrupt.is_none() {
             seq += 1;
@@ -561,7 +621,7 @@ mod tests {
         let root=workspace().unwrap().join("target").join(format!("question-check-{}",std::process::id()));
         std::fs::create_dir(&root).unwrap();
         let c=Client::launch(Some(root.clone()));
-        assert!(c.send("空的临时测试目录。请先调用 request_user_input 工具询问我选红色还是蓝色，等我回答。收到后用 apply_patch 请求在当前目录新增 probe.txt 一行，内容是我选择的颜色。这是拒绝写入测试，收到拒绝后不重试，不调用其他工具，不读写其他文件，最后只回复所选颜色。".into(),true,true));
+        assert!(c.send("空的临时测试目录。请先调用 request_user_input 工具询问我选红色还是蓝色，等我回答。收到后用 apply_patch 请求在当前目录新增 probe.txt 一行，内容是我选择的颜色。这是拒绝写入测试，收到拒绝后不重试，不调用其他工具，不读写其他文件，最后只回复所选颜色。".into(),true,true,None));
         let (mut asked,mut declined,mut resolved,mut text)=(false,false,0,String::new());
         loop {
             match c.events.recv_timeout(Duration::from_secs(90)).expect("等待 Codex 回应") {
@@ -633,7 +693,7 @@ mod tests {
         if env::var("DECKLINE_LIVE_CODEX").as_deref()!=Ok("1") { return }
         let client=Client::start();
         let mut h=History::default();
-        assert!(client.send("工作台只读验证。请用命令工具分别执行 Get-Content Cargo.toml -TotalCount 2 和 exit 7，第二条用于验证退出码。不要写文件，不要联网，最后只回复完成。".into(),true,false));
+        assert!(client.send("工作台只读验证。请用命令工具分别执行 Get-Content Cargo.toml -TotalCount 2 和 exit 7，第二条用于验证退出码。不要写文件，不要联网，最后只回复完成。".into(),true,false,None));
         loop {
             match client.events.recv_timeout(Duration::from_secs(100)).unwrap() {
                 Event::Ready { model,.. } => eprintln!("model={model}"),
@@ -646,6 +706,56 @@ mod tests {
         client.shutdown();
         assert!(h.rows.iter().any(|r|r.state==State::Failed && r.text.contains("退出码 7")));
         assert!(h.outputs.iter().any(|(i,out)|h.rows[*i].state==State::Passed && out.load().unwrap().iter().any(|r|r.text=="[package]")));
+    }
+
+    #[test]
+    #[ignore = "显式设置 DECKLINE_LIVE_MODELS，读取当前账号模型与用量，在临时只读会话切换两轮"]
+    fn live_model_usage() {
+        if env::var("DECKLINE_LIVE_MODELS").as_deref()!=Ok("1") { return }
+        let c=Client::start();
+        assert!(c.inspect());
+        let next=||c.events.recv_timeout(Duration::from_secs(90)).expect("等待服务响应");
+        let mut models=Vec::new();
+        let mut quota=false;
+        loop {
+            match next() {
+                Event::Models(rows) => { eprintln!("models={}",rows.len()); models=rows; }
+                Event::Limits(Some(limits)) => {
+                    quota=limits.primary.is_some() || limits.secondary.is_some();
+                    eprintln!("quota={quota}");
+                }
+                Event::Defaults(cfg) => eprintln!("defaults={cfg:?}"),
+                Event::Inspected => break,
+                Event::Closed(e) => panic!("{e}"),
+                _ => {}
+            }
+        }
+        assert!(quota && models.len()>=2);
+        let mut thread=None;
+        for (model,effort) in models.iter().take(2).zip(["low","medium"]) {
+            assert!(model.efforts.iter().any(|e|e==effort));
+            let expected=Settings { model:model.id.clone(),effort:effort.into() };
+            assert!(c.send("仅做显示验证，请只回复收到，不使用工具。".into(),true,false,Some(expected.clone())));
+            let mut confirmed=false;
+            let mut usage=None;
+            let mut duration=None;
+            loop {
+                match next() {
+                    Event::Ready { id,.. } => { assert!(thread.replace(id).is_none()); }
+                    Event::Settings(s) => { eprintln!("read back {s:?}"); confirmed=s==expected; }
+                    Event::Rerouted(m) => eprintln!("routed={m}"),
+                    Event::Usage(stats) => usage=Some(stats),
+                    Event::Duration(ms) => duration=Some(ms),
+                    Event::Closed(e) | Event::Failed(e) => panic!("{e}"),
+                    Event::Done => break,
+                    _ => {}
+                }
+            }
+            let u=usage.unwrap();
+            eprintln!("context={:?}/{:?} total={:?} duration={duration:?}",u.context,u.window,u.total);
+            assert!(confirmed && u.context_percent().is_some() && u.total>=u.context && duration.is_some());
+        }
+        c.shutdown();
     }
 
     #[test]
@@ -686,14 +796,14 @@ mod tests {
             Event::Closed(s) | Event::NotLoaded(s) => panic!("{s}"),
             _ => panic!("未收到历史记录"),
         }
-        assert!(client.send("请仅回复本会话第一轮用户指定的验证词，不调用工具。".into(),false,false));
+        assert!(client.send("请仅回复本会话第一轮用户指定的验证词，不调用工具。".into(),false,false,None));
         let mut output = String::new();
         loop {
             match next() {
                 Event::Text(s) => output.push_str(&s),
                 Event::Ready {id:actual,..} => assert_eq!(actual,id),
                 Event::Done => break,
-                Event::Running | Event::Activity(_) => {}
+                Event::Running | Event::Activity(_) | Event::Usage(_) | Event::Duration(_) | Event::Settings(_) | Event::Rolling(_) => {}
                 Event::Closed(s) | Event::Failed(s) => panic!("{s}"),
                 _ => panic!("未在恢复的会话内续聊"),
             }
@@ -726,7 +836,7 @@ mod tests {
             "不要使用工具。仅回复我上一条指定的验证词。",
             "不要使用工具。按行列举一到一百的中文数字。",
         ].into_iter().enumerate() {
-            assert!(c.send(prompt.into(),true,false));
+            assert!(c.send(prompt.into(),true,false,None));
             let mut output = String::new();
             let mut chunks = 0;
             loop {
