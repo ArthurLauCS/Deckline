@@ -19,6 +19,37 @@ fn click(app:&mut App,hwnd:HWND,x:i32,y:i32) {
 }
 
 #[test]
+fn pending_answers_do_not_move_to_a_different_slot() {
+    let hwnd=create().unwrap();
+    let mut app=App::new(hwnd).unwrap();
+    app.switch(true);
+    let (a,h)=question();
+    app.chat.tasks.push(a.clone(),h);
+    app.chat.busy=true;
+    app.click_bar(50.,800.);
+    app.answer.replace("第一条尚未确认");
+    app.chat.tasks.edit_changed();
+    assert!(app.create_slot());
+    assert_eq!(app.badge(),"待处理 1");
+    assert!(app.answer.text().is_empty());
+    let (b,h)=question();
+    app.chat.tasks.push(b.clone(),h);
+    app.chat.busy=true;
+    app.click_bar(50.,800.);
+    app.answer.replace("第二条不同回答");
+    app.chat.tasks.edit_changed();
+    for (index,request,answer) in [(0,&a,"第一条尚未确认"),(1,&b,"第二条不同回答")] {
+        app.select_slot(index);
+        app.click_bar(50.,800.);
+        assert!(Arc::ptr_eq(request,&app.chat.tasks.queue[0].request));
+        assert_eq!(app.answer.text(),answer);
+        assert!(!app.chat.tasks.queue[0].sending);
+    }
+    drop(app);
+    unsafe { DestroyWindow(hwnd).unwrap(); }
+}
+
+#[test]
 fn navigate_requests_without_sending_or_losing_the_draft() {
     let hwnd=create().unwrap();
     let mut app=App::new(hwnd).unwrap();

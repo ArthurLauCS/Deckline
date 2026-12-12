@@ -77,7 +77,8 @@ impl Edit {
         let text = windows::core::HSTRING::from(value);
         unsafe {
             let _ = SetWindowTextW(self.hwnd,&text);
-            SendMessageW(self.hwnd,0xb1,Some(WPARAM(usize::MAX)),Some(LPARAM(-1)));
+            let end=GetWindowTextLengthW(self.hwnd) as u32;
+            self.select(end,end);
         }
     }
 

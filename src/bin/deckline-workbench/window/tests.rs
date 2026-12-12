@@ -44,6 +44,106 @@ fn report(label: &str, mut samples: Vec<u128>) {
 }
 
 #[test]
+#[ignore = "本机真实临时只读会话，四路同时生成、切换、输入、滚动和空闲资源复测"]
+fn live_workbench_parallel() {
+    if std::env::var("DECKLINE_LIVE_CODEX").as_deref()!=Ok("1") { return }
+    use resources::Processes;
+    let count=std::env::var("DECKLINE_STREAMS").ok().and_then(|s|s.parse::<usize>().ok()).unwrap_or(4).clamp(2,8);
+    let idle=std::env::var("DECKLINE_IDLE_SECONDS").ok().and_then(|s|s.parse::<u64>().ok()).unwrap_or(5);
+    let hwnd=create().unwrap();
+    let mut app=App::new(hwnd).unwrap();
+    app.switch(true);
+    app.draw(hwnd).unwrap();
+    let codes:Vec<_>=(0..count).map(|i|format!("DL{}",85270+i)).collect();
+    let mib=|s:&Processes|s.bytes as f64/1048576.;
+    let mut pid=0;
+    for round in 0..2 {
+        let start=Instant::now();
+        for (i,code) in codes.iter().enumerate() {
+            if round==0 {
+                if i>0 { app.create_slot(); }
+                app.fresh(true);
+                app.draft.replace(&format!("不要使用工具。请记住本会话的代号 {code}，第一行只输出代号，然后逐行输出从 1 到 60 的数字。"));
+            } else {
+                app.select_slot(i);
+                assert_eq!(app.draft.text(),format!("草稿{i}"));
+                app.draft.replace("禁止调用工具，单独回复上轮我给你的会话代号。");
+            }
+            app.submit(hwnd);
+            assert!(app.chat.busy,"{}",app.info);
+            app.draft.replace(&format!("草稿{i}"));
+        }
+        let mut peak=0usize;
+        let (mut scroll,mut typing,mut switching)=(Vec::new(),Vec::new(),Vec::new());
+        let mut frames=0;
+        let mut samples=Vec::new();
+        loop {
+            assert!(start.elapsed()<Duration::from_secs(150));
+            app.event(hwnd,WM_TIMER,WPARAM(chat::POLL),LPARAM(0));
+            let chats=std::iter::once(&app.chat).chain(app.sessions.others.iter());
+            let live=chats.clone().filter(|c|c.generating()).count();
+            peak=peak.max(live);
+            if !chats.clone().any(|c|c.polling()) { break }
+            pid=app.chat.client.as_ref().unwrap().pid();
+            if frames%50==0 && pid!=0 {
+                assert!(chats.clone().all(|c|c.client.as_ref().unwrap().pid()==pid));
+                samples.push(Processes::tree(pid).unwrap());
+            }
+            if live>=2 {
+                if frames%5==0 {
+                    let t=Instant::now();
+                    app.cycle(false);
+                    app.draw(hwnd).unwrap();
+                    app.gfx.finish().unwrap();
+                    switching.push(t.elapsed().as_micros());
+                }
+                let expected=format!("草稿{}",app.sessions.active);
+                assert_eq!(app.draft.text(),expected);
+                let t=Instant::now();
+                app.draft.insert("输");
+                app.draw(hwnd).unwrap();
+                app.gfx.finish().unwrap();
+                typing.push(t.elapsed().as_micros());
+                assert_eq!(app.draft.text(),format!("{expected}输"));
+                unsafe { SendMessageW(app.draft.hwnd,WM_CHAR,Some(WPARAM(8)),None); }
+                let t=Instant::now();
+                app.reader.scroll(if frames%2==0 { -78. } else { 78. });
+                app.draw(hwnd).unwrap();
+                app.gfx.finish().unwrap();
+                scroll.push(t.elapsed().as_micros());
+            }
+            frames+=1;
+            thread::sleep(Duration::from_millis(16));
+        }
+        eprintln!("round={round} active={peak} elapsed={:?} app={:.1}MiB tree_peak={:.1}MiB",start.elapsed(),mib(&Processes::app()),samples.iter().map(mib).fold(0.,f64::max));
+        assert!(peak>=2);
+        for (label,times) in [("switch",switching),("type",typing),("scroll",scroll)] { if !times.is_empty() { report(label,times); } }
+        let mut ids=std::collections::HashSet::new();
+        for (i,code) in codes.iter().enumerate() {
+            app.select_slot(i);
+            assert!(ids.insert(app.chat.id.clone()) && !app.chat.id.is_empty());
+            let rows=&app.reader.history.rows;
+            let last=rows.iter().rposition(|r|r.kind==history::Kind::Answer).unwrap();
+            let output=copy_rows(&rows[last+1..]);
+            assert!(output.contains(code) && !codes.iter().any(|s|s!=code && output.contains(s)),"会话 {i} · {}",app.chat.status);
+            assert_eq!(app.draft.text(),format!("草稿{i}"));
+        }
+        let first=Processes::tree(pid).unwrap();
+        let before=Processes::app();
+        let wait=if round==0 { idle } else { 2 };
+        thread::sleep(Duration::from_secs(wait));
+        let last=Processes::tree(pid).unwrap();
+        let after=Processes::app();
+        eprintln!("idle={wait}s app={:.1}->{:.1}MiB cpu={:.3}s tree={} {:.1}->{:.1}MiB cpu={:.3}s",mib(&before),mib(&after),after.seconds(&before),last.count,mib(&first),mib(&last),last.seconds(&first));
+    }
+    for c in &mut app.sessions.others { c.shutdown(); }
+    app.chat.shutdown();
+    assert!(Processes::tree(pid).is_none());
+    drop(app);
+    unsafe { DestroyWindow(hwnd).unwrap(); }
+}
+
+#[test]
 fn expanded_tool_uses_async_details_and_copies_soft_wraps_without_extra_breaks() {
     let hwnd=create().unwrap();
     let mut app=App::new(hwnd).unwrap();

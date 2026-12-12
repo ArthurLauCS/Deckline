@@ -1,6 +1,6 @@
 //! 复用当前窗口的 app-server。模型和额度按需读取，切换只随下一次发送交给当前会话。
 use super::*;
-use crate::codex::{Client,usage::{LastTurn,Limits,Model,Settings,Window}};
+use crate::codex::usage::{LastTurn,Limits,Model,Settings,Window};
 
 const TOP:f32=HEADER+48.;
 const ROW:f32=36.;
@@ -18,6 +18,7 @@ pub(super) enum Tab {
 
 #[derive(Default)]
 pub(super) struct Meter {
+    pub sample:resources::Sample,
     pub tab: Tab,
     pub loading: bool,
     pub models: Vec<Model>,
@@ -167,6 +168,13 @@ impl Meter {
         }
         if !self.routed.is_empty() { rows.push(("本轮实际路由".into(),self.routed.clone(),ACCENT)); }
         rows.push(("本轮耗时".into(),self.time(),TEXT));
+        if let Some(report)=&self.sample.result {
+            rows.push(("工作台".into(),report.app.clone(),TEXT));
+            rows.push(("Codex 合计".into(),report.service.clone(),POS));
+            rows.push(("资源采样".into(),"私有工作集 · 最近 1 秒 CPU · 点刷新重新采样".into(),MUTED));
+        } else {
+            rows.push(("资源占用".into(),if self.sample.pending() { "正在采样…" } else { "无法读取，请刷新重试" }.into(),MUTED));
+        }
         if let Some(u)=&self.last.tokens {
             rows.push(("上下文占用".into(),format!("{}    ·    {} / {} Token",percent(u.context_percent()),count(u.context),count(u.window)),LINK));
             rows.push(("输入缓存命中".into(),format!("{}    ·    {} / {} Token",percent(u.cache_percent()),count(u.cached),count(u.input)),POS));
@@ -282,21 +290,25 @@ impl App {
         self.files.close();
         self.chat.tasks.save_answer(&self.answer);
         self.chat.tasks.close();
+        self.connect();
         let chat=&mut self.chat;
         let meter=&mut chat.meter;
         meter.tab=tab;
         meter.top=0;
+        if tab==Tab::Usage && !meter.sample.pending() {
+            meter.sample.request(hwnd,chat.client.as_ref().unwrap().process());
+        }
         if meter.loading || !refresh && !meter.models.is_empty() && tab!=Tab::Usage { return }
         if unsafe { SetTimer(Some(hwnd),chat::POLL,16,None) }==0 { self.info="无法刷新，请重试".into(); return }
-        let client=chat.client.get_or_insert_with(Client::start);
+        let client=chat.client.as_ref().unwrap();
         meter.loading=client.inspect();
         if !meter.loading {
             self.info="服务已断开，无法读取模型和额度".into();
             if !chat.busy {
                 chat.client=None;
+                chat.listing=false;
                 chat.disconnected=!chat.id.is_empty();
                 meter.stale=true;
-                unsafe { let _=KillTimer(Some(hwnd),chat::POLL); }
             }
         }
     }

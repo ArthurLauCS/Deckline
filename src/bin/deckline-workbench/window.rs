@@ -15,6 +15,7 @@ const ATTACHED:u32=WM_APP+5;
 const PASTE:u32=WM_APP+6;
 const ADD:u32=WM_APP+7;
 const SYNC_BLOCKS:u32=WM_APP+8;
+const MEASURED:u32=WM_APP+9;
 const REPLAY: usize = 1;
 const COMPOSER: f32 = 88.;
 enum Detail {
@@ -36,12 +37,14 @@ mod chat;
 mod sessions;
 mod tasks;
 mod meter;
+mod resources;
 #[cfg(test)]
 mod tests;
 thread_local! { static APP: RefCell<Option<App>> = const { RefCell::new(None) }; }
 
 struct App {
     chat: chat::Chat,
+    sessions:sessions::Sessions,
     gfx: Gfx,
     surface: Surface,
     fonts: Fonts,
@@ -71,7 +74,7 @@ impl App {
         let draft=edit::Edit::new(hwnd,true)?;
         attachments::clipboard::hook(hwnd,draft.hwnd)?;
         Ok(Self {
-            chat: chat::Chat::new(),
+            chat: chat::Chat::new(),sessions:Default::default(),
             gfx, surface, fonts: Fonts::new()?, size: (1,1), scale: 1.,
             reader: Reader::new(History::demo(120)), name: "排版示例 · 120 轮".into(), info: String::new(),
             search: edit::Edit::new(hwnd,false)?, draft, files:Default::default(), replay: None, follow: false,
@@ -163,6 +166,7 @@ impl App {
     }
 
     fn draw(&mut self, hwnd: HWND) -> Result<()> {
+        if !self.chat.menu && !self.reader.refresh.is_empty() { self.refresh_detail(hwnd); }
         let mut rc = RECT::default();
         unsafe { GetClientRect(hwnd,&mut rc)?; }
         if rc.right <= 0 || rc.bottom <= 0 { return Ok(()) }
@@ -213,7 +217,8 @@ impl App {
         let tabs = if w>=650. { 124. } else { 28. };
         let live = self.chat.active;
         let pending=if self.chat.stopping { None } else { self.chat.tasks.pending() };
-        let tab=if pending.is_some() { "Codex ●" } else if self.chat.busy { "Codex ···" } else { "Codex" };
+        let badge=self.badge();
+        let tab=if !live && self.sessions.others.iter().any(|c|c.busy || c.unread) || !live && self.chat.unread { "Codex ●" } else if pending.is_some() { "Codex ●" } else if self.chat.busy { "Codex ···" } else { "Codex" };
         for (x,label,on) in [(tabs,"本地预览",!live),(tabs+84.,tab,live)] {
             p.fill(x,9.,78.,30.,if on { QUESTION } else { SURFACE });
             p.label(x+8.,14.,70.,label,&f.bold,if on || x>tabs && pending.is_some() { ACCENT } else { TEXT });
@@ -231,7 +236,7 @@ impl App {
         p.fill(w-178.,9.,58.,30.,SURFACE);
         p.label(w-162.,14.,48.,"末尾",&f.bold,TEXT);
         p.fill(w-112.,9.,96.,30.,QUESTION);
-        p.label(w-91.,14.,80.,if self.chat.menu { "返回对话" } else if live { "会话  ▾" } else { "打开记录" },&f.bold,ACCENT);
+        p.label(w-91.,14.,80.,if self.chat.menu { "返回对话" } else if live { &badge } else { "打开记录" },&f.bold,ACCENT);
         let y = h-COMPOSER-FOOT;
         if bar>strip { self.chat.tasks.bar(&p,y-bar,w); }
         if strip>0. { self.files.bar(&p,y-strip,w); }
@@ -333,6 +338,10 @@ impl App {
         let ctrl = || unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
         match msg {
             ATTACHED => self.poll_files(),
+            MEASURED => {
+                for chat in &mut self.sessions.others { chat.meter.sample.finish(); }
+                return self.chat.meter.sample.finish() && self.chat.active && self.chat.meter.tab==meter::Tab::Usage
+            }
             SYNC_BLOCKS => self.sync_blocks(),
             PASTE => self.info=self.paste(hwnd).err().unwrap_or_default(),
             LOADED => {
@@ -348,7 +357,7 @@ impl App {
             }
             WM_TIMER if wp.0==chat::POLL => {
                 let changed=self.poll(hwnd);
-                self.refresh_detail(hwnd);
+                if !self.chat.menu { self.refresh_detail(hwnd); }
                 return changed
             }
             WM_TIMER if wp.0==REPLAY => {
@@ -480,6 +489,7 @@ impl App {
                 self.seeking = false;
                 if msg == WM_LBUTTONUP { unsafe { let _ = ReleaseCapture(); } }
             }
+            WM_KEYDOWN if wp.0==9 && ctrl()=>self.cycle(unsafe { GetKeyState(VK_SHIFT.0 as i32)<0 }),
             WM_KEYDOWN => {
                 self.info.clear();
                 let page = (h-HEADER-FOOT-COMPOSER-40.).max(24.);
@@ -677,6 +687,7 @@ pub fn run() -> Result<()> {
                 match msg.wParam.0 {
                     0x0d if msg.hwnd==draft && ctrl => { SendMessageW(hwnd,SUBMIT,None,None); continue }
                     0x41 if ctrl => { SendMessageW(msg.hwnd,0xb1,Some(WPARAM(0)),Some(LPARAM(-1))); continue }
+                    0x09 if ctrl => msg.hwnd=hwnd,
                     0x09 => { let _ = SetFocus(Some(if msg.hwnd!=search { search } else if IsWindowVisible(answer).as_bool() { answer } else if IsWindowVisible(draft).as_bool() { draft } else { hwnd })); continue }
                     0x1b | 0x72 => msg.hwnd = hwnd,
                     0x0d if msg.hwnd==search => msg.hwnd = hwnd,
@@ -687,7 +698,7 @@ pub fn run() -> Result<()> {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        if let Some(mut app) = APP.with_borrow_mut(Option::take) { app.chat.shutdown(); }
+        if let Some(mut app) = APP.with_borrow_mut(Option::take) { for chat in &mut app.sessions.others { chat.shutdown(); } app.chat.shutdown(); }
         CoUninitialize();
         Ok(())
     }

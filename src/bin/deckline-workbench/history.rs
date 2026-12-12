@@ -135,7 +135,7 @@ impl History {
     pub fn welcome(temporary: bool) -> Self {
         let mut h = Self::default();
         h.push(Kind::Heading,if temporary { "Codex   /   只读临时会话" } else { "Codex   /   新会话 · 只读" });
-        h.push(Kind::Text,if temporary { "临时会话在切换到其他会话或关闭窗口时结束，不会出现在历史列表中。" }
+        h.push(Kind::Text,if temporary { "切换后临时会话仍在后台，关闭该会话或窗口时结束，不会出现在历史列表中。" }
             else { "首条消息发送后由本机 Codex 保存。点右上角「会话」可以新建或继续之前的对话。" });
         h.push(Kind::Text,"发送时使用本机中文版 Codex 的登录和额度。");
         h.push(Kind::Text,"本地预览的历史和草稿不会随消息一起发送。");

@@ -34,22 +34,30 @@ pub(super) struct Chat {
     pub tasks: tasks::Tasks,
     pub menu: bool,
     pub loading: bool,
+    pub listing: bool,
+    pub unread: bool,
     pub entries: Vec<Entry>,
     pub top: usize,
     pub id: String,
     notes: HashMap<String,Note>,
     pub disconnected: bool,
     pub(super) client: Option<Client>,
-    parked: Reader,
+    pub(super) parked: Reader,
     unsent: Option<Draft>,
-    draft: String,
-    files: attachments::Attachments,
+    pub(super) draft: String,
+    pub(super) selection:(u32,u32),
+    pub(super) files: attachments::Attachments,
     spare: VecDeque<Draft>,
-    query: String,
-    follow: bool,
+    pub(super) query: String,
+    pub(super) follow: bool,
 }
 
 impl Chat {
+    #[cfg(test)]
+    pub fn generating(&self) -> bool { self.busy && self.unsent.is_none() }
+
+    pub fn polling(&self) -> bool { self.busy || self.loading || self.listing || self.meter.loading }
+
     pub fn can_swap(&self) -> bool { self.active && !self.menu && !self.busy && !self.spare.is_empty() }
 
     pub fn has_draft(&self,id:&str) -> bool {
@@ -60,8 +68,8 @@ impl Chat {
         Self {
             active:false, busy:false, stopping:false, status:"发送或查看模型时连接 Codex".into(), meter:Default::default(), client:None,
             review:false,tasks:Default::default(),
-            unsent:None,spare:Default::default(),files:Default::default(),parked:Reader::new(History::welcome(false)), draft:String::new(), query:String::new(), follow:false,
-            temporary:false,menu:false,loading:false,entries:Vec::new(),top:0,id:String::new(),notes:HashMap::new(),disconnected:false,
+            unsent:None,spare:Default::default(),files:Default::default(),parked:Reader::new(History::welcome(false)), draft:String::new(), selection:(0,0),query:String::new(), follow:false,
+            listing:false,unread:false,temporary:false,menu:false,loading:false,entries:Vec::new(),top:0,id:String::new(),notes:HashMap::new(),disconnected:false,
         }
     }
 
@@ -103,6 +111,7 @@ impl App {
         chat.temporary = temporary;
         chat.disconnected = false;
         chat.menu = false;
+        chat.entries.clear();
         self.info.clear();
         chat.status = if chat.id.is_empty() { "发送时连接中文版 Codex" } else { "已打开，发送时继续原会话" }.into();
         self.poll_files();
@@ -121,45 +130,60 @@ impl App {
         self.activate(String::new(),String::new(),History::review(),false,true);
     }
 
-    pub(super) fn browse(&mut self, hwnd: HWND, id: Option<String>) {
+    pub(super) fn browse(&mut self, hwnd: HWND, selected: Option<Entry>) {
+        let id=selected.as_ref().map(|e|&e.id);
         self.files.close();
         self.chat.meter.close();
         self.chat.tasks.save_answer(&self.answer);
         self.chat.tasks.close();
-        if self.chat.loading || self.chat.busy || self.details.is_some() {
+        if self.chat.loading || self.details.is_some() {
             self.info = "请等当前操作结束后再切换会话".into();
             return
         }
-        if (self.chat.menu && id.is_none()) || (id.as_ref()==Some(&self.chat.id) && !self.chat.disconnected) {
+        if (self.chat.menu && id.is_none()) || (id==Some(&self.chat.id) && !self.chat.disconnected) {
             self.chat.menu=false;
-            self.chat.status=if self.chat.disconnected { "服务已断开，请重新打开会话列表" } else { "可以继续对话" }.into();
+            self.chat.entries.clear();
+            if self.chat.disconnected { self.chat.status="服务已断开，请重新打开会话列表".into(); }
             return
         }
+        if let Some(key)=id {
+            if self.chat.listing { return }
+            if let Some(i)=self.sessions.others.iter().position(|c|&c.id==key) {
+                self.select_slot(i+usize::from(i>=self.sessions.active));
+                return
+            }
+            if self.chat.id!=*key && self.occupied() && !self.create_slot() { return }
+        }
+        self.connect();
         let chat = &mut self.chat;
         if unsafe { SetTimer(Some(hwnd),POLL,16,None) }==0 {
             self.info = "窗口无法接收会话信息".into();
             return
         }
         chat.menu=true;
-        chat.loading=true;
         chat.top=0;
-        let client = chat.client.get_or_insert_with(Client::start);
-        let sent = if let Some(key) = id {
+        self.sessions.confirm=None;
+        let client=chat.client.as_ref().unwrap();
+        let sent = if let Some(entry)=selected {
             chat.status="正在读取对话记录…".into();
-            client.resume(key)
+            chat.loading=true;
+            client.open(entry)
         } else {
+            if chat.listing { return }
             chat.entries.clear();
-            chat.status="正在读取本工作区的会话…".into();
+            chat.listing=true;
+            if !chat.busy { chat.status="正在读取本工作区的会话…".into(); }
             client.list()
         };
         if !sent {
             chat.loading=false;
+            chat.listing=false;
             chat.meter.loading=false;
             chat.meter.stale=true;
             chat.client=None;
             chat.disconnected=!chat.id.is_empty();
             chat.status="服务已退出，请重新打开会话列表".into();
-            unsafe { let _ = KillTimer(Some(hwnd),POLL); }
+            if chat.busy { self.finish_disconnected(); }
         }
     }
 
@@ -172,6 +196,7 @@ impl App {
         }
         let chat = &mut self.chat;
         chat.menu = false;
+        chat.entries.clear();
         chat.meter.close();
         chat.tasks.save_answer(&self.answer);
         chat.tasks.close();
@@ -179,10 +204,13 @@ impl App {
         std::mem::swap(&mut self.files,&mut chat.files);
         std::mem::swap(&mut self.reader,&mut chat.parked);
         std::mem::swap(&mut self.follow,&mut chat.follow);
+        let (a,b)=std::mem::replace(&mut chat.selection,self.draft.selection());
         self.draft.replace(&std::mem::replace(&mut chat.draft,self.draft.text()));
+        self.draft.select(a,b);
         self.search.replace(&std::mem::replace(&mut chat.query,self.search.text()));
         self.info.clear();
         chat.active = live;
+        if live { chat.unread=false; }
         self.draft.focus(false);
     }
 
@@ -228,13 +256,14 @@ impl App {
             self.info = "窗口无法接收回复，消息未发送".into();
             return
         }
-        let client = self.chat.client.get_or_insert_with(Client::start);
+        self.connect();
+        let client=self.chat.client.as_ref().unwrap();
         if !client.send(prompt,self.chat.temporary,self.chat.review,self.chat.meter.next.clone()) {
             self.chat.client = None;
+            self.chat.listing=false;
             self.chat.meter.loading=false;
             self.chat.disconnected = !self.chat.id.is_empty();
             self.chat.status = "连接已断开，请从会话列表恢复或新建".into();
-            unsafe { let _ = KillTimer(Some(hwnd),POLL); }
             return
         }
         let first = self.chat.id.is_empty();
@@ -259,6 +288,8 @@ impl App {
             self.files=files;
             self.draft.replace(&draft);
         } else if !chat.active && chat.files.empty() && chat.draft.is_empty() {
+            let end=draft.encode_utf16().count() as u32;
+            chat.selection=(end,end);
             chat.files=files;
             chat.draft=draft;
         } else {
@@ -267,14 +298,39 @@ impl App {
         }
     }
 
+    fn finish_disconnected(&mut self) {
+        self.chat.busy=false;
+        self.chat.stopping=false;
+        self.chat.meter.finish();
+        self.reader.finish(false);
+        self.chat.tasks.finish();
+        self.restore_unsent();
+    }
+
     pub(super) fn poll(&mut self, hwnd: HWND) -> bool {
-        if !self.chat.busy && !self.chat.loading && !self.chat.meter.loading { return false }
+        let mut changed=self.poll_chat(64);
+        // 后台只合并数据，只有待操作、结束等可见状态变化才触发重绘。
+        for i in 0..self.sessions.others.len() {
+            if !self.sessions.others[i].polling() { continue }
+            std::mem::swap(&mut self.chat,&mut self.sessions.others[i]);
+            changed|=self.poll_chat(24);
+            std::mem::swap(&mut self.chat,&mut self.sessions.others[i]);
+        }
+        if !self.chat.polling() && !self.sessions.others.iter().any(Chat::polling) {
+            unsafe { let _=KillTimer(Some(hwnd),POLL); }
+        }
+        changed
+    }
+
+    fn poll_chat(&mut self,budget:usize) -> bool {
+        if !self.chat.polling() { return false }
+        let pending=self.chat.tasks.pending();
         let mut update = self.chat.meter.tick() && self.chat.active;
         let mut stopped = false;
         let running = self.chat.busy;
         let mut text = String::new();
         // 每次合并一批增量，给键盘、滚轮和窗口重绘留出时间。
-        for _ in 0..64 {
+        for _ in 0..budget {
             let Some(client) = self.chat.client.as_ref() else { break };
             let event = match client.events.try_recv() {
                 Ok(e) => e,
@@ -312,20 +368,24 @@ impl App {
                 }
                 Event::Resolved(request) => {
                     if chat.tasks.resolve(&request) {
-                        self.answer.clear();
+                        if chat.active { self.answer.clear(); }
                         if chat.active && !chat.stopping { chat.status="请求已处理，等待 Codex 继续".into(); }
                     }
                 }
                 Event::Plan(plan) => chat.tasks.plan(plan),
-                Event::Listed(entries) => {
-                    chat.loading = false;
-                    chat.status = format!("本工作区共 {} 条已保存会话",entries.len());
-                    chat.entries = entries;
+                Event::Listed(mut entries) => {
+                    if chat.active {
+                        entries.retain(|e| (e.id!=chat.id || chat.disconnected) &&
+                            !self.sessions.others.iter().any(|c|c.id==e.id && !c.disconnected));
+                    }
+                    chat.listing=false;
+                    if !chat.busy { chat.status=format!("本工作区共 {} 条已保存会话",entries.len()); }
+                    if chat.active && chat.menu { chat.entries=entries; }
                 }
-                Event::NotLoaded(e) => { chat.loading=false; chat.status=e; }
+                Event::NotLoaded(e) => { chat.loading=false; chat.listing=false; chat.status=e; }
                 Event::Restored { id,model,history } => {
                     chat.loading = false;
-                    if !chat.meter.loading { unsafe { let _ = KillTimer(Some(hwnd),POLL); } }
+                    debug_assert!(chat.active);
                     self.change_thread(id,model,*history,false);
                     return true
                 }
@@ -362,6 +422,7 @@ impl App {
                 Event::Closed(error) => {
                     chat.disconnected = !chat.id.is_empty();
                     chat.loading=false;
+                    chat.listing=false;
                     if chat.busy { text.push_str(&format!("\n连接失败 · {error}")); }
                     chat.busy=false;
                     chat.client=None;
@@ -371,9 +432,8 @@ impl App {
                 }
             }
             update=true;
-            if !chat.busy && !chat.loading && !chat.meter.loading {
+            if !chat.polling() {
                 chat.stopping=false;
-                unsafe { let _ = KillTimer(Some(hwnd),POLL); }
                 break
             }
         }
@@ -385,9 +445,10 @@ impl App {
             reader.finish(stopped);
             self.restore_unsent();
             self.chat.tasks.finish();
-            self.answer.clear();
+            if self.chat.active { self.answer.clear(); }
+            else { self.chat.unread=true; }
         }
-        update
+        if self.chat.active { update } else { running!=self.chat.busy || pending!=self.chat.tasks.pending() }
     }
 }
 
