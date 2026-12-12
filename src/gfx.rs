@@ -294,9 +294,14 @@ impl Gfx {
 
     /// 给窗口建一条 `w`×`h` 像素的交换链，经 DirectComposition 挂上去
     pub fn surface(&self, hwnd: HWND, w: u32, h: u32) -> Result<Surface> {
+        self.surface_at(hwnd,w,h,true)
+    }
+
+    /// 带原生输入框的窗口把交换链放在子窗口下方，避免覆盖输入法和选区。
+    pub fn surface_at(&self, hwnd: HWND, w: u32, h: u32, above_children: bool) -> Result<Surface> {
         unsafe {
             let swap = self.swap_chain(w, h)?;
-            let target = self.dcomp.CreateTargetForHwnd(hwnd, true)?;
+            let target = self.dcomp.CreateTargetForHwnd(hwnd, above_children)?;
             let visual = self.dcomp.CreateVisual()?;
             visual.SetContent(&swap)?;
             target.SetRoot(&visual)?;

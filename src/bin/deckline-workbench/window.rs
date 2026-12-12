@@ -10,6 +10,10 @@ use windows::{core::{w, Result, PWSTR}, Win32::{
 const LOADED: u32 = WM_APP + 1;
 const OPEN: u32 = WM_APP + 2;
 const DETAIL: u32 = WM_APP + 3;
+const TRIAL: u32 = WM_APP + 4;
+const REPLAY: usize = 1;
+const COMPOSER: f32 = 88.;
+mod edit;
 #[cfg(test)]
 mod tests;
 thread_local! { static APP: RefCell<Option<App>> = const { RefCell::new(None) }; }
@@ -23,8 +27,10 @@ struct App {
     reader: Reader,
     name: String,
     info: String,
-    search: bool,
-    query: Vec<u16>,
+    search: edit::Edit,
+    draft: edit::Edit,
+    replay: Option<std::vec::IntoIter<String>>,
+    follow: bool,
     selecting: bool,
     seeking: bool,
     loading: Option<Receiver<std::result::Result<(History,String),String>>>,
@@ -36,11 +42,12 @@ impl App {
     fn new(hwnd: HWND) -> Result<Self> {
         let d2d = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
         let gfx = Gfx::new(&d2d)?;
-        let surface = gfx.surface(hwnd, 1, 1)?;
+        let surface = gfx.surface_at(hwnd, 1, 1, false)?;
         Ok(Self {
             gfx, surface, fonts: Fonts::new()?, size: (1,1), scale: 1.,
             reader: Reader::new(History::demo(120)), name: "排版示例 · 120 轮".into(), info: String::new(),
-            search: false, query: Vec::new(), selecting: false, seeking: false, loading: None, details: None, cancel: Default::default(),
+            search: edit::Edit::new(hwnd,false)?, draft: edit::Edit::new(hwnd,true)?, replay: None, follow: false,
+            selecting: false, seeking: false, loading: None, details: None, cancel: Default::default(),
         })
     }
 
@@ -73,13 +80,50 @@ impl App {
                 self.info.clear();
                 self.reader = Reader::new(h);
                 self.details = None;
-                self.query.clear();
-                self.search = false;
+                self.search.clear();
+                self.replay = None;
                 self.selecting = false;
                 self.seeking = false;
             }
             Err(e) => self.info = e,
         }
+    }
+
+    fn trial(&mut self, hwnd: HWND) {
+        if self.replay.take().is_some() {
+            unsafe { let _ = KillTimer(Some(hwnd),REPLAY); }
+            self.info = "已停止本地回放".into();
+            return
+        }
+        let prompt = self.draft.text();
+        if prompt.trim().is_empty() {
+            self.info = "请先在下方输入试发内容".into();
+            self.draft.focus(false);
+            return
+        }
+        if self.loading.is_some() { self.info = "记录打开后再试发".into(); return }
+        let mut chunks = Vec::new();
+        for line in [
+            "已收到本地试发的文字。这是预设回放，没有调用 AI。",
+            "可以在回复生成时输入下一条，或者向上翻阅之前的对话。",
+            "滚动到历史位置后，新内容继续追加。点击右上角的「末尾」可以回到最新内容。",
+            "这里还可以测试中文、English、数字 123 和表情 😀 混合输入。",
+            "本次回放结束。试发内容仅在当前窗口保留，原始文件没有改变。",
+        ] {
+            let chars: Vec<_> = line.chars().collect();
+            chunks.extend(chars.chunks(2).map(|part| part.iter().collect::<String>()));
+            chunks.push("\n".into());
+        }
+        if unsafe { SetTimer(Some(hwnd),REPLAY,60,None) } == 0 {
+            self.info = "未能开始回放，请重试".into();
+            return
+        }
+        self.reader.trial(&prompt);
+        self.replay = Some(chunks.into_iter());
+        self.follow = true;
+        self.info.clear();
+        self.draft.clear();
+        self.draft.focus(false);
     }
 
     fn draw(&mut self, hwnd: HWND) -> Result<()> {
@@ -95,33 +139,50 @@ impl App {
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(1) as f32;
         self.scale = dpi/96.;
         let (w,h) = (size.0 as f32/self.scale,size.1 as f32/self.scale);
+        let left = if w>=850. { NAV } else { 0. };
+        self.search.place(dpi as u32,w-315.,14.,121.,21.)?;
+        self.draft.place(dpi as u32,left+32.,h-COMPOSER-FOOT+19.,(w-left-174.).max(60.),51.)?;
         self.gfx.bind(swap,dpi)?;
         let dc = &self.gfx.dc;
         unsafe { dc.BeginDraw(); dc.Clear(Some(&color(BG))); }
         let p = Paint { gfx: &self.gfx, fonts: &self.fonts };
-        let result = self.reader.draw(&p,w,h);
+        let result = self.reader.draw(&p,w,h-COMPOSER);
+        if result.is_ok() { self.follow = self.reader.following(); }
         let f = &self.fonts;
         p.fill(0.,0.,w,HEADER,PANEL);
         p.fill(0.,HEADER-1.,w,1.,LINE);
         p.fill(16.,15.,4.,18.,ACCENT);
         p.label(28.,10.,106.,"Deckline",&f.title,TEXT);
-        if w > 630. { p.label(126.,14.,124.,"本地记录   /   只读",&f.small,MUTED); }
+        if w > 630. { p.label(126.,14.,124.,"本地预览",&f.small,MUTED); }
         if w > 890. { p.label(NAV+20.,14.,w-NAV-408.,&self.name,&f.small,MUTED); }
-        let query = String::from_utf16_lossy(&self.query);
-        let field = if self.search { format!("{query}│") } else if query.is_empty() { "搜索正文    Ctrl+F".into() } else { query };
+        let searching = unsafe { GetFocus() == self.search.hwnd };
         p.fill(w-358.,9.,172.,30.,SURFACE);
-        if self.search { p.fill(w-358.,38.,172.,1.,ACCENT); }
-        p.label(w-349.,14.,156.,&field,&f.small,if self.search { TEXT } else { MUTED });
+        if searching { p.fill(w-358.,38.,172.,1.,ACCENT); }
+        p.label(w-350.,14.,32.,"搜索",&f.small,MUTED);
         p.fill(w-178.,9.,58.,30.,SURFACE);
         p.label(w-162.,14.,48.,"末尾",&f.bold,TEXT);
         p.fill(w-112.,9.,96.,30.,QUESTION);
         p.label(w-91.,14.,80.,"打开记录",&f.bold,ACCENT);
+        let y = h-COMPOSER-FOOT;
+        p.fill(0.,y,w,COMPOSER,PANEL);
+        p.fill(0.,y,w,1.,LINE);
+        if left > 0. {
+            p.label(16.,y+16.,212.,"本地试发   ·   未连接 AI",&f.bold,ACCENT);
+            p.label(16.,y+46.,218.,"仅在当前窗口保留，不写回文件",&f.small,MUTED);
+        }
+        p.fill(left+20.,y+9.,w-left-150.,70.,SURFACE);
+        if unsafe { GetFocus() == self.draft.hwnd } { p.fill(left+20.,y+78.,w-left-150.,1.,ACCENT); }
+        p.fill(w-112.,y+9.,96.,34.,QUESTION);
+        p.label(w-90.,y+15.,80.,if self.replay.is_some() { "停止回放" } else { "本地试发" },&f.bold,ACCENT);
+        p.label(w-100.,y+52.,92.,"Ctrl+Enter",&f.small,MUTED);
         p.fill(0.,h-FOOT,w,FOOT,PANEL);
         p.fill(0.,h-FOOT,w,1.,LINE);
         let his = &self.reader.history;
         let stats = format!("{} 条提问     {} 次操作     {} 次配对", his.questions.len(),his.calls,his.paired);
         let tip = if his.cache_error { "正文缓存读取失败，请重新打开记录".into() } else if self.reader.searching() { "正在搜索…".into() } else if !self.info.is_empty() { self.info.clone() } else if his.invalid > 0 { format!("已跳过 {} 行损坏记录",his.invalid) }
-            else if self.search { "回车下一处    Shift+回车上一处    Esc 退出".into() } else { "拖入 JSONL    ·    Ctrl+O 打开    ·    Ctrl+C 复制".into() };
+            else if searching { "回车下一处    Shift+回车上一处    Esc 退出".into() }
+            else if self.replay.is_some() { if self.follow { "正在回放示例回复".into() } else { "后台回放中，点「末尾」继续跟随".into() } }
+            else { "Ctrl+F 搜索    ·    拖入 JSONL    ·    Ctrl+O 打开".into() };
         p.label(16.,h-26.,278.,&stats,&f.small,MUTED);
         p.label(292.,h-26.,w-304.,&tip,&f.small,if self.info.is_empty() && his.invalid == 0 { MUTED } else { ACCENT });
         unsafe { dc.EndDraw(None,None)?; }
@@ -135,7 +196,25 @@ impl App {
         let (w,h) = (self.size.0 as f32/self.scale,self.size.1 as f32/self.scale);
         let ctrl = || unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
         match msg {
-            LOADED => self.loaded(),
+            LOADED => {
+                self.loaded();
+                if self.replay.is_none() { unsafe { let _ = KillTimer(Some(hwnd),REPLAY); } }
+            }
+            TRIAL => self.trial(hwnd),
+            WM_TIMER if wp.0==REPLAY => {
+                if let Some(chunk) = self.replay.as_mut().and_then(Iterator::next) {
+                    if !self.reader.append(&chunk,self.follow) { return false }
+                } else {
+                    unsafe { let _ = KillTimer(Some(hwnd),REPLAY); }
+                    self.replay = None;
+                    self.info = if self.follow { "回放完成".into() } else { "回放完成，点击「末尾」查看".into() };
+                }
+            }
+            WM_COMMAND if lp.0 == self.search.hwnd.0 as isize && wp.0>>16==0x300 => {
+                self.reader.start_search(String::new());
+                self.info.clear();
+            }
+            WM_COMMAND if matches!(wp.0>>16,0x100|0x200) => {}
             DETAIL => {
                 if let Some(Ok((index,result))) = self.details.as_ref().map(|rx| rx.try_recv()) {
                     self.details = None;
@@ -159,15 +238,17 @@ impl App {
                 let ticks = (wp.0 >> 16) as i16 as f32 / 120.;
                 if (pos.x as f32) < self.reader.nav*self.scale {
                     self.reader.nav_scroll((-ticks*3.).round() as isize);
-                } else { self.reader.scroll(-ticks*78.); }
+                } else { self.follow=false; self.reader.scroll(-ticks*78.); }
             }
             WM_LBUTTONDOWN => {
                 self.info.clear();
-                self.search = y<HEADER && (w-358. ..w-186.).contains(&x);
+                unsafe { let _ = SetFocus(Some(hwnd)); }
                 if y < HEADER {
+                    if (w-358. ..w-186.).contains(&x) { self.search.focus(true); }
                     if (w-112. ..w-16.).contains(&x) { request_file(hwnd); }
-                    if (w-178. ..w-120.).contains(&x) { self.reader.tail(); }
-                } else if y < h-FOOT {
+                    if (w-178. ..w-120.).contains(&x) { self.reader.tail(); self.follow=true; }
+                } else if y < h-FOOT-COMPOSER {
+                    self.follow = false;
                     self.seeking = x>=w-14.;
                     if self.seeking { self.reader.seek(y); }
                     else {
@@ -186,6 +267,9 @@ impl App {
                         }
                     }
                     if self.selecting || self.seeking { unsafe { SetCapture(hwnd); } }
+                } else if y < h-FOOT {
+                    if (w-112. ..w-16.).contains(&x) && (9. ..43.).contains(&(y-h+FOOT+COMPOSER)) { self.trial(hwnd); }
+                    else if x>self.reader.nav { self.draft.focus(false); }
                 }
             }
             WM_MOUSEMOVE if self.selecting => self.reader.drag(x,y),
@@ -198,17 +282,18 @@ impl App {
             }
             WM_KEYDOWN => {
                 self.info.clear();
-                let page = (h-HEADER-FOOT-40.).max(24.);
+                let page = (h-HEADER-FOOT-COMPOSER-40.).max(24.);
                 match wp.0 as u16 {
                     0x4f if ctrl() => request_file(hwnd),
-                    0x46 if ctrl() => { self.search = true; self.query.clear(); self.reader.start_search(String::new()); }
+                    0x46 if ctrl() => self.search.focus(true),
                     0x43 if ctrl() => {
                         let s = self.reader.selected();
                         self.info = if s.is_empty() { "请先选中文字" } else if copy(hwnd,&s).is_ok() { "已复制" } else { "复制失败，请重试" }.into();
                     }
-                    0x1b => { self.search = false; self.query.clear(); self.reader.start_search(String::new()); }
-                    0x0d | 0x72 if !self.query.is_empty() => {
-                        self.reader.find(String::from_utf16_lossy(&self.query),unsafe { GetKeyState(VK_SHIFT.0 as i32)<0 });
+                    0x1b => { self.reader.start_search(String::new()); unsafe { let _ = SetFocus(Some(hwnd)); } }
+                    0x0d | 0x72 => {
+                        self.follow = false;
+                        self.reader.find(self.search.text(),unsafe { GetKeyState(VK_SHIFT.0 as i32)<0 });
                     }
                     0x24 => self.reader.jump(0),
                     0x23 => self.reader.tail(),
@@ -218,14 +303,6 @@ impl App {
                     0x28 => self.reader.scroll(26.),
                     _ => return false,
                 }
-            }
-            WM_CHAR if self.search => {
-                match wp.0 as u16 {
-                    8 => { if matches!(self.query.pop(),Some(0xdc00..=0xdfff)) { self.query.pop(); } }
-                    ch if ch >= 32 => self.query.push(ch),
-                    _ => return false,
-                }
-                self.reader.start_search(String::new());
             }
             _ => return false,
         }
@@ -276,6 +353,7 @@ fn choose(hwnd: HWND) -> Option<PathBuf> {
 extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
+            WM_CTLCOLOREDIT => return edit::background(HDC(wp.0 as _)),
             WM_DESTROY => { PostQuitMessage(0); return LRESULT(0) }
             WM_GETMINMAXINFO => {
                 let scale = GetDpiForWindow(hwnd) as f32/96.;
@@ -334,6 +412,7 @@ pub fn run() -> Result<()> {
         CoInitializeEx(None,COINIT_APARTMENTTHREADED).ok()?;
         let hwnd = create()?;
         let mut app = App::new(hwnd)?;
+        let (search,draft) = (app.search.hwnd,app.draft.hwnd);
         if let Some(path) = std::env::args_os().nth(1) { app.open(hwnd,PathBuf::from(path)); }
         APP.with_borrow_mut(|a| *a = Some(app));
         let _ = ShowWindow(hwnd,SW_SHOWNORMAL);
@@ -351,6 +430,18 @@ pub fn run() -> Result<()> {
                 continue
             }
             if GetMessageW(&mut msg,None,0,0).0 <= 0 { break }
+            if msg.message==WM_KEYDOWN && (msg.hwnd==search || msg.hwnd==draft) {
+                let ctrl = GetKeyState(VK_CONTROL.0 as i32)<0;
+                match msg.wParam.0 {
+                    0x0d if msg.hwnd==draft && ctrl => { SendMessageW(hwnd,TRIAL,None,None); continue }
+                    0x41 if ctrl => { SendMessageW(msg.hwnd,0xb1,Some(WPARAM(0)),Some(LPARAM(-1))); continue }
+                    0x09 => { let _ = SetFocus(Some(if msg.hwnd==draft { search } else { draft })); continue }
+                    0x1b | 0x72 => msg.hwnd = hwnd,
+                    0x0d if msg.hwnd==search => msg.hwnd = hwnd,
+                    0x46 | 0x4f if ctrl => msg.hwnd = hwnd,
+                    _ => {}
+                }
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

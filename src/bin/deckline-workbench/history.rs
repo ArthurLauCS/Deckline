@@ -78,6 +78,31 @@ fn detail_rows(label: &str, body: &str) -> Vec<Row> {
 }
 
 impl History {
+    pub fn trial(&mut self, prompt: &str) {
+        self.message(Kind::User,prompt);
+        self.push(Kind::Answer,"本地回放    /    示例回复");
+        self.push(Kind::Text,"");
+    }
+
+    // 流式更新只改尚未封存的尾行，换行后才把前面的完整块交给缓存。
+    pub fn append(&mut self, chunk: &str) {
+        for part in chunk.split_inclusive('\n') {
+            for c in part.chars() {
+                if c == '\n' {
+                    self.pages.seal(&mut self.rows);
+                    self.push(Kind::Text,"");
+                } else {
+                    if self.rows.last().unwrap().text.len()+c.len_utf8()>4096 {
+                        self.pages.seal(&mut self.rows);
+                        let n = self.push(Kind::Text,"");
+                        self.rows[n].continued = true;
+                    }
+                    self.rows.last_mut().unwrap().text.push(c);
+                }
+            }
+        }
+    }
+
     pub fn text(&mut self, n: usize) -> &str {
         if let Some(text) = self.pages.text(&self.rows,n) { return text }
         self.cache_error = true;

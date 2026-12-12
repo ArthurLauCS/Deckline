@@ -154,6 +154,32 @@ pub struct Reader {
 }
 
 impl Reader {
+    pub fn trial(&mut self, prompt: &str) {
+        let start = self.history.rows.len();
+        self.history.trial(prompt);
+        self.order.extend((start..self.history.rows.len()).map(|i|(i,0)));
+        self.select = None;
+        self.tail();
+        self.nav_top = self.history.questions.len().saturating_sub(self.nav_count());
+    }
+
+    pub fn following(&self) -> bool {
+        if self.centered || self.select.is_some() || self.searching() { return false }
+        if self.end { return true }
+        let Some(&(i,y)) = self.visible.last() else { return false };
+        i+1 == self.order.len() && self.cache.get(&i).is_some_and(|line| y+line.height <= self.height+0.5)
+    }
+
+    pub fn append(&mut self, chunk: &str, follow: bool) -> bool {
+        let start = self.history.rows.len();
+        let visible = self.visible.last().is_some_and(|(i,_)| *i+1==self.order.len());
+        self.cache.remove(&(self.order.len()-1));
+        self.history.append(chunk);
+        self.order.extend((start..self.history.rows.len()).map(|i|(i,0)));
+        if follow && !self.searching() { self.end = true; }
+        visible || follow
+    }
+
     pub fn new(history: History) -> Self {
         let order = (0..history.rows.len()).map(|i| (i,0)).collect();
         Self { history, order, expanded: HashSet::new(), cache: HashMap::new(), nav_labels: HashMap::new(), first: 0, offset: 0., nav_top: 0, nav: 0.,
@@ -173,7 +199,7 @@ impl Reader {
         self.centered = false;
     }
 
-    pub fn tail(&mut self) { self.clear_search(); self.end = true; }
+    pub fn tail(&mut self) { self.clear_search(); self.select = None; self.end = true; }
 
     pub fn scroll(&mut self, dy: f32) {
         self.clear_search();
@@ -293,7 +319,7 @@ impl Reader {
             p.fill(0., HEADER, NAV, self.height, PANEL);
             p.fill(NAV-1., HEADER, 1., self.height, LINE);
             p.label(16., HEADER+12., 210., &format!("我的提问    {}",self.history.questions.len()), &p.fonts.bold, MUTED);
-            let active = self.last_match.as_ref().map_or(self.first, |m| m.1);
+            let active = self.last_match.as_ref().map_or_else(|| if self.following() { self.order.len()-1 } else { self.first }, |m| m.1);
             let current = self.history.questions.partition_point(|(n,_)| *n <= self.order[active].0);
             self.nav_scroll(0);
             let visible = self.nav_top..self.nav_top+self.nav_count();
@@ -531,6 +557,31 @@ mod tests {
         r.scroll(30.);
         r.layout(&fonts).unwrap();
         assert!(!r.centered);
+    }
+
+    #[test]
+    fn live_chunks_do_not_move_history_or_change_selected_text() {
+        let fonts = Fonts::new().unwrap();
+        let mut r = Reader::new(History::demo(12));
+        r.width = 510.;
+        r.height = 360.;
+        r.trial("中文输入\nsecond line");
+        r.layout(&fonts).unwrap();
+        assert!(r.following());
+        r.append(&"中😀文\n".repeat(1024),true);
+        r.layout(&fonts).unwrap();
+        assert!(r.following());
+        r.scroll(-215.);
+        r.layout(&fonts).unwrap();
+        let anchor = (r.first,r.offset);
+        assert!(!r.following());
+        r.append("new text",false);
+        r.layout(&fonts).unwrap();
+        assert_eq!(anchor,(r.first,r.offset));
+        r.start_search("中文输入".into());
+        while r.searching() { r.search_slice(); }
+        r.append("。",false);
+        assert_eq!(r.selected(),"中文输入");
     }
 
     #[test]

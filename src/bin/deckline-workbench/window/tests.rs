@@ -44,6 +44,37 @@ fn report(label: &str, mut samples: Vec<u128>) {
 }
 
 #[test]
+fn draft_and_search_are_independent_during_streaming() {
+    let hwnd = create().unwrap();
+    let mut app = App::new(hwnd).unwrap();
+    app.draw(hwnd).unwrap();
+    let type_text = |edit: HWND, text: &str| {
+        for c in text.encode_utf16() {
+            unsafe { SendMessageW(edit,WM_CHAR,Some(WPARAM(c as usize)),None); }
+        }
+    };
+    type_text(app.draft.hwnd,"中文试发");
+    assert_eq!(app.draft.text(),"中文试发");
+    app.trial(hwnd);
+    assert_eq!(app.draft.text(),"");
+    type_text(app.draft.hwnd,"下一条草稿");
+    type_text(app.search.hwnd,"99");
+    app.event(hwnd,WM_KEYDOWN,WPARAM(13),LPARAM(0));
+    while app.reader.searching() { app.reader.search_slice(); }
+    app.draw(hwnd).unwrap();
+    assert!(!app.follow);
+    for _ in 0..12 { app.event(hwnd,WM_TIMER,WPARAM(REPLAY),LPARAM(0)); }
+    assert_eq!(app.reader.selected(),"99");
+    assert_eq!(app.draft.text(),"下一条草稿");
+    assert_eq!(app.search.text(),"99");
+    app.trial(hwnd);
+    assert!(app.replay.is_none());
+    assert_eq!(app.draft.text(),"下一条草稿");
+    drop(app);
+    unsafe { DestroyWindow(hwnd).unwrap(); }
+}
+
+#[test]
 #[ignore = "用 release 单独跑，避免并行测试干扰计时"]
 fn scroll_and_type() {
     let hwnd = create().unwrap();
@@ -51,10 +82,9 @@ fn scroll_and_type() {
     let start = Instant::now();
     app.reader = Reader::new(History::demo(10_000));
     eprintln!("10000 rounds generated in {:?}",start.elapsed());
-    app.search = true;
     app.draw(hwnd).unwrap();
     eprintln!("window={:?} scale={}", app.size,app.scale);
-    for count in [0,8,0,8] {
+    for count in [0,2,4,8,16,0,16,8,4,2] {
         let stop = Arc::new(AtomicBool::new(false));
         let workers: Vec<_> = (0..count).map(|_| {
             let stop = stop.clone();
@@ -72,20 +102,23 @@ fn scroll_and_type() {
             })
         }).collect();
         let (mut scroll,mut typing) = (Vec::new(),Vec::new());
+        app.reader.trial("本地性能试发");
         app.reader.jump(0);
         let t = Instant::now();
         for i in 0..220 {
             let now = Instant::now();
             app.reader.scroll(78.);
+            app.reader.append("前台持续输出\n",false);
             app.draw(hwnd).unwrap();
             app.gfx.finish().unwrap();
             if i>=20 { scroll.push(now.elapsed().as_micros()); }
             let now = Instant::now();
             let code = if i%2 == 0 { '输' as usize } else { 8 };
-            assert!(app.event(hwnd,WM_CHAR,WPARAM(code),LPARAM(0)));
+            unsafe { SendMessageW(app.draft.hwnd,WM_CHAR,Some(WPARAM(code)),None); }
             app.draw(hwnd).unwrap();
             app.gfx.finish().unwrap();
             if i>=20 { typing.push(now.elapsed().as_micros()); }
+            assert_eq!(app.draft.text(),if i%2==0 { "输" } else { "" });
         }
         let seconds = t.elapsed().as_secs_f64();
         stop.store(true, Ordering::Relaxed);
