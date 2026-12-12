@@ -78,9 +78,20 @@ fn detail_rows(label: &str, body: &str) -> Vec<Row> {
 }
 
 impl History {
-    pub fn trial(&mut self, prompt: &str) {
+    pub fn welcome() -> Self {
+        let mut h = Self::default();
+        h.push(Kind::Heading,"Codex   /   只读临时会话");
+        h.push(Kind::Text,"发送后使用本机中文版 Codex 的登录和额度。关闭窗口后结束会话。");
+        h.push(Kind::Text,"本地预览的历史和草稿不会随消息一起发送。");
+        if let Ok(path) = crate::codex::workspace() {
+            h.push(Kind::Label,format!("工作目录    {}",path.display()));
+        }
+        h
+    }
+
+    pub fn begin(&mut self, prompt: &str, label: &str) {
         self.message(Kind::User,prompt);
-        self.push(Kind::Answer,"本地回放    /    示例回复");
+        self.push(Kind::Answer,label);
         self.push(Kind::Text,"");
     }
 

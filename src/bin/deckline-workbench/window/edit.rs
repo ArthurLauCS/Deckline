@@ -51,6 +51,14 @@ impl Edit {
 
     pub fn clear(&self) { unsafe { let _ = SetWindowTextW(self.hwnd,w!("")); } }
 
+    pub fn replace(&self, value: &str) {
+        let text = windows::core::HSTRING::from(value);
+        unsafe {
+            let _ = SetWindowTextW(self.hwnd,&text);
+            SendMessageW(self.hwnd,0xb1,Some(WPARAM(usize::MAX)),Some(LPARAM(-1)));
+        }
+    }
+
     pub fn focus(&self, select_all: bool) {
         unsafe {
             let _ = SetFocus(Some(self.hwnd));

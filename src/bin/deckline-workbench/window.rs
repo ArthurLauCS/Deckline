@@ -1,4 +1,4 @@
-//! 窗口和消息循环。后台线程只读选中的文件，通过消息唤醒窗口，静置时不轮询。
+//! 文件和 Codex 分别在后台运行。接收回复时合批更新，静置时停止轮询。
 use crate::{gfx::{Gfx, Surface}, history::{self, History}, reader::Reader, style::*};
 use std::{cell::RefCell, path::PathBuf, sync::mpsc::{self, Receiver}, time::Instant};
 use windows::{core::{w, Result, PWSTR}, Win32::{
@@ -10,15 +10,17 @@ use windows::{core::{w, Result, PWSTR}, Win32::{
 const LOADED: u32 = WM_APP + 1;
 const OPEN: u32 = WM_APP + 2;
 const DETAIL: u32 = WM_APP + 3;
-const TRIAL: u32 = WM_APP + 4;
+const SUBMIT: u32 = WM_APP + 4;
 const REPLAY: usize = 1;
 const COMPOSER: f32 = 88.;
 mod edit;
+mod chat;
 #[cfg(test)]
 mod tests;
 thread_local! { static APP: RefCell<Option<App>> = const { RefCell::new(None) }; }
 
 struct App {
+    chat: chat::Chat,
     gfx: Gfx,
     surface: Surface,
     fonts: Fonts,
@@ -44,6 +46,7 @@ impl App {
         let gfx = Gfx::new(&d2d)?;
         let surface = gfx.surface_at(hwnd, 1, 1, false)?;
         Ok(Self {
+            chat: chat::Chat::new(),
             gfx, surface, fonts: Fonts::new()?, size: (1,1), scale: 1.,
             reader: Reader::new(History::demo(120)), name: "排版示例 · 120 轮".into(), info: String::new(),
             search: edit::Edit::new(hwnd,false)?, draft: edit::Edit::new(hwnd,true)?, replay: None, follow: false,
@@ -52,6 +55,7 @@ impl App {
     }
 
     fn open(&mut self, hwnd: HWND, path: PathBuf) {
+        self.switch(false);
         self.cancel.store(true,std::sync::atomic::Ordering::Relaxed);
         self.cancel = Default::default();
         let cancel = self.cancel.clone();
@@ -140,7 +144,8 @@ impl App {
         self.scale = dpi/96.;
         let (w,h) = (size.0 as f32/self.scale,size.1 as f32/self.scale);
         let left = if w>=850. { NAV } else { 0. };
-        self.search.place(dpi as u32,w-315.,14.,121.,21.)?;
+        let search_w = if w<650. { 70. } else { 121. };
+        self.search.place(dpi as u32,w-194.-search_w,14.,search_w,21.)?;
         self.draft.place(dpi as u32,left+32.,h-COMPOSER-FOOT+19.,(w-left-174.).max(60.),51.)?;
         self.gfx.bind(swap,dpi)?;
         let dc = &self.gfx.dc;
@@ -152,13 +157,23 @@ impl App {
         p.fill(0.,0.,w,HEADER,PANEL);
         p.fill(0.,HEADER-1.,w,1.,LINE);
         p.fill(16.,15.,4.,18.,ACCENT);
-        p.label(28.,10.,106.,"Deckline",&f.title,TEXT);
-        if w > 630. { p.label(126.,14.,124.,"本地预览",&f.small,MUTED); }
-        if w > 890. { p.label(NAV+20.,14.,w-NAV-408.,&self.name,&f.small,MUTED); }
+        if w >= 650. { p.label(28.,10.,106.,"Deckline",&f.title,TEXT); }
+        let tabs = if w>=650. { 124. } else { 28. };
+        let live = self.chat.active;
+        for (x,label,on) in [(tabs,"本地预览",!live),(tabs+84.,if self.chat.busy { "Codex ···" } else { "Codex" },live)] {
+            p.fill(x,9.,78.,30.,if on { QUESTION } else { SURFACE });
+            p.label(x+12.,14.,66.,label,&f.bold,if on { ACCENT } else { TEXT });
+            if on { p.fill(x,38.,78.,1.,ACCENT); }
+        }
+        if w > 770. {
+            let title = if live { if self.chat.model.is_empty() { "只读临时会话" } else { &self.chat.model } } else { &self.name };
+            p.label(302.,14.,w-672.,title,&f.small,MUTED);
+        }
         let searching = unsafe { GetFocus() == self.search.hwnd };
-        p.fill(w-358.,9.,172.,30.,SURFACE);
-        if searching { p.fill(w-358.,38.,172.,1.,ACCENT); }
-        p.label(w-350.,14.,32.,"搜索",&f.small,MUTED);
+        let search_x = w-237.-search_w;
+        p.fill(search_x,9.,search_w+51.,30.,SURFACE);
+        if searching { p.fill(search_x,38.,search_w+51.,1.,ACCENT); }
+        p.label(search_x+8.,14.,32.,"搜索",&f.small,MUTED);
         p.fill(w-178.,9.,58.,30.,SURFACE);
         p.label(w-162.,14.,48.,"末尾",&f.bold,TEXT);
         p.fill(w-112.,9.,96.,30.,QUESTION);
@@ -167,20 +182,29 @@ impl App {
         p.fill(0.,y,w,COMPOSER,PANEL);
         p.fill(0.,y,w,1.,LINE);
         if left > 0. {
-            p.label(16.,y+16.,212.,"本地试发   ·   未连接 AI",&f.bold,ACCENT);
-            p.label(16.,y+46.,218.,"仅在当前窗口保留，不写回文件",&f.small,MUTED);
+            p.label(16.,y+16.,212.,if live { "Codex   ·   只读临时会话" } else { "本地试发   ·   未连接 AI" },&f.bold,ACCENT);
+            p.label(16.,y+46.,218.,if live { &self.chat.status } else { "仅在当前窗口保留，不写回文件" },&f.small,MUTED);
         }
         p.fill(left+20.,y+9.,w-left-150.,70.,SURFACE);
         if unsafe { GetFocus() == self.draft.hwnd } { p.fill(left+20.,y+78.,w-left-150.,1.,ACCENT); }
         p.fill(w-112.,y+9.,96.,34.,QUESTION);
-        p.label(w-90.,y+15.,80.,if self.replay.is_some() { "停止回放" } else { "本地试发" },&f.bold,ACCENT);
+        let action = match (live,self.chat.busy,self.chat.stopping,self.replay.is_some()) {
+            (true,_,true,_) => "停止中…",
+            (true,true,_,_) => "停止生成",
+            (true,false,_,_) => "发送给 AI",
+            (_,_,_,true) => "停止回放",
+            _ => "本地试发",
+        };
+        p.label(w-94.,y+15.,78.,action,&f.bold,ACCENT);
         p.label(w-100.,y+52.,92.,"Ctrl+Enter",&f.small,MUTED);
         p.fill(0.,h-FOOT,w,FOOT,PANEL);
         p.fill(0.,h-FOOT,w,1.,LINE);
         let his = &self.reader.history;
         let stats = format!("{} 条提问     {} 次操作     {} 次配对", his.questions.len(),his.calls,his.paired);
+        let stats = if live { format!("Codex   ·   只读     {} 条提问",his.questions.len()) } else { stats };
         let tip = if his.cache_error { "正文缓存读取失败，请重新打开记录".into() } else if self.reader.searching() { "正在搜索…".into() } else if !self.info.is_empty() { self.info.clone() } else if his.invalid > 0 { format!("已跳过 {} 行损坏记录",his.invalid) }
             else if searching { "回车下一处    Shift+回车上一处    Esc 退出".into() }
+            else if live { self.chat.status.clone() }
             else if self.replay.is_some() { if self.follow { "正在回放示例回复".into() } else { "后台回放中，点「末尾」继续跟随".into() } }
             else { "Ctrl+F 搜索    ·    拖入 JSONL    ·    Ctrl+O 打开".into() };
         p.label(16.,h-26.,278.,&stats,&f.small,MUTED);
@@ -200,7 +224,8 @@ impl App {
                 self.loaded();
                 if self.replay.is_none() { unsafe { let _ = KillTimer(Some(hwnd),REPLAY); } }
             }
-            TRIAL => self.trial(hwnd),
+            SUBMIT => self.submit(hwnd),
+            WM_TIMER if wp.0==chat::POLL => return self.poll(hwnd),
             WM_TIMER if wp.0==REPLAY => {
                 if let Some(chunk) = self.replay.as_mut().and_then(Iterator::next) {
                     if !self.reader.append(&chunk,self.follow) { return false }
@@ -244,7 +269,10 @@ impl App {
                 self.info.clear();
                 unsafe { let _ = SetFocus(Some(hwnd)); }
                 if y < HEADER {
-                    if (w-358. ..w-186.).contains(&x) { self.search.focus(true); }
+                    let tabs = if w>=650. { 124. } else { 28. };
+                    if (tabs..tabs+78.).contains(&x) { self.switch(false); }
+                    if (tabs+84. ..tabs+162.).contains(&x) { self.switch(true); }
+                    if (w-if w<650. { 307. } else { 358. } ..w-186.).contains(&x) { self.search.focus(true); }
                     if (w-112. ..w-16.).contains(&x) { request_file(hwnd); }
                     if (w-178. ..w-120.).contains(&x) { self.reader.tail(); self.follow=true; }
                 } else if y < h-FOOT-COMPOSER {
@@ -268,7 +296,7 @@ impl App {
                     }
                     if self.selecting || self.seeking { unsafe { SetCapture(hwnd); } }
                 } else if y < h-FOOT {
-                    if (w-112. ..w-16.).contains(&x) && (9. ..43.).contains(&(y-h+FOOT+COMPOSER)) { self.trial(hwnd); }
+                    if (w-112. ..w-16.).contains(&x) && (9. ..43.).contains(&(y-h+FOOT+COMPOSER)) { self.submit(hwnd); }
                     else if x>self.reader.nav { self.draft.focus(false); }
                 }
             }
@@ -401,7 +429,7 @@ fn create() -> Result<HWND> {
             lpszClassName: w!("DecklineWorkbenchReader"), ..Default::default()
         };
         RegisterClassW(&wc);
-        CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP|WS_EX_ACCEPTFILES,wc.lpszClassName,w!("Deckline Workbench   /   本地对话"),WS_OVERLAPPEDWINDOW,
+        CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP|WS_EX_ACCEPTFILES,wc.lpszClassName,w!("Deckline Workbench   /   对话"),WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,CW_USEDEFAULT,1160,820,None,None,Some(wc.hInstance),None)
     }
 }
@@ -433,7 +461,7 @@ pub fn run() -> Result<()> {
             if msg.message==WM_KEYDOWN && (msg.hwnd==search || msg.hwnd==draft) {
                 let ctrl = GetKeyState(VK_CONTROL.0 as i32)<0;
                 match msg.wParam.0 {
-                    0x0d if msg.hwnd==draft && ctrl => { SendMessageW(hwnd,TRIAL,None,None); continue }
+                    0x0d if msg.hwnd==draft && ctrl => { SendMessageW(hwnd,SUBMIT,None,None); continue }
                     0x41 if ctrl => { SendMessageW(msg.hwnd,0xb1,Some(WPARAM(0)),Some(LPARAM(-1))); continue }
                     0x09 => { let _ = SetFocus(Some(if msg.hwnd==draft { search } else { draft })); continue }
                     0x1b | 0x72 => msg.hwnd = hwnd,
@@ -445,7 +473,7 @@ pub fn run() -> Result<()> {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        APP.with_borrow_mut(|a| *a = None);
+        if let Some(mut app) = APP.with_borrow_mut(Option::take) { app.chat.shutdown(); }
         CoUninitialize();
         Ok(())
     }

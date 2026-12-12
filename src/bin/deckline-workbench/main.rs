@@ -1,5 +1,5 @@
 #![windows_subsystem = "windows"]
-//! 工作台独立入口。不加载正式版配置、托盘、同步、账号和 Orca 窗口管理。
+//! 独立工作台，不加载正式版的配置和 Orca 同步。用户主动发送后再连接本机 Codex。
 #[allow(dead_code)]
 #[path = "../../gfx.rs"]
 mod gfx;
@@ -10,6 +10,7 @@ mod theme;
 #[path = "../../json.rs"]
 mod json;
 mod history;
+mod codex;
 mod reader;
 mod style;
 mod window;

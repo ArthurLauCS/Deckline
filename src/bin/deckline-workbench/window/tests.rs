@@ -44,6 +44,31 @@ fn report(label: &str, mut samples: Vec<u128>) {
 }
 
 #[test]
+fn switching_modes_keeps_both_drafts_and_local_history_out_of_codex() {
+    let hwnd = create().unwrap();
+    let mut app = App::new(hwnd).unwrap();
+    app.draw(hwnd).unwrap();
+    app.draft.replace("仅本地草稿");
+    app.search.replace("本地搜索");
+    app.switch(true);
+    assert!(app.chat.active);
+    assert!(app.draft.text().is_empty() && app.search.text().is_empty());
+    assert!(app.reader.history.questions.is_empty());
+    assert!(app.reader.history.outputs.is_empty());
+    app.draft.replace("仅 Codex 草稿");
+    app.search.replace("临时会话");
+    app.switch(false);
+    assert_eq!(app.reader.history.questions.len(),120);
+    assert_eq!(app.draft.text(),"仅本地草稿");
+    assert_eq!(app.search.text(),"本地搜索");
+    app.switch(true);
+    assert_eq!(app.draft.text(),"仅 Codex 草稿");
+    assert_eq!(app.search.text(),"临时会话");
+    drop(app);
+    unsafe { DestroyWindow(hwnd).unwrap(); }
+}
+
+#[test]
 fn draft_and_search_are_independent_during_streaming() {
     let hwnd = create().unwrap();
     let mut app = App::new(hwnd).unwrap();

@@ -155,8 +155,12 @@ pub struct Reader {
 
 impl Reader {
     pub fn trial(&mut self, prompt: &str) {
+        self.begin(prompt,"本地回放    /    示例回复");
+    }
+
+    pub fn begin(&mut self, prompt: &str, label: &str) {
         let start = self.history.rows.len();
-        self.history.trial(prompt);
+        self.history.begin(prompt,label);
         self.order.extend((start..self.history.rows.len()).map(|i|(i,0)));
         self.select = None;
         self.tail();
