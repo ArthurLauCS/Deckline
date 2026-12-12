@@ -1,7 +1,14 @@
 //! 会话与本地预览分开保管。切换时交换阅读器、草稿、查找内容，绝不把预览文件拼到请求里。
 use super::*;
 use crate::codex::{Client,Entry,Event};
-use std::collections::HashMap;
+use std::collections::{HashMap,VecDeque};
+
+type Draft=(String,attachments::Attachments);
+
+// 还没有服务端编号时，各模式也必须分开，避免将临时内容带入保存会话。
+fn note_key(id:&str,temporary:bool,review:bool) -> &str {
+    if !id.is_empty() { id } else if temporary { ":temporary" } else if review { ":review" } else { ":new" }
+}
 use std::sync::mpsc::TryRecvError;
 
 pub(super) const POLL: usize = 2;
@@ -10,6 +17,8 @@ pub(super) const POLL: usize = 2;
 struct Note {
     next:Option<crate::codex::usage::Settings>,
     draft: String,
+    files: attachments::Attachments,
+    spare: VecDeque<Draft>,
     query: String,
     question: Option<usize>,
 }
@@ -32,21 +41,26 @@ pub(super) struct Chat {
     pub disconnected: bool,
     pub(super) client: Option<Client>,
     parked: Reader,
+    unsent: Option<Draft>,
     draft: String,
+    files: attachments::Attachments,
+    spare: VecDeque<Draft>,
     query: String,
     follow: bool,
 }
 
 impl Chat {
+    pub fn can_swap(&self) -> bool { self.active && !self.menu && !self.busy && !self.spare.is_empty() }
+
     pub fn has_draft(&self,id:&str) -> bool {
-        self.notes.get(id).is_some_and(|note| !note.draft.is_empty())
+        self.notes.get(id).is_some_and(|note| !note.draft.is_empty() || !note.files.empty() || !note.spare.is_empty())
     }
 
     pub fn new() -> Self {
         Self {
             active:false, busy:false, stopping:false, status:"发送或查看模型时连接 Codex".into(), meter:Default::default(), client:None,
             review:false,tasks:Default::default(),
-            parked:Reader::new(History::welcome(false)), draft:String::new(), query:String::new(), follow:false,
+            unsent:None,spare:Default::default(),files:Default::default(),parked:Reader::new(History::welcome(false)), draft:String::new(), query:String::new(), follow:false,
             temporary:false,menu:false,loading:false,entries:Vec::new(),top:0,id:String::new(),notes:HashMap::new(),disconnected:false,
         }
     }
@@ -57,16 +71,24 @@ impl Chat {
 }
 
 impl App {
-    pub(super) fn change_thread(&mut self, id: String, model: String, mut history: History, temporary: bool) {
+    pub(super) fn change_thread(&mut self, id: String, model: String, history: History, temporary: bool) {
+        self.activate(id,model,history,temporary,false);
+    }
+
+    fn activate(&mut self,id:String,model:String,mut history:History,temporary:bool,review:bool) {
         let chat = &mut self.chat;
+        self.files.close();
         if !chat.temporary || chat.id.is_empty() {
-            chat.notes.insert(chat.id.clone(),Note {
+            chat.notes.insert(note_key(&chat.id,chat.temporary,chat.review).into(),Note {
+                spare:std::mem::take(&mut chat.spare),
                 next:chat.meter.next.take(),
-                draft:self.draft.text(),query:self.search.text(),question:self.reader.reading_question(),
+                files:std::mem::take(&mut self.files),draft:self.draft.text(),query:self.search.text(),question:self.reader.reading_question(),
             });
         }
-        let note = chat.notes.remove(&id).unwrap_or_default();
+        let note = chat.notes.remove(note_key(&id,temporary,review)).unwrap_or_default();
+        chat.spare=note.spare;
         chat.meter.reset(std::mem::take(&mut history.last),model,note.next);
+        self.files=note.files;
         self.draft.replace(&note.draft);
         self.search.replace(&note.query);
         self.reader = Reader::new(history);
@@ -75,7 +97,7 @@ impl App {
             self.reader.nav_top = i.saturating_sub(2);
         } else { self.reader.tail(); }
         chat.id = id;
-        chat.review=false;
+        chat.review=review;
         chat.tasks=Default::default();
         self.answer.clear();
         chat.temporary = temporary;
@@ -83,6 +105,7 @@ impl App {
         chat.menu = false;
         self.info.clear();
         chat.status = if chat.id.is_empty() { "发送时连接中文版 Codex" } else { "已打开，发送时继续原会话" }.into();
+        self.poll_files();
         self.draft.focus(false);
     }
 
@@ -95,11 +118,11 @@ impl App {
     pub(super) fn review_thread(&mut self) {
         if self.chat.loading || self.chat.busy { return }
         if let Some(c)=&self.chat.client { c.new_thread(); }
-        self.change_thread(String::new(),String::new(),History::review(),false);
-        self.chat.review=true;
+        self.activate(String::new(),String::new(),History::review(),false,true);
     }
 
     pub(super) fn browse(&mut self, hwnd: HWND, id: Option<String>) {
+        self.files.close();
         self.chat.meter.close();
         self.chat.tasks.save_answer(&self.answer);
         self.chat.tasks.close();
@@ -152,12 +175,28 @@ impl App {
         chat.meter.close();
         chat.tasks.save_answer(&self.answer);
         chat.tasks.close();
+        self.files.close();
+        std::mem::swap(&mut self.files,&mut chat.files);
         std::mem::swap(&mut self.reader,&mut chat.parked);
         std::mem::swap(&mut self.follow,&mut chat.follow);
         self.draft.replace(&std::mem::replace(&mut chat.draft,self.draft.text()));
         self.search.replace(&std::mem::replace(&mut chat.query,self.search.text()));
         self.info.clear();
         chat.active = live;
+        self.draft.focus(false);
+    }
+
+    pub(super) fn swap_draft(&mut self) {
+        if !self.chat.can_swap() { return }
+        let Some((text,files))=self.chat.spare.pop_front() else { return };
+        self.files.close();
+        let current=self.draft.text();
+        if !current.is_empty() || !self.files.empty() {
+            self.chat.spare.push_back((current,std::mem::take(&mut self.files)));
+        }
+        self.draft.replace(&text);
+        self.files=files;
+        self.poll_files();
         self.draft.focus(false);
     }
 
@@ -176,10 +215,13 @@ impl App {
             }
             return
         }
-        let prompt = self.draft.text();
-        if prompt.trim().is_empty() {
-            self.info = "请输入要发送的内容".into();
-            self.draft.focus(false);
+        let draft=self.draft.text();
+        let (prompt,summary)=match self.files.prepare(&draft) {
+            Ok(data)=>data,
+            Err(e)=>{ self.info=e; self.draft.focus(false); return }
+        };
+        if !prompt.images.is_empty() && self.chat.meter.text_only() {
+            self.info="所选模型只支持文字，请换模型或移除图片".into();
             return
         }
         if unsafe { SetTimer(Some(hwnd),POLL,16,None) }==0 {
@@ -187,7 +229,7 @@ impl App {
             return
         }
         let client = self.chat.client.get_or_insert_with(Client::start);
-        if !client.send(prompt.clone(),self.chat.temporary,self.chat.review,self.chat.meter.next.clone()) {
+        if !client.send(prompt,self.chat.temporary,self.chat.review,self.chat.meter.next.clone()) {
             self.chat.client = None;
             self.chat.meter.loading=false;
             self.chat.disconnected = !self.chat.id.is_empty();
@@ -198,13 +240,31 @@ impl App {
         let first = self.chat.id.is_empty();
         self.chat.meter.begin();
         self.chat.tasks=Default::default();
-        self.reader.begin(&prompt,"Codex");
+        self.files.close();
+        self.chat.unsent=Some((draft,std::mem::take(&mut self.files)));
+        self.reader.begin(&summary,"Codex");
         self.chat.busy = true;
         self.chat.stopping = false;
         self.chat.status = if first { "正在连接 Codex…" } else { "正在发送…" }.into();
         self.follow = true;
         self.draft.clear();
+        self.poll_files();
         self.draft.focus(false);
+    }
+
+    fn restore_unsent(&mut self) {
+        let chat=&mut self.chat;
+        let Some((draft,files))=chat.unsent.take() else { return };
+        if chat.active && self.files.empty() && self.draft.text().is_empty() {
+            self.files=files;
+            self.draft.replace(&draft);
+        } else if !chat.active && chat.files.empty() && chat.draft.is_empty() {
+            chat.files=files;
+            chat.draft=draft;
+        } else {
+            chat.spare.push_front((draft,files));
+            chat.status="上条未发出，点「换草稿」查看".into();
+        }
     }
 
     pub(super) fn poll(&mut self, hwnd: HWND) -> bool {
@@ -274,7 +334,7 @@ impl App {
                     chat.meter.last.settings=crate::codex::usage::Settings { model,effort };
                     if !chat.stopping { chat.status = "已连接，正在发送…".into(); }
                 }
-                Event::Running => if !chat.stopping { chat.status = "正在处理…".into(); },
+                Event::Running => { chat.unsent=None; if !chat.stopping { chat.status = "正在处理…".into(); } }
                 Event::Activity(s) => {
                     if s.starts_with("停止失败") { chat.stopping=false; }
                     if !chat.stopping { chat.status=s; }
@@ -287,7 +347,7 @@ impl App {
                     if !text.is_empty() { reader.append(&text,follow); text.clear(); }
                     reader.operation(op,follow);
                 }
-                Event::Done => { chat.busy=false; chat.status=chat.tasks.summary(); }
+                Event::Done => { chat.unsent=None; chat.busy=false; chat.status=chat.tasks.summary(); }
                 Event::Stopped => {
                     stopped=true;
                     chat.busy=false;
@@ -323,9 +383,33 @@ impl App {
             self.chat.meter.finish();
             self.chat.stopping=false;
             reader.finish(stopped);
+            self.restore_unsent();
             self.chat.tasks.finish();
             self.answer.clear();
         }
         update
     }
+}
+
+#[cfg(test)]
+#[test]
+fn failed_send_keeps_both_drafts() {
+    let hwnd=create().unwrap();
+    let mut app=App::new(hwnd).unwrap();
+    app.switch(true);
+    app.paste_text("第一条".repeat(500)).unwrap();
+    app.chat.unsent=Some((app.draft.text(),std::mem::take(&mut app.files)));
+    app.draft.replace("第二条");
+    app.switch(false);
+    app.restore_unsent();
+    assert!(app.files.empty() && app.draft.text().is_empty());
+    app.switch(true);
+    assert!(app.chat.can_swap());
+    assert_eq!(app.draft.text(),"第二条");
+    app.swap_draft();
+    assert_eq!(app.files.prepare(&app.draft.text()).unwrap().0.text,"第一条".repeat(500));
+    app.swap_draft();
+    assert_eq!(app.draft.text(),"第二条");
+    drop(app);
+    unsafe { DestroyWindow(hwnd).unwrap(); }
 }

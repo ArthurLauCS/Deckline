@@ -1,0 +1,103 @@
+//! 只接管对话输入框。剪贴板由系统持有，复制完原始字节立即释放，再异步解码。
+use super::*;
+use std::{ffi::OsString,os::windows::ffi::OsStringExt};
+
+unsafe extern "system" fn draft_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM,_:usize,parent:usize) -> LRESULT {
+    unsafe {
+        if msg==WM_PASTE { return SendMessageW(HWND(parent as _),PASTE,None,None) }
+        let result=DefSubclassProc(hwnd,msg,wp,lp);
+        if matches!(msg,WM_CUT|WM_CLEAR|WM_UNDO|0xc7) || msg==WM_CHAR && matches!(wp.0,24|26) {
+            SendMessageW(HWND(parent as _),SYNC_BLOCKS,None,None);
+        }
+        result
+    }
+}
+
+pub(in crate::window) fn hook(parent:HWND,draft:HWND) -> Result<()> {
+    unsafe { SetWindowSubclass(draft,Some(draft_proc),1,parent.0 as usize).ok() }
+}
+
+fn paths(drop:HDROP) -> Checked<Vec<PathBuf>> {
+    let count=unsafe { DragQueryFileW(drop,u32::MAX,None) };
+    if count==0 || count as usize>MAX_ITEMS { return Err("请一次添加 1 到 32 个文件".into()) }
+    (0..count).map(|i| unsafe {
+        let mut name=vec![0;DragQueryFileW(drop,i,None) as usize+1];
+        let n=DragQueryFileW(drop,i,Some(&mut name));
+        if n==0 { return Err("无法读取文件名".into()) }
+        Ok(PathBuf::from(OsString::from_wide(&name[..n as usize])))
+    }).collect()
+}
+
+enum Data { Files(Vec<PathBuf>), Text(String), Image(Vec<u8>,bool) }
+
+fn clipboard(hwnd:HWND) -> Checked<Data> {
+    unsafe {
+        OpenClipboard(Some(hwnd)).map_err(|_|"剪贴板正在使用，请重试")?;
+        struct Close;
+        impl Drop for Close { fn drop(&mut self) { unsafe { let _=CloseClipboard(); } } }
+        let _close=Close;
+        let png=RegisterClipboardFormatW(w!("PNG"));
+        // CF_HDROP、PNG、CF_UNICODETEXT、CF_DIBV5、CF_DIB。
+        let format=[15,png,13,17,8].into_iter().find(|&id|id!=0 && IsClipboardFormatAvailable(id).is_ok()).ok_or("请复制文字、图片或文件")?;
+        let handle=GetClipboardData(format).map_err(|_|"读取剪贴板失败")?;
+        if format==15 { return paths(HDROP(handle.0)).map(Data::Files) }
+        let mem=HGLOBAL(handle.0);
+        let len=GlobalSize(mem);
+        if len==0 || len>MAX_BYTES { return Err("剪贴板为空或超过 48 MB".into()) }
+        let ptr=GlobalLock(mem);
+        if ptr.is_null() { return Err("读取剪贴板失败".into()) }
+        let data=if format==13 {
+            let wide=std::slice::from_raw_parts(ptr.cast::<u16>(),(len/2).min(MAX_TEXT*2+1));
+            let end=wide.iter().position(|&c|c==0).unwrap_or(wide.len());
+            String::from_utf16(&wide[..end]).map(Data::Text).map_err(|_|"剪贴板文字编码不正确或过长".into())
+        } else {
+            Ok(Data::Image(std::slice::from_raw_parts(ptr.cast(),len).to_vec(),format!=png))
+        };
+        let _=GlobalUnlock(mem);
+        data
+    }
+}
+
+impl App {
+    pub(in crate::window) fn paste(&mut self,hwnd:HWND) -> Checked<()> {
+        self.can_attach()?;
+        match clipboard(hwnd)? {
+            Data::Files(files)=>self.attach(hwnd,files),
+            Data::Text(text)=>self.paste_text(text),
+            Data::Image(data,dib)=>self.files.load(hwnd,1,move |_| {
+                let bytes=if dib { picture::bmp(data)? } else { data };
+                Ok(vec![Item::Image("剪贴板".into(),picture::load(&bytes)?)])
+            }),
+        }
+    }
+
+    pub(in crate::window) fn dropped(&mut self,hwnd:HWND,drop:HDROP,composer:f32) -> Checked<()> {
+        let mut point=POINT::default();
+        let files=paths(drop);
+        unsafe { let _=DragQueryPoint(drop,&mut point); DragFinish(drop); }
+        let files=files?;
+        if files.len()==1 && (point.y as f32)<composer*self.scale && files[0].extension().is_some_and(|s|
+            s.eq_ignore_ascii_case("jsonl") || s.eq_ignore_ascii_case("ndjson")) {
+            self.open(hwnd,files[0].clone());
+            return Ok(())
+        }
+        self.attach(hwnd,files)
+    }
+}
+
+pub(in crate::window) fn choose_files(hwnd:HWND) -> Option<Vec<PathBuf>> {
+    let mut data=vec![0u16;65536];
+    let mut dialog=OPENFILENAMEW {
+        lStructSize:size_of::<OPENFILENAMEW>() as u32,hwndOwner:hwnd,lpstrFile:PWSTR(data.as_mut_ptr()),nMaxFile:data.len() as u32,
+        lpstrTitle:w!("添加图片或文本文件 · 发送文件内容"),
+        lpstrFilter:w!("图片和文本文件\0*.*\0图片\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp\0\0"),
+        Flags:OFN_ALLOWMULTISELECT|OFN_FILEMUSTEXIST|OFN_NOCHANGEDIR|OFN_DONTADDTORECENT|OFN_EXPLORER,
+        ..Default::default()
+    };
+    if !unsafe { GetOpenFileNameW(&mut dialog) }.as_bool() { return None }
+    let mut parts=data.split(|&c| c==0).take_while(|s|!s.is_empty()).map(OsString::from_wide);
+    let first=PathBuf::from(parts.next()?);
+    let mut paths:Vec<_>=parts.map(|file|first.join(file)).collect();
+    if paths.is_empty() { paths.push(first); }
+    Some(paths)
+}

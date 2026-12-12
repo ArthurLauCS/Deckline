@@ -77,6 +77,39 @@ fn expanded_tool_uses_async_details_and_copies_soft_wraps_without_extra_breaks()
 }
 
 #[test]
+#[ignore = "单独用 release 验证整段插入耗时，不访问系统剪贴板"]
+fn paste_cost() {
+    let hwnd=create().unwrap();
+    let mut app=App::new(hwnd).unwrap();
+    app.draw(hwnd).unwrap();
+    let text="验证代码 let message = \"中文😀\";\r\n".repeat(1500);
+    let mut samples=Vec::new();
+    let mut folded=Vec::new();
+    for _ in 0..12 {
+        app.draft.clear();
+        app.files=Default::default();
+        let start=Instant::now();
+        app.draft.insert(&text);
+        samples.push(start.elapsed().as_micros());
+        assert_eq!(app.draft.text(),text);
+
+        app.draft.clear();
+        let input=text.clone();
+        let start=Instant::now();
+        app.paste_text(input).unwrap();
+        folded.push(start.elapsed().as_micros());
+        let draft=app.draft.text();
+        assert!(draft.contains("1500 行"));
+        assert_eq!(app.files.prepare(&draft).unwrap().0.text,text);
+    }
+    eprintln!("min native={}us folded={}us",samples.iter().min().unwrap(),folded.iter().min().unwrap());
+    report("native",samples);
+    report("folded",folded);
+    drop(app);
+    unsafe { DestroyWindow(hwnd).unwrap(); }
+}
+
+#[test]
 fn fresh_session_and_saved_notes_remain_separate() {
     let hwnd = create().unwrap();
     let mut app = App::new(hwnd).unwrap();

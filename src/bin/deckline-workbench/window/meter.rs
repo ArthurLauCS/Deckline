@@ -143,6 +143,11 @@ impl Meter {
         } else { self.last.duration.map_or_else(||"—".into(),duration) }
     }
 
+    pub fn text_only(&self) -> bool {
+        let model=&self.next.as_ref().unwrap_or_else(||self.current()).model;
+        self.models.iter().any(|m|m.id==*model && m.text_only)
+    }
+
     fn current(&self) -> &Settings {
         if self.last.settings.model.is_empty() { &self.defaults } else { &self.last.settings }
     }
@@ -274,6 +279,7 @@ impl Meter {
 impl App {
     pub(super) fn open_meter(&mut self,hwnd:HWND,tab:Tab,refresh:bool) {
         if self.chat.menu || self.chat.loading { return }
+        self.files.close();
         self.chat.tasks.save_answer(&self.answer);
         self.chat.tasks.close();
         let chat=&mut self.chat;

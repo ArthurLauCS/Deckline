@@ -48,8 +48,42 @@ pub enum Event {
     Closed(String),
 }
 
+pub struct Prompt {
+    pub text:String,
+    pub images:Vec<Arc<str>>,
+}
+
+impl From<&str> for Prompt {
+    fn from(text:&str) -> Self { Self { text:text.into(),images:Vec::new() } }
+}
+
+impl Prompt {
+    // 图片已在读取线程转成数据 URL。直接写管道，避免为整条请求多次分配大字符串。
+    fn write_turn(&self,out:&mut impl Write,id:usize,thread:&str,options:&str) -> std::io::Result<()> {
+        let mut out=std::io::BufWriter::new(out);
+        write!(out,r#"{{"id":{id},"method":"turn/start","params":{{"threadId":{}{options},"input":["#,quote(thread))?;
+        let mut separator="";
+        if !self.text.is_empty() {
+            write!(out,r#"{{"type":"text","text":{},"text_elements":[]}}"#,quote(&self.text))?;
+            separator=",";
+        }
+        for url in &self.images {
+            write!(out,r#"{separator}{{"type":"image","url":"#)?;
+            if url.bytes().any(|c|c<32 || c==b'"' || c==b'\\') {
+                out.write_all(quote(url).as_bytes())?;
+            } else {
+                write!(out,r#""{url}""#)?;
+            }
+            out.write_all(b"}")?;
+            separator=",";
+        }
+        out.write_all(b"]}}\n")?;
+        out.flush()
+    }
+}
+
 enum Input {
-    Prompt(String,bool,bool,Option<Settings>),
+    Prompt(Prompt,bool,bool,Option<Settings>),
     Inspect,
     Reply(Arc<Request>,Reply),
     List,
@@ -82,7 +116,7 @@ impl Client {
         Self { input,events,worker: Some(worker) }
     }
 
-    pub fn send(&self, text: String, temporary: bool, review: bool, settings:Option<Settings>) -> bool {
+    pub fn send(&self, text: Prompt, temporary: bool, review: bool, settings:Option<Settings>) -> bool {
         self.input.send(Input::Prompt(text,temporary,review,settings)).is_ok()
     }
     pub fn inspect(&self) -> bool { self.input.send(Input::Inspect).is_ok() }
@@ -512,7 +546,7 @@ fn session(out: &mut ChildStdin, inbox: &Receiver<Input>, events: &Sender<Event>
             seq += 1;
             starting = Some(seq);
             let options=chosen.as_ref().map(Settings::overrides).unwrap_or_default();
-            request(out,seq,"turn/start",&format!(r#"{{"threadId":{}{options},"input":[{{"type":"text","text":{},"text_elements":[]}}]}}"#,quote(&thread_id),quote(&text)))?;
+            text.write_turn(out,seq,&thread_id,&options).map_err(|e|format!("无法写入 Codex · {e}"))?;
         }
         if stopping && !turn.id.is_empty() && interrupt.is_none() {
             seq += 1;
@@ -536,6 +570,40 @@ pub fn sample_request(method:&str,data:&str) -> (Arc<Request>,History) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn turn_input_preserves_text_and_image_only_requests() {
+        let mut prompt=Prompt::from("");
+        prompt.images.push("data:image/png;base64,AAAA".into());
+        for text in ["","中文\n\"示例\" \\ 😀"] {
+            prompt.text=text.into();
+            let mut bytes=Vec::new();
+            prompt.write_turn(&mut bytes,9,"id",r#","model":"sample""#).unwrap();
+            let wire=String::from_utf8(bytes).unwrap();
+            assert_eq!(wire.lines().count(),1);
+            let json=Json::parse(&wire).unwrap();
+            let params=json.get("params");
+            assert_eq!(params.get("model").str(),Some("sample"));
+            let input=params.get("input").arr();
+            assert_eq!(input.len(),1+usize::from(!text.is_empty()));
+            if !text.is_empty() { assert_eq!(input[0].get("text").str(),Some(text)); }
+            let image=input.last().unwrap();
+            assert_eq!(image.get("type").str(),Some("image"));
+            assert_eq!(image.get("url").str(),Some(&*prompt.images[0]));
+        }
+    }
+
+    #[test]
+    #[ignore = "单独比较大图片请求编码，不连接服务"]
+    fn image_cost() {
+        let mut prompt=Prompt::from("你好");
+        prompt.images.push(format!("data:image/png;base64,{}","A".repeat(16<<20)).into());
+        let start=std::time::Instant::now();
+        let mut line=Vec::new();
+        prompt.write_turn(&mut line,1,"t","").unwrap();
+        std::hint::black_box(line);
+        eprintln!("16 MiB encode {:?}",start.elapsed());
+    }
+
     use super::*;
 
     #[test]

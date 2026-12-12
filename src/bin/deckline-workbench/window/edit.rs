@@ -58,6 +58,21 @@ impl Edit {
 
     pub fn clear(&self) { unsafe { let _ = SetWindowTextW(self.hwnd,w!("")); } }
 
+    pub fn selection(&self) -> (u32,u32) {
+        let (mut a,mut b)=(0u32,0u32);
+        unsafe { SendMessageW(self.hwnd,0xb0,Some(WPARAM(&mut a as *mut _ as usize)),Some(LPARAM(&mut b as *mut _ as isize))); }
+        (a,b)
+    }
+
+    pub fn select(&self,from:u32,to:u32) {
+        unsafe { SendMessageW(self.hwnd,0xb1,Some(WPARAM(from as usize)),Some(LPARAM(to as isize))); }
+    }
+
+    pub fn insert(&self,value:&str) {
+        let text=windows::core::HSTRING::from(value);
+        unsafe { SendMessageW(self.hwnd,0xc2,Some(WPARAM(1)),Some(LPARAM(text.as_ptr() as isize))); }
+    }
+
     pub fn replace(&self, value: &str) {
         let text = windows::core::HSTRING::from(value);
         unsafe {

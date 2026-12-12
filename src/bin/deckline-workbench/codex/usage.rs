@@ -26,6 +26,7 @@ impl Settings {
 
 #[derive(Clone,Debug)]
 pub struct Model {
+    pub text_only: bool,
     pub name: String,
     pub id: String,
     pub efforts: Vec<String>,
@@ -43,7 +44,9 @@ impl Model {
             if !value.is_empty() && !efforts.iter().any(|e|e==value) { efforts.push(value.to_owned()); }
         }
         let default=field(v,"defaultReasoningEffort");
-        Some(Self { id:id.into(),name:if name.is_empty() { id } else { name }.into(),efforts,default:default.into() })
+        let modes=v.get("inputModalities").arr();
+        let text_only=!modes.is_empty() && modes.iter().all(|m|m.str()==Some("text"));
+        Some(Self { text_only,id:id.into(),name:if name.is_empty() { id } else { name }.into(),efforts,default:default.into() })
     }
 }
 

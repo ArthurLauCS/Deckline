@@ -5,7 +5,7 @@ use crate::json::Json;
 fn sample() -> Meter {
     let mut m=Meter::default();
     for name in ["gpt-6.3-astra","gpt-6.2-sol","gpt-6.2-astra","gpt-6.1-terra"] {
-        m.models.push(Model { name:name.to_uppercase(),id:name.into(),default:"medium".into(),efforts:["low","medium","high","xhigh"].map(String::from).to_vec() });
+        m.models.push(Model { text_only:false,name:name.to_uppercase(),id:name.into(),default:"medium".into(),efforts:["low","medium","high","xhigh"].map(String::from).to_vec() });
     }
     m.last.settings=Settings { model:"gpt-6.3-astra".into(),effort:"high".into() };
     m.last.duration=Some(74200);

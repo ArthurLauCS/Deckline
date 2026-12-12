@@ -11,6 +11,10 @@ const LOADED: u32 = WM_APP + 1;
 const OPEN: u32 = WM_APP + 2;
 const DETAIL: u32 = WM_APP + 3;
 const SUBMIT: u32 = WM_APP + 4;
+const ATTACHED:u32=WM_APP+5;
+const PASTE:u32=WM_APP+6;
+const ADD:u32=WM_APP+7;
+const SYNC_BLOCKS:u32=WM_APP+8;
 const REPLAY: usize = 1;
 const COMPOSER: f32 = 88.;
 enum Detail {
@@ -26,6 +30,7 @@ fn copy_rows(rows: &[history::Row]) -> String {
     }
     result
 }
+mod attachments;
 mod edit;
 mod chat;
 mod sessions;
@@ -47,6 +52,7 @@ struct App {
     info: String,
     search: edit::Edit,
     draft: edit::Edit,
+    files: attachments::Attachments,
     answer: edit::Edit,
     replay: Option<std::vec::IntoIter<String>>,
     follow: bool,
@@ -62,19 +68,27 @@ impl App {
         let d2d = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
         let gfx = Gfx::new(&d2d)?;
         let surface = gfx.surface_at(hwnd, 1, 1, false)?;
+        let draft=edit::Edit::new(hwnd,true)?;
+        attachments::clipboard::hook(hwnd,draft.hwnd)?;
         Ok(Self {
             chat: chat::Chat::new(),
             gfx, surface, fonts: Fonts::new()?, size: (1,1), scale: 1.,
             reader: Reader::new(History::demo(120)), name: "排版示例 · 120 轮".into(), info: String::new(),
-            search: edit::Edit::new(hwnd,false)?, draft: edit::Edit::new(hwnd,true)?, replay: None, follow: false,
+            search: edit::Edit::new(hwnd,false)?, draft, files:Default::default(), replay: None, follow: false,
             answer:edit::Edit::new(hwnd,true)?,
             selecting: false, seeking: false, loading: None, details: None, cancel: Default::default(),
         })
     }
 
+    fn reading(&mut self) -> Option<&mut Reader> {
+        if self.files.open() && self.files.reader.is_none() { return None }
+        Some(self.files.panel(&mut self.chat.tasks).unwrap_or(&mut self.reader))
+    }
+
     fn open(&mut self, hwnd: HWND, path: PathBuf) {
         self.switch(false);
         if self.chat.active { return }
+        self.files.close();
         self.cancel.store(true,std::sync::atomic::Ordering::Relaxed);
         self.cancel = Default::default();
         let cancel = self.cancel.clone();
@@ -118,12 +132,10 @@ impl App {
             self.info = "已停止本地回放".into();
             return
         }
-        let prompt = self.draft.text();
-        if prompt.trim().is_empty() {
-            self.info = "请先在下方输入试发内容".into();
-            self.draft.focus(false);
-            return
-        }
+        let (_,prompt)=match self.files.prepare(&self.draft.text()) {
+            Ok(data)=>data,
+            Err(e)=>{ self.info=e; self.draft.focus(false); return }
+        };
         if self.loading.is_some() { self.info = "记录打开后再试发".into(); return }
         let mut chunks = Vec::new();
         for line in [
@@ -141,6 +153,7 @@ impl App {
             self.info = "未能开始回放，请重试".into();
             return
         }
+        self.files=Default::default();
         self.reader.trial(&prompt);
         self.replay = Some(chunks.into_iter());
         self.follow = true;
@@ -165,7 +178,8 @@ impl App {
         let left = if w>=850. { NAV } else { 0. };
         let search_w = if w<650. { 70. } else { 121. };
         self.search.place(dpi as u32,w-194.-search_w,14.,search_w,21.)?;
-        let bar=self.task_bar();
+        let strip=self.file_bar();
+        let bar=self.task_bar()+strip;
         let answering=self.chat.tasks.answering();
         if answering {
             self.draft.hide();
@@ -185,10 +199,12 @@ impl App {
         } else if self.chat.meter.open() {
             self.chat.meter.draw(&p,w,h-bar,self.chat.busy);
             Ok(())
+        } else if self.files.open() {
+            self.files.draw(&p,w,h-COMPOSER-bar)
         } else if let Some(reader)=self.chat.tasks.reader() {
             reader.draw_rows(&p,w,h-COMPOSER-bar)
         } else { self.reader.draw(&p,w,h-COMPOSER-bar) };
-        if result.is_ok() && !self.chat.menu && !self.chat.tasks.open() && !self.chat.meter.open() { self.follow = self.reader.following(); }
+        if result.is_ok() && !self.files.open() && !self.chat.menu && !self.chat.tasks.open() && !self.chat.meter.open() { self.follow = self.reader.following(); }
         let f = &self.fonts;
         p.fill(0.,0.,w,HEADER,PANEL);
         p.fill(0.,HEADER-1.,w,1.,LINE);
@@ -217,7 +233,8 @@ impl App {
         p.fill(w-112.,9.,96.,30.,QUESTION);
         p.label(w-91.,14.,80.,if self.chat.menu { "返回对话" } else if live { "会话  ▾" } else { "打开记录" },&f.bold,ACCENT);
         let y = h-COMPOSER-FOOT;
-        if bar>0. { self.chat.tasks.bar(&p,y-bar,w); }
+        if bar>strip { self.chat.tasks.bar(&p,y-bar,w); }
+        if strip>0. { self.files.bar(&p,y-strip,w); }
         p.fill(0.,y,w,COMPOSER,PANEL);
         p.fill(0.,y,w,1.,LINE);
         if answering {
@@ -238,7 +255,15 @@ impl App {
                 _ => "本地试发",
             };
             p.label(w-94.,y+15.,78.,if self.chat.menu { "返回对话" } else { action },&f.bold,ACCENT);
-            p.label(w-100.,y+52.,92.,"Ctrl+Enter",&f.small,MUTED);
+            if self.chat.can_swap() {
+                p.fill(w-112.,y+49.,30.,30.,SURFACE);
+                p.label(w-105.,y+54.,24.,"＋",&f.bold,TEXT);
+                p.fill(w-78.,y+49.,62.,30.,QUESTION);
+                p.label(w-68.,y+54.,50.,"换草稿",&f.small,ACCENT);
+            } else if !self.chat.menu {
+                p.fill(w-112.,y+49.,96.,30.,SURFACE);
+                p.label(w-91.,y+54.,72.,"＋ 附件",&f.bold,TEXT);
+            }
         }
         p.fill(0.,h-FOOT,w,FOOT,PANEL);
         p.fill(0.,h-FOOT,w,1.,LINE);
@@ -248,14 +273,23 @@ impl App {
         } else if his.operations>0 {
             format!("{} 条提问     {} 项操作     {} 次调用",his.questions.len(),his.operations,his.calls)
         } else { format!("{} 条提问     {} 次调用     {} 次配对", his.questions.len(),his.calls,his.paired) };
-        let reading=self.chat.tasks.reader().unwrap_or(&mut self.reader);
+        let reading=self.files.panel(&mut self.chat.tasks).unwrap_or(&mut self.reader);
         let tip = if reading.history.cache_error { "正文缓存读取失败，请重新打开记录".into() } else if reading.searching() { "正在搜索…".into() } else if !self.info.is_empty() { self.info.clone() } else if reading.history.invalid > 0 { format!("已跳过 {} 行损坏记录",reading.history.invalid) }
             else if searching { "回车下一处    Shift+回车上一处    Esc 退出".into() }
             else if live { pending.unwrap_or(&self.chat.status).to_owned() }
             else if self.replay.is_some() { if self.follow { "正在回放示例回复".into() } else { "后台回放中，点「末尾」继续跟随".into() } }
             else { "Ctrl+F 搜索    ·    拖入 JSONL    ·    Ctrl+O 打开".into() };
         let color=if self.info.is_empty() && reading.history.invalid==0 { MUTED } else { ACCENT };
-        if live && !self.chat.menu {
+        if !self.info.is_empty() && !self.chat.menu && w<900. {
+            // 窄窗仍需完整读到附件失败原因，保留两侧的模型和额度入口。
+            if live {
+                p.fill(12.,h-FOOT+4.,64.,24.,SURFACE);
+                p.label(24.,h-26.,48.,"模型 ▾",&f.small,TEXT);
+                p.label(86.,h-26.,w-178.,&self.info,&f.small,ACCENT);
+                p.fill(w-76.,h-FOOT+4.,64.,24.,SURFACE);
+                p.label(w-63.,h-26.,48.,"用量 ›",&f.small,TEXT);
+            } else { p.label(16.,h-26.,w-32.,&self.info,&f.small,ACCENT); }
+        } else if live && !self.chat.menu {
             let mode=if self.chat.review { "逐次审批" } else if self.chat.temporary { "只读临时" } else { "只读保存" };
             self.chat.meter.footer(&p,w,h,&tip,color,mode);
         } else {
@@ -298,6 +332,9 @@ impl App {
         let (w,h) = (self.size.0 as f32/self.scale,self.size.1 as f32/self.scale);
         let ctrl = || unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
         match msg {
+            ATTACHED => self.poll_files(),
+            SYNC_BLOCKS => self.sync_blocks(),
+            PASTE => self.info=self.paste(hwnd).err().unwrap_or_default(),
             LOADED => {
                 self.loaded();
                 if self.replay.is_none() { unsafe { let _ = KillTimer(Some(hwnd),REPLAY); } }
@@ -324,7 +361,7 @@ impl App {
                 }
             }
             WM_COMMAND if lp.0 == self.search.hwnd.0 as isize && wp.0>>16==0x300 => {
-                self.chat.tasks.reader().unwrap_or(&mut self.reader).start_search(String::new());
+                if let Some(reader)=self.reading() { reader.start_search(String::new()); }
                 self.info.clear();
             }
             WM_COMMAND if lp.0==self.search.hwnd.0 as isize && wp.0>>16==0x100 => self.chat.meter.close(),
@@ -353,12 +390,9 @@ impl App {
                 }
             }
             WM_SIZE => {}
-            WM_DROPFILES => unsafe {
-                let drop = HDROP(wp.0 as _);
-                let mut buffer = vec![0; DragQueryFileW(drop,0,None) as usize+1];
-                let n = DragQueryFileW(drop,0,Some(&mut buffer));
-                DragFinish(drop);
-                if n>0 { self.open(hwnd,PathBuf::from(String::from_utf16_lossy(&buffer[..n as usize]))); }
+            WM_DROPFILES => {
+                self.info.clear();
+                if let Err(e)=self.dropped(hwnd,HDROP(wp.0 as _),h-FOOT-COMPOSER) { self.info=e; }
             }
             WM_MOUSEWHEEL => {
                 let mut pos = POINT { x: lp.0 as i16 as i32, y: (lp.0 >> 16) as i16 as i32 };
@@ -367,14 +401,16 @@ impl App {
                 if self.chat.menu {
                     self.scroll_sessions(h,(-ticks*3.).round() as isize);
                 } else if self.chat.meter.open() {
-                    self.chat.meter.scroll(h-self.task_bar(),(-ticks*3.).round() as isize,self.chat.busy);
-                } else if let Some(r)=self.chat.tasks.reader() {
+                    self.chat.meter.scroll(h-self.task_bar()-self.file_bar(),(-ticks*3.).round() as isize,self.chat.busy);
+                } else if let Some(r)=self.files.panel(&mut self.chat.tasks) {
                     r.scroll(-ticks*78.);
-                } else if (pos.x as f32) < self.reader.nav*self.scale {
+                } else if self.files.open() { return false }
+                else if (pos.x as f32) < self.reader.nav*self.scale {
                     self.reader.nav_scroll((-ticks*3.).round() as isize);
                 } else { self.follow=false; self.reader.scroll(-ticks*78.); }
             }
             WM_LBUTTONDOWN => {
+                let compact=!self.info.is_empty() && w<900.;
                 self.info.clear();
                 unsafe { let _ = SetFocus(Some(hwnd)); }
                 if y < HEADER {
@@ -386,17 +422,20 @@ impl App {
                         if self.chat.active { self.browse(hwnd,None); } else { request_file(hwnd); }
                     }
                     if (w-178. ..w-120.).contains(&x) {
-                        if let Some(r)=self.chat.tasks.reader() { r.tail(); } else { self.reader.tail(); self.follow=true; }
+                        if let Some(r)=self.files.panel(&mut self.chat.tasks) { r.tail(); } else if !self.files.open() { self.reader.tail(); self.follow=true; }
                     }
                 } else if self.chat.menu && y<h-FOOT-COMPOSER {
                     self.pick_session(hwnd,x,y,h);
-                } else if (h-FOOT-COMPOSER-self.task_bar() ..h-FOOT-COMPOSER).contains(&y) {
+                } else if (h-FOOT-COMPOSER-self.file_bar() ..h-FOOT-COMPOSER).contains(&y) {
+                    self.click_file(x,w);
+                } else if (h-FOOT-COMPOSER-self.file_bar()-self.task_bar() ..h-FOOT-COMPOSER).contains(&y) {
+                    self.files.close();
                     self.chat.meter.close();
                     self.click_bar(x,w);
                 } else if y<h-FOOT-COMPOSER && self.chat.meter.open() {
-                    self.pick_meter(hwnd,x,y,w,h-self.task_bar());
-                } else if y<h-FOOT-COMPOSER && self.chat.tasks.open() {
-                    if !self.choose_answer(x,y) && let Some(r)=self.chat.tasks.reader() {
+                    self.pick_meter(hwnd,x,y,w,h-self.task_bar()-self.file_bar());
+                } else if y<h-FOOT-COMPOSER && (self.chat.tasks.open() || self.files.open()) {
+                    if !self.choose_answer(x,y) && let Some(r)=self.files.panel(&mut self.chat.tasks) {
                         self.seeking=x>=w-14.;
                         if self.seeking { r.seek(y); } else { self.selecting=r.down(x,y); }
                         if self.selecting || self.seeking { unsafe { SetCapture(hwnd); } }
@@ -422,14 +461,19 @@ impl App {
                     if (w-112. ..w-16.).contains(&x) && (9. ..43.).contains(&(y-h+FOOT+COMPOSER)) {
                         if self.chat.menu { self.browse(hwnd,None); } else { self.submit(hwnd); }
                     }
+                    else if !self.chat.menu && (w-112. ..w-16.).contains(&x) && (49. ..79.).contains(&(y-h+FOOT+COMPOSER)) {
+                        if self.chat.can_swap() && x>=w-78. { self.swap_draft(); }
+                        else { unsafe { let _=PostMessageW(Some(hwnd),ADD,WPARAM(0),LPARAM(0)); } }
+                    }
                     else if x>self.reader.nav { self.draft.focus(false); }
                 } else if self.chat.active && !self.chat.menu {
-                    if (12. ..214.).contains(&x) { self.open_meter(hwnd,meter::Tab::Models,false); }
-                    if (w-meter::usage_width(w) ..w-12.).contains(&x) { self.open_meter(hwnd,meter::Tab::Usage,false); }
+                    let (model_end,usage)=if compact { (76.,76.) } else { (214.,meter::usage_width(w)) };
+                    if (12. ..model_end).contains(&x) { self.open_meter(hwnd,meter::Tab::Models,false); }
+                    if (w-usage ..w-12.).contains(&x) { self.open_meter(hwnd,meter::Tab::Usage,false); }
                 }
             }
-            WM_MOUSEMOVE if self.selecting => self.chat.tasks.reader().unwrap_or(&mut self.reader).drag(x,y),
-            WM_MOUSEMOVE if self.seeking => self.chat.tasks.reader().unwrap_or(&mut self.reader).seek(y),
+            WM_MOUSEMOVE if self.selecting => if let Some(r)=self.reading() { r.drag(x,y); }
+            WM_MOUSEMOVE if self.seeking => if let Some(r)=self.reading() { r.seek(y); }
             WM_LBUTTONUP | WM_CAPTURECHANGED => {
                 if !self.selecting && !self.seeking { return false }
                 self.selecting = false;
@@ -443,8 +487,8 @@ impl App {
                 if self.chat.meter.open() {
                     match wp.0 as u16 {
                         0x1b => self.chat.meter.close(),
-                        0x21 | 0x26 => self.chat.meter.scroll(h-self.task_bar(),-1,self.chat.busy),
-                        0x22 | 0x28 => self.chat.meter.scroll(h-self.task_bar(),1,self.chat.busy),
+                        0x21 | 0x26 => self.chat.meter.scroll(h-self.task_bar()-self.file_bar(),-1,self.chat.busy),
+                        0x22 | 0x28 => self.chat.meter.scroll(h-self.task_bar()-self.file_bar(),1,self.chat.busy),
                         _ => return false,
                     }
                     return true
@@ -455,8 +499,10 @@ impl App {
                     unsafe { let _=SetFocus(Some(hwnd)); }
                     return true
                 }
-                let panel=self.chat.tasks.open();
-                let reader=self.chat.tasks.reader().unwrap_or(&mut self.reader);
+                if self.files.open() && wp.0==0x1b { self.files.close(); return true }
+                if self.files.open() && self.files.reader.is_none() { return false }
+                let panel=self.chat.tasks.open() || self.files.open();
+                let reader=self.files.panel(&mut self.chat.tasks).unwrap_or(&mut self.reader);
                 match wp.0 as u16 {
                     0x1b if self.chat.menu && !self.chat.loading => self.browse(hwnd,None),
                     0x4f if ctrl() => request_file(hwnd),
@@ -540,6 +586,16 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 let _ = SetWindowPos(hwnd,None,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);
                 return LRESULT(0)
             }
+            ADD => {
+                if let Some(paths)=attachments::clipboard::choose_files(hwnd) {
+                    APP.with_borrow_mut(|a| if let Some(app)=a {
+                        app.info=app.attach(hwnd,paths).err().unwrap_or_default();
+                        app.draft.focus(false);
+                    });
+                    let _=InvalidateRect(Some(hwnd),None,false);
+                }
+                return LRESULT(0)
+            }
             OPEN => {
                 if let Some(path) = choose(hwnd) {
                     APP.with_borrow_mut(|a| if let Some(app) = a { app.open(hwnd,path); });
@@ -594,10 +650,10 @@ pub fn run() -> Result<()> {
         let mut msg = MSG::default();
         loop {
             // 有输入、重绘等消息时先处理。只在搜索期间利用队列空隙，空闲时仍阻塞等待。
-            if APP.with_borrow_mut(|a| a.as_mut().is_some_and(|a| a.chat.tasks.reader().unwrap_or(&mut a.reader).searching())) && !PeekMessageW(&mut msg,None,0,0,PM_NOREMOVE).as_bool() {
+            if APP.with_borrow_mut(|a| a.as_mut().is_some_and(|a| a.reading().is_some_and(|r|r.searching()))) && !PeekMessageW(&mut msg,None,0,0,PM_NOREMOVE).as_bool() {
                 APP.with_borrow_mut(|state| {
                     let Some(app) = state else { return };
-                    if let Some(found) = app.chat.tasks.reader().unwrap_or(&mut app.reader).search_slice() {
+                    if let Some(found) = app.reading().and_then(Reader::search_slice) {
                         if !found { app.info = "正文中没有找到，折叠内容请先展开".into(); }
                         let _ = InvalidateRect(Some(hwnd),None,false);
                     }
@@ -607,6 +663,17 @@ pub fn run() -> Result<()> {
             if GetMessageW(&mut msg,None,0,0).0 <= 0 { break }
             if msg.message==WM_KEYDOWN && (msg.hwnd==search || msg.hwnd==draft || msg.hwnd==answer) {
                 let ctrl = GetKeyState(VK_CONTROL.0 as i32)<0;
+                if msg.hwnd==draft {
+                    let key=msg.wParam.0;
+                    if key==0x56 && ctrl || key==0x2d && GetKeyState(VK_SHIFT.0 as i32)<0 {
+                        SendMessageW(hwnd,PASTE,None,None);
+                        continue
+                    }
+                    if matches!(key,8|0x2e) && !ctrl && APP.with_borrow_mut(|a|a.as_mut().is_some_and(|a|a.delete_marker(key==8))) {
+                        let _=InvalidateRect(Some(hwnd),None,false);
+                        continue
+                    }
+                }
                 match msg.wParam.0 {
                     0x0d if msg.hwnd==draft && ctrl => { SendMessageW(hwnd,SUBMIT,None,None); continue }
                     0x41 if ctrl => { SendMessageW(msg.hwnd,0xb1,Some(WPARAM(0)),Some(LPARAM(-1))); continue }
