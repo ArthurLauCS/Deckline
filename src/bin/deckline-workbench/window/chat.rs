@@ -183,6 +183,8 @@ impl App {
     pub(super) fn poll(&mut self, hwnd: HWND) -> bool {
         if !self.chat.busy && !self.chat.loading { return false }
         let mut update = false;
+        let mut stopped = false;
+        let running = self.chat.busy;
         let mut text = String::new();
         // 每次合并一批增量，给键盘、滚轮和窗口重绘留出时间。
         for _ in 0..64 {
@@ -217,8 +219,15 @@ impl App {
                     if !chat.stopping { chat.status=s; }
                 }
                 Event::Text(chunk) => { text.push_str(&chunk); continue }
+                Event::Tool(op) => {
+                    if !chat.stopping { chat.status=op.title.lines().next().unwrap_or("").into(); }
+                    let (reader,follow) = if chat.active { (&mut self.reader,self.follow) } else { (&mut chat.parked,chat.follow) };
+                    if !text.is_empty() { reader.append(&text,follow); text.clear(); }
+                    reader.operation(op,follow);
+                }
                 Event::Done => { chat.busy=false; chat.status="已完成".into(); }
                 Event::Stopped => {
+                    stopped=true;
                     chat.busy=false;
                     chat.status="已停止".into();
                     text.push_str("\n〔本轮已停止〕");
@@ -245,10 +254,9 @@ impl App {
                 break
             }
         }
-        if !text.is_empty() {
-            if self.chat.active { update |= self.reader.append(&text,self.follow); }
-            else { self.chat.parked.append(&text,self.chat.follow); }
-        }
+        let (reader,follow) = if self.chat.active { (&mut self.reader,self.follow) } else { (&mut self.chat.parked,self.chat.follow) };
+        if !text.is_empty() { update |= reader.append(&text,follow); }
+        if running && !self.chat.busy { reader.finish(stopped); }
         update
     }
 }

@@ -13,6 +13,19 @@ const DETAIL: u32 = WM_APP + 3;
 const SUBMIT: u32 = WM_APP + 4;
 const REPLAY: usize = 1;
 const COMPOSER: f32 = 88.;
+enum Detail {
+    Expand(usize,history::Output,Vec<history::Row>,bool),
+    Copy(String),
+}
+
+fn copy_rows(rows: &[history::Row]) -> String {
+    let mut result=String::new();
+    for (n,row) in rows.iter().enumerate() {
+        if n>0 && !row.continued { result.push_str("\r\n"); }
+        result.push_str(&row.text);
+    }
+    result
+}
 mod edit;
 mod chat;
 mod sessions;
@@ -38,7 +51,7 @@ struct App {
     seeking: bool,
     loading: Option<Receiver<std::result::Result<(History,String),String>>>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    details: Option<Receiver<(usize,std::result::Result<Vec<history::Row>,String>)>>,
+    details: Option<Receiver<std::result::Result<Detail,String>>>,
 }
 
 impl App {
@@ -206,7 +219,11 @@ impl App {
         p.fill(0.,h-FOOT,w,FOOT,PANEL);
         p.fill(0.,h-FOOT,w,1.,LINE);
         let his = &self.reader.history;
-        let stats = format!("{} 条提问     {} 次操作     {} 次配对", his.questions.len(),his.calls,his.paired);
+        let stats = if his.calls==0 {
+            format!("{} 条提问     {} 项操作",his.questions.len(),his.operations)
+        } else if his.operations>0 {
+            format!("{} 条提问     {} 项操作     {} 次调用",his.questions.len(),his.operations,his.calls)
+        } else { format!("{} 条提问     {} 次调用     {} 次配对", his.questions.len(),his.calls,his.paired) };
         let stats = if live { format!("Codex   ·   只读{}     {} 条提问",if self.chat.temporary { "临时" } else { "保存" },his.questions.len()) } else { stats };
         let tip = if his.cache_error { "正文缓存读取失败，请重新打开记录".into() } else if self.reader.searching() { "正在搜索…".into() } else if !self.info.is_empty() { self.info.clone() } else if his.invalid > 0 { format!("已跳过 {} 行损坏记录",his.invalid) }
             else if searching { "回车下一处    Shift+回车上一处    Esc 退出".into() }
@@ -220,6 +237,31 @@ impl App {
         self.gfx.present(&swap)
     }
 
+    fn read_detail(&mut self, hwnd: HWND, index: usize, copying: bool, refresh: bool) {
+        let Some(output) = self.reader.history.outputs.get(&index).cloned() else {
+            let text=copy_rows(self.reader.history.rows[index].details.as_deref().unwrap_or_default());
+            self.info=if copy(hwnd,&text).is_ok() { "已复制操作和输出" } else { "复制失败，请重试" }.into();
+            return
+        };
+        let (tx,rx) = mpsc::channel();
+        self.details = Some(rx);
+        if !refresh { self.info = "正在读取工具输出…".into(); }
+        let handle = hwnd.0 as usize;
+        std::thread::spawn(move || {
+            let detail = output.load().map(|rows| if copying { Detail::Copy(copy_rows(&rows)) } else { Detail::Expand(index,output,rows,refresh) });
+            if tx.send(detail).is_ok() {
+                unsafe { let _ = PostMessageW(Some(HWND(handle as _)),DETAIL,WPARAM(0),LPARAM(0)); }
+            }
+        });
+    }
+
+    fn refresh_detail(&mut self, hwnd: HWND) {
+        if self.details.is_none() && let Some(index)=self.reader.refresh.iter().next().copied() {
+            self.reader.refresh.remove(&index);
+            self.read_detail(hwnd,index,false,true);
+        }
+    }
+
     fn event(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
         let x = (lp.0 as i16) as f32/self.scale;
         let y = ((lp.0 >> 16) as i16) as f32/self.scale;
@@ -231,7 +273,11 @@ impl App {
                 if self.replay.is_none() { unsafe { let _ = KillTimer(Some(hwnd),REPLAY); } }
             }
             SUBMIT => self.submit(hwnd),
-            WM_TIMER if wp.0==chat::POLL => return self.poll(hwnd),
+            WM_TIMER if wp.0==chat::POLL => {
+                let changed=self.poll(hwnd);
+                self.refresh_detail(hwnd);
+                return changed
+            }
             WM_TIMER if wp.0==REPLAY => {
                 if let Some(chunk) = self.replay.as_mut().and_then(Iterator::next) {
                     if !self.reader.append(&chunk,self.follow) { return false }
@@ -247,12 +293,26 @@ impl App {
             }
             WM_COMMAND if matches!(wp.0>>16,0x100|0x200) => {}
             DETAIL => {
-                if let Some(Ok((index,result))) = self.details.as_ref().map(|rx| rx.try_recv()) {
+                if let Some(Ok(result)) = self.details.as_ref().map(|rx| rx.try_recv()) {
                     self.details = None;
                     match result {
-                        Ok(rows) => { self.reader.expand(index,rows); self.info.clear(); }
+                        Ok(Detail::Expand(index,source,rows,refresh)) => {
+                            if !refresh || self.reader.is_expanded(index) {
+                                if source.same_version(&self.reader.history.outputs[&index]) {
+                                    self.reader.expand(index,rows);
+                                    self.info.clear();
+                                } else {
+                                    self.reader.refresh.remove(&index);
+                                    self.read_detail(hwnd,index,false,refresh);
+                                }
+                            }
+                        }
+                        Ok(Detail::Copy(text)) => {
+                            self.info = if copy(hwnd,&text).is_ok() { "已复制操作和输出" } else { "复制失败，请重试" }.into();
+                        }
                         Err(e) => self.info = e,
                     }
+                    self.refresh_detail(hwnd);
                 }
             }
             WM_SIZE => {}
@@ -294,16 +354,7 @@ impl App {
                     else {
                         self.selecting = self.reader.down(x,y);
                         if let Some(index) = self.reader.requested.take() && self.details.is_none() {
-                            let output = self.reader.history.outputs[&index].clone();
-                            let (tx,rx) = mpsc::channel();
-                            self.details = Some(rx);
-                            self.info = "正在读取工具输出…".into();
-                            let handle = hwnd.0 as usize;
-                            std::thread::spawn(move || {
-                                if tx.send((index,output.load())).is_ok() {
-                                    unsafe { let _ = PostMessageW(Some(HWND(handle as _)),DETAIL,WPARAM(0),LPARAM(0)); }
-                                }
-                            });
+                            self.read_detail(hwnd,index,self.reader.copying,false);
                         }
                     }
                     if self.selecting || self.seeking { unsafe { SetCapture(hwnd); } }

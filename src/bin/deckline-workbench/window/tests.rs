@@ -44,6 +44,39 @@ fn report(label: &str, mut samples: Vec<u128>) {
 }
 
 #[test]
+fn expanded_tool_uses_async_details_and_copies_soft_wraps_without_extra_breaks() {
+    let hwnd=create().unwrap();
+    let mut app=App::new(hwnd).unwrap();
+    let body="长输出😀".repeat(2400);
+    let wire=format!(r#"{{"method":"item/completed","params":{{"item":{{"type":"commandExecution","id":"x","command":"cargo test","exitCode":1,"status":"failed","aggregatedOutput":"{body}"}}}}}}"#);
+    let item=crate::json::Json::parse(&wire).unwrap().get("params").get("item").clone();
+    let mut op=history::operation::Operation::new(item.into(),Default::default(),true).unwrap();
+    op.pack(&wire);
+    let mut h=History::default();
+    h.operation(op);
+    app.reader=Reader::new(h);
+    app.draw(hwnd).unwrap();
+    let y=(HEADER+15.) as isize;
+    let x=(app.reader.nav+40.) as isize;
+    let click=LPARAM((y<<16)|x);
+    app.event(hwnd,WM_LBUTTONDOWN,WPARAM(0),click);
+    let start=Instant::now();
+    while app.details.is_some() {
+        assert!(start.elapsed()<Duration::from_secs(5));
+        app.event(hwnd,DETAIL,WPARAM(0),LPARAM(0));
+        thread::yield_now();
+    }
+    assert!(app.reader.is_expanded(0));
+    app.draw(hwnd).unwrap();
+    assert!(copy_rows(app.reader.history.rows[0].details.as_ref().unwrap()).ends_with(&body));
+    app.event(hwnd,WM_LBUTTONDOWN,WPARAM(0),click);
+    assert!(!app.reader.is_expanded(0));
+    assert!(app.reader.history.rows[0].details.as_ref().unwrap().is_empty());
+    drop(app);
+    unsafe { DestroyWindow(hwnd).unwrap(); }
+}
+
+#[test]
 fn fresh_session_and_saved_notes_remain_separate() {
     let hwnd = create().unwrap();
     let mut app = App::new(hwnd).unwrap();

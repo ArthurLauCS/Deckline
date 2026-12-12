@@ -1,5 +1,7 @@
 //! 每个工作台窗口持有独立的中文版 app-server。标准输入只写 JSON 行，模型增量不走终端转义序列。
 use crate::{history::History, json::{Json,quote}};
+use crate::history::operation::{Operation,Stream};
+use std::{collections::HashMap,sync::Arc};
 use std::{
     env, io::{BufRead,BufReader,Write}, os::windows::process::CommandExt, path::PathBuf,
     process::{ChildStdin,Command,Stdio}, sync::mpsc::{self,Receiver,Sender}, thread, time::Duration,
@@ -21,6 +23,7 @@ pub enum Event {
     NotLoaded(String),
     Running,
     Text(String),
+    Tool(Operation),
     Activity(String),
     Done,
     Stopped,
@@ -145,6 +148,7 @@ fn release(out: &mut ChildStdin, seq: &mut usize, id: &str) -> Result<(),String>
 
 #[derive(Default)]
 struct Turn {
+    tools: HashMap<String,Stream>,
     id: String,
     item: String,
     shown: String,
@@ -174,15 +178,35 @@ impl Turn {
         match name {
             "item/agentMessage/delta" => self.text(field(p,"itemId"),field(p,"delta"),false),
             "item/completed" if field(item,"type")=="agentMessage" => self.text(field(item,"id"),field(item,"text"),true),
-            "item/started" => {
-                let status = match field(item,"type") {
-                    "commandExecution" => "执行命令",
-                    "mcpToolCall" | "dynamicToolCall" => "调用工具",
-                    "webSearch" => "查询资料",
-                    "agentMessage" => "正在回复",
-                    _ => return None,
-                };
-                Some(Event::Activity(status.into()))
+            "item/started" if field(item,"type")=="agentMessage" => Some(Event::Activity("正在回复".into())),
+            "item/commandExecution/outputDelta" => {
+                if let Some(out) = self.tools.get(field(p,"itemId")) && let Ok(mut buf) = out.lock() {
+                    buf.push_str(field(p,"delta"));
+                }
+                None
+            }
+            "item/fileChange/patchUpdated" => {
+                let id = field(p,"itemId");
+                let stream = self.tools.get(id)?.clone();
+                let item = Json::Obj(HashMap::from([
+                    ("type".into(),Json::Str("fileChange".into())),("id".into(),Json::Str(id.into())),
+                    ("changes".into(),p.get("changes").clone()),
+                ]));
+                Operation::new(Arc::new(item),stream,false).map(Event::Tool)
+            }
+            "item/started" | "item/completed" => {
+                let done = name=="item/completed";
+                let id = field(item,"id");
+                let stream = self.tools.remove(id).unwrap_or_default();
+                let op = Operation::new(Arc::new(item.clone()),stream,done)?;
+                if !done {
+                    self.any=false;
+                    self.tools.insert(id.into(),op.stream.clone());
+                }
+                else if let Ok(mut log) = op.stream.lock() && log.len()<=field(item,"aggregatedOutput").len() {
+                    *log=String::new();
+                }
+                Some(Event::Tool(op))
             }
             "error" if p.get("willRetry").bool() => Some(Event::Activity("连接中断，Codex 正在重试".into())),
             "turn/completed" => {
@@ -284,7 +308,8 @@ fn session(out: &mut ChildStdin, inbox: &Receiver<Input>, events: &Sender<Event>
                         if method=="turn/started" && starting.is_some() && turn.id.is_empty() {
                             turn.id = field(p.get("turn"),"id").into();
                         }
-                        if let Some(event) = turn.notification(method,p) {
+                        if let Some(mut event) = turn.notification(method,p) {
+                            if method=="item/completed" && let Event::Tool(op)=&mut event { op.pack(&line); }
                             if turn.id.is_empty() { starting = None; stopping = false; interrupt = None; }
                             emit(event);
                         }
@@ -393,6 +418,54 @@ fn session(out: &mut ChildStdin, inbox: &Receiver<Input>, events: &Sender<Event>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_lifecycle_uses_ids_and_never_infers_success_from_output() {
+        use crate::history::operation::State;
+        let mut turn = Turn { id:"t".into(),..Default::default() };
+        let mut h = History::default();
+        let notify = |turn: &mut Turn,method: &str,body: &str| {
+            let j = Json::parse(&format!(r#"{{"turnId":"t",{body}}}"#)).unwrap();
+            turn.notification(method,&j)
+        };
+        for id in ["a","b"] {
+            let Some(Event::Tool(op)) = notify(&mut turn,"item/started",&format!(r#""item":{{"id":"{id}","type":"commandExecution","command":"cargo test","status":"inProgress"}}"#)) else { panic!() };
+            h.operation(op);
+        }
+        notify(&mut turn,"item/commandExecution/outputDelta",r#""itemId":"b","delta":"test result: FAILED. 2 passed; 1 failed;\nsrc/main.rs:78:4""#);
+        let Some(Event::Tool(op)) = notify(&mut turn,"item/completed",r#""item":{"id":"b","type":"commandExecution","command":"cargo test","exitCode":7,"durationMs":1500,"status":"completed"}"#) else { panic!() };
+        h.operation(op);
+        assert_eq!(h.rows.len(),2);
+        assert_eq!(h.rows[0].state,State::Running);
+        assert_eq!(h.rows[1].state,State::Failed);
+        assert!(h.rows[1].text.contains("退出码 7") && h.rows[1].text.contains("1.50 秒"));
+        assert!(h.rows[1].text.contains("通过 2  失败 1") && h.rows[1].text.contains("src/main.rs:78"));
+        assert!(h.outputs[&1].load().unwrap().last().unwrap().text.contains(":78"));
+        h.finish(true);
+        assert_eq!(h.rows[0].state,State::Stopped);
+    }
+
+    #[test]
+    #[ignore = "只读临时会话，需显式指定 DECKLINE_LIVE_CODEX"]
+    fn live_tools() {
+        use crate::history::operation::State;
+        if env::var("DECKLINE_LIVE_CODEX").as_deref()!=Ok("1") { return }
+        let client=Client::start();
+        let mut h=History::default();
+        assert!(client.send("工作台只读验证。请用命令工具分别执行 Get-Content Cargo.toml -TotalCount 2 和 exit 7，第二条用于验证退出码。不要写文件，不要联网，最后只回复完成。".into(),true));
+        loop {
+            match client.events.recv_timeout(Duration::from_secs(100)).unwrap() {
+                Event::Ready { model,.. } => eprintln!("model={model}"),
+                Event::Tool(op) => { eprintln!("{:?} {}",op.state,op.title); h.operation(op); }
+                Event::Done => break,
+                Event::Closed(e) | Event::Failed(e) => panic!("{e}"),
+                _ => {}
+            }
+        }
+        client.shutdown();
+        assert!(h.rows.iter().any(|r|r.state==State::Failed && r.text.contains("退出码 7")));
+        assert!(h.outputs.iter().any(|(i,out)|h.rows[*i].state==State::Passed && out.load().unwrap().iter().any(|r|r.text=="[package]")));
+    }
 
     #[test]
     fn list_excludes_other_clients_and_workspaces() {

@@ -1,5 +1,6 @@
 //! 视口锚定在首行和行内偏移。只有经过视口的行才调用 DirectWrite，翻页不遍历历史。
 use crate::{history::{History, Kind, Row}, style::*};
+use crate::history::operation::{Operation,State};
 use std::collections::{HashMap, HashSet};
 use windows::Win32::Graphics::{Direct2D::*, DirectWrite::*};
 use windows::core::{BOOL, Result};
@@ -21,6 +22,8 @@ struct Cell {
 }
 
 struct Line {
+    number: Option<IDWriteTextLayout>,
+    gutter: f32,
     cells: Vec<Cell>,
     height: f32,
     pad: f32,
@@ -37,7 +40,7 @@ impl Line {
         self.pad + hit.top + hit.height/2.
     }
 
-    fn new(kind: Kind, text: &str, fonts: &Fonts, width: f32) -> Result<Self> {
+    fn new(kind: Kind, text: &str, fonts: &Fonts, width: f32, number: Option<u32>) -> Result<Self> {
         use Kind::*;
         let (format, pad) = match kind {
             Code | Add | Remove | Output => (&fonts.mono, 1.),
@@ -48,6 +51,13 @@ impl Line {
             Table => (&fonts.body, 5.),
             Text => (&fonts.body, 3.),
         };
+        let gutter = if number.is_some() { 54. } else { 0. };
+        let number = number.map(|n| unsafe {
+            let text=n.to_string().encode_utf16().collect::<Vec<_>>();
+            let layout=fonts.dw.CreateTextLayout(&text,&fonts.small,gutter-7.,23.)?;
+            layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            Ok::<_,windows::core::Error>(layout)
+        }).transpose()?;
         let mut cells = Vec::new();
         let columns = if kind == Table { text.matches('|').count() + 1 } else { 1 };
         let mut height = 21_f32;
@@ -57,7 +67,7 @@ impl Line {
             let len = wide.len() as u32;
             let mut metrics = DWRITE_TEXT_METRICS::default();
             unsafe {
-                let layout = fonts.dw.CreateTextLayout(&wide, format, (width / columns as f32 - 24.).max(1.), 1_000_000.)?;
+                let layout = fonts.dw.CreateTextLayout(&wide, format, (width / columns as f32 - 24.-gutter).max(1.), 1_000_000.)?;
                 layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
                 layout.GetMetrics(&mut metrics)?;
                 height = height.max(metrics.height);
@@ -65,7 +75,7 @@ impl Line {
             }
             start += len + 1;
         }
-        Ok(Self { cells, height: height.ceil() + pad * 2., pad })
+        Ok(Self { cells, height: height.ceil() + pad * 2., pad,gutter,number })
     }
 
     fn hit(&self, width: f32, x: f32, y: f32) -> u32 {
@@ -74,7 +84,7 @@ impl Line {
         let cell = &self.cells[n];
         let mut hit = DWRITE_HIT_TEST_METRICS::default();
         let (mut tail, mut inside) = (BOOL::default(), BOOL::default());
-        unsafe { let _ = cell.layout.HitTestPoint(x - w * n as f32 - 12., y - self.pad, &mut tail, &mut inside, &mut hit); }
+        unsafe { let _ = cell.layout.HitTestPoint(x - w * n as f32 - 12.-self.gutter, y - self.pad, &mut tail, &mut inside, &mut hit); }
         cell.start + (hit.textPosition + if tail.as_bool() { hit.length } else { 0 }).min(cell.len)
     }
 
@@ -84,7 +94,13 @@ impl Line {
             User => (TEXT, QUESTION),
             Heading | Answer => (TEXT, BG),
             Progress => (MUTED, BG),
-            Tool => (LINK, SURFACE),
+            Tool => match row.state {
+                State::Failed => (NEG,MINUS),
+                State::Declined | State::Stopped => (ACCENT,QUESTION),
+                State::Running => (LINK,SURFACE),
+                State::Passed => (POS,SURFACE),
+                State::Unknown => (MUTED,SURFACE),
+            },
             Label => (MUTED, SURFACE),
             Table => (TEXT, BG),
             Code => (TEXT, CODE),
@@ -100,7 +116,18 @@ impl Line {
             User => p.fill(x,y,3.,h,ACCENT),
             Tool => {
                 p.fill(x,y,width,1.,LINE);
-                p.label(x+width-54.,y+7.,54.,if expanded { "− 收起" } else { "+ 展开" }, &p.fonts.small, MUTED);
+                p.fill(x,y,3.,h,fg);
+                for (dx,label) in [(100.,0),(52.,if expanded { 2 } else { 1 })] {
+                    p.fill(x+width-dx,y+6.,43.,24.,LINE);
+                    p.fill(x+width-dx+1.,y+7.,41.,22.,PANEL);
+                    p.layout(x+width-dx+9.,y+8.,&p.fonts.tools[label],TEXT);
+                }
+            }
+            Code | Add | Remove => {
+                if let Some(layout) = &self.number {
+                    p.fill(x+self.gutter,y,1.,h,LINE);
+                    p.layout(x+6.,y+1.,layout,MUTED);
+                }
             }
             Table => {
                 p.fill(x,y,width,1.,LINE);
@@ -113,7 +140,7 @@ impl Line {
         for (n, cell) in self.cells.iter().enumerate() {
             let left = x + w * n as f32;
             if row.kind == Table { p.fill(left, y, 1., h, LINE); }
-            let (tx, ty) = (left + 12., y + self.pad);
+            let (tx, ty) = (left + 12.+self.gutter, y + self.pad);
             let from = selected.0.saturating_sub(cell.start);
             let end = selected.1.saturating_sub(cell.start).min(cell.len);
             if end > from {
@@ -148,6 +175,8 @@ pub struct Reader {
     visible: Vec<(usize, f32)>,
     select: Option<(Position, Position)>,
     pub requested: Option<usize>,
+    pub copying: bool,
+    pub refresh: HashSet<usize>,
     search: Option<Search>,
     last_match: Option<(String,usize,usize)>,
     centered: bool,
@@ -183,17 +212,45 @@ impl Reader {
     pub fn append(&mut self, chunk: &str, follow: bool) -> bool {
         let start = self.history.rows.len();
         let visible = self.visible.last().is_some_and(|(i,_)| *i+1==self.order.len());
-        self.cache.remove(&(self.order.len()-1));
+        self.invalidate_tail();
         self.history.append(chunk);
         self.order.extend((start..self.history.rows.len()).map(|i|(i,0)));
         if follow && !self.searching() { self.end = true; }
         visible || follow
     }
 
+    fn invalidate_tail(&mut self) {
+        let tail = self.order.partition_point(|&(n,_)|n+1<self.history.rows.len());
+        self.invalidate(tail);
+    }
+
+    fn invalidate(&mut self, i: usize) {
+        self.cache.remove(&i);
+        if self.last_match.as_ref().is_some_and(|m|m.1==i) { self.last_match=None; }
+        if let Some(s) = &mut self.search && s.next==i { s.skip=None; }
+    }
+
+    pub fn operation(&mut self, op: Operation, follow: bool) {
+        self.invalidate_tail();
+        let start = self.history.rows.len();
+        let row = self.history.operation(op);
+        if self.expanded.contains(&row) { self.refresh.insert(row); }
+        self.order.extend((start..self.history.rows.len()).map(|i|(i,0)));
+        self.invalidate(self.order.partition_point(|&(n,_)|n<row));
+        if follow && !self.searching() && self.select.is_none() { self.end=true; }
+    }
+
+    pub fn finish(&mut self, stopped: bool) {
+        self.invalidate_tail();
+        for row in self.history.finish(stopped) {
+            self.invalidate(self.order.partition_point(|&(n,_)|n<row));
+        }
+    }
+
     pub fn new(history: History) -> Self {
         let order = (0..history.rows.len()).map(|i| (i,0)).collect();
         Self { history, order, expanded: HashSet::new(), cache: HashMap::new(), nav_labels: HashMap::new(), first: 0, offset: 0., nav_top: 0, nav: 0.,
-            width: 0., height: 0., end: false, visible: Vec::new(), select: None, requested: None, search: None, last_match: None, centered: false }
+            width: 0., height: 0., end: false, visible: Vec::new(), select: None, requested: None, copying:false, refresh:HashSet::new(), search: None, last_match: None, centered: false }
     }
 
     pub fn jump(&mut self, n: usize) {
@@ -236,8 +293,9 @@ impl Reader {
     fn measure(&mut self, i: usize, fonts: &Fonts) -> Result<f32> {
         if let Some(line) = self.cache.get(&i) { return Ok(line.height) }
         let row = self.row(i);
-        let w = if row.kind == Kind::Tool { self.width-56. } else { self.width };
-        let line = Line::new(row.kind, self.text(i), fonts, w)?;
+        let w = if row.kind == Kind::Tool { self.width-104. } else { self.width };
+        let (kind,number)=(row.kind,row.number);
+        let line = Line::new(kind,self.text(i),fonts,w,number)?;
         let height = line.height;
         self.cache.insert(i, line);
         Ok(height)
@@ -399,7 +457,10 @@ impl Reader {
         if !self.cache.get(&i).is_some_and(|l| dy < l.height) { return false }
         let (r, detail) = self.order[i];
         if detail == 0 && let Some(rows) = &mut self.history.rows[r].details {
+            self.copying=(self.width-100. ..self.width-57.).contains(&(x-self.nav-20.)) && (6. ..30.).contains(&dy);
+            if self.copying { self.requested=Some(r); return false }
             if self.expanded.remove(&r) {
+                self.refresh.remove(&r);
                 self.order.drain(i+1..i+1+rows.len());
                 if self.history.outputs.contains_key(&r) { *rows = Vec::new(); }
                 self.cache.retain(|&idx,_| idx <= i);
@@ -416,17 +477,27 @@ impl Reader {
     }
 
     pub fn expand(&mut self, r: usize, extra: Vec<Row>) {
-        self.clear_search();
-        if !self.expanded.insert(r) { return }
+        let fresh = self.expanded.insert(r);
         let i = self.order.partition_point(|&(n,_)| n < r);
         let rows = self.history.rows[r].details.get_or_insert_with(Vec::new);
-        rows.extend(extra);
-        self.order.splice(i+1..i+1, (1..=rows.len()).map(|n| (r,n)));
-        if i < self.first { self.first += rows.len(); }
+        let old = if fresh { 0 } else { rows.len() };
+        if self.history.outputs.contains_key(&r) { *rows=extra; }
+        else { rows.extend(extra); }
+        let new = rows.len();
+        self.order.splice(i+1..i+1+old, (1..=new).map(|n| (r,n)));
+        // 异步返回期间用户可能已滚动、查找或选中文字。只移动这段之后的索引。
+        let shift = |n: usize| if n<=i { n } else if n>i+old { n-old+new } else { n.min(i+new) };
+        self.first=shift(self.first);
+        if let Some((a,b))=&mut self.select { a.0=shift(a.0); b.0=shift(b.0); }
+        if let Some((_,n,_))=&mut self.last_match {
+            if *n>i && *n<=i+old { self.last_match=None; } else { *n=shift(*n); }
+        }
+        if let Some(s)=&mut self.search { s.next=shift(s.next); s.skip=None; }
         self.cache.retain(|&idx,_| idx <= i);
-        self.select = None;
         self.visible.clear();
     }
+
+    pub fn is_expanded(&self, index: usize) -> bool { self.expanded.contains(&index) }
 
     pub fn drag(&mut self, x: f32, y: f32) {
         if let Some(pos) = self.hit(x,y.max(HEADER)) && let Some(pair) = self.select.as_mut() { pair.1 = pos; }
@@ -592,6 +663,35 @@ mod tests {
         while r.searching() { r.search_slice(); }
         r.append("。",false);
         assert_eq!(r.selected(),"中文输入");
+    }
+
+    #[test]
+    fn late_completion_refreshes_open_output_without_moving_selection() {
+        let fonts=Fonts::new().unwrap();
+        let mut r=Reader::new(History::welcome(true));
+        r.width=640.;
+        r.height=580.;
+        r.begin("查看日志","Codex");
+        let item=|done| {
+            let raw=if done { r#"{"type":"commandExecution","id":"a","command":"cargo test","status":"completed","exitCode":0,"aggregatedOutput":"first\nsecond"}"# }
+                else { r#"{"type":"commandExecution","id":"a","command":"cargo test","status":"inProgress"}"# };
+            Operation::new(crate::json::Json::parse(raw).unwrap().into(),Default::default(),done).unwrap()
+        };
+        r.operation(item(false),true);
+        let at=r.history.rows.len()-1;
+        let source=r.history.outputs[&at].clone();
+        r.expand(at,source.load().unwrap());
+        r.append("继续读这里",false);
+        r.start_search("继续读这里".into());
+        while r.searching() { r.search_slice(); }
+        r.operation(item(true),false);
+        assert!(r.refresh.contains(&at));
+        assert!(!source.same_version(&r.history.outputs[&at]));
+        r.expand(at,r.history.outputs[&at].load().unwrap());
+        r.layout(&fonts).unwrap();
+        assert_eq!(r.selected(),"继续读这里");
+        assert!(r.history.rows[at].text.contains("测试通过"));
+        assert_eq!(r.history.rows[at].details.as_ref().unwrap().last().unwrap().text,"second");
     }
 
     #[test]

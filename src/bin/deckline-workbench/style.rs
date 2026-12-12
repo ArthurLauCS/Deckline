@@ -35,6 +35,7 @@ pub struct Fonts {
     pub title: IDWriteTextFormat,
     pub mono: IDWriteTextFormat,
     pub small: IDWriteTextFormat,
+    pub tools: [IDWriteTextLayout;3],
 }
 
 impl Fonts {
@@ -53,9 +54,12 @@ impl Fonts {
             let (mut index, mut exists) = (0, Default::default());
             let mono = w!("Cascadia Mono");
             if let Some(s) = set { s.FindFamilyName(mono, &mut index, &mut exists)?; }
+            let small=make(family,12.,false)?;
+            let button = |s: &str| dw.CreateTextLayout(&s.encode_utf16().collect::<Vec<_>>(),&small,34.,23.);
+            let tools=[button("复制")?,button("展开")?,button("收起")?];
             Ok(Self {
                 body: make(family, 14., false)?, bold: make(family, 13., true)?, title: make(family, 17., true)?,
-                small: make(family, 12., false)?, mono: make(if exists.as_bool() { mono } else { w!("Consolas") }, 14., false)?, dw,
+                small,tools,mono: make(if exists.as_bool() { mono } else { w!("Consolas") }, 14., false)?, dw,
             })
         }
     }

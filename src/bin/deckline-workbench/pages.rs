@@ -4,7 +4,7 @@ use windows::Win32::Storage::Compression::*;
 
 const ROWS: usize = 256;
 
-struct Page {
+pub(super) struct Page {
     offsets: Vec<u32>,
     bytes: Vec<u8>,
 }
@@ -18,6 +18,14 @@ impl Page {
             if row.kind != Kind::Tool { data.push_str(&row.text); }
             offsets.push(data.len() as u32);
         }
+        let page = Self::compress(&data,offsets)?;
+        for row in rows {
+            if row.kind != Kind::Tool { row.text = String::new(); }
+        }
+        Some(page)
+    }
+
+    pub(super) fn compress(data: &str, offsets: Vec<u32>) -> Option<Self> {
         // 短记录、压缩失败或压不小的内容直接用原文。
         if data.len() < 8192 { return None }
         let mut bytes = vec![0u8;data.len()];
@@ -32,13 +40,10 @@ impl Page {
         if size + offsets.len()*4 >= data.len() { return None }
         bytes.truncate(size);
         bytes.shrink_to_fit();
-        for row in rows {
-            if row.kind != Kind::Tool { row.text = String::new(); }
-        }
         Some(Self { offsets, bytes })
     }
 
-    fn unpack(&self) -> Option<String> {
+    pub(super) fn unpack(&self) -> Option<String> {
         let mut data = vec![0u8; *self.offsets.last()? as usize];
         let mut size = 0;
         unsafe {
@@ -90,7 +95,7 @@ mod tests {
         let mut rows = Vec::new();
         let text = |i| format!("第 {i} 行 · 你好 😀 {}", "中文和代码 code() ".repeat(15));
         for i in 0..(ROWS*4+3) {
-            rows.push(Row { kind: if i==5 { Kind::Tool } else { Kind::Text }, continued: false, text: text(i), details: None });
+            rows.push(Row { kind: if i==5 { Kind::Tool } else { Kind::Text }, state:Default::default(), number:None, continued: false, text: text(i), details: None });
             pages.seal(&mut rows);
         }
         assert!(pages.packed.iter().all(Option::is_some));
