@@ -29,6 +29,7 @@ fn copy_rows(rows: &[history::Row]) -> String {
 mod edit;
 mod chat;
 mod sessions;
+mod tasks;
 #[cfg(test)]
 mod tests;
 thread_local! { static APP: RefCell<Option<App>> = const { RefCell::new(None) }; }
@@ -45,6 +46,7 @@ struct App {
     info: String,
     search: edit::Edit,
     draft: edit::Edit,
+    answer: edit::Edit,
     replay: Option<std::vec::IntoIter<String>>,
     follow: bool,
     selecting: bool,
@@ -64,6 +66,7 @@ impl App {
             gfx, surface, fonts: Fonts::new()?, size: (1,1), scale: 1.,
             reader: Reader::new(History::demo(120)), name: "排版示例 · 120 轮".into(), info: String::new(),
             search: edit::Edit::new(hwnd,false)?, draft: edit::Edit::new(hwnd,true)?, replay: None, follow: false,
+            answer:edit::Edit::new(hwnd,true)?,
             selecting: false, seeking: false, loading: None, details: None, cancel: Default::default(),
         })
     }
@@ -161,7 +164,15 @@ impl App {
         let left = if w>=850. { NAV } else { 0. };
         let search_w = if w<650. { 70. } else { 121. };
         self.search.place(dpi as u32,w-194.-search_w,14.,search_w,21.)?;
-        self.draft.place(dpi as u32,left+32.,h-COMPOSER-FOOT+19.,(w-left-174.).max(60.),51.)?;
+        let bar=self.task_bar();
+        let answering=self.chat.tasks.answering();
+        if answering {
+            self.draft.hide();
+            self.chat.tasks.input(&mut self.answer,dpi as u32,w,h-COMPOSER-FOOT)?;
+        } else {
+            self.answer.hide();
+            self.draft.place(dpi as u32,left+32.,h-COMPOSER-FOOT+19.,(w-left-174.).max(60.),51.)?;
+        }
         if self.chat.menu { self.scroll_sessions(h,0); }
         self.gfx.bind(&swap,dpi)?;
         let dc = &self.gfx.dc;
@@ -170,8 +181,10 @@ impl App {
         let result = if self.chat.menu {
             self.sessions(&p,w,h);
             Ok(())
-        } else { self.reader.draw(&p,w,h-COMPOSER) };
-        if result.is_ok() && !self.chat.menu { self.follow = self.reader.following(); }
+        } else if let Some(reader)=self.chat.tasks.reader() {
+            reader.draw_rows(&p,w,h-COMPOSER-bar)
+        } else { self.reader.draw(&p,w,h-COMPOSER-bar) };
+        if result.is_ok() && !self.chat.menu && !self.chat.tasks.open() { self.follow = self.reader.following(); }
         let f = &self.fonts;
         p.fill(0.,0.,w,HEADER,PANEL);
         p.fill(0.,HEADER-1.,w,1.,LINE);
@@ -179,13 +192,15 @@ impl App {
         if w >= 650. { p.label(28.,10.,106.,"Deckline",&f.title,TEXT); }
         let tabs = if w>=650. { 124. } else { 28. };
         let live = self.chat.active;
-        for (x,label,on) in [(tabs,"本地预览",!live),(tabs+84.,if self.chat.busy { "Codex ···" } else { "Codex" },live)] {
+        let pending=if self.chat.stopping { None } else { self.chat.tasks.pending() };
+        let tab=if pending.is_some() { "Codex ●" } else if self.chat.busy { "Codex ···" } else { "Codex" };
+        for (x,label,on) in [(tabs,"本地预览",!live),(tabs+84.,tab,live)] {
             p.fill(x,9.,78.,30.,if on { QUESTION } else { SURFACE });
-            p.label(x+12.,14.,66.,label,&f.bold,if on { ACCENT } else { TEXT });
+            p.label(x+8.,14.,70.,label,&f.bold,if on || x>tabs && pending.is_some() { ACCENT } else { TEXT });
             if on { p.fill(x,38.,78.,1.,ACCENT); }
         }
         if w > 770. {
-            let title = if live { if self.chat.model.is_empty() { if self.chat.temporary { "只读临时会话" } else { "只读会话" } } else { &self.chat.model } } else { &self.name };
+            let title = if live { if self.chat.model.is_empty() { if self.chat.review { "逐次审批" } else if self.chat.temporary { "只读临时会话" } else { "只读会话" } } else { &self.chat.model } } else { &self.name };
             p.label(302.,14.,w-672.,title,&f.small,MUTED);
         }
         let searching = unsafe { GetFocus() == self.search.hwnd };
@@ -198,24 +213,29 @@ impl App {
         p.fill(w-112.,9.,96.,30.,QUESTION);
         p.label(w-91.,14.,80.,if self.chat.menu { "返回对话" } else if live { "会话  ▾" } else { "打开记录" },&f.bold,ACCENT);
         let y = h-COMPOSER-FOOT;
+        if bar>0. { self.chat.tasks.bar(&p,y-bar,w); }
         p.fill(0.,y,w,COMPOSER,PANEL);
         p.fill(0.,y,w,1.,LINE);
-        if left > 0. {
-            p.label(16.,y+16.,212.,if !live { "本地试发   ·   未连接 AI" } else if self.chat.temporary { "Codex   ·   临时会话" } else { "Codex   ·   保存会话" },&f.bold,ACCENT);
-            p.label(16.,y+46.,218.,if live { &self.chat.status } else { "仅在当前窗口保留，不写回文件" },&f.small,MUTED);
+        if answering {
+            self.chat.tasks.controls(&p,w,y);
+        } else {
+            if left > 0. {
+                p.label(16.,y+16.,212.,if !live { "本地试发   ·   未连接 AI" } else if self.chat.temporary { "Codex   ·   临时会话" } else { "Codex   ·   保存会话" },&f.bold,ACCENT);
+                p.label(16.,y+46.,218.,if live { pending.unwrap_or(&self.chat.status) } else { "仅在当前窗口保留，不写回文件" },&f.small,MUTED);
+            }
+            p.fill(left+20.,y+9.,w-left-150.,70.,SURFACE);
+            if unsafe { GetFocus() == self.draft.hwnd } { p.fill(left+20.,y+78.,w-left-150.,1.,ACCENT); }
+            p.fill(w-112.,y+9.,96.,34.,QUESTION);
+            let action = match (live,self.chat.busy,self.chat.stopping,self.replay.is_some()) {
+                (true,_,true,_) => "停止中…",
+                (true,true,_,_) => "停止生成",
+                (true,false,_,_) => "发送给 AI",
+                (_,_,_,true) => "停止回放",
+                _ => "本地试发",
+            };
+            p.label(w-94.,y+15.,78.,if self.chat.menu { "返回对话" } else { action },&f.bold,ACCENT);
+            p.label(w-100.,y+52.,92.,"Ctrl+Enter",&f.small,MUTED);
         }
-        p.fill(left+20.,y+9.,w-left-150.,70.,SURFACE);
-        if unsafe { GetFocus() == self.draft.hwnd } { p.fill(left+20.,y+78.,w-left-150.,1.,ACCENT); }
-        p.fill(w-112.,y+9.,96.,34.,QUESTION);
-        let action = match (live,self.chat.busy,self.chat.stopping,self.replay.is_some()) {
-            (true,_,true,_) => "停止中…",
-            (true,true,_,_) => "停止生成",
-            (true,false,_,_) => "发送给 AI",
-            (_,_,_,true) => "停止回放",
-            _ => "本地试发",
-        };
-        p.label(w-94.,y+15.,78.,if self.chat.menu { "返回对话" } else { action },&f.bold,ACCENT);
-        p.label(w-100.,y+52.,92.,"Ctrl+Enter",&f.small,MUTED);
         p.fill(0.,h-FOOT,w,FOOT,PANEL);
         p.fill(0.,h-FOOT,w,1.,LINE);
         let his = &self.reader.history;
@@ -224,14 +244,15 @@ impl App {
         } else if his.operations>0 {
             format!("{} 条提问     {} 项操作     {} 次调用",his.questions.len(),his.operations,his.calls)
         } else { format!("{} 条提问     {} 次调用     {} 次配对", his.questions.len(),his.calls,his.paired) };
-        let stats = if live { format!("Codex   ·   只读{}     {} 条提问",if self.chat.temporary { "临时" } else { "保存" },his.questions.len()) } else { stats };
-        let tip = if his.cache_error { "正文缓存读取失败，请重新打开记录".into() } else if self.reader.searching() { "正在搜索…".into() } else if !self.info.is_empty() { self.info.clone() } else if his.invalid > 0 { format!("已跳过 {} 行损坏记录",his.invalid) }
+        let stats = if live { format!("Codex   ·   {}     {} 条提问",if self.chat.review { "逐次审批" } else if self.chat.temporary { "只读临时" } else { "只读保存" },his.questions.len()) } else { stats };
+        let reading=self.chat.tasks.reader().unwrap_or(&mut self.reader);
+        let tip = if reading.history.cache_error { "正文缓存读取失败，请重新打开记录".into() } else if reading.searching() { "正在搜索…".into() } else if !self.info.is_empty() { self.info.clone() } else if reading.history.invalid > 0 { format!("已跳过 {} 行损坏记录",reading.history.invalid) }
             else if searching { "回车下一处    Shift+回车上一处    Esc 退出".into() }
-            else if live { self.chat.status.clone() }
+            else if live { pending.unwrap_or(&self.chat.status).to_owned() }
             else if self.replay.is_some() { if self.follow { "正在回放示例回复".into() } else { "后台回放中，点「末尾」继续跟随".into() } }
             else { "Ctrl+F 搜索    ·    拖入 JSONL    ·    Ctrl+O 打开".into() };
         p.label(16.,h-26.,278.,&stats,&f.small,MUTED);
-        p.label(292.,h-26.,w-304.,&tip,&f.small,if self.info.is_empty() && his.invalid == 0 { MUTED } else { ACCENT });
+        p.label(292.,h-26.,w-304.,&tip,&f.small,if self.info.is_empty() && reading.history.invalid == 0 { MUTED } else { ACCENT });
         unsafe { dc.EndDraw(None,None)?; }
         result?;
         self.gfx.present(&swap)
@@ -272,7 +293,13 @@ impl App {
                 self.loaded();
                 if self.replay.is_none() { unsafe { let _ = KillTimer(Some(hwnd),REPLAY); } }
             }
+            SUBMIT if self.chat.tasks.answering() => self.info="请点击确认按钮提交".into(),
             SUBMIT => self.submit(hwnd),
+            WM_COMMAND if lp.0==self.answer.hwnd.0 as isize && wp.0>>16==0x300 => {
+                let changed=self.chat.tasks.edit_changed() || !self.info.is_empty();
+                self.info.clear();
+                return changed
+            }
             WM_TIMER if wp.0==chat::POLL => {
                 let changed=self.poll(hwnd);
                 self.refresh_detail(hwnd);
@@ -288,7 +315,7 @@ impl App {
                 }
             }
             WM_COMMAND if lp.0 == self.search.hwnd.0 as isize && wp.0>>16==0x300 => {
-                self.reader.start_search(String::new());
+                self.chat.tasks.reader().unwrap_or(&mut self.reader).start_search(String::new());
                 self.info.clear();
             }
             WM_COMMAND if matches!(wp.0>>16,0x100|0x200) => {}
@@ -329,6 +356,8 @@ impl App {
                 let ticks = (wp.0 >> 16) as i16 as f32 / 120.;
                 if self.chat.menu {
                     self.scroll_sessions(h,(-ticks*3.).round() as isize);
+                } else if let Some(r)=self.chat.tasks.reader() {
+                    r.scroll(-ticks*78.);
                 } else if (pos.x as f32) < self.reader.nav*self.scale {
                     self.reader.nav_scroll((-ticks*3.).round() as isize);
                 } else { self.follow=false; self.reader.scroll(-ticks*78.); }
@@ -344,9 +373,19 @@ impl App {
                     if (w-112. ..w-16.).contains(&x) {
                         if self.chat.active { self.browse(hwnd,None); } else { request_file(hwnd); }
                     }
-                    if (w-178. ..w-120.).contains(&x) { self.reader.tail(); self.follow=true; }
+                    if (w-178. ..w-120.).contains(&x) {
+                        if let Some(r)=self.chat.tasks.reader() { r.tail(); } else { self.reader.tail(); self.follow=true; }
+                    }
                 } else if self.chat.menu && y<h-FOOT-COMPOSER {
                     self.pick_session(hwnd,x,y,h);
+                } else if (h-FOOT-COMPOSER-self.task_bar() ..h-FOOT-COMPOSER).contains(&y) {
+                    self.click_bar(x,w);
+                } else if y<h-FOOT-COMPOSER && self.chat.tasks.open() {
+                    if !self.choose_answer(x,y) && let Some(r)=self.chat.tasks.reader() {
+                        self.seeking=x>=w-14.;
+                        if self.seeking { r.seek(y); } else { self.selecting=r.down(x,y); }
+                        if self.selecting || self.seeking { unsafe { SetCapture(hwnd); } }
+                    }
                 } else if y < h-FOOT-COMPOSER {
                     self.follow = false;
                     self.seeking = x>=w-14.;
@@ -358,6 +397,12 @@ impl App {
                         }
                     }
                     if self.selecting || self.seeking { unsafe { SetCapture(hwnd); } }
+                } else if y<h-FOOT && self.chat.tasks.answering() {
+                    let dy=y-h+FOOT+COMPOSER;
+                    if (w-242. ..w-137.).contains(&x) {
+                        if (8. ..38.).contains(&dy) { self.reply(false); }
+                        if (46. ..76.).contains(&dy) { self.reply(true); }
+                    } else if (w-129. ..w-16.).contains(&x) && (46. ..76.).contains(&dy) { self.submit(hwnd); }
                 } else if y < h-FOOT {
                     if (w-112. ..w-16.).contains(&x) && (9. ..43.).contains(&(y-h+FOOT+COMPOSER)) {
                         if self.chat.menu { self.browse(hwnd,None); } else { self.submit(hwnd); }
@@ -365,8 +410,8 @@ impl App {
                     else if x>self.reader.nav { self.draft.focus(false); }
                 }
             }
-            WM_MOUSEMOVE if self.selecting => self.reader.drag(x,y),
-            WM_MOUSEMOVE if self.seeking => self.reader.seek(y),
+            WM_MOUSEMOVE if self.selecting => self.chat.tasks.reader().unwrap_or(&mut self.reader).drag(x,y),
+            WM_MOUSEMOVE if self.seeking => self.chat.tasks.reader().unwrap_or(&mut self.reader).seek(y),
             WM_LBUTTONUP | WM_CAPTURECHANGED => {
                 if !self.selecting && !self.seeking { return false }
                 self.selecting = false;
@@ -376,25 +421,33 @@ impl App {
             WM_KEYDOWN => {
                 self.info.clear();
                 let page = (h-HEADER-FOOT-COMPOSER-40.).max(24.);
+                if self.chat.tasks.open() && wp.0==0x1b {
+                    self.chat.tasks.save_answer(&self.answer);
+                    self.chat.tasks.close();
+                    unsafe { let _=SetFocus(Some(hwnd)); }
+                    return true
+                }
+                let panel=self.chat.tasks.open();
+                let reader=self.chat.tasks.reader().unwrap_or(&mut self.reader);
                 match wp.0 as u16 {
                     0x1b if self.chat.menu && !self.chat.loading => self.browse(hwnd,None),
                     0x4f if ctrl() => request_file(hwnd),
                     0x46 if ctrl() => self.search.focus(true),
                     0x43 if ctrl() => {
-                        let s = self.reader.selected();
+                        let s = reader.selected();
                         self.info = if s.is_empty() { "请先选中文字" } else if copy(hwnd,&s).is_ok() { "已复制" } else { "复制失败，请重试" }.into();
                     }
                     0x1b => { self.reader.start_search(String::new()); unsafe { let _ = SetFocus(Some(hwnd)); } }
                     0x0d | 0x72 => {
-                        self.follow = false;
-                        self.reader.find(self.search.text(),unsafe { GetKeyState(VK_SHIFT.0 as i32)<0 });
+                        if !panel { self.follow=false; }
+                        reader.find(self.search.text(),unsafe { GetKeyState(VK_SHIFT.0 as i32)<0 });
                     }
-                    0x24 => self.reader.jump(0),
-                    0x23 => self.reader.tail(),
-                    0x21 => self.reader.scroll(-page),
-                    0x22 => self.reader.scroll(page),
-                    0x26 => self.reader.scroll(-26.),
-                    0x28 => self.reader.scroll(26.),
+                    0x24 => reader.jump(0),
+                    0x23 => reader.tail(),
+                    0x21 => reader.scroll(-page),
+                    0x22 => reader.scroll(page),
+                    0x26 => reader.scroll(-26.),
+                    0x28 => reader.scroll(26.),
                     _ => return false,
                 }
             }
@@ -506,17 +559,17 @@ pub fn run() -> Result<()> {
         CoInitializeEx(None,COINIT_APARTMENTTHREADED).ok()?;
         let hwnd = create()?;
         let mut app = App::new(hwnd)?;
-        let (search,draft) = (app.search.hwnd,app.draft.hwnd);
+        let (search,draft,answer) = (app.search.hwnd,app.draft.hwnd,app.answer.hwnd);
         if let Some(path) = std::env::args_os().nth(1) { app.open(hwnd,PathBuf::from(path)); }
         APP.with_borrow_mut(|a| *a = Some(app));
         let _ = ShowWindow(hwnd,SW_SHOWNORMAL);
         let mut msg = MSG::default();
         loop {
             // 有输入、重绘等消息时先处理。只在搜索期间利用队列空隙，空闲时仍阻塞等待。
-            if APP.with_borrow(|a| a.as_ref().is_some_and(|a| a.reader.searching())) && !PeekMessageW(&mut msg,None,0,0,PM_NOREMOVE).as_bool() {
+            if APP.with_borrow_mut(|a| a.as_mut().is_some_and(|a| a.chat.tasks.reader().unwrap_or(&mut a.reader).searching())) && !PeekMessageW(&mut msg,None,0,0,PM_NOREMOVE).as_bool() {
                 APP.with_borrow_mut(|state| {
                     let Some(app) = state else { return };
-                    if let Some(found) = app.reader.search_slice() {
+                    if let Some(found) = app.chat.tasks.reader().unwrap_or(&mut app.reader).search_slice() {
                         if !found { app.info = "正文中没有找到，折叠内容请先展开".into(); }
                         let _ = InvalidateRect(Some(hwnd),None,false);
                     }
@@ -524,12 +577,12 @@ pub fn run() -> Result<()> {
                 continue
             }
             if GetMessageW(&mut msg,None,0,0).0 <= 0 { break }
-            if msg.message==WM_KEYDOWN && (msg.hwnd==search || msg.hwnd==draft) {
+            if msg.message==WM_KEYDOWN && (msg.hwnd==search || msg.hwnd==draft || msg.hwnd==answer) {
                 let ctrl = GetKeyState(VK_CONTROL.0 as i32)<0;
                 match msg.wParam.0 {
                     0x0d if msg.hwnd==draft && ctrl => { SendMessageW(hwnd,SUBMIT,None,None); continue }
                     0x41 if ctrl => { SendMessageW(msg.hwnd,0xb1,Some(WPARAM(0)),Some(LPARAM(-1))); continue }
-                    0x09 => { let _ = SetFocus(Some(if msg.hwnd==draft { search } else { draft })); continue }
+                    0x09 => { let _ = SetFocus(Some(if msg.hwnd!=search { search } else if IsWindowVisible(answer).as_bool() { answer } else if IsWindowVisible(draft).as_bool() { draft } else { hwnd })); continue }
                     0x1b | 0x72 => msg.hwnd = hwnd,
                     0x0d if msg.hwnd==search => msg.hwnd = hwnd,
                     0x46 | 0x4f if ctrl => msg.hwnd = hwnd,

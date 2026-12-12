@@ -28,12 +28,12 @@ impl App {
         let chat = &self.chat;
         let f = p.fonts;
         p.fill(0.,HEADER,w,TOP-HEADER,PANEL);
-        for (x,title) in [(16.,"＋ 新会话"),(126.,"＋ 临时会话")] {
+        for (x,title) in [(16.,"＋ 只读会话"),(126.,"＋ 只读临时"),(236.,"＋ 逐次审批")] {
             p.fill(x,HEADER+12.,102.,32.,if x==16. { QUESTION } else { SURFACE });
             p.label(x+12.,HEADER+18.,88.,title,&f.bold,if chat.loading { MUTED } else { ACCENT });
         }
         let note = if chat.temporary && !chat.id.is_empty() { "切换会结束当前临时会话" } else { "当前工作区   /   按最近使用排序" };
-        p.label(244.,HEADER+18.,w-260.,note,&f.small,MUTED);
+        p.label(350.,HEADER+18.,w-366.,note,&f.small,MUTED);
         if chat.loading || chat.entries.is_empty() {
             let label = if !chat.loading && chat.status.starts_with("本工作区共") { "还没有保存的会话，点「新会话」开始。" } else { &chat.status };
             p.label(20.,TOP+10.,w-40.,label,&f.body,MUTED);
@@ -61,6 +61,7 @@ impl App {
         if (HEADER+12. ..HEADER+44.).contains(&y) {
             if (16. ..118.).contains(&x) { self.fresh(false); }
             if (126. ..228.).contains(&x) { self.fresh(true); }
+            if (236. ..338.).contains(&x) { self.review_thread(); }
         } else if y>=TOP {
             let index = ((y-TOP)/ROW) as usize;
             if index<capacity(h) && let Some(row) = self.chat.entries.get(self.chat.top+index) {

@@ -9,7 +9,7 @@ use std::{collections::HashMap, fs::File, hash::{DefaultHasher, Hash, Hasher}, i
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    User, Answer, Progress, Heading, Text, Code, Add, Remove, Table, Tool, Output, Label,
+    User, Answer, Progress, Heading, Text, Code, Add, Remove, Table, Tool, Output, Label, Choice(usize,bool),
 }
 
 #[derive(Debug)]
@@ -114,6 +114,19 @@ fn detail_rows(label: &str, body: &str) -> Vec<Row> {
 }
 
 impl History {
+    pub fn patch_preview(&mut self, item: &Json) {
+        self.rows.extend(operation::details(item,None));
+        self.pages.seal(&mut self.rows);
+    }
+
+    pub fn review() -> Self {
+        let mut h=Self::default();
+        h.line(Kind::Heading,"Codex   /   逐次审批");
+        h.line(Kind::Text,"默认在只读沙箱中工作。申请执行沙箱外的命令或应用补丁时，先由你核对。本次允许不会自动批准下一次请求。");
+        h.line(Kind::Text,"沙箱外命令可能修改其他目录或访问网络。只允许你能确认用途的命令。重新打开历史时恢复为只读。");
+        h
+    }
+
     pub fn from_rollout(path: &Path) -> Result<Self,String> {
         read(path,&std::sync::atomic::AtomicBool::new(false))
     }
@@ -323,7 +336,7 @@ impl History {
     }
 
     // 避免整段超长输出交给一个 DirectWrite 布局。分界处不切断 UTF-8 字符。
-    fn line(&mut self, kind: Kind, mut line: &str) {
+    pub fn line(&mut self, kind: Kind, mut line: &str) {
         let first = self.rows.len();
         while line.len() > 4096 {
             let end = line.floor_char_boundary(4096);

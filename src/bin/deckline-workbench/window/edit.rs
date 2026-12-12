@@ -41,6 +41,13 @@ impl Edit {
         Ok(())
     }
 
+    pub fn hide(&mut self) {
+        if self.bounds!=[0;4] {
+            unsafe { let _=ShowWindow(self.hwnd,SW_HIDE); }
+            self.bounds=[0;4];
+        }
+    }
+
     pub fn text(&self) -> String {
         unsafe {
             let mut data = vec![0;GetWindowTextLengthW(self.hwnd) as usize+1];

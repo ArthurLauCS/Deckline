@@ -2,6 +2,8 @@
 use crate::{history::History, json::{Json,quote}};
 use crate::history::operation::{Operation,Stream};
 use std::{collections::HashMap,sync::Arc};
+mod requests;
+pub use requests::{Plan,Reply,Request,RequestKind};
 use std::{
     env, io::{BufRead,BufReader,Write}, os::windows::process::CommandExt, path::PathBuf,
     process::{ChildStdin,Command,Stdio}, sync::mpsc::{self,Receiver,Sender}, thread, time::Duration,
@@ -24,6 +26,9 @@ pub enum Event {
     Running,
     Text(String),
     Tool(Operation),
+    Request(Arc<Request>,Box<History>),
+    Resolved(Arc<Request>),
+    Plan(Plan),
     Activity(String),
     Done,
     Stopped,
@@ -32,7 +37,8 @@ pub enum Event {
 }
 
 enum Input {
-    Prompt(String,bool),
+    Prompt(String,bool,bool),
+    Reply(Arc<Request>,Reply),
     List,
     Resume(String),
     New,
@@ -50,16 +56,21 @@ pub struct Client {
 
 impl Client {
     pub fn start() -> Self {
+        Self::launch(None)
+    }
+
+    fn launch(directory: Option<PathBuf>) -> Self {
         let (input,inbox) = mpsc::channel();
         let (tx,events) = mpsc::channel();
         let pipe = input.clone();
         let worker = thread::spawn(move || {
-            if let Err(e) = run(pipe,inbox,&tx) { let _ = tx.send(Event::Closed(e)); }
+            if let Err(e) = run(pipe,inbox,&tx,directory) { let _ = tx.send(Event::Closed(e)); }
         });
         Self { input,events,worker: Some(worker) }
     }
 
-    pub fn send(&self, text: String, temporary: bool) -> bool { self.input.send(Input::Prompt(text,temporary)).is_ok() }
+    pub fn send(&self, text: String, temporary: bool, review: bool) -> bool { self.input.send(Input::Prompt(text,temporary,review)).is_ok() }
+    pub fn reply(&self, request: Arc<Request>, reply: Reply) -> bool { self.input.send(Input::Reply(request,reply)).is_ok() }
     pub fn list(&self) -> bool { self.input.send(Input::List).is_ok() }
     pub fn resume(&self, id: String) -> bool { self.input.send(Input::Resume(id)).is_ok() }
     pub fn new_thread(&self) { let _ = self.input.send(Input::New); }
@@ -86,11 +97,11 @@ pub fn workspace() -> Result<PathBuf,String> {
     env::current_dir().map_err(|e| format!("无法确定工作目录 · {e}"))
 }
 
-fn run(pipe: Sender<Input>, inbox: Receiver<Input>, events: &Sender<Event>) -> Result<(),String> {
+fn run(pipe: Sender<Input>, inbox: Receiver<Input>, events: &Sender<Event>, directory: Option<PathBuf>) -> Result<(),String> {
     let path = env::var_os("PATH").unwrap_or_default();
     let launcher = env::split_paths(&path).filter(|d| d.is_absolute()).map(|d| d.join("codex-zh.cmd"))
         .find(|p| p.is_file()).ok_or("找不到 codex-zh.cmd，请检查中文版 CLI 是否在 PATH 中")?;
-    let cwd = workspace()?;
+    let cwd = match directory { Some(path)=>path, None=>workspace()? };
     let mut child = Command::new(&launcher).args(["app-server","--stdio"]).current_dir(&cwd)
         .env_remove("CODEX_THREAD_ID").env_remove("CODEX_SESSION_ID").env_remove("CODEX_TOOL_CALL_ID")
         .creation_flags(0x08000000).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
@@ -148,6 +159,9 @@ fn release(out: &mut ChildStdin, seq: &mut usize, id: &str) -> Result<(),String>
 
 #[derive(Default)]
 struct Turn {
+    requests: HashMap<String,Arc<Request>>,
+    submitted: HashMap<String,Arc<Request>>,
+    patches: HashMap<String,Json>,
     tools: HashMap<String,Stream>,
     id: String,
     item: String,
@@ -172,10 +186,12 @@ impl Turn {
 
     fn notification(&mut self, name: &str, p: &Json) -> Option<Event> {
         if self.id.is_empty() { return None }
+        if name=="serverRequest/resolved" { return self.resolved(p) }
         let id = if name=="turn/completed" { field(p.get("turn"),"id") } else { field(p,"turnId") };
         if id!=self.id { return None }
         let item = p.get("item");
         match name {
+            "turn/plan/updated" => Some(Event::Plan(Plan::parse(p))),
             "item/agentMessage/delta" => self.text(field(p,"itemId"),field(p,"delta"),false),
             "item/completed" if field(item,"type")=="agentMessage" => self.text(field(item,"id"),field(item,"text"),true),
             "item/started" if field(item,"type")=="agentMessage" => Some(Event::Activity("正在回复".into())),
@@ -210,6 +226,10 @@ impl Turn {
             }
             "error" if p.get("willRetry").bool() => Some(Event::Activity("连接中断，Codex 正在重试".into())),
             "turn/completed" => {
+                self.requests.clear();
+                self.submitted.clear();
+                self.patches.clear();
+                self.tools.clear();
                 self.id.clear();
                 let turn = p.get("turn");
                 Some(match field(turn,"status") {
@@ -235,6 +255,7 @@ fn session(out: &mut ChildStdin, inbox: &Receiver<Input>, events: &Sender<Event>
     let mut stopping = false;
     let mut initialized = false;
     let mut temporary = false;
+    let mut review = false;
     let mut opening = None;
     let mut resume = String::new();
     let mut listing = false;
@@ -278,8 +299,15 @@ fn session(out: &mut ChildStdin, inbox: &Receiver<Input>, events: &Sender<Event>
                     Err(e) => emit(Event::NotLoaded(e)),
                 }
             }
-            Input::Prompt(text,temp) => {
+            Input::Reply(request,reply) => {
+                if !stopping && let Some(line)=turn.answer(&request,reply) {
+                    write(out,&line)?;
+                }
+            }
+            Input::Prompt(text,temp,allow_review) => {
                 if prompt.is_some() || starting.is_some() || !turn.id.is_empty() { continue }
+                if !thread_id.is_empty() && review!=allow_review { return Err("审批方式已改变，请新建会话".into()) }
+                review=allow_review && resume.is_empty();
                 temporary = temp;
                 prompt = Some(text);
             }
@@ -296,17 +324,33 @@ fn session(out: &mut ChildStdin, inbox: &Receiver<Input>, events: &Sender<Event>
                 let id = j.get("id");
                 if !method.is_empty() {
                     if !matches!(id,Json::Null) {
-                        // 只读试用不代替用户批准操作，也不伪造用户答复。
-                        let tag = match id {
-                            Json::Str(s) => quote(s),
-                            Json::Num(_) => id.u64().to_string(),
-                            _ => continue,
-                        };
-                        write(out,&format!(r#"{{"id":{tag},"error":{{"code":-32601,"message":"Unsupported request in read-only preview"}}}}"#))?;
-                        emit(Event::Activity("只读会话暂不支持这项请求".into()));
+                        let Some(tag)=requests::tag(id) else { continue };
+                        let ours=!thread_id.is_empty() && field(p,"threadId")==thread_id && field(p,"turnId")==turn.id;
+                        if ours && !stopping && let Some(event)=turn.receive(method,tag.clone(),p,review) {
+                            emit(event);
+                        } else {
+                            write(out,&format!(r#"{{"id":{tag},"error":{{"code":-32601,"message":"Unsupported or inactive request"}}}}"#))?;
+                            if ours && !stopping { emit(Event::Activity("不支持该请求或涉及敏感信息，未授权".into())); }
+                        }
                     } else if !thread_id.is_empty() && field(p,"threadId")==thread_id {
                         if method=="turn/started" && starting.is_some() && turn.id.is_empty() {
                             turn.id = field(p.get("turn"),"id").into();
+                        }
+                        if !turn.id.is_empty() && field(p,"turnId")==turn.id {
+                            let item=p.get("item");
+                            let patch=match method {
+                                "item/started" if field(item,"type")=="fileChange" => Some((field(item,"id"),item)),
+                                "item/fileChange/patchUpdated" => Some((field(p,"itemId"),p)),
+                                "item/completed" => { turn.patches.remove(field(item,"id")); None }
+                                _ => None,
+                            };
+                            if let Some((id,value))=patch {
+                                for old in turn.replace_patch(id,value) {
+                                    write(out,&Turn::cancel_request(&old))?;
+                                    emit(Event::Resolved(old));
+                                    emit(Event::Activity("补丁已经改变，原申请已拒绝".into()));
+                                }
+                            }
                         }
                         if let Some(mut event) = turn.notification(method,p) {
                             if method=="item/completed" && let Event::Tool(op)=&mut event { op.pack(&line); }
@@ -357,7 +401,11 @@ fn session(out: &mut ChildStdin, inbox: &Receiver<Input>, events: &Sender<Event>
                         let t = result.get("thread");
                         let id = field(t,"id").to_owned();
                         let model = field(result,"model").to_owned();
-                        if field(result.get("sandbox"),"type")!="readOnly" || t.get("ephemeral")!=&Json::Bool(temporary) || id.is_empty() {
+                        if field(result,"approvalPolicy")!=policy(review) || review && field(result,"approvalsReviewer")!="user" {
+                            return Err("服务没有确认指定的审批方式，已断开".into())
+                        }
+                        if field(result.get("sandbox"),"type")!="readOnly" || result.get("sandbox").get("networkAccess")!=&Json::Bool(false)
+                            || t.get("ephemeral")!=&Json::Bool(temporary) || id.is_empty() {
                             return Err("服务没有确认只读会话或保存方式，已断开".into())
                         }
                         if !resume.is_empty() && (id!=resume || !ours(t,cwd)) {
@@ -398,7 +446,7 @@ fn session(out: &mut ChildStdin, inbox: &Receiver<Input>, events: &Sender<Event>
             } else {
                 ("thread/resume",format!(r#""threadId":{},"excludeTurns":true"#,quote(&resume)))
             };
-            request(out,seq,method,&format!(r#"{{{selector},"sandbox":"read-only","approvalPolicy":"never","cwd":{}}}"#,quote(cwd)))?;
+            request(out,seq,method,&format!(r#"{{{selector},"sandbox":"read-only","approvalPolicy":"{}","approvalsReviewer":"user","cwd":{}}}"#,policy(review),quote(cwd)))?;
         }
         if opening.is_none() && !thread_id.is_empty() && let Some(text) = prompt.take() {
             turn = Turn::default();
@@ -415,9 +463,142 @@ fn session(out: &mut ChildStdin, inbox: &Receiver<Input>, events: &Sender<Event>
     Ok(())
 }
 
+fn policy(review: bool) -> &'static str { if review { "on-request" } else { "never" } }
+
+#[cfg(test)]
+pub fn sample_request(method:&str,data:&str) -> (Arc<Request>,History) {
+    let mut turn=Turn { id:"t".into(),..Default::default() };
+    let p=Json::parse(data).unwrap();
+    if let Event::Request(request,history)=turn.receive(method,"0".into(),&p,true).unwrap() {
+        (request,*history)
+    } else { panic!() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn answers_are_exact_single_use_and_expire_with_the_turn() {
+        let mut t=Turn { id:"t".into(),..Default::default() };
+        let p=Json::parse(r#"{"turnId":"t","itemId":"a","questions":[{"id":"q","question":"选择颜色","options":[{"label":"蓝色"}]},{"id":"备注","question":"请补充"}]}"#).unwrap();
+        let method="item/tool/requestUserInput";
+        let Some(Event::Request(r,_))=t.receive(method,"0".into(),&p,false) else { panic!() };
+        assert!(t.answer(&r,Reply::Accept).is_none());
+        assert!(t.answer(&r,Reply::Answer(vec!["蓝色".into()])).is_none());
+        assert!(t.answer(&r,Reply::Answer(vec!["红色".into(),"a".into()])).is_none());
+        let text="中文\n\"你好\" 😀";
+        let line=t.answer(&r,Reply::Answer(vec!["蓝色".into(),text.into()])).unwrap();
+        let obj=Json::parse(&line).unwrap();
+        assert_eq!(obj.get("id").num(),Some(0.));
+        let answers=obj.get("result").get("answers");
+        assert_eq!(answers.get("备注").get("answers").arr()[0].str(),Some(text));
+        assert_eq!(answers.get("q").get("answers").arr()[0].str(),Some("蓝色"));
+        assert!(t.answer(&r,Reply::Answer(vec!["蓝色".into(),text.into()])).is_none());
+        assert!(t.notification("serverRequest/resolved",&Json::parse(r#"{"requestId":"0"}"#).unwrap()).is_none());
+        assert!(matches!(t.notification("serverRequest/resolved",&Json::parse(r#"{"requestId":0}"#).unwrap()),Some(Event::Resolved(_))));
+        let Some(Event::Request(next,_))=t.receive(method,"0".into(),&p,false) else { panic!() };
+        assert!(t.answer(&r,Reply::Answer(vec!["蓝色".into(),text.into()])).is_none());
+        let done=Json::parse(r#"{"turn":{"id":"t","status":"interrupted"}}"#).unwrap();
+        assert!(matches!(t.notification("turn/completed",&done),Some(Event::Stopped)));
+        assert!(t.answer(&next,Reply::Answer(vec!["蓝色".into(),text.into()])).is_none());
+    }
+
+    #[test]
+    fn only_explicit_review_can_allow_one_command() {
+        let method="item/commandExecution/requestApproval";
+        for (review,extra,ok) in [(false,"",false),(true,"",true),(true,r#","kind":"writeStdin""#,false),
+            (true,r#","availableDecisions":["decline"]"#,false),(true,r#","additionalPermissions":{"network":{"enabled":true}}"#,false)] {
+            let mut t=Turn { id:"t".into(),..Default::default() };
+            let p=Json::parse(&format!(r#"{{"turnId":"t","itemId":"a","command":"echo hello","cwd":"C:/sample"{extra}}}"#)).unwrap();
+            let Some(Event::Request(r,h))=t.receive(method,quote("abc"),&p,review) else { panic!() };
+            assert!(h.rows.iter().any(|r|r.text=="echo hello"));
+            let payload=t.answer(&r,Reply::Accept);
+            assert_eq!(payload.is_some(),ok);
+            let line=payload.unwrap_or_else(||t.answer(&r,Reply::Decline).unwrap());
+            assert_eq!(field(Json::parse(&line).unwrap().get("result"),"decision"),if ok { "accept" } else { "decline" });
+            assert!(t.answer(&r,Reply::Accept).is_none());
+        }
+    }
+
+    #[test]
+    fn patch_needs_matching_preview_and_cannot_change_after_display() {
+        let mut t=Turn { id:"t".into(),..Default::default() };
+        let method="item/fileChange/requestApproval";
+        let p=Json::parse(r#"{"turnId":"t","itemId":"a"}"#).unwrap();
+        let Some(Event::Request(missing,_))=t.receive(method,"1".into(),&p,true) else { panic!() };
+        assert!(t.answer(&missing,Reply::Accept).is_none());
+        assert!(t.answer(&missing,Reply::Decline).is_some());
+        let patch=|kind|Json::parse(&format!(r#"{{"changes":[{{"path":"a.txt","kind":{{"type":"{kind}"}},"diff":""}}]}}"#)).unwrap();
+        t.replace_patch("a",&patch("add"));
+        let Some(Event::Request(old,h))=t.receive(method,"2".into(),&p,true) else { panic!() };
+        assert!(h.rows.iter().any(|r|r.text.starts_with("新增")));
+        assert_eq!(t.replace_patch("a",&patch("delete")).len(),1);
+        assert!(t.answer(&old,Reply::Accept).is_none());
+        let Some(Event::Request(new,h))=t.receive(method,"3".into(),&p,true) else { panic!() };
+        assert!(h.rows.iter().any(|r|r.text.starts_with("删除")));
+        assert!(t.answer(&new,Reply::Accept).unwrap().contains(r#""decision":"accept""#));
+    }
+
+    #[test]
+    fn ignores_waiting_and_secret_questions_but_keeps_structured_plan() {
+        let mut t=Turn { id:"t".into(),..Default::default() };
+        let p=Json::parse(r#"{"turnId":"t","itemId":"a","questions":[{"id":"s","question":"密码","isSecret":true}],"status":"waiting","plan":[{"step":"检查","status":"inProgress"}]}"#).unwrap();
+        assert!(t.receive("item/tool/requestUserInput","0".into(),&p,true).is_none());
+        assert!(t.notification("item/commandExecution/terminalInteraction",&p).is_none());
+        assert!(t.requests.is_empty());
+        let Some(Event::Plan(plan))=t.notification("turn/plan/updated",&p) else { panic!() };
+        assert_eq!(plan.steps[0],("检查".into(),"inProgress".into()));
+        let Some(Event::Request(r,_))=t.receive("item/permissions/requestApproval","1".into(),&p,true) else { panic!() };
+        assert!(t.answer(&r,Reply::Accept).is_none());
+        assert_eq!(t.answer(&r,Reply::Decline).unwrap(),r#"{"id":1,"result":{"permissions":{},"scope":"turn"}}"#);
+    }
+
+    #[test]
+    #[ignore = "仅显式设置 DECKLINE_LIVE_CODEX，隔离目录中验证回答与拒绝，不授予写权限"]
+    fn live_questions_and_decline() {
+        if env::var("DECKLINE_LIVE_CODEX").as_deref()!=Ok("1") { return }
+        let root=workspace().unwrap().join("target").join(format!("question-check-{}",std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let c=Client::launch(Some(root.clone()));
+        assert!(c.send("空的临时测试目录。请先调用 request_user_input 工具询问我选红色还是蓝色，等我回答。收到后用 apply_patch 请求在当前目录新增 probe.txt 一行，内容是我选择的颜色。这是拒绝写入测试，收到拒绝后不重试，不调用其他工具，不读写其他文件，最后只回复所选颜色。".into(),true,true));
+        let (mut asked,mut declined,mut resolved,mut text)=(false,false,0,String::new());
+        loop {
+            match c.events.recv_timeout(Duration::from_secs(90)).expect("等待 Codex 回应") {
+                Event::Request(request,h) => {
+                    let reply=match &request.kind {
+                        RequestKind::Ask { questions,.. } => {
+                            assert_eq!(questions.len(),1);
+                            asked=true;
+                            Reply::Answer(vec!["蓝色".into()])
+                        }
+                        RequestKind::Approval { file:true,once:true } => {
+                            assert!(h.rows.iter().any(|r|r.text.contains("probe.txt")));
+                            assert!(h.rows.iter().any(|r|r.text.contains("蓝色")));
+                            Reply::Decline
+                        }
+                        _ => panic!("意外申请，未授权"),
+                    };
+                    eprintln!("{}",request.label());
+                    assert!(c.reply(request,reply));
+                }
+                Event::Resolved(_) => resolved+=1,
+                Event::Tool(op) if op.state==crate::history::operation::State::Declined => declined=true,
+                Event::Text(s) => text.push_str(&s),
+                Event::Done => break,
+                Event::Failed(e) | Event::Closed(e) => panic!("{e}"),
+                _ => {}
+            }
+        }
+        c.shutdown();
+        assert!(!root.join("probe.txt").exists());
+        for _ in 0..40 {
+            if std::fs::remove_dir(&root).is_ok() { break }
+            thread::sleep(Duration::from_millis(100));
+        }
+        eprintln!("asked={asked}, declined={declined}, resolved={resolved}");
+        assert!(asked && declined && resolved==2 && text.contains("蓝色"));
+    }
 
     #[test]
     fn command_lifecycle_uses_ids_and_never_infers_success_from_output() {
@@ -452,7 +633,7 @@ mod tests {
         if env::var("DECKLINE_LIVE_CODEX").as_deref()!=Ok("1") { return }
         let client=Client::start();
         let mut h=History::default();
-        assert!(client.send("工作台只读验证。请用命令工具分别执行 Get-Content Cargo.toml -TotalCount 2 和 exit 7，第二条用于验证退出码。不要写文件，不要联网，最后只回复完成。".into(),true));
+        assert!(client.send("工作台只读验证。请用命令工具分别执行 Get-Content Cargo.toml -TotalCount 2 和 exit 7，第二条用于验证退出码。不要写文件，不要联网，最后只回复完成。".into(),true,false));
         loop {
             match client.events.recv_timeout(Duration::from_secs(100)).unwrap() {
                 Event::Ready { model,.. } => eprintln!("model={model}"),
@@ -505,7 +686,7 @@ mod tests {
             Event::Closed(s) | Event::NotLoaded(s) => panic!("{s}"),
             _ => panic!("未收到历史记录"),
         }
-        assert!(client.send("请仅回复本会话第一轮用户指定的验证词，不调用工具。".into(),false));
+        assert!(client.send("请仅回复本会话第一轮用户指定的验证词，不调用工具。".into(),false,false));
         let mut output = String::new();
         loop {
             match next() {
@@ -545,7 +726,7 @@ mod tests {
             "不要使用工具。仅回复我上一条指定的验证词。",
             "不要使用工具。按行列举一到一百的中文数字。",
         ].into_iter().enumerate() {
-            assert!(c.send(prompt.into(),true));
+            assert!(c.send(prompt.into(),true,false));
             let mut output = String::new();
             let mut chunks = 0;
             loop {

@@ -320,7 +320,15 @@ pub(super) fn details(item: &Json, stream: Option<&Stream>) -> Vec<Row> {
     for f in changes(item) {
         let (a,d) = f.lines(|_,_,_|{});
         let moved = if f.moved.is_empty() { String::new() } else { format!(" → {}",f.moved) };
-        h.line(Kind::Label,&format!("{}{moved}    +{a}  −{d}",f.path));
+        let action=match f.kind {
+            "add" => "新增",
+            "delete" => "删除",
+            "update" if !f.moved.is_empty() => "移动",
+            "update" => "修改",
+            _ => "未知改动",
+        };
+        h.line(Kind::Label,&format!("{action}    {}{moved}    +{a}  −{d}",f.path));
+        if f.diff.is_empty() && matches!(f.kind,"add"|"delete") { h.line(Kind::Output,"〔空文件〕"); }
         f.lines(|kind,number,line| {
             let start = h.rows.len();
             h.line(kind,line);

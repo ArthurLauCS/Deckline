@@ -20,6 +20,8 @@ pub(super) struct Chat {
     pub status: String,
     pub model: String,
     pub temporary: bool,
+    pub review: bool,
+    pub tasks: tasks::Tasks,
     pub menu: bool,
     pub loading: bool,
     pub entries: Vec<Entry>,
@@ -27,7 +29,7 @@ pub(super) struct Chat {
     pub id: String,
     notes: HashMap<String,Note>,
     pub disconnected: bool,
-    client: Option<Client>,
+    pub(super) client: Option<Client>,
     parked: Reader,
     draft: String,
     query: String,
@@ -42,6 +44,7 @@ impl Chat {
     pub fn new() -> Self {
         Self {
             active:false, busy:false, stopping:false, status:"发送时连接中文版 Codex".into(), model:String::new(), client:None,
+            review:false,tasks:Default::default(),
             parked:Reader::new(History::welcome(false)), draft:String::new(), query:String::new(), follow:false,
             temporary:false,menu:false,loading:false,entries:Vec::new(),top:0,id:String::new(),notes:HashMap::new(),disconnected:false,
         }
@@ -69,6 +72,9 @@ impl App {
             self.reader.nav_top = i.saturating_sub(2);
         } else { self.reader.tail(); }
         chat.id = id;
+        chat.review=false;
+        chat.tasks=Default::default();
+        self.answer.clear();
         chat.model = model;
         chat.temporary = temporary;
         chat.disconnected = false;
@@ -84,7 +90,16 @@ impl App {
         self.change_thread(String::new(),String::new(),History::welcome(temporary),temporary);
     }
 
+    pub(super) fn review_thread(&mut self) {
+        if self.chat.loading || self.chat.busy { return }
+        if let Some(c)=&self.chat.client { c.new_thread(); }
+        self.change_thread(String::new(),String::new(),History::review(),false);
+        self.chat.review=true;
+    }
+
     pub(super) fn browse(&mut self, hwnd: HWND, id: Option<String>) {
+        self.chat.tasks.save_answer(&self.answer);
+        self.chat.tasks.close();
         if self.chat.loading || self.chat.busy || self.details.is_some() {
             self.info = "请等当前操作结束后再切换会话".into();
             return
@@ -129,6 +144,8 @@ impl App {
         }
         let chat = &mut self.chat;
         chat.menu = false;
+        chat.tasks.save_answer(&self.answer);
+        chat.tasks.close();
         std::mem::swap(&mut self.reader,&mut chat.parked);
         std::mem::swap(&mut self.follow,&mut chat.follow);
         self.draft.replace(&std::mem::replace(&mut chat.draft,self.draft.text()));
@@ -146,6 +163,8 @@ impl App {
         if self.chat.busy {
             if let Some(client) = &self.chat.client {
                 client.stop();
+                self.chat.tasks.save_answer(&self.answer);
+                self.chat.tasks.close();
                 self.chat.stopping = true;
                 self.chat.status = "正在停止…".into();
             }
@@ -162,7 +181,7 @@ impl App {
             return
         }
         let client = self.chat.client.get_or_insert_with(Client::start);
-        if !client.send(prompt.clone(),self.chat.temporary) {
+        if !client.send(prompt.clone(),self.chat.temporary,self.chat.review) {
             self.chat.client = None;
             self.chat.model.clear();
             self.chat.disconnected = !self.chat.id.is_empty();
@@ -171,6 +190,7 @@ impl App {
             return
         }
         let first = self.chat.id.is_empty();
+        self.chat.tasks=Default::default();
         self.reader.begin(&prompt,"Codex");
         self.chat.busy = true;
         self.chat.stopping = false;
@@ -196,6 +216,16 @@ impl App {
             };
             let chat = &mut self.chat;
             match event {
+                Event::Request(request,history) => {
+                    chat.tasks.push(request,*history);
+                }
+                Event::Resolved(request) => {
+                    if chat.tasks.resolve(&request) {
+                        self.answer.clear();
+                        if chat.active && !chat.stopping { chat.status="请求已处理，等待 Codex 继续".into(); }
+                    }
+                }
+                Event::Plan(plan) => chat.tasks.plan(plan),
                 Event::Listed(entries) => {
                     chat.loading = false;
                     chat.status = format!("本工作区共 {} 条已保存会话",entries.len());
@@ -220,12 +250,13 @@ impl App {
                 }
                 Event::Text(chunk) => { text.push_str(&chunk); continue }
                 Event::Tool(op) => {
+                    chat.tasks.record(op.state);
                     if !chat.stopping { chat.status=op.title.lines().next().unwrap_or("").into(); }
                     let (reader,follow) = if chat.active { (&mut self.reader,self.follow) } else { (&mut chat.parked,chat.follow) };
                     if !text.is_empty() { reader.append(&text,follow); text.clear(); }
                     reader.operation(op,follow);
                 }
-                Event::Done => { chat.busy=false; chat.status="已完成".into(); }
+                Event::Done => { chat.busy=false; chat.status=chat.tasks.summary(); }
                 Event::Stopped => {
                     stopped=true;
                     chat.busy=false;
@@ -256,7 +287,11 @@ impl App {
         }
         let (reader,follow) = if self.chat.active { (&mut self.reader,self.follow) } else { (&mut self.chat.parked,self.chat.follow) };
         if !text.is_empty() { update |= reader.append(&text,follow); }
-        if running && !self.chat.busy { reader.finish(stopped); }
+        if running && !self.chat.busy {
+            reader.finish(stopped);
+            self.chat.tasks.finish();
+            self.answer.clear();
+        }
         update
     }
 }

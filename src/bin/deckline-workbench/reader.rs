@@ -47,7 +47,7 @@ impl Line {
             Label => (&fonts.small, 4.),
             Heading => (&fonts.title, 6.),
             Progress | Answer | Tool => (&fonts.bold, 7.),
-            User => (&fonts.body, 6.),
+            User | Choice(..) => (&fonts.body, 6.),
             Table => (&fonts.body, 5.),
             Text => (&fonts.body, 3.),
         };
@@ -92,6 +92,8 @@ impl Line {
         use Kind::*;
         let (fg, bg) = match row.kind {
             User => (TEXT, QUESTION),
+            Choice(_,true) => (ACCENT,QUESTION),
+            Choice(_,false) => (TEXT,SURFACE),
             Heading | Answer => (TEXT, BG),
             Progress => (MUTED, BG),
             Tool => match row.state {
@@ -114,6 +116,13 @@ impl Line {
         if bg != BG { p.fill(x,y,width,h,bg); }
         match row.kind {
             User => p.fill(x,y,3.,h,ACCENT),
+            Choice(_,selected) => {
+                let edge=if selected { ACCENT } else { LINE };
+                p.fill(x,y,width,1.,edge);
+                p.fill(x,y+h-1.,width,1.,edge);
+                p.fill(x,y,2.,h,edge);
+                p.fill(x+width-1.,y,1.,h,edge);
+            }
             Tool => {
                 p.fill(x,y,width,1.,LINE);
                 p.fill(x,y,3.,h,fg);
@@ -375,6 +384,11 @@ impl Reader {
 
     pub fn draw(&mut self, p: &Paint, w: f32, h: f32) -> Result<()> {
         self.nav = if w >= 850. { NAV } else { 0. };
+        self.draw_rows(p,w,h)
+    }
+
+    // 待办和计划单独显示，沿用正文的可视区排版，不画提问索引。
+    pub fn draw_rows(&mut self, p: &Paint, w: f32, h: f32) -> Result<()> {
         let width = (w-self.nav-48.).max(96.);
         if width != self.width {
             self.cache.clear();
@@ -442,6 +456,28 @@ impl Reader {
     fn hit(&self, x: f32, y: f32) -> Option<Position> {
         let (i, dy) = self.index_at(y)?;
         Some((i,self.cache.get(&i)?.hit(self.width, x-self.nav-20., dy)))
+    }
+
+    pub fn choose(&mut self,x:f32,y:f32) -> Option<usize> {
+        let (i,dy)=self.index_at(y)?;
+        if !(20. ..self.width+20.).contains(&x) || dy>=self.cache.get(&i)?.height { return None }
+        let Kind::Choice(n,_)=self.row(i).kind else { return None };
+        self.mark_choice(Some(n));
+        Some(n)
+    }
+
+    pub fn mark_choice(&mut self, choice: Option<usize>) {
+        for (i,row) in self.history.rows.iter_mut().enumerate().rev() {
+            if let Kind::Choice(n,selected)=&mut row.kind {
+                let on=Some(*n)==choice;
+                if *selected==on { continue }
+                *selected=on;
+                if !row.continued && row.text.starts_with(['○','●']) {
+                    row.text.replace_range(..'○'.len_utf8(),if on { "●" } else { "○" });
+                    self.cache.remove(&i);
+                }
+            } else if row.kind!=Kind::Label { break }
+        }
     }
 
     pub fn down(&mut self, x: f32, y: f32) -> bool {
