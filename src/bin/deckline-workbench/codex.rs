@@ -1,13 +1,24 @@
 //! 每个工作台窗口持有独立的中文版 app-server。标准输入只写 JSON 行，模型增量不走终端转义序列。
-use crate::json::{Json,quote};
+use crate::{history::History, json::{Json,quote}};
 use std::{
     env, io::{BufRead,BufReader,Write}, os::windows::process::CommandExt, path::PathBuf,
     process::{ChildStdin,Command,Stdio}, sync::mpsc::{self,Receiver,Sender}, thread, time::Duration,
 };
 
-#[derive(Debug,PartialEq)]
+#[derive(Debug,Clone,PartialEq)]
+pub struct Entry {
+    pub id: String,
+    pub title: String,
+    pub updated: u64,
+    path: PathBuf,
+    model: String,
+}
+
 pub enum Event {
-    Ready(String),
+    Ready { model: String, id: String },
+    Listed(Vec<Entry>),
+    Restored { model: String, id: String, history: Box<History> },
+    NotLoaded(String),
     Running,
     Text(String),
     Activity(String),
@@ -18,7 +29,10 @@ pub enum Event {
 }
 
 enum Input {
-    Prompt(String),
+    Prompt(String,bool),
+    List,
+    Resume(String),
+    New,
     Stop,
     Quit,
     Line(String),
@@ -42,7 +56,10 @@ impl Client {
         Self { input,events,worker: Some(worker) }
     }
 
-    pub fn send(&self, text: String) -> bool { self.input.send(Input::Prompt(text)).is_ok() }
+    pub fn send(&self, text: String, temporary: bool) -> bool { self.input.send(Input::Prompt(text,temporary)).is_ok() }
+    pub fn list(&self) -> bool { self.input.send(Input::List).is_ok() }
+    pub fn resume(&self, id: String) -> bool { self.input.send(Input::Resume(id)).is_ok() }
+    pub fn new_thread(&self) { let _ = self.input.send(Input::New); }
     pub fn stop(&self) { let _ = self.input.send(Input::Stop); }
 
     // 主窗口关掉后才等待自己启动的服务退出，不阻塞绘制。
@@ -104,6 +121,27 @@ fn request(out: &mut ChildStdin, id: usize, method: &str, params: &str) -> Resul
 }
 
 fn field<'a>(j: &'a Json,k: &str) -> &'a str { j.get(k).str().unwrap_or("") }
+
+fn ours(t: &Json, cwd: &str) -> bool {
+    let path = |p: &str| p.trim_start_matches(r"\\?\").replace('/',"\\");
+    field(t,"originator")=="deckline_workbench" && t.get("ephemeral")==&Json::Bool(false)
+        && path(field(t,"cwd")).eq_ignore_ascii_case(&path(cwd)) && !field(t,"id").is_empty()
+}
+
+fn entry(t: &Json, cwd: &str) -> Option<Entry> {
+    if !ours(t,cwd) { return None }
+    let name = field(t,"name").trim();
+    let name = if name.is_empty() { field(t,"preview").trim() } else { name };
+    let title = if name.is_empty() { "未命名会话".into() } else { name.lines().next()?.chars().take(100).collect() };
+    Some(Entry { id:field(t,"id").into(), title, updated:t.get("updatedAt").u64(),
+        path:PathBuf::from(field(t,"path")),model:field(t,"model").into() })
+}
+
+fn release(out: &mut ChildStdin, seq: &mut usize, id: &str) -> Result<(),String> {
+    if id.is_empty() { return Ok(()) }
+    *seq += 1;
+    request(out,*seq,"thread/unsubscribe",&format!(r#"{{"threadId":{}}}"#,quote(id)))
+}
 
 #[derive(Default)]
 struct Turn {
@@ -171,17 +209,60 @@ fn session(out: &mut ChildStdin, inbox: &Receiver<Input>, events: &Sender<Event>
     let mut starting = None;
     let mut interrupt = None;
     let mut stopping = false;
+    let mut initialized = false;
+    let mut temporary = false;
+    let mut opening = None;
+    let mut resume = String::new();
+    let mut listing = false;
+    let mut list_id = None;
+    let mut cursor = String::new();
+    let mut entries: Vec<Entry> = Vec::new();
     while let Ok(input) = inbox.recv() {
         match input {
             Input::Quit => break,
             Input::Eof => return Err("Codex 服务已退出，请重新连接".into()),
-            Input::Prompt(text) => {
+            Input::List => {
+                entries.clear();
+                cursor.clear();
+                listing = true;
+            }
+            Input::New => {
+                if prompt.is_none() && starting.is_none() && turn.id.is_empty() {
+                    release(out,&mut seq,&thread_id)?;
+                    thread_id.clear();
+                    resume.clear();
+                }
+            }
+            Input::Resume(id) => {
+                let Some(selected) = entries.iter().find(|e| e.id==id) else {
+                    emit(Event::NotLoaded("这条会话不可用，请刷新列表".into()));
+                    continue
+                };
+                if !turn.id.is_empty() || starting.is_some() || opening.is_some() {
+                    emit(Event::NotLoaded("请先等待当前操作完成".into()));
+                    continue
+                }
+                // 浏览只打开选中的本地记录，直到实际发送才让服务重新加载上下文。
+                match History::from_rollout(&selected.path) {
+                    Ok(history) => {
+                        release(out,&mut seq,&thread_id)?;
+                        thread_id.clear();
+                        resume = id.clone();
+                        temporary = false;
+                        emit(Event::Restored { model:selected.model.clone(),id,history:Box::new(history) });
+                    }
+                    Err(e) => emit(Event::NotLoaded(e)),
+                }
+            }
+            Input::Prompt(text,temp) => {
                 if prompt.is_some() || starting.is_some() || !turn.id.is_empty() { continue }
+                temporary = temp;
                 prompt = Some(text);
             }
             Input::Stop if prompt.is_some() => {
                 prompt = None;
-                emit(Event::Stopped);
+                // 建立或恢复连接的响应仍在路上。等它返回并解除订阅后再允许发下一轮。
+                if opening.is_none() { emit(Event::Stopped); }
             }
             Input::Stop => stopping = starting.is_some() || !turn.id.is_empty(),
             Input::Line(line) => {
@@ -212,7 +293,16 @@ fn session(out: &mut ChildStdin, inbox: &Receiver<Input>, events: &Sender<Event>
                     let err = field(j.get("error"),"message");
                     let result = j.get("result");
                     if !matches!(j.get("error"),Json::Null) {
-                        if n<=2 { return Err(format!("Codex 初始化失败 · {err}")) }
+                        if n==1 { return Err(format!("Codex 初始化失败 · {err}")) }
+                        if list_id==Some(n) {
+                            list_id = None;
+                            listing = false;
+                            emit(Event::NotLoaded(format!("读取会话列表失败 · {err}")));
+                        } else if opening==Some(n) {
+                            opening = None;
+                            if prompt.take().is_some() { emit(Event::Failed(err.into())); }
+                            else { emit(Event::Stopped); }
+                        }
                         if Some(n)==starting {
                             starting = None;
                             turn = Turn::default();
@@ -225,14 +315,40 @@ fn session(out: &mut ChildStdin, inbox: &Receiver<Input>, events: &Sender<Event>
                         }
                     } else if n==1 {
                         write(out,r#"{"method":"initialized"}"#)?;
-                        request(out,2,"thread/start",&format!(r#"{{"ephemeral":true,"sandbox":"read-only","approvalPolicy":"never","cwd":{}}}"#,quote(cwd)))?;
-                    } else if n==2 {
-                        if field(result.get("sandbox"),"type")!="readOnly" || !result.get("thread").get("ephemeral").bool() {
-                            return Err("服务没有确认只读临时会话，已断开".into())
+                        initialized = true;
+                    } else if list_id==Some(n) {
+                        list_id = None;
+                        for t in result.get("data").arr() {
+                            if let Some(row) = entry(t,cwd) { entries.push(row); }
                         }
-                        thread_id = field(result.get("thread"),"id").into();
-                        if thread_id.is_empty() { return Err("服务未返回会话编号".into()) }
-                        emit(Event::Ready(field(result,"model").into()));
+                        let next = field(result,"nextCursor");
+                        if next.is_empty() || cursor==next {
+                            listing = false;
+                            entries.sort_by_key(|e|std::cmp::Reverse(e.updated));
+                            emit(Event::Listed(entries.clone()));
+                        } else { cursor = next.to_owned(); }
+                    } else if opening==Some(n) {
+                        opening = None;
+                        let t = result.get("thread");
+                        let id = field(t,"id").to_owned();
+                        let model = field(result,"model").to_owned();
+                        if field(result.get("sandbox"),"type")!="readOnly" || t.get("ephemeral")!=&Json::Bool(temporary) || id.is_empty() {
+                            return Err("服务没有确认只读会话或保存方式，已断开".into())
+                        }
+                        if !resume.is_empty() && (id!=resume || !ours(t,cwd)) {
+                            return Err("返回的会话与选择不符，已断开".into())
+                        }
+                        if field(t.get("status"),"type")=="active" {
+                            return Err("会话仍在运行，未发送新消息".into())
+                        }
+                        if prompt.is_none() {
+                            release(out,&mut seq,&id)?;
+                            emit(Event::Stopped);
+                            continue
+                        }
+                        resume.clear();
+                        thread_id = id.clone();
+                        emit(Event::Ready { model,id });
                     } else if starting==Some(n) {
                         starting = None;
                         turn.id = field(result.get("turn"),"id").into();
@@ -242,7 +358,24 @@ fn session(out: &mut ChildStdin, inbox: &Receiver<Input>, events: &Sender<Event>
                 }
             }
         }
-        if !thread_id.is_empty() && let Some(text) = prompt.take() {
+        if !initialized { continue }
+        if listing && list_id.is_none() {
+            seq += 1;
+            list_id = Some(seq);
+            let after = if cursor.is_empty() { "null".into() } else { quote(&cursor) };
+            request(out,seq,"thread/list",&format!(r#"{{"cwd":{},"cursor":{after},"sortKey":"updated_at","limit":50,"archived":false}}"#,quote(cwd)))?;
+        }
+        if opening.is_none() && thread_id.is_empty() && prompt.is_some() {
+            seq += 1;
+            opening = Some(seq);
+            let (method,selector) = if resume.is_empty() {
+                ("thread/start",format!(r#""ephemeral":{temporary}"#))
+            } else {
+                ("thread/resume",format!(r#""threadId":{},"excludeTurns":true"#,quote(&resume)))
+            };
+            request(out,seq,method,&format!(r#"{{{selector},"sandbox":"read-only","approvalPolicy":"never","cwd":{}}}"#,quote(cwd)))?;
+        }
+        if opening.is_none() && !thread_id.is_empty() && let Some(text) = prompt.take() {
             turn = Turn::default();
             seq += 1;
             starting = Some(seq);
@@ -262,14 +395,71 @@ mod tests {
     use super::*;
 
     #[test]
+    fn list_excludes_other_clients_and_workspaces() {
+        let t = Json::parse(r#"{"id":"test","originator":"deckline_workbench","ephemeral":false,"cwd":"D:\\Code\\Example","preview":"第一问\n说明","updatedAt":33}"#).unwrap();
+        assert_eq!(entry(&t,"d:/code/example").unwrap().title,"第一问");
+        assert_eq!(entry(&t,"D:/code/another"),None);
+        for (client,temporary) in [("codex-tui",false),("deckline_workbench",true),("",false)] {
+            let t = Json::parse(&format!(r#"{{"id":"test","originator":"{client}","ephemeral":{temporary},"cwd":"D:/Code/Example"}}"#)).unwrap();
+            assert_eq!(entry(&t,"D:/Code/Example"),None);
+        }
+    }
+
+    #[test]
+    #[ignore = "仅显式指定独立的测试会话时，验证跨进程续聊"]
+    fn live_resume() {
+        let Ok(id) = env::var("DECKLINE_TEST_THREAD") else { return };
+        let client = Client::start();
+        let next = || client.events.recv_timeout(Duration::from_secs(90)).expect("等待 Codex 回应");
+        assert!(client.list());
+        match next() {
+            Event::Listed(list) => {
+                let test = list.iter().find(|t| t.id==id).expect("新进程未找到测试会话");
+                eprintln!("listed={} selected title chars={}",list.len(),test.title.chars().count());
+            }
+            Event::Closed(s) | Event::NotLoaded(s) => panic!("{s}"),
+            _ => panic!("未收到列表"),
+        }
+        let clicked = std::time::Instant::now();
+        assert!(client.resume(id.clone()));
+        match next() {
+            Event::Restored { id:actual,history,.. } => {
+                assert_eq!(actual,id);
+                assert!(history.questions.first().is_some_and(|q|q.1.starts_with("仅验证独立会话保存")));
+                assert!(history.rows.iter().any(|r|r.text.contains("竹影七三")));
+                eprintln!("reloaded prompts={} after {:?}",history.questions.len(),clicked.elapsed());
+            }
+            Event::Closed(s) | Event::NotLoaded(s) => panic!("{s}"),
+            _ => panic!("未收到历史记录"),
+        }
+        assert!(client.send("请仅回复本会话第一轮用户指定的验证词，不调用工具。".into(),false));
+        let mut output = String::new();
+        loop {
+            match next() {
+                Event::Text(s) => output.push_str(&s),
+                Event::Ready {id:actual,..} => assert_eq!(actual,id),
+                Event::Done => break,
+                Event::Running | Event::Activity(_) => {}
+                Event::Closed(s) | Event::Failed(s) => panic!("{s}"),
+                _ => panic!("未在恢复的会话内续聊"),
+            }
+        }
+        assert!(output.contains("竹影七三"));
+        client.new_thread();
+        assert!(client.list());
+        assert!(matches!(next(),Event::Listed(_)));
+        client.shutdown();
+    }
+
+    #[test]
     fn filters_other_turns_and_merges_only_missing_suffixes() {
         let mut t = Turn { id:"t".into(), ..Default::default() };
         let p = Json::parse(r#"{"turnId":"other","itemId":"a","delta":"ignore"}"#).unwrap();
-        assert_eq!(t.notification("item/agentMessage/delta",&p),None);
-        assert_eq!(t.text("1","中文",false),Some(Event::Text("中文".into())));
-        assert_eq!(t.text("1","中文完成",true),Some(Event::Text("完成".into())));
-        assert_eq!(t.text("1","中文完成",true),None);
-        assert_eq!(t.text("2","下一段",false),Some(Event::Text("\n\n下一段".into())));
+        assert!(t.notification("item/agentMessage/delta",&p).is_none());
+        assert!(matches!(t.text("1","中文",false),Some(Event::Text(s)) if s=="中文"));
+        assert!(matches!(t.text("1","中文完成",true),Some(Event::Text(s)) if s=="完成"));
+        assert!(t.text("1","中文完成",true).is_none());
+        assert!(matches!(t.text("2","下一段",false),Some(Event::Text(s)) if s=="\n\n下一段"));
     }
 
     #[test]
@@ -282,7 +472,7 @@ mod tests {
             "不要使用工具。仅回复我上一条指定的验证词。",
             "不要使用工具。按行列举一到一百的中文数字。",
         ].into_iter().enumerate() {
-            assert!(c.send(prompt.into()));
+            assert!(c.send(prompt.into(),true));
             let mut output = String::new();
             let mut chunks = 0;
             loop {
@@ -290,7 +480,7 @@ mod tests {
                 match event {
                     Event::Text(text) => { chunks+=1; output.push_str(&text); }
                     Event::Running if i==2 => c.stop(),
-                    Event::Ready(model) => eprintln!("model={model}"),
+                    Event::Ready { model,.. } => eprintln!("model={model}"),
                     Event::Done => { assert!(i<2 && output.contains("青松七号")); break }
                     Event::Stopped => { assert_eq!(i,2); break }
                     Event::Failed(err) | Event::Closed(err) => panic!("{err}"),

@@ -15,6 +15,7 @@ const REPLAY: usize = 1;
 const COMPOSER: f32 = 88.;
 mod edit;
 mod chat;
+mod sessions;
 #[cfg(test)]
 mod tests;
 thread_local! { static APP: RefCell<Option<App>> = const { RefCell::new(None) }; }
@@ -56,6 +57,7 @@ impl App {
 
     fn open(&mut self, hwnd: HWND, path: PathBuf) {
         self.switch(false);
+        if self.chat.active { return }
         self.cancel.store(true,std::sync::atomic::Ordering::Relaxed);
         self.cancel = Default::default();
         let cancel = self.cancel.clone();
@@ -135,9 +137,9 @@ impl App {
         unsafe { GetClientRect(hwnd,&mut rc)?; }
         if rc.right <= 0 || rc.bottom <= 0 { return Ok(()) }
         let size = (rc.right as u32,rc.bottom as u32);
-        let swap = &self.surface.swap;
+        let swap = self.surface.swap.clone();
         if self.size != size {
-            self.gfx.resize(swap, size.0, size.1)?;
+            self.gfx.resize(&swap, size.0, size.1)?;
             self.size = size;
         }
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(1) as f32;
@@ -147,12 +149,16 @@ impl App {
         let search_w = if w<650. { 70. } else { 121. };
         self.search.place(dpi as u32,w-194.-search_w,14.,search_w,21.)?;
         self.draft.place(dpi as u32,left+32.,h-COMPOSER-FOOT+19.,(w-left-174.).max(60.),51.)?;
-        self.gfx.bind(swap,dpi)?;
+        if self.chat.menu { self.scroll_sessions(h,0); }
+        self.gfx.bind(&swap,dpi)?;
         let dc = &self.gfx.dc;
         unsafe { dc.BeginDraw(); dc.Clear(Some(&color(BG))); }
         let p = Paint { gfx: &self.gfx, fonts: &self.fonts };
-        let result = self.reader.draw(&p,w,h-COMPOSER);
-        if result.is_ok() { self.follow = self.reader.following(); }
+        let result = if self.chat.menu {
+            self.sessions(&p,w,h);
+            Ok(())
+        } else { self.reader.draw(&p,w,h-COMPOSER) };
+        if result.is_ok() && !self.chat.menu { self.follow = self.reader.following(); }
         let f = &self.fonts;
         p.fill(0.,0.,w,HEADER,PANEL);
         p.fill(0.,HEADER-1.,w,1.,LINE);
@@ -166,7 +172,7 @@ impl App {
             if on { p.fill(x,38.,78.,1.,ACCENT); }
         }
         if w > 770. {
-            let title = if live { if self.chat.model.is_empty() { "只读临时会话" } else { &self.chat.model } } else { &self.name };
+            let title = if live { if self.chat.model.is_empty() { if self.chat.temporary { "只读临时会话" } else { "只读会话" } } else { &self.chat.model } } else { &self.name };
             p.label(302.,14.,w-672.,title,&f.small,MUTED);
         }
         let searching = unsafe { GetFocus() == self.search.hwnd };
@@ -177,12 +183,12 @@ impl App {
         p.fill(w-178.,9.,58.,30.,SURFACE);
         p.label(w-162.,14.,48.,"末尾",&f.bold,TEXT);
         p.fill(w-112.,9.,96.,30.,QUESTION);
-        p.label(w-91.,14.,80.,"打开记录",&f.bold,ACCENT);
+        p.label(w-91.,14.,80.,if self.chat.menu { "返回对话" } else if live { "会话  ▾" } else { "打开记录" },&f.bold,ACCENT);
         let y = h-COMPOSER-FOOT;
         p.fill(0.,y,w,COMPOSER,PANEL);
         p.fill(0.,y,w,1.,LINE);
         if left > 0. {
-            p.label(16.,y+16.,212.,if live { "Codex   ·   只读临时会话" } else { "本地试发   ·   未连接 AI" },&f.bold,ACCENT);
+            p.label(16.,y+16.,212.,if !live { "本地试发   ·   未连接 AI" } else if self.chat.temporary { "Codex   ·   临时会话" } else { "Codex   ·   保存会话" },&f.bold,ACCENT);
             p.label(16.,y+46.,218.,if live { &self.chat.status } else { "仅在当前窗口保留，不写回文件" },&f.small,MUTED);
         }
         p.fill(left+20.,y+9.,w-left-150.,70.,SURFACE);
@@ -195,13 +201,13 @@ impl App {
             (_,_,_,true) => "停止回放",
             _ => "本地试发",
         };
-        p.label(w-94.,y+15.,78.,action,&f.bold,ACCENT);
+        p.label(w-94.,y+15.,78.,if self.chat.menu { "返回对话" } else { action },&f.bold,ACCENT);
         p.label(w-100.,y+52.,92.,"Ctrl+Enter",&f.small,MUTED);
         p.fill(0.,h-FOOT,w,FOOT,PANEL);
         p.fill(0.,h-FOOT,w,1.,LINE);
         let his = &self.reader.history;
         let stats = format!("{} 条提问     {} 次操作     {} 次配对", his.questions.len(),his.calls,his.paired);
-        let stats = if live { format!("Codex   ·   只读     {} 条提问",his.questions.len()) } else { stats };
+        let stats = if live { format!("Codex   ·   只读{}     {} 条提问",if self.chat.temporary { "临时" } else { "保存" },his.questions.len()) } else { stats };
         let tip = if his.cache_error { "正文缓存读取失败，请重新打开记录".into() } else if self.reader.searching() { "正在搜索…".into() } else if !self.info.is_empty() { self.info.clone() } else if his.invalid > 0 { format!("已跳过 {} 行损坏记录",his.invalid) }
             else if searching { "回车下一处    Shift+回车上一处    Esc 退出".into() }
             else if live { self.chat.status.clone() }
@@ -211,7 +217,7 @@ impl App {
         p.label(292.,h-26.,w-304.,&tip,&f.small,if self.info.is_empty() && his.invalid == 0 { MUTED } else { ACCENT });
         unsafe { dc.EndDraw(None,None)?; }
         result?;
-        self.gfx.present(swap)
+        self.gfx.present(&swap)
     }
 
     fn event(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
@@ -261,7 +267,9 @@ impl App {
                 let mut pos = POINT { x: lp.0 as i16 as i32, y: (lp.0 >> 16) as i16 as i32 };
                 unsafe { let _ = ScreenToClient(hwnd,&mut pos); }
                 let ticks = (wp.0 >> 16) as i16 as f32 / 120.;
-                if (pos.x as f32) < self.reader.nav*self.scale {
+                if self.chat.menu {
+                    self.scroll_sessions(h,(-ticks*3.).round() as isize);
+                } else if (pos.x as f32) < self.reader.nav*self.scale {
                     self.reader.nav_scroll((-ticks*3.).round() as isize);
                 } else { self.follow=false; self.reader.scroll(-ticks*78.); }
             }
@@ -273,8 +281,12 @@ impl App {
                     if (tabs..tabs+78.).contains(&x) { self.switch(false); }
                     if (tabs+84. ..tabs+162.).contains(&x) { self.switch(true); }
                     if (w-if w<650. { 307. } else { 358. } ..w-186.).contains(&x) { self.search.focus(true); }
-                    if (w-112. ..w-16.).contains(&x) { request_file(hwnd); }
+                    if (w-112. ..w-16.).contains(&x) {
+                        if self.chat.active { self.browse(hwnd,None); } else { request_file(hwnd); }
+                    }
                     if (w-178. ..w-120.).contains(&x) { self.reader.tail(); self.follow=true; }
+                } else if self.chat.menu && y<h-FOOT-COMPOSER {
+                    self.pick_session(hwnd,x,y,h);
                 } else if y < h-FOOT-COMPOSER {
                     self.follow = false;
                     self.seeking = x>=w-14.;
@@ -296,7 +308,9 @@ impl App {
                     }
                     if self.selecting || self.seeking { unsafe { SetCapture(hwnd); } }
                 } else if y < h-FOOT {
-                    if (w-112. ..w-16.).contains(&x) && (9. ..43.).contains(&(y-h+FOOT+COMPOSER)) { self.submit(hwnd); }
+                    if (w-112. ..w-16.).contains(&x) && (9. ..43.).contains(&(y-h+FOOT+COMPOSER)) {
+                        if self.chat.menu { self.browse(hwnd,None); } else { self.submit(hwnd); }
+                    }
                     else if x>self.reader.nav { self.draft.focus(false); }
                 }
             }
@@ -312,6 +326,7 @@ impl App {
                 self.info.clear();
                 let page = (h-HEADER-FOOT-COMPOSER-40.).max(24.);
                 match wp.0 as u16 {
+                    0x1b if self.chat.menu && !self.chat.loading => self.browse(hwnd,None),
                     0x4f if ctrl() => request_file(hwnd),
                     0x46 if ctrl() => self.search.focus(true),
                     0x43 if ctrl() => {

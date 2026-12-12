@@ -44,6 +44,28 @@ fn report(label: &str, mut samples: Vec<u128>) {
 }
 
 #[test]
+fn fresh_session_and_saved_notes_remain_separate() {
+    let hwnd = create().unwrap();
+    let mut app = App::new(hwnd).unwrap();
+    app.switch(true);
+    app.draft.replace("未发送的新会话草稿");
+    app.change_thread("one".into(),"test".into(),History::demo(8),false);
+    app.draft.replace("会话一草稿");
+    app.search.replace("会话一搜索");
+    app.change_thread("two".into(),"test".into(),History::demo(3),false);
+    assert_eq!(app.draft.text(),"");
+    assert_eq!(app.search.text(),"");
+    app.change_thread("one".into(),"test".into(),History::demo(8),false);
+    assert_eq!(app.draft.text(),"会话一草稿");
+    assert_eq!(app.search.text(),"会话一搜索");
+    app.fresh(false);
+    assert!(app.reader.history.questions.is_empty());
+    assert_eq!(app.draft.text(),"未发送的新会话草稿");
+    drop(app);
+    unsafe { DestroyWindow(hwnd).unwrap(); }
+}
+
+#[test]
 fn switching_modes_keeps_both_drafts_and_local_history_out_of_codex() {
     let hwnd = create().unwrap();
     let mut app = App::new(hwnd).unwrap();

@@ -1,9 +1,17 @@
 //! 会话与本地预览分开保管。切换时交换阅读器、草稿、查找内容，绝不把预览文件拼到请求里。
 use super::*;
-use crate::codex::{Client,Event};
+use crate::codex::{Client,Entry,Event};
+use std::collections::HashMap;
 use std::sync::mpsc::TryRecvError;
 
 pub(super) const POLL: usize = 2;
+
+#[derive(Default)]
+struct Note {
+    draft: String,
+    query: String,
+    question: Option<usize>,
+}
 
 pub(super) struct Chat {
     pub active: bool,
@@ -11,6 +19,14 @@ pub(super) struct Chat {
     pub stopping: bool,
     pub status: String,
     pub model: String,
+    pub temporary: bool,
+    pub menu: bool,
+    pub loading: bool,
+    pub entries: Vec<Entry>,
+    pub top: usize,
+    pub id: String,
+    notes: HashMap<String,Note>,
+    pub disconnected: bool,
     client: Option<Client>,
     parked: Reader,
     draft: String,
@@ -19,10 +35,15 @@ pub(super) struct Chat {
 }
 
 impl Chat {
+    pub fn has_draft(&self,id:&str) -> bool {
+        self.notes.get(id).is_some_and(|note| !note.draft.is_empty())
+    }
+
     pub fn new() -> Self {
         Self {
             active:false, busy:false, stopping:false, status:"发送时连接中文版 Codex".into(), model:String::new(), client:None,
-            parked:Reader::new(History::welcome()), draft:String::new(), query:String::new(), follow:false,
+            parked:Reader::new(History::welcome(false)), draft:String::new(), query:String::new(), follow:false,
+            temporary:false,menu:false,loading:false,entries:Vec::new(),top:0,id:String::new(),notes:HashMap::new(),disconnected:false,
         }
     }
 
@@ -32,13 +53,82 @@ impl Chat {
 }
 
 impl App {
+    pub(super) fn change_thread(&mut self, id: String, model: String, history: History, temporary: bool) {
+        let chat = &mut self.chat;
+        if !chat.temporary || chat.id.is_empty() {
+            chat.notes.insert(chat.id.clone(),Note {
+                draft:self.draft.text(),query:self.search.text(),question:self.reader.reading_question(),
+            });
+        }
+        let note = chat.notes.remove(&id).unwrap_or_default();
+        self.draft.replace(&note.draft);
+        self.search.replace(&note.query);
+        self.reader = Reader::new(history);
+        if let Some(i) = note.question.filter(|&i| i<self.reader.history.questions.len()) {
+            self.reader.jump(self.reader.history.questions[i].0);
+            self.reader.nav_top = i.saturating_sub(2);
+        } else { self.reader.tail(); }
+        chat.id = id;
+        chat.model = model;
+        chat.temporary = temporary;
+        chat.disconnected = false;
+        chat.menu = false;
+        self.info.clear();
+        chat.status = if chat.id.is_empty() { "发送时连接中文版 Codex" } else { "已打开，发送时继续原会话" }.into();
+        self.draft.focus(false);
+    }
+
+    pub(super) fn fresh(&mut self, temporary: bool) {
+        if self.chat.loading || self.chat.busy { return }
+        if let Some(c) = &self.chat.client { c.new_thread(); }
+        self.change_thread(String::new(),String::new(),History::welcome(temporary),temporary);
+    }
+
+    pub(super) fn browse(&mut self, hwnd: HWND, id: Option<String>) {
+        if self.chat.loading || self.chat.busy || self.details.is_some() {
+            self.info = "请等当前操作结束后再切换会话".into();
+            return
+        }
+        if (self.chat.menu && id.is_none()) || (id.as_ref()==Some(&self.chat.id) && !self.chat.disconnected) {
+            self.chat.menu=false;
+            self.chat.status=if self.chat.disconnected { "服务已断开，请重新打开会话列表" } else { "可以继续对话" }.into();
+            return
+        }
+        let chat = &mut self.chat;
+        if unsafe { SetTimer(Some(hwnd),POLL,16,None) }==0 {
+            self.info = "窗口无法接收会话信息".into();
+            return
+        }
+        chat.menu=true;
+        chat.loading=true;
+        chat.top=0;
+        let client = chat.client.get_or_insert_with(Client::start);
+        let sent = if let Some(key) = id {
+            chat.status="正在读取对话记录…".into();
+            client.resume(key)
+        } else {
+            chat.entries.clear();
+            chat.status="正在读取本工作区的会话…".into();
+            client.list()
+        };
+        if !sent {
+            chat.loading=false;
+            chat.client=None;
+            chat.disconnected=!chat.id.is_empty();
+            chat.status="服务已退出，请重新打开会话列表".into();
+            unsafe { let _ = KillTimer(Some(hwnd),POLL); }
+        }
+    }
+
     pub(super) fn switch(&mut self, live: bool) {
         if live==self.chat.active { return }
+        if self.chat.loading { self.info="请等待会话加载完成".into(); return }
         if self.replay.is_some() || self.loading.is_some() || self.details.is_some() {
             self.info = "请先停止回放或等待文件读完".into();
             return
         }
         let chat = &mut self.chat;
+        chat.menu = false;
         std::mem::swap(&mut self.reader,&mut chat.parked);
         std::mem::swap(&mut self.follow,&mut chat.follow);
         self.draft.replace(&std::mem::replace(&mut chat.draft,self.draft.text()));
@@ -50,6 +140,8 @@ impl App {
 
     pub(super) fn submit(&mut self, hwnd: HWND) {
         if !self.chat.active { self.trial(hwnd); return }
+        if self.chat.menu || self.chat.loading { self.info="请先选择会话或返回对话".into(); return }
+        if self.chat.disconnected { self.info="连接已断开，请从会话列表恢复或新建".into(); return }
         self.info.clear();
         if self.chat.busy {
             if let Some(client) = &self.chat.client {
@@ -70,15 +162,16 @@ impl App {
             return
         }
         let client = self.chat.client.get_or_insert_with(Client::start);
-        if !client.send(prompt.clone()) {
+        if !client.send(prompt.clone(),self.chat.temporary) {
             self.chat.client = None;
             self.chat.model.clear();
-            self.chat.status = "连接已断开，再次发送将新建会话".into();
+            self.chat.disconnected = !self.chat.id.is_empty();
+            self.chat.status = "连接已断开，请从会话列表恢复或新建".into();
             unsafe { let _ = KillTimer(Some(hwnd),POLL); }
             return
         }
-        let first = self.chat.model.is_empty();
-        self.reader.begin(&prompt,if first { "Codex    /    新临时会话" } else { "Codex" });
+        let first = self.chat.id.is_empty();
+        self.reader.begin(&prompt,"Codex");
         self.chat.busy = true;
         self.chat.stopping = false;
         self.chat.status = if first { "正在连接 Codex…" } else { "正在发送…" }.into();
@@ -88,7 +181,7 @@ impl App {
     }
 
     pub(super) fn poll(&mut self, hwnd: HWND) -> bool {
-        if !self.chat.busy { return false }
+        if !self.chat.busy && !self.chat.loading { return false }
         let mut update = false;
         let mut text = String::new();
         // 每次合并一批增量，给键盘、滚轮和窗口重绘留出时间。
@@ -101,7 +194,20 @@ impl App {
             };
             let chat = &mut self.chat;
             match event {
-                Event::Ready(model) => {
+                Event::Listed(entries) => {
+                    chat.loading = false;
+                    chat.status = format!("本工作区共 {} 条已保存会话",entries.len());
+                    chat.entries = entries;
+                }
+                Event::NotLoaded(e) => { chat.loading=false; chat.status=e; }
+                Event::Restored { id,model,history } => {
+                    chat.loading = false;
+                    unsafe { let _ = KillTimer(Some(hwnd),POLL); }
+                    self.change_thread(id,model,*history,false);
+                    return true
+                }
+                Event::Ready { model,id } => {
+                    chat.id = id;
                     chat.model = model;
                     if !chat.stopping { chat.status = "已连接，正在发送…".into(); }
                 }
@@ -123,15 +229,17 @@ impl App {
                     text.push_str(&format!("\n请求失败 · {error}"));
                 }
                 Event::Closed(error) => {
+                    chat.disconnected = !chat.id.is_empty();
+                    chat.loading=false;
+                    if chat.busy { text.push_str(&format!("\n连接失败 · {error}")); }
                     chat.busy=false;
                     chat.client=None;
                     chat.model.clear();
-                    chat.status="连接已断开，再次发送将新建会话".into();
-                    text.push_str(&format!("\n连接失败 · {error}"));
+                    chat.status=format!("连接失败 · {error}");
                 }
             }
             update=true;
-            if !chat.busy {
+            if !chat.busy && !chat.loading {
                 chat.stopping=false;
                 unsafe { let _ = KillTimer(Some(hwnd),POLL); }
                 break

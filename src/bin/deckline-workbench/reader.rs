@@ -154,6 +154,12 @@ pub struct Reader {
 }
 
 impl Reader {
+    pub fn reading_question(&self) -> Option<usize> {
+        if self.following() { return None }
+        let row = self.order.get(self.first)?.0;
+        self.history.questions.partition_point(|(index,_)| *index<=row).checked_sub(1)
+    }
+
     pub fn trial(&mut self, prompt: &str) {
         self.begin(prompt,"本地回放    /    示例回复");
     }
