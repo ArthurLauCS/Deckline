@@ -1,0 +1,71 @@
+//! 一个实例一个本机消息管道。只回复是否受理，不等待审批和模型生成。
+use std::time::{Duration,Instant};
+use windows::{core::HSTRING,Win32::{Foundation::*,Security::*,Storage::FileSystem::*,System::{Pipes::*,Threading::*}}};
+
+const PREFIX:&str=r"\\.\pipe\deckline-workbench-";
+const LIMIT:usize=64*1024;
+
+fn create(name:&str)->windows::core::Result<HANDLE> {
+    unsafe {
+        let mut token=HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&mut token)?;
+        let mut user=[0u64;64];
+        let mut size=0;
+        let result=GetTokenInformation(token,TokenUser,Some(user.as_mut_ptr().cast()),size_of_val(&user) as u32,&mut size);
+        let _=CloseHandle(token);
+        result?;
+        let sid=(*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        let mut buffer=[0u64;64];
+        let acl=buffer.as_mut_ptr().cast::<ACL>();
+        InitializeAcl(acl,size_of_val(&buffer) as u32,ACL_REVISION)?;
+        AddAccessAllowedAce(acl,ACL_REVISION,GENERIC_READ.0|GENERIC_WRITE.0,sid)?;
+        let mut sd=SECURITY_DESCRIPTOR::default();
+        let ptr=PSECURITY_DESCRIPTOR((&raw mut sd).cast());
+        InitializeSecurityDescriptor(ptr,1)?;
+        SetSecurityDescriptorDacl(ptr,true,Some(acl),false)?;
+        let attrs=SECURITY_ATTRIBUTES {nLength:size_of::<SECURITY_ATTRIBUTES>() as u32,lpSecurityDescriptor:ptr.0,..Default::default()};
+        let mode=PIPE_TYPE_MESSAGE|PIPE_READMODE_MESSAGE|PIPE_WAIT|PIPE_REJECT_REMOTE_CLIENTS;
+        let pipe=CreateNamedPipeW(&HSTRING::from(name),PIPE_ACCESS_DUPLEX|FILE_FLAG_FIRST_PIPE_INSTANCE,mode,1,64,LIMIT as u32,0,Some(&attrs));
+        if pipe.is_invalid() { return Err(windows::core::Error::from_thread()) }
+        Ok(pipe)
+    }
+}
+
+pub(super) fn listen(id:String)->Option<String> {
+    let name=format!("{PREFIX}{id}");
+    let handle=create(&name).ok()?;
+    let raw=handle.0 as usize;
+    let worker=std::thread::Builder::new().name("dispatch".into()).spawn(move ||unsafe {
+        let pipe=HANDLE(raw as _);
+        let mut buf=vec![0;LIMIT];
+        loop {
+            if let Err(e)=ConnectNamedPipe(pipe,None) && e.code()!=ERROR_PIPE_CONNECTED.to_hresult() { break }
+            let deadline=Instant::now()+Duration::from_secs(3);
+            let mut replied=false;
+            while Instant::now()<deadline {
+                let mut available=0;
+                if PeekNamedPipe(pipe,None,0,None,Some(&mut available),None).is_err() { break }
+                if !replied && available>0 {
+                    let mut n=0;
+                    if ReadFile(pipe,Some(&mut buf),Some(&mut n),None).is_err() { break }
+                    let ok=std::str::from_utf8(&buf[..n as usize]).ok().and_then(super::accept).is_some();
+                    if WriteFile(pipe,Some(&[u8::from(ok)]),None,None).is_err() { break }
+                    replied=true;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let _=DisconnectNamedPipe(pipe);
+        }
+        let _=CloseHandle(pipe);
+    });
+    if worker.is_err() { unsafe { let _=CloseHandle(handle); } return None }
+    Some(name)
+}
+
+pub(super) fn send(name:&str,raw:&str)->bool {
+    if raw.len()>LIMIT || !name.starts_with(PREFIX) { return false }
+    let mut reply=0u8;
+    let mut n=0;
+    let sent=unsafe { CallNamedPipeW(&HSTRING::from(name),Some(raw.as_ptr().cast()),raw.len() as u32,Some((&raw mut reply).cast()),1,&mut n,3000) };
+    sent.as_bool() && n==1 && reply==1
+}

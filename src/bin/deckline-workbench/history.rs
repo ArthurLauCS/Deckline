@@ -1,15 +1,18 @@
-//! 本地记录的显示模型。按行读取，只保留可见消息和操作内容，不保留图片编码、系统指令或推理。
+//! 本地记录的显示模型。图片单独存放，编码不进入正文、复制和搜索。
 use crate::json::Json;
 #[path = "pages.rs"]
 mod pages;
 #[path = "operation.rs"]
 pub mod operation;
+#[path = "patch.rs"]
+mod patch;
+pub(crate) use patch::file_patch;
 use operation::{Operation,State,Stream};
 use std::{collections::HashMap, fs::File, hash::{DefaultHasher, Hash, Hasher}, io::{BufRead, BufReader, Read, Seek, SeekFrom}, path::{Path, PathBuf}, sync::Arc};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    User, Answer, Progress, Heading, Text, Code, Add, Remove, Table, Tool, Output, Label, Choice(usize,bool),
+    User, Answer, Progress, Heading, Markdown(u8), Text, Code, Add, Remove, Table, Tool, Output, Label, Choice(usize,bool),
 }
 
 #[derive(Debug)]
@@ -24,15 +27,23 @@ pub struct Row {
 
 #[derive(Default)]
 pub struct History {
+    pub claude_stats:crate::claude::usage::Stats,
+    pub welcome:bool,
     pub last: crate::codex::usage::LastTurn,
     pub rows: Vec<Row>,
+    pub images: HashMap<usize, Arc<str>>,
+    image_bytes: usize,
     pages: pages::Pages,
     pub cache_error: bool,
     pub outputs: HashMap<usize, Output>,
+    pub tools:HashMap<usize,operation::Edits>,
     active: HashMap<String,usize>,
-    last_read: Option<(usize,std::collections::BTreeSet<String>)>,
+    pub agents:HashMap<String,(usize,String,std::time::Instant)>,
+    pub agent_rows:HashMap<usize,(String,Option<u64>)>,
+    pub agent_controls:std::collections::HashSet<usize>,
     fence: Option<(&'static str,bool,u32)>,
     pub questions: Vec<(usize, String)>,
+    input_ends:Vec<usize>,
     pub calls: usize,
     pub operations: usize,
     pub paired: usize,
@@ -45,6 +56,7 @@ pub struct Output(Vec<Source>);
 
 #[derive(Clone)]
 enum Source {
+    Text(Arc<str>),
     Record(Segment),
     Live(Arc<Json>,Stream),
     Packed(Arc<pages::Page>,Stream),
@@ -66,9 +78,14 @@ fn fingerprint(line: &str) -> u64 {
 }
 
 impl Output {
+    pub fn original(&self)->Option<&str> {
+        if let [Source::Text(s)]=self.0.as_slice() { Some(s) } else { None }
+    }
+
     pub fn same_version(&self, other: &Self) -> bool {
         self.0.len()==other.0.len() && match (self.0.last(),other.0.last()) {
             (Some(Source::Live(a,_)),Some(Source::Live(b,_))) => Arc::ptr_eq(a,b),
+            (Some(Source::Text(a)),Some(Source::Text(b))) => Arc::ptr_eq(a,b),
             (Some(Source::Packed(a,_)),Some(Source::Packed(b,_))) => Arc::ptr_eq(a,b),
             (Some(Source::Record(_)),Some(Source::Record(_))) => true,
             _ => false,
@@ -79,6 +96,11 @@ impl Output {
         let mut rows = Vec::new();
         for source in &self.0 {
             rows.extend(match source {
+                Source::Text(s)=>{
+                    let mut h=History::default();
+                    for line in s.split('\n') { h.line(Kind::Output,line.trim_end_matches('\r')); }
+                    h.rows
+                }
                 Source::Record(s) => s.load()?,
                 Source::Live(j,stream) => operation::details(j,Some(stream)),
                 Source::Packed(page,stream) => {
@@ -120,11 +142,20 @@ impl History {
         self.pages.seal(&mut self.rows);
     }
 
+    pub fn full() -> Self {
+        let mut h=Self::default();
+        h.line(Kind::Heading,"Codex   /   完整权限");
+        h.line(Kind::Text,"仅此会话可直接运行命令、联网和修改项目内外的文件。点顶部权限可切回只读或改动前询问。");
+        h.welcome=true;
+        h
+    }
+
     pub fn review() -> Self {
         let mut h=Self::default();
-        h.line(Kind::Heading,"Codex   /   逐次审批");
+        h.line(Kind::Heading,"Codex   /   改动前询问");
         h.line(Kind::Text,"默认在只读沙箱中工作。申请执行沙箱外的命令或应用补丁时，先由你核对。本次允许不会自动批准下一次请求。");
         h.line(Kind::Text,"沙箱外命令可能修改其他目录或访问网络。只允许你能确认用途的命令。重新打开历史时恢复为只读。");
+        h.welcome=true;
         h
     }
 
@@ -132,24 +163,119 @@ impl History {
         read(path,&std::sync::atomic::AtomicBool::new(false))
     }
 
-    pub fn welcome(temporary: bool) -> Self {
-        let mut h = Self::default();
-        h.push(Kind::Heading,if temporary { "Codex   /   只读临时会话" } else { "Codex   /   新会话 · 只读" });
-        h.push(Kind::Text,if temporary { "切换后临时会话仍在后台，关闭该会话或窗口时结束，不会出现在历史列表中。" }
-            else { "首条消息发送后由本机 Codex 保存。点右上角「会话」可以新建或继续之前的对话。" });
-        h.push(Kind::Text,"发送时使用本机中文版 Codex 的登录和额度。");
-        h.push(Kind::Text,"本地预览的历史和草稿不会随消息一起发送。");
-        if let Ok(path) = crate::codex::workspace() {
-            h.push(Kind::Label,format!("工作目录    {}",path.display()));
+    #[cfg(test)]
+    pub fn welcome(temporary: bool) -> Self { Self::welcome_at(temporary,&crate::codex::workspace().unwrap(),0) }
+
+    pub fn claude_project(dir:&Path,access:crate::codex::Access)->Self {
+        let mut h=Self::default();
+        if access==crate::codex::Access::Full {
+            h.push(Kind::Heading,"Claude   /   完整权限");
+            h.push(Kind::Text,"仅此会话可直接执行命令、联网和修改项目内外文件。手动从历史打开时恢复只读。");
+        } else if access==crate::codex::Access::Review {
+            h.push(Kind::Heading,"Claude   /   改动前询问");
+            h.push(Kind::Text,"可直接读取项目。写入文件和运行命令前会逐次询问，确认后仅允许这一次。");
+            h.push(Kind::Text,"命令以本机权限运行，可能访问项目外文件和网络。请先核对完整命令。");
+        } else {
+            h.push(Kind::Heading,"Claude   /   项目只读");
+            h.push(Kind::Text,"可读取文件、查找文件和搜索内容。不会执行命令或修改项目。");
         }
+        h.push(Kind::Label,format!("保存到本机    ·    {}",dir.display()));
+        h.welcome=true;
+        h
+    }
+
+    pub fn claude()->Self {
+        let mut h=Self::default();
+        h.push(Kind::Heading,"Claude   /   临时对话");
+        h.push(Kind::Label,"仅文字和文本附件 · 不保存");
+        h.welcome=true;
+        h
+    }
+
+    pub fn welcome_at(temporary:bool,path:&std::path::Path,side:usize) -> Self {
+        let mut h = Self::default();
+        let role=if side==0 { "左栏" } else { "右栏" };
+        h.push(Kind::Heading,format!("{role}   /   {}",if temporary { "临时会话 · 只读" } else { "新会话 · 只读" }));
+        if temporary { h.push(Kind::Label,"临时会话不保存"); }
+        h.push(Kind::Label,format!("工作目录    {}",path.display()));
+        h.welcome=true;
         h
     }
 
     pub fn begin(&mut self, prompt: &str, label: &str) {
+        self.begin_with_images(prompt,label,Vec::new());
+    }
+
+    pub fn begin_with_images(&mut self,prompt:&str,label:&str,images:Vec<Arc<str>>) {
+        self.format_tail();
         self.fence=None;
+        let start=self.rows.len();
         self.message(Kind::User,prompt);
+        // 文件名和尺寸已经写入提问摘要，直接把缩略图挂到对应的一行。
+        let mut before=self.rows.len();
+        for image in images.into_iter().rev() {
+            let Some(i)=(start..before).rev().find(|&i|self.text(i).starts_with("〔图片 · ")) else { break };
+            self.picture(i,image);
+            before=i;
+        }
         self.push(Kind::Answer,label);
         self.push(Kind::Text,"");
+    }
+
+    // 回传是同一个问题的后续，复用可展开的明细，不增加提问或工具调用次数。
+    pub fn received(&mut self,task:Option<&str>,agent:&str,answers:&[(String,String)]) {
+        self.format_tail();
+        self.fence=None;
+        if let Some(text)=task {
+            self.push(Kind::Progress,"协作任务");
+            self.message(Kind::Text,text);
+        }
+        let state=if task.is_some() { "收到回复" } else { "已回传" };
+        for (source,reply) in answers {
+            let i=self.push(Kind::Tool,format!("{source}   ·   {state}"));
+            self.rows[i].state=State::Passed;
+            self.detail(i,source,reply);
+        }
+        self.push(Kind::Answer,agent);
+        self.push(Kind::Text,"");
+    }
+
+    fn picture(&mut self,row:usize,url:Arc<str>) {
+        if !embedded(&url) || self.image_bytes+url.len()>IMAGE_LIMIT { return }
+        self.image_bytes+=url.len();
+        self.images.insert(row,url);
+    }
+
+    pub fn generated_image(&mut self,data:&str) {
+        self.format_tail();
+        let row=self.push(Kind::Label,"〔生成的图片〕");
+        if data.is_empty() || data.len()>IMAGE_LIMIT { return }
+        let url=if data.starts_with("data:") { Arc::from(data) }
+            else if data.starts_with("iVBOR") { format!("data:image/png;base64,{data}").into() }
+            else if data.starts_with("/9j/") { format!("data:image/jpeg;base64,{data}").into() }
+            else { return };
+        self.picture(row,url);
+    }
+
+    pub fn inputs(&mut self)->Self {
+        let mut inputs=Self::default();
+        for n in 0..self.questions.len() {
+            let (start,title)=&self.questions[n];
+            let end=self.input_ends[n];
+            inputs.questions.push((inputs.rows.len(),title.clone()));
+            for i in *start..end {
+                if let Some(text)=self.outputs.get(&i).and_then(Output::original) {
+                    for line in text.split('\n') { inputs.line(Kind::User,line.trim_end_matches('\r')); }
+                    continue
+                }
+                let row=inputs.push(Kind::User,self.text(i));
+                inputs.rows[row].continued=self.rows[i].continued;
+                if let Some(url)=self.images.get(&i) { inputs.images.insert(row,url.clone()); }
+            }
+            inputs.input_ends.push(inputs.rows.len());
+            inputs.pages.seal(&mut inputs.rows);
+        }
+        inputs
     }
 
     // 流式更新只改尚未封存的尾行，换行后才把前面的完整块交给缓存。
@@ -203,7 +329,7 @@ impl History {
                 row.kind=Kind::Label;
                 row.text=if lang.is_empty() { "代码".into() } else { lang.into() };
             } else if t.starts_with('#') && t.trim_start_matches('#').starts_with(' ') {
-                row.kind=Kind::Heading;
+                row.kind=Kind::Markdown((t.len()-t.trim_start_matches('#').len()).min(6) as u8);
                 row.text=t.trim_start_matches('#').trim_start().into();
             } else if t.starts_with('|') && t.ends_with('|') && (2..=12).contains(&t.matches('|').count()) {
                 row.kind=Kind::Table;
@@ -221,9 +347,17 @@ impl History {
     }
 
     fn push(&mut self, kind: Kind, text: impl Into<String>) -> usize {
+        self.welcome=false;
         let index = self.rows.len();
         self.rows.push(Row { kind, state:State::Unknown, number:None, continued: false, text: text.into(), details: None });
         index
+    }
+
+    pub fn live_agent(&self)->Option<String> {
+        let (_,role,start)=self.agents.values().min_by_key(|v|v.0)?;
+        let name=role.split(" · ").next().unwrap_or(role).chars().take(18).collect::<String>();
+        let more=if self.agents.len()>1 { format!(" +{}",self.agents.len()-1) } else { String::new() };
+        Some(format!("{name} ({}s){more}",start.elapsed().as_secs()))
     }
 
     pub fn operation(&mut self, op: Operation) -> usize {
@@ -241,25 +375,41 @@ impl History {
     fn tool(&mut self, op: Operation, record: Option<Segment>, wrapper: Option<usize>) -> usize {
         let pending = self.active.remove(&op.id);
         if pending.is_none() { self.operations+=1; }
-        let merge = self.last_read.as_ref().filter(|(i,_)| {
-            !op.reads.is_empty() && i+1==self.rows.len() && self.rows[*i].state==State::Passed
-                && self.rows[*i].details.as_ref().is_some_and(Vec::is_empty)
-        }).map(|v|v.0);
-        let index = pending.or(wrapper).or(merge).unwrap_or_else(|| self.push(Kind::Tool,""));
+        let index = pending.or(wrapper).unwrap_or_else(|| self.push(Kind::Tool,""));
+        let mut state=op.state;
+        if let Some(call)=op.agent {
+            let start=self.agents.remove(&op.id).map_or_else(std::time::Instant::now,|v|v.2);
+            let linked=call.control && (!self.agents.is_empty() || !self.agent_rows.is_empty());
+            if linked { self.agent_controls.insert(index); }
+            if op.state==State::Running {
+                if self.agents.is_empty() || !linked { self.agents.insert(op.id.clone(),(index,call.role.clone(),start)); }
+            } else {
+                for (id,result,message) in call.workers {
+                    if result==State::Running {
+                        if op.state==State::Passed && !call.control {
+                            self.agents.entry(id).or_insert_with(||(index,call.role.clone(),start));
+                        }
+                    } else if let Some((row,_,since))=self.agents.remove(&id) {
+                        self.agent_controls.insert(index);
+                        if !message.is_empty() {
+                            self.outputs.entry(row).or_default().0.push(Source::Text(message.into()));
+                        }
+                        if !self.agents.values().any(|(r,..)|*r==row) {
+                            self.rows[row].state=result;
+                            if let Some(v)=self.agent_rows.get_mut(&row) { v.1=Some(since.elapsed().as_secs()); }
+                        }
+                    } else if result==State::Failed { state=result; }
+                }
+                if self.agents.values().any(|(r,..)|*r==index) { state=State::Running; }
+            }
+            self.agent_rows.insert(index,(call.role,(state!=State::Running).then(||start.elapsed().as_secs())));
+        }
+        self.tools.insert(index,op.edits);
         if op.state==State::Running { self.active.insert(op.id,index); }
         let row = &mut self.rows[index];
         row.kind=Kind::Tool;
-        row.state=op.state;
+        row.state=state;
         row.text=op.title;
-        if !op.reads.is_empty() {
-            if let Some((i,files)) = &mut self.last_read && *i==index {
-                files.extend(op.reads);
-                if self.outputs.get(&index).is_some_and(|o|o.0.len()>1) || merge.is_some() {
-                    row.text = if op.state==State::Passed { format!("完成    {}",operation::read_title(files.len(),files.first().unwrap())) }
-                        else { format!("{}    ·    本组 {} 个文件",row.text,files.len()) };
-                }
-            } else { self.last_read=Some((index,op.reads.into_iter().collect())); }
-        }
         row.details.get_or_insert_with(Vec::new);
         let output = self.outputs.entry(index).or_default();
         if pending.is_some() { output.0.pop(); }
@@ -276,6 +426,12 @@ impl History {
     pub fn finish(&mut self, stopped: bool) -> Vec<usize> {
         self.format_tail();
         self.fence=None;
+        // 没有末尾换行时也消费结束围栏，原行留作下一段文字的插入点。
+        if let Some(r)=self.rows.last_mut() && r.kind==Kind::Label && r.text.is_empty() { r.kind=Kind::Text; }
+        for (_,(row,_,start)) in self.agents.drain() {
+            self.rows[row].state=if stopped { State::Stopped } else { State::Unknown };
+            if let Some(v)=self.agent_rows.get_mut(&row) { v.1=Some(start.elapsed().as_secs()); }
+        }
         self.active.drain().map(|(_,i)| {
             let row = &mut self.rows[i];
             row.state = if stopped { State::Stopped } else { State::Unknown };
@@ -291,6 +447,19 @@ impl History {
             Kind::User => {
                 self.questions.push((self.rows.len(), text.split_whitespace().take(12).map(|s| s.chars().take(50).collect::<String>()).collect::<Vec<_>>().join(" ")));
                 self.push(kind, format!("你    #{}", self.questions.len()));
+                // 正文只保留一份，沿用原来的展开、收起与复制。图片行仍需单独挂缩略图。
+                let (body,images)=text.split_at(text.find("\n〔图片 · ").unwrap_or(text.len()));
+                let lines=body.lines().count();
+                if lines>5 || body.chars().count()>1000 {
+                    let preview=body.lines().find(|line|!line.trim().is_empty()).unwrap_or("").trim().chars().take(64).collect::<String>();
+                    let i=self.push(Kind::Tool,format!("原文 · {lines} 行 · {} 字    {preview}",body.chars().count()));
+                    self.rows[i].details=Some(Vec::new());
+                    self.outputs.insert(i,Output(vec![Source::Text(Arc::from(body))]));
+                    for line in images.lines().skip(1) { self.line(kind,line); }
+                    self.input_ends.push(self.rows.len());
+                    self.pages.seal(&mut self.rows);
+                    return
+                }
             }
             Kind::Answer => { self.push(kind, "Codex    /    回复"); }
             Kind::Progress => { self.push(kind, "Codex    /    进度"); }
@@ -324,7 +493,7 @@ impl History {
             if table && trim.matches('|').count() <= 12 {
                 self.line(Kind::Table, trim.trim_matches('|'));
             } else if trim.starts_with('#') && trim.trim_start_matches('#').starts_with(' ') {
-                self.line(Kind::Heading, trim.trim_start_matches('#').trim_start());
+                self.line(Kind::Markdown((trim.len()-trim.trim_start_matches('#').len()).min(6) as u8), trim.trim_start_matches('#').trim_start());
             } else if kind == Kind::User {
                 self.line(Kind::User, line);
             } else if let Some(body) = trim.strip_prefix("- ").or_else(||trim.strip_prefix("* ")) {
@@ -333,6 +502,8 @@ impl History {
                 self.line(Kind::Text, line);
             }
         }
+        // 明确记下输入范围，工具或生成图片可能直接接在提问后面，没有回复标题。
+        if kind==Kind::User { self.input_ends.push(self.rows.len()); }
         self.pages.seal(&mut self.rows);
     }
 
@@ -380,6 +551,12 @@ fn code_kind(diff: bool,line: &str) -> Kind {
         (true,Some(b'-')) => Kind::Remove,
         _ => Kind::Code,
     }
+}
+
+// 仅接受消息本身携带的图片。绝不根据消息中的网址、文件名或网络共享路径取图。
+const IMAGE_LIMIT:usize=48*1024*1024;
+fn embedded(url:&str)->bool {
+    url.len()<=IMAGE_LIMIT && (url.starts_with("data:image/png;base64,") || url.starts_with("data:image/jpeg;base64,"))
 }
 
 fn content(value: &Json, user: bool) -> String {
@@ -449,20 +626,15 @@ pub(super) fn parse(mut input: impl BufRead, source: Option<(Arc<PathBuf>, &std:
         let segment = |input| source.as_ref().map(|(path,_)| Segment { path:path.clone(),start,bytes,fingerprint:fingerprint(line),input });
         // 本地记录把执行细节放在 item_completed，外层 exec 的返回只证明调用结束。
         if let Some(j) = structured(&obj) {
+            if matches!(j.get("type").str(),Some("imageGeneration"|"ImageGeneration")) {
+                if let Some(result)=j.get("result").str() { h.generated_image(result); }
+                continue
+            }
             if let Some(op) = Operation::new(Arc::new(j.clone()),Stream::default(),true) {
-                let mut wrapper = pending.get(&op.id).or_else(|| {
+                let wrapper = pending.get(&op.id).or_else(|| {
                     if pending.len()!=1 { return None }
                     pending.values().find(|(i,exec)| *exec && i+1==h.rows.len())
                 }).map(|v|v.0).filter(|&i|h.rows[i].text.ends_with("未见返回"));
-                // 连续读文件时，合并只有调用头、还没有独立正文的外层记录。
-                if let Some(i)=wrapper && i+1==h.rows.len() && !op.reads.is_empty()
-                    && h.last_read.as_ref().is_some_and(|(prev,_)|*prev+1==i && h.rows[*prev].state==State::Passed)
-                    && let Some(input)=h.outputs.remove(&i) {
-                    h.rows.pop();
-                    h.outputs.entry(i-1).or_default().0.extend(input.0);
-                    for (index,_) in pending.values_mut() { if *index==i { *index=i-1; } }
-                    wrapper=Some(i-1);
-                }
                 h.tool(op,segment(false),wrapper);
             }
             continue
@@ -474,6 +646,9 @@ pub(super) fn parse(mut input: impl BufRead, source: Option<(Arc<PathBuf>, &std:
         };
         let id = p.get("call_id").str().unwrap_or("");
         match p.get("type").str() {
+            Some("image_generation_call") => {
+                if let Some(result)=p.get("result").str() { h.generated_image(result); }
+            }
             Some("function_call" | "custom_tool_call") => {
                 let name = p.get("name").str().unwrap_or("工具");
                 let data = p.get("input").str().or_else(|| p.get("arguments").str()).unwrap_or("");
@@ -487,6 +662,7 @@ pub(super) fn parse(mut input: impl BufRead, source: Option<(Arc<PathBuf>, &std:
                     _ => name,
                 };
                 let idx = h.push(Kind::Tool, format!("{title}    ·    未见返回"));
+                h.tools.entry(idx).or_default();
                 if let Some(part) = segment(true) {
                     h.rows[idx].details = Some(Vec::new());
                     h.outputs.entry(idx).or_default().0.push(Source::Record(part));
@@ -502,6 +678,7 @@ pub(super) fn parse(mut input: impl BufRead, source: Option<(Arc<PathBuf>, &std:
                     }
                     idx
                 } else { h.push(Kind::Tool, "工具输出    ·    未见对应操作") };
+                h.tools.entry(idx).or_default();
                 if let Some(part) = segment(false) {
                     h.rows[idx].details.get_or_insert_with(Vec::new);
                     h.outputs.entry(idx).or_default().0.push(Source::Record(part));
@@ -516,11 +693,24 @@ pub(super) fn parse(mut input: impl BufRead, source: Option<(Arc<PathBuf>, &std:
                     Some("assistant") => Kind::Answer,
                     _ => continue,
                 };
-                h.message(kind, &content(p.get("content"), kind == Kind::User));
+                let text=content(p.get("content"),kind==Kind::User);
+                let summary=if kind==Kind::User { crate::relay_text::from_history(&text) } else { None };
+                let mut from=h.rows.len();
+                h.message(kind,summary.as_deref().unwrap_or(&text));
+                for part in p.get("content").arr() {
+                    if !matches!(part.get("type").str(),Some("input_image"|"output_image"|"image")) { continue }
+                    let Some(i)=(from..h.rows.len()).find(|&i|h.text(i)=="〔图片〕") else { break };
+                    from=i+1;
+                    let image=part.get("image_url");
+                    if let Some(url)=image.str().or_else(||image.get("url").str()).or_else(||part.get("url").str()).filter(|url|embedded(url)) {
+                        h.picture(i,url.into());
+                    }
+                }
             }
             _ => {}
         }
     }
+    if !h.agents.is_empty() { h.finish(false); }
     if h.rows.is_empty() { return Err(std::io::Error::other("没有找到 Codex 消息，请选择对话记录 JSONL 文件")) }
     Ok(h)
 }
@@ -569,11 +759,11 @@ mod tests {
 {"type":"commandExecution","id":"4","command":"cargo test --no-run","exitCode":0,"status":"completed"}
 {"type":"commandExecution","id":"5","command":"cargo build --profile test","exitCode":0,"status":"completed"}"#;
         let h=parse(data.as_bytes(),None).unwrap();
-        assert_eq!(h.rows.len(),4);
-        assert!(h.rows[0].text.contains("读取 3 个文件"));
-        assert!(h.outputs[&0].load().unwrap().iter().any(|r|r.text=="cat b.rs"));
-        assert!(h.rows[1].text.contains("搜索  hello  foo.rs"));
-        assert!(h.rows[2..].iter().all(|r|!r.text.contains("测试通过")));
+        assert_eq!(h.rows.len(),5);
+        assert!(h.rows[0].text.contains("读取 2 个文件"));
+        assert!(h.outputs[&1].load().unwrap().iter().any(|r|r.text=="cat b.rs"));
+        assert!(h.rows[2].text.contains("搜索  hello  foo.rs"));
+        assert!(h.rows[3..].iter().all(|r|!r.text.contains("测试通过")));
     }
 
     #[test]
@@ -626,4 +816,16 @@ mod tests {
         assert_eq!(h.rows.last().unwrap().kind, Kind::Remove);
         assert!(record(&"[".repeat(200)).is_none());
     }
+}
+
+
+#[test]
+fn streamed_fence_without_a_newline_has_no_empty_label_and_heading_levels_survive() {
+    let mut h=History::default();
+    for chunk in ["# 标题\n## 子标题\n~~","~rust\nlet n=1;\n~","~~"] { h.append(chunk); }
+    h.finish(false);
+    assert_eq!(h.rows[0].kind,Kind::Markdown(1));
+    assert_eq!(h.rows[1].kind,Kind::Markdown(2));
+    assert!(!h.rows.iter().any(|r|r.kind==Kind::Label && r.text.is_empty()));
+    assert_eq!(h.rows.iter().filter(|r|r.kind==Kind::Code).count(),1);
 }

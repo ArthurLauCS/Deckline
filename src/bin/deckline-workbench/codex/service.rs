@@ -4,7 +4,7 @@ use super::*;
 use std::{collections::VecDeque,sync::atomic::{AtomicUsize,Ordering},time::Instant};
 
 enum Message {
-    Attach(usize,Sender<Event>),
+    Attach(usize,Sender<Event>,PathBuf),
     Input(usize,Input),
     Line(String),
     Detach(usize),
@@ -30,9 +30,21 @@ pub struct Client {
 }
 
 impl Client {
+    #[cfg(test)]
+    pub(crate) fn local_queue() -> (Self,Sender<Event>,impl Fn()->Option<String>) {
+        let (tx,rx)=mpsc::channel();
+        let (emit,events)=mpsc::channel();
+        let service=Arc::new(Service { tx,next:AtomicUsize::new(2),worker:None,pid:Default::default() });
+        (Self { key:1,service,events },emit,move ||match rx.try_recv().ok()? {
+            Message::Input(1,Input::Prompt(prompt,..))=>Some(prompt.text),
+            _=>None,
+        })
+    }
+
+    #[cfg(test)]
     pub fn start() -> Self { Self::launch(None) }
 
-    pub(super) fn launch(directory:Option<PathBuf>) -> Self {
+    pub(crate) fn launch(directory:Option<PathBuf>) -> Self {
         let (tx,rx)=mpsc::channel();
         let pipe=tx.clone();
         let pid=Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -51,10 +63,13 @@ impl Client {
         Self { key:1,service,events }
     }
 
-    pub fn fork(&self) -> Option<Self> {
+    #[cfg(test)]
+    pub fn fork(&self) -> Option<Self> { self.fork_at(&workspace().ok()?) }
+
+    pub fn fork_at(&self,dir:&std::path::Path) -> Option<Self> {
         let key=self.service.next.fetch_add(1,Ordering::Relaxed);
         let (tx,events)=mpsc::channel();
-        self.service.tx.send(Message::Attach(key,tx)).ok()?;
+        self.service.tx.send(Message::Attach(key,tx,dir.to_owned())).ok()?;
         Some(Self { key,service:self.service.clone(),events })
     }
 
@@ -64,14 +79,16 @@ impl Client {
 
     fn post(&self,input:Input) -> bool { self.service.tx.send(Message::Input(self.key,input)).is_ok() }
 
-    pub fn send(&self,text:Prompt,temporary:bool,review:bool,settings:Option<Settings>) -> bool {
-        self.post(Input::Prompt(text,temporary,review,settings))
+    pub fn send(&self,text:Prompt,temporary:bool,access:Access,settings:Option<Settings>) -> bool {
+        self.post(Input::Prompt(text,temporary,access,settings))
     }
     pub fn inspect(&self) -> bool { self.post(Input::Inspect) }
+    pub fn steer(&self,token:u64,prompt:Prompt)->bool { self.post(Input::Steer(token,prompt)) }
     pub fn reply(&self,request:Arc<Request>,reply:Reply) -> bool { self.post(Input::Reply(request,reply)) }
     pub fn list(&self) -> bool { self.post(Input::List) }
     // Entry 的记录路径只能来自已核对工作目录和来源的列表。
     pub fn open(&self,entry:Entry) -> bool { self.post(Input::Resume(entry)) }
+    pub fn reopen(&self,id:&str)->bool { self.post(Input::Reopen(id.into())) }
     pub fn new_thread(&self) { self.post(Input::New); }
     pub fn stop(&self) { self.post(Input::Stop); }
 
@@ -89,6 +106,8 @@ impl Drop for Client {
 }
 
 struct Lane {
+    // 首条会话继承服务启动目录，后续会话在接入时绑定各自的工作树。
+    directory:Option<String>,
     events:Sender<Event>,
     state:Session,
 }
@@ -106,7 +125,7 @@ struct Hub {
 
 impl Hub {
     fn attach(&mut self,key:usize,events:Sender<Event>) {
-        self.lanes.insert(key,Lane { events,state:Session::default() });
+        self.lanes.insert(key,Lane { directory:None,events,state:Session::default() });
     }
 
     fn detach(&mut self,key:usize,out:&mut ChildStdin) -> Result<(),String> {
@@ -134,14 +153,14 @@ impl Hub {
     }
 
     fn run(&mut self,pipe:Sender<Message>,inbox:&Receiver<Message>,directory:Option<PathBuf>,pid:&std::sync::atomic::AtomicU32) -> Result<(),String> {
-        let path = env::var_os("PATH").unwrap_or_default();
-        let launcher = env::split_paths(&path).filter(|d| d.is_absolute()).map(|d| d.join("codex-zh.cmd"))
-            .find(|p| p.is_file()).ok_or("找不到 codex-zh.cmd，请检查中文版 CLI 是否在 PATH 中")?;
+        let launcher=super::executable().ok_or("未找到 Codex，请安装命令行工具并加入 PATH")?;
         let cwd = match directory { Some(path)=>path, None=>workspace()? };
-        let mut child = Command::new(&launcher).args(["app-server","--stdio"]).current_dir(&cwd)
+        let mut cmd=Command::new(&launcher);
+        let _commands=crate::guard::codex(&mut cmd)?;
+        let mut child = cmd.args(["app-server","--stdio"]).current_dir(&cwd)
             .env_remove("CODEX_THREAD_ID").env_remove("CODEX_SESSION_ID").env_remove("CODEX_TOOL_CALL_ID")
             .creation_flags(0x08000000).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
-            .spawn().map_err(|e| format!("无法启动中文版 Codex · {e}"))?;
+            .spawn().map_err(|e| format!("无法启动 Codex · {e}"))?;
         pid.store(child.id(),Ordering::Release);
         let stream=pipe.clone();
         let stdout = child.stdout.take().unwrap();
@@ -187,7 +206,10 @@ impl Hub {
                 }
             } else if let Ok(m)=inbox.recv() { m } else { break };
             let (key,input)=match message {
-                Message::Attach(key,events)=>{ self.attach(key,events); continue }
+                Message::Attach(key,events,dir)=>{
+                    self.lanes.insert(key,Lane { directory:Some(dir.to_string_lossy().into_owned()),events,state:Session::default() });
+                    continue
+                }
                 Message::Shutdown=>break,
                 Message::Detach(key)=>{ self.detach(key,out)?; continue }
                 Message::Eof=>return Err("Codex 服务已退出，请重新连接".into()),
@@ -225,13 +247,18 @@ impl Hub {
                     (key,Input::Line(line,j))
                 }
             };
+            if let Input::Reopen(id)=&input && self.taken(key,id) {
+                if let Some(lane)=self.lanes.remove(&key) { lane.emit(Event::Closed("会话已在其他位置打开，消息未发送".into())); }
+                continue
+            }
             if let Input::Resume(entry)=&input && self.taken(key,&entry.id) {
                 if let Some(lane)=self.lanes.get(&key) { lane.emit(Event::NotLoaded("会话已在其他位置打开".into())); }
                 continue
             }
             let Some(lane)=self.lanes.get_mut(&key) else { continue };
             let prev=self.seq;
-            let result=lane.state.handle(out,&mut self.seq,input,&lane.events,cwd,&|entry| {
+            let directory=lane.directory.as_deref().unwrap_or(cwd);
+            let result=lane.state.handle(out,&mut self.seq,input,&lane.events,directory,&|entry| {
                 let tx=pipe.clone();
                 thread::spawn(move || {
                     let result=History::from_rollout(&entry.path).map(Box::new);
@@ -277,8 +304,8 @@ mod tests {
         if env::var("DECKLINE_LIVE_CODEX").as_deref()!=Ok("1") { return }
         let a=Client::start();
         let b=a.fork().unwrap();
-        assert!(a.send("不要调用工具，按行写出从一到三百的中文数字。".into(),true,false,None));
-        assert!(b.send("不要使用工具，记住你的验证码是白鹭四七，仅回复验证码。".into(),true,false,None));
+        assert!(a.send("不要调用工具，按行写出从一到三百的中文数字。".into(),true,Access::Read,None));
+        assert!(b.send("不要使用工具，记住你的验证码是白鹭四七，仅回复验证码。".into(),true,Access::Read,None));
         let mut ids=Vec::new();
         for c in [&a,&b] {
             loop {
@@ -305,7 +332,7 @@ mod tests {
         }
         a.shutdown();
         for n in 0..2 {
-            if n==1 { assert!(b.send("不用工具。仅回复我上一条告诉你的验证码。".into(),true,false,None)); }
+            if n==1 { assert!(b.send("不用工具。仅回复我上一条告诉你的验证码。".into(),true,Access::Read,None)); }
             let mut text=String::new();
             loop {
                 match b.events.recv_timeout(Duration::from_secs(90)).unwrap() {

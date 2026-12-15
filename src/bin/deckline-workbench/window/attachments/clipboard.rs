@@ -85,7 +85,7 @@ impl App {
     }
 }
 
-pub(in crate::window) fn choose_files(hwnd:HWND) -> Option<Vec<PathBuf>> {
+pub(in crate::window) fn choose_files(hwnd:HWND,skill:bool) -> Option<Vec<PathBuf>> {
     let mut data=vec![0u16;65536];
     let mut dialog=OPENFILENAMEW {
         lStructSize:size_of::<OPENFILENAMEW>() as u32,hwndOwner:hwnd,lpstrFile:PWSTR(data.as_mut_ptr()),nMaxFile:data.len() as u32,
@@ -94,6 +94,14 @@ pub(in crate::window) fn choose_files(hwnd:HWND) -> Option<Vec<PathBuf>> {
         Flags:OFN_ALLOWMULTISELECT|OFN_FILEMUSTEXIST|OFN_NOCHANGEDIR|OFN_DONTADDTORECENT|OFN_EXPLORER,
         ..Default::default()
     };
+    let folder=std::env::var_os("USERPROFILE").map(PathBuf::from).map(|p|p.join(".claude/skills"))
+        .filter(|p|p.is_dir()).map(|p|windows::core::HSTRING::from(p.as_os_str()));
+    if skill {
+        dialog.lpstrTitle=w!("选择技能 · 仅将这份 SKILL.md 的正文加入当前草稿");
+        dialog.lpstrFilter=w!("技能说明\0SKILL.md\0\0");
+        dialog.Flags=OFN_FILEMUSTEXIST|OFN_NOCHANGEDIR|OFN_DONTADDTORECENT|OFN_EXPLORER;
+        if let Some(dir)=&folder { dialog.lpstrInitialDir=windows::core::PCWSTR(dir.as_ptr()); }
+    }
     if !unsafe { GetOpenFileNameW(&mut dialog) }.as_bool() { return None }
     let mut parts=data.split(|&c| c==0).take_while(|s|!s.is_empty()).map(OsString::from_wide);
     let first=PathBuf::from(parts.next()?);

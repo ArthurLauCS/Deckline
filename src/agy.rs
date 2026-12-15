@@ -1,6 +1,6 @@
 //! 反重力（Antigravity CLI）：本机账号的邮箱、套餐和 Gemini 的 5 小时 / 周额度，登录过期时静默刷新，
 //! 以及每个对话归哪个工作目录（给 `tokens` 把对话记录归到项目）。
-//! - 凭证在 Windows 凭据管理器里（目标名 gemini:antigravity），只读；刷新交给官方 CLI 的 `agy models`（不耗模型额度）。
+//! - 只读 Windows 凭据管理器里的新版 unified 和旧版凭证，刷新交给官方 CLI。
 //! - 对话的工作目录在 ~/.gemini/antigravity-cli/conversation_summaries.db：用 Windows 自带的 winsqlite3.dll 只读打开，不引入依赖。
 
 use std::collections::HashMap;
@@ -13,7 +13,7 @@ use std::time::Duration;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Security::Credentials::{CRED_TYPE_GENERIC, CREDENTIALW, CredFree, CredReadW};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-use windows::core::{PCSTR, s, w};
+use windows::core::{PCSTR, PCWSTR, s, w};
 
 use crate::clock;
 use crate::json::Json;
@@ -188,8 +188,18 @@ struct Creds {
 
 /// 读凭据管理器里的反重力凭证；没登录、读不出为空
 fn read_creds() -> Option<Creds> {
+    let targets = [w!("gemini:antigravity"), w!("gemini:antigravity-unified")];
+    choose_creds(targets.into_iter().filter_map(read_target), clock::now())
+}
+
+fn choose_creds(items: impl Iterator<Item=Creds>, now: i64) -> Option<Creds> {
+    // 已知有效 > 未标到期时间 > 已过期。同等条件下 max_by_key 取排在后面的新版。
+    items.max_by_key(|c| (c.expires > now + 30, c.expires == 0, c.expires))
+}
+
+fn read_target(target: PCWSTR) -> Option<Creds> {
     let mut ptr: *mut CREDENTIALW = std::ptr::null_mut();
-    if unsafe { CredReadW(w!("gemini:antigravity"), CRED_TYPE_GENERIC, Some(0), &mut ptr) }.is_err() || ptr.is_null() {
+    if unsafe { CredReadW(target, CRED_TYPE_GENERIC, Some(0), &mut ptr) }.is_err() || ptr.is_null() {
         return None;
     }
     let raw = unsafe {
@@ -203,7 +213,7 @@ fn read_creds() -> Option<Creds> {
     let tok = j.get("token");
     Some(Creds {
         email: j.get("id_token_email").str().unwrap_or("").to_string(),
-        token: tok.get("access_token").str()?.to_string(),
+        token: tok.get("access_token").str().filter(|s| !s.trim().is_empty())?.to_string(),
         expires: tok.get("expiry").str().and_then(clock::parse_iso).unwrap_or(0),
     })
 }
@@ -236,6 +246,31 @@ fn parse_buckets(text: &str) -> Vec<Window> {
     worst.into_iter().map(|(pct, resets)| Window { kind: Kind::Session, pct, resets }).collect()
 }
 
+// 工作台只展示明确标注周期的额度，省去套餐查询和按模型猜测窗口的兜底。
+#[allow(dead_code)] // 仅工作台调用，主程序还要读取账号和套餐。
+pub fn quota_summary(proxy: Option<&str>) -> Fetch {
+    let Some(c) = read_creds() else { return Fetch::NoLogin };
+    if c.expires > 0 && c.expires <= clock::now() + 30 { return Fetch::Expired }
+    summary(&c.token, proxy)
+}
+
+fn summary(token: &str, proxy: Option<&str>) -> Fetch {
+    let get = headers(token);
+    match quota::http("GET", "aicode.googleapis.com", "/v1alpha/remote:getUserQuotaSummary", &get, None, proxy) {
+        Ok((200, body)) => match parse_summary(&body) {
+            ws if ws.is_empty() => Fetch::Changed("empty summary".into()),
+            ws => Fetch::Ok(ws),
+        },
+        Ok((401, _)) => Fetch::Expired,
+        Ok((code, _)) => Fetch::Err(format!("HTTP {code}")),
+        Err(e) => Fetch::Err(e.message()),
+    }
+}
+
+fn headers(token: &str) -> String {
+    format!("Authorization: Bearer {token}\r\nUser-Agent: antigravity/1.5.31 windows/amd64\r\n")
+}
+
 /// 读本机反重力账号（邮箱、套餐、Gemini 额度）。阻塞，在后台线程里跑
 pub fn fetch(proxy: Option<&str>) -> Account {
     let Some(c) = read_creds() else { return Account::default() };
@@ -244,8 +279,7 @@ pub fn fetch(proxy: Option<&str>) -> Account {
         acct.quota = Fetch::Expired;
         return acct;
     }
-    let get = format!("Authorization: Bearer {}\r\nUser-Agent: antigravity/1.5.18 windows/amd64\r\n", c.token);
-    let post = format!("{get}Content-Type: application/json\r\n");
+    let post = format!("{}Content-Type: application/json\r\n", headers(&c.token));
     let ccpa = "daily-cloudcode-pa.googleapis.com";
     let mut project = "aicode-consumers".to_string();
     match quota::http("POST", ccpa, "/v1internal:loadCodeAssist", &post, Some(br#"{"metadata":{"ideType":"ANTIGRAVITY"}}"#), proxy) {
@@ -271,13 +305,9 @@ pub fn fetch(proxy: Option<&str>) -> Account {
         }
     }
     // 先查汇总（同时有 gemini-5h 和 gemini-weekly 及重置时间）。不用 fetchQuotaStatus：它对 gemini 池总是返回剩 1，界面会一直是 0%
-    match quota::http("GET", "aicode.googleapis.com", "/v1alpha/remote:getUserQuotaSummary", &get, None, proxy) {
-        Ok((200, body)) if !parse_summary(&body).is_empty() => {
-            acct.quota = Fetch::Ok(parse_summary(&body));
-            return acct;
-        }
-        Ok((401, _)) => {
-            acct.quota = Fetch::Expired;
+    match summary(&c.token, proxy) {
+        result @ (Fetch::Ok(_) | Fetch::Expired) => {
+            acct.quota = result;
             return acct;
         }
         _ => {}
@@ -312,6 +342,20 @@ pub fn refresh(proxy: Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefer_usable_credentials_then_later_expiry_and_unified_on_ties() {
+        let selected = |a,b| {
+            let creds = [a,b].into_iter().enumerate().map(|(i,expires)|Creds { email:String::new(),token:i.to_string(),expires });
+            choose_creds(creds,100).unwrap().token
+        };
+        assert_eq!(selected(80,200),"1");
+        assert_eq!(selected(300,200),"0");
+        assert_eq!(selected(300,300),"1");
+        assert_eq!(selected(0,120),"0");
+        assert_eq!(selected(0,200),"1");
+        assert_eq!(selected(90,80),"0");
+    }
 
     #[test]
     fn file_uris_decode_to_windows_paths() {

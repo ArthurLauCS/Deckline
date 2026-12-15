@@ -1,6 +1,6 @@
-//! WIC 只在读取线程工作。剪贴板位图在内存中转 PNG，不写临时图片，不把磁盘路径发给服务。
+//! 新附件在后台读入，已保存的图片在进入视口时解码。剪贴板位图在内存中转 PNG。
 use super::super::*;
-use std::{ptr::null,sync::Arc};
+use std::{ptr::null,sync::{Arc,Weak,OnceLock}};
 use windows::{core::{Interface,PSTR},Win32::{
     Graphics::{Direct2D::Common::*,Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,Imaging::*},
     Security::Cryptography::{CryptBinaryToStringA,CRYPT_STRING_BASE64,CRYPT_STRING_NOCRLF},
@@ -16,6 +16,11 @@ pub struct Picture {
 
 impl Picture {
     pub fn bitmap(&self,gfx:&Gfx) -> Result<ID2D1Bitmap1> {
+        if self.pixels.is_empty() {
+            let pic=restore(self.url.clone(),1280).ok_or_else(||windows::core::Error::from(E_INVALIDARG))?;
+            if pic.original!=self.original { return Err(windows::core::Error::from(E_INVALIDARG)) }
+            return pic.bitmap(gfx)
+        }
         let props=D2D1_BITMAP_PROPERTIES1 {
             pixelFormat:D2D1_PIXEL_FORMAT { format:DXGI_FORMAT_B8G8R8A8_UNORM,alphaMode:D2D1_ALPHA_MODE_PREMULTIPLIED },
             dpiX:96.,dpiY:96.,..Default::default()
@@ -74,7 +79,19 @@ fn png(factory:&IWICImagingFactory,frame:&IWICBitmapFrameDecode,w:u32,h:u32) -> 
     }
 }
 
-fn decode(data:&[u8]) -> Result<Picture> {
+fn dimensions(w:u32,h:u32,edge:u32)->Option<(u32,u32)> {
+    if w==0 || h==0 || u64::from(w)*u64::from(h)>32*1024*1024 { return None }
+    let ratio=(edge as f64/w.max(h) as f64).min(1.);
+    Some((((w as f64*ratio).round() as u32).max(1),((h as f64*ratio).round() as u32).max(1)))
+}
+
+pub(super) fn saved(url:&str,w:u32,h:u32)->Option<Picture> {
+    if !url.starts_with("data:image/png;base64,") && !url.starts_with("data:image/jpeg;base64,") { return None }
+    let (width,height)=dimensions(w,h,1280)?;
+    Some(Picture { url:url.into(),pixels:Vec::new(),width,height,original:(w,h) })
+}
+
+fn decode(data:&[u8],saved:Option<Arc<str>>,edge:u32) -> Result<Picture> {
     unsafe {
         let factory:IWICImagingFactory=CoCreateInstance(&CLSID_WICImagingFactory,None,CLSCTX_INPROC_SERVER)?;
         let stream=SHCreateMemStream(Some(data)).ok_or_else(windows::core::Error::from_thread)?;
@@ -83,11 +100,8 @@ fn decode(data:&[u8]) -> Result<Picture> {
         let frame=decoder.GetFrame(0)?;
         let (mut w,mut h)=(0,0);
         frame.GetSize(&mut w,&mut h)?;
-        if w==0 || h==0 || u64::from(w)*u64::from(h)>32*1024*1024 { return Err(windows::core::Error::from(E_INVALIDARG)) }
-        let ratio=(1280./w.max(h) as f64).min(1.);
-        let width=((w as f64*ratio).round() as u32).max(1);
-        let height=((h as f64*ratio).round() as u32).max(1);
-        let source:IWICBitmapSource=if ratio<1. {
+        let (width,height)=dimensions(w,h,edge).ok_or_else(||windows::core::Error::from(E_INVALIDARG))?;
+        let source:IWICBitmapSource=if width<w || height<h {
             let scaler=factory.CreateBitmapScaler()?;
             scaler.Initialize(&frame,width,height,WICBitmapInterpolationModeFant)?;
             scaler.cast()?
@@ -95,6 +109,12 @@ fn decode(data:&[u8]) -> Result<Picture> {
         let converted=WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA,&source)?;
         let mut pixels=vec![0; (width*height*4) as usize];
         converted.CopyPixels(null(),width*4,&mut pixels)?;
+        if let Some(url)=saved {
+            let container=decoder.GetContainerFormat()?;
+            if !((container==GUID_ContainerFormatPng && url.starts_with("data:image/png;base64,")) ||
+                (container==GUID_ContainerFormatJpeg && url.starts_with("data:image/jpeg;base64,"))) { return Err(E_INVALIDARG.into()) }
+            return Ok(Picture { url,pixels,width,height,original:(w,h) })
+        }
         let encoded;
         let (mime,bytes)=match decoder.GetContainerFormat()? {
             id if id==GUID_ContainerFormatPng => ("png",data),
@@ -112,10 +132,88 @@ fn decode(data:&[u8]) -> Result<Picture> {
     }
 }
 
+fn restore(url:Arc<str>,edge:u32)->Option<Picture> {
+    use windows::Win32::Security::Cryptography::CryptStringToBinaryA;
+    if url.len()>super::MAX_BYTES { return None }
+    let data=url.split_once(";base64,")?.1.as_bytes();
+    if data.is_empty() || data.len()%4!=0 || !data.iter().all(|b|b.is_ascii_alphanumeric() || matches!(*b,b'/'|b'+'|b'=')) { return None }
+    let mut bytes=vec![0;data.len()];
+    let mut len=u32::try_from(bytes.len()).ok()?;
+    unsafe { CryptStringToBinaryA(data,CRYPT_STRING_BASE64,Some(bytes.as_mut_ptr()),&mut len,None,None).ok()?; }
+    let raw=&bytes[..len as usize];
+    if !raw.starts_with(b"\x89PNG\r\n\x1a\n") && !raw.starts_with(&[255,216,255]) { return None }
+    decode(raw,Some(url),edge).ok()
+}
+
+// 共享一个 WIC 线程，限制同时展开的图片数量。离开视口后，排队任务只留弱引用。
+struct Job {
+    window:usize,
+    url:Weak<str>,
+    active:Weak<()>,
+    edge:u32,
+    done:mpsc::Sender<Option<Picture>>,
+}
+
+pub(crate) enum Preview {
+    Waiting { result:Receiver<Option<Picture>>, _active:Arc<()> },
+    Ready(ID2D1Bitmap1),
+    Failed,
+}
+
+impl Preview {
+    pub fn start(url:&Arc<str>,window:usize,edge:u32)->Self {
+        static QUEUE:OnceLock<mpsc::Sender<Job>>=OnceLock::new();
+        let queue=QUEUE.get_or_init(||{
+            let (tx,rx)=mpsc::channel::<Job>();
+            let _=std::thread::Builder::new().name("image-preview".into()).spawn(move || {
+                if unsafe { CoInitializeEx(None,COINIT_MULTITHREADED) }.is_err() { return }
+                for job in rx {
+                    if job.active.strong_count()==0 { continue }
+                    let image=job.url.upgrade().and_then(|url|restore(url,job.edge));
+                    if job.done.send(image).is_ok() && job.window!=0 && job.active.strong_count()!=0 {
+                        unsafe { let _=InvalidateRect(Some(HWND(job.window as _)),None,false); }
+                    }
+                }
+                unsafe { CoUninitialize(); }
+            });
+            tx
+        });
+        let (done,result)=mpsc::channel();
+        let active=Arc::new(());
+        let job=Job { window,url:Arc::downgrade(url),active:Arc::downgrade(&active),edge,done };
+        if queue.send(job).is_err() { return Self::Failed }
+        Self::Waiting { result,_active:active }
+    }
+
+    // Direct2D 设备归窗口线程，只在像素准备好之后上传一次。
+    pub fn poll(&mut self,gfx:&Gfx) {
+        if let Self::Waiting { result,.. }=self {
+            *self=match result.try_recv() {
+                Ok(Some(pic))=>pic.bitmap(gfx).map_or(Self::Failed,Self::Ready),
+                Err(mpsc::TryRecvError::Empty)=>return,
+                _=>Self::Failed,
+            };
+        }
+    }
+
+    pub fn status(&self)->&'static str {
+        match self { Self::Waiting {..}=>"正在加载图片…",Self::Failed=>"图片损坏或格式不支持",Self::Ready(_)=>"" }
+    }
+}
+
+pub(crate) fn draw(p:&Paint,bitmap:&ID2D1Bitmap1,x:f32,y:f32,w:f32,h:f32,center:bool)->D2D_RECT_F {
+    let size=unsafe { bitmap.GetSize() };
+    let scale=(w.max(1.)/size.width).min(h.max(1.)/size.height).min(1.);
+    let (bw,bh)=(size.width*scale,size.height*scale);
+    let bounds=rect(if center { x+(w-bw)/2. } else { x },y+(h-bh)/2.,bw,bh);
+    unsafe { p.gfx.dc.DrawBitmap(bitmap,Some(&bounds),1.,D2D1_INTERPOLATION_MODE_LINEAR,None,None); }
+    bounds
+}
+
 pub fn load(data:&[u8]) -> std::result::Result<Picture,String> {
     unsafe {
         CoInitializeEx(None,COINIT_MULTITHREADED).ok().map_err(|_|"无法启动图片解码器")?;
-        let result=decode(data);
+        let result=decode(data,None,1280);
         CoUninitialize();
         result.map_err(|_|"图片无法解码，请使用不超过 3200 万像素的静态图片".into())
     }

@@ -1,6 +1,51 @@
 use super::*;
 use std::time::Duration;
 
+#[test]
+fn sent_paste_preserves_prompts_blank_lines_unicode_and_replay() {
+    let hwnd=create().unwrap();
+    let mut app=App::new(hwnd).unwrap();
+    app.switch(true);
+    let body="第一行 🙂\r\n\r\n最后一行\r\n".repeat(20);
+    app.draft.replace("检查这段");
+    app.draft.select(4,4);
+    app.paste_text(body.clone()).unwrap();
+    let draft=app.draft.text();
+    assert!(draft.contains(PREFIX));
+    let (prompt,display)=app.files.prepare(&draft).unwrap();
+    assert_eq!(display,format!("检查这段{body}"));
+    assert_eq!(display,prompt.text);
+    let (client,emit,receive)=crate::codex::Client::local_queue();
+    app.chat.client=Some(client);
+    app.reader=Reader::new(History::default());
+    app.submit(hwnd);
+    assert_eq!(receive().as_deref(),Some(display.as_str()));
+    emit.send(crate::codex::Event::Running).unwrap();
+    app.poll(hwnd);
+    assert!(app.draft.text().is_empty());
+    let output=app.reader.history.outputs[&1].clone();
+    assert_eq!(output.original(),Some(display.as_str()));
+    assert_eq!(copy_rows(&output.load().unwrap()),display);
+    app.read_detail(hwnd,1,false,false);
+    let start=Instant::now();
+    while app.details.is_some() {
+        assert!(start.elapsed()<Duration::from_secs(5));
+        app.event(hwnd,DETAIL,WPARAM(0),LPARAM(0));
+        std::thread::yield_now();
+    }
+    assert!(app.reader.is_expanded(1));
+    assert_eq!(copy_rows(app.reader.history.rows[1].details.as_ref().unwrap()),display);
+    let mut session=crate::gemini::Session::direct();
+    let (_,send)=session.simulated_turn(&display);
+    send(crate::codex::Event::Done);
+    while session.next().is_ok() {}
+    let restored=crate::gemini::Session::load(&crate::json::Json::parse(&session.snapshot()).unwrap()).unwrap();
+    let history=restored.history(&app.directory);
+    assert!(history.outputs.values().any(|o|o.original()==Some(display.as_str())));
+    drop(app);
+    unsafe { DestroyWindow(hwnd).unwrap(); }
+}
+
 fn solid() -> Vec<u8> {
     let mut dib=vec![0;40];
     dib[..4].copy_from_slice(&40u32.to_le_bytes());
@@ -53,6 +98,21 @@ fn snapshots_preserve_encodings_and_reject_binary() {
 }
 
 #[test]
+fn a_selected_skill_is_explicit_local_and_reversible() {
+    let mut files=Attachments::default();
+    files.add(vec![Item::Skill("iris".into(),"只输出文字".into())]).unwrap();
+    assert!(files.relay_text_only());
+    let draft=files.snapshot().unwrap();
+    let files=Attachments::restore(&crate::json::Json::parse(&draft).unwrap()).unwrap();
+    let (prompt,summary)=files.prepare("按要求检查").unwrap();
+    assert_eq!(summary,"按要求检查\n〔技能 · iris〕");
+    assert!(prompt.text.ends_with("只输出文字"));
+    let mut removed=files;
+    removed.items.clear();
+    assert_eq!(removed.prepare("原话").unwrap().0.text,"原话");
+}
+
+#[test]
 fn inline_blocks_preserve_position_selection_and_session() {
     let hwnd=create().unwrap();
     let mut app=App::new(hwnd).unwrap();
@@ -95,6 +155,91 @@ fn inline_blocks_preserve_position_selection_and_session() {
 }
 
 #[test]
+fn saved_image_and_text_restore_without_reading_external_files() {
+    let hwnd=create().unwrap();
+    let mut app=App::new(hwnd).unwrap();
+    let image=std::thread::spawn(||decode("纯色.png".into(),solid())).join().unwrap().unwrap();
+    app.files.add(vec![image,Item::File("原文.txt".into(),"保存内容😀".into())]).unwrap();
+    let (old,_)=app.files.prepare("问题").unwrap();
+    let data=crate::json::Json::parse(&app.files.snapshot().unwrap()).unwrap();
+    app.files=Attachments::restore(&data).unwrap();
+    let (current,_)=app.files.prepare("问题").unwrap();
+    assert_eq!((old.text,old.images),(current.text,current.images));
+    if let Item::Image(_,p)=&app.files.items[0] {
+        assert!(p.pixels.is_empty());
+        unsafe { CoInitializeEx(None,COINIT_APARTMENTTHREADED).ok().unwrap(); }
+        assert!(p.bitmap(&app.gfx).is_ok());
+        unsafe { CoUninitialize(); }
+    } else { panic!() }
+    drop(app);
+    unsafe { DestroyWindow(hwnd).unwrap(); }
+}
+
+#[test]
+fn completed_attachment_is_collected_for_the_original_hidden_session() {
+    let hwnd=create().unwrap();
+    let mut app=App::new(hwnd).unwrap();
+    app.switch(true);
+    let (tx,rx)=mpsc::channel();
+    app.files.incoming=Some(rx);
+    assert!(app.create_slot());
+    tx.send(Ok(vec![Item::File("name".into(),"后台附件".into())])).unwrap();
+    app.poll_files();
+    assert!(app.files.empty());
+    assert!(app.slot(0).files.snapshot().unwrap().contains("后台附件"));
+    drop(app);
+    unsafe { DestroyWindow(hwnd).unwrap(); }
+}
+
+#[test]
+#[ignore="真实 Gemini 直连，发送工作台内生成的纯色图片，恢复会话后读取隔离目录中的测试文件"]
+fn live_gemini_picture_and_read() {
+    assert_eq!(std::env::var("DECKLINE_LIVE_RELAY").as_deref(),Ok("1"));
+    let dir=std::env::temp_dir().join(format!("deckline-vision-{}",std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("code.txt"),"IVORY-617").unwrap();
+    let hwnd=create().unwrap();
+    let mut a=App::new(hwnd).unwrap();
+    a.directory=dir.clone();
+    a.switch(true);
+    assert!(a.new_gemini() && a.chat.native_gemini());
+    let image=std::thread::spawn(||decode("test.png".into(),solid())).join().unwrap().unwrap();
+    a.files.add(vec![image]).unwrap();
+    for (i,q) in ["No tools. Name the dominant color in the attached picture using a single English word.",
+        "Use the read_file tool to read only code.txt in this directory and reply with the exact code. No other tools, no commands."].into_iter().enumerate() {
+        a.draft.replace(q);
+        a.submit(hwnd);
+        assert!(a.chat.busy);
+        a.draw(hwnd).unwrap();
+        let timeout=Instant::now()+Duration::from_secs(90);
+        while a.chat.busy {
+            assert!(Instant::now()<timeout);
+            if a.poll(hwnd) { a.draw(hwnd).unwrap(); }
+            assert!(a.chat.tasks.pending().is_none(),"意外授权");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let reply=a.chat.last_reply.as_deref().unwrap_or("");
+        eprintln!("{} {reply}",a.chat.status);
+        assert!(a.chat.complete && a.chat.tasks.can_continue());
+        if i==0 { assert!(reply.to_lowercase().contains("red")); }
+        else {
+            assert!(reply.contains("IVORY-617"));
+            let session=a.chat.gemini.as_ref().unwrap();
+            assert!(session.usage().1>0);
+            let saved=crate::json::Json::parse(&session.snapshot()).unwrap();
+            let h=crate::gemini::Session::load(&saved).unwrap().history(&dir);
+            assert_eq!(h.images.len(),1);
+            assert_eq!(h.questions.len(),2);
+            assert!(h.rows.iter().filter(|r|r.text.contains("秒") && r.text.contains("完成")).count()>=2);
+        }
+    }
+    drop(a);
+    unsafe { DestroyWindow(hwnd).unwrap(); }
+    std::fs::remove_file(dir.join("code.txt")).unwrap();
+    let _=std::fs::remove_dir(dir);
+}
+
+#[test]
 fn preview_image_and_text_in_native_window() {
     let hwnd=create().unwrap();
     let mut app=App::new(hwnd).unwrap();
@@ -104,15 +249,25 @@ fn preview_image_and_text_in_native_window() {
     let image=std::thread::spawn(||decode("纯色.png".into(),solid())).join().unwrap().unwrap();
     app.files.add(vec![image]).unwrap();
     let (prompt,summary)=app.files.prepare(&app.draft.text()).unwrap();
-    assert!(summary.contains("600 行") && summary.contains("纯色.png"));
+    assert!(summary.starts_with(&prompt.text) && summary.contains("纯色.png"));
+    assert!(!summary.contains(PREFIX));
+    let mut history=History::default();
+    history.begin_with_images(&summary,"Codex",prompt.images.clone());
+    assert!(history.rows[1].text.contains("600 行"));
+    assert_eq!(history.outputs[&1].original(),Some(prompt.text.as_str()));
+    assert_eq!(history.images.len(),1);
     assert!(prompt.images[0].starts_with("data:image/png;base64,iVBOR"));
     resize(566,490);
+    app.draw(hwnd).unwrap();
+    assert!(matches!(&app.files.thumbnail,Some((1,Some(_)))));
+    assert!(!app.files.open());
     app.click_file(100.,550.);
     assert!(app.files.open());
     app.draw(hwnd).unwrap();
     app.click_file(25.,550.);
     resize(800,520);
     app.draw(hwnd).unwrap();
+    assert!(app.files.thumbnail.is_none());
     let r=app.files.reader.as_mut().unwrap();
     r.find("你好".into(),false);
     while r.searching() { r.search_slice(); }
@@ -188,6 +343,13 @@ fn dropped_files_are_snapshots_even_after_switching() {
     let (prompt,_)=app.files.prepare("").unwrap();
     assert!(prompt.text.contains("测试原文") && !prompt.text.contains(&dir.to_string_lossy().to_string()));
     assert_eq!(prompt.images.len(),1);
+    app.click_file(350.,550.);
+    app.draw(hwnd).unwrap();
+    assert!(matches!(&app.files.thumbnail,Some((1,Some(_)))));
+    app.trial(hwnd);
+    assert_eq!(app.reader.history.images.len(),1);
+    assert!(app.files.empty());
+    app.draw(hwnd).unwrap();
     drop(app);
     unsafe { DestroyWindow(hwnd).unwrap(); }
 }
@@ -202,7 +364,7 @@ fn live_picture_and_text() {
         decode("check.txt".into(),"验证码为 57291".as_bytes().to_vec()).unwrap()]).unwrap();
     let (prompt,_)=files.prepare("不要调用工具。请回复图片的主要颜色（中文一个字）和文件里验证码的五位数字。").unwrap();
     let client=Client::start();
-    assert!(client.send(prompt,true,false,None));
+    assert!(client.send(prompt,true,crate::codex::Access::Read,None));
     let mut output=String::new();
     loop {
         match client.events.recv_timeout(Duration::from_secs(100)).unwrap() {

@@ -36,7 +36,7 @@ fn local_record() {
     unsafe { DestroyWindow(hwnd).unwrap(); }
 }
 
-fn report(label: &str, mut samples: Vec<u128>) {
+pub(super) fn report(label: &str, mut samples: Vec<u128>) {
     samples.sort_unstable();
     let n = samples.len();
     eprintln!("{label} n={n} median={}us p95={}us p99={}us max={}us >16.7ms={}",
@@ -136,8 +136,9 @@ fn live_workbench_parallel() {
         let after=Processes::app();
         eprintln!("idle={wait}s app={:.1}->{:.1}MiB cpu={:.3}s tree={} {:.1}->{:.1}MiB cpu={:.3}s",mib(&before),mib(&after),after.seconds(&before),last.count,mib(&first),mib(&last),last.seconds(&first));
     }
-    for c in &mut app.sessions.others { c.shutdown(); }
-    app.chat.shutdown();
+    let limit=Instant::now()+std::time::Duration::from_secs(2);
+    for c in &mut app.sessions.others { c.shutdown(limit); }
+    app.chat.shutdown(limit);
     assert!(Processes::tree(pid).is_none());
     drop(app);
     unsafe { DestroyWindow(hwnd).unwrap(); }
@@ -156,8 +157,17 @@ fn expanded_tool_uses_async_details_and_copies_soft_wraps_without_extra_breaks()
     h.operation(op);
     app.reader=Reader::new(h);
     app.draw(hwnd).unwrap();
-    let y=(HEADER+15.) as isize;
-    let x=(app.reader.nav+40.) as isize;
+    let header=((HEADER+18.)*app.scale) as isize;
+    app.event(hwnd,WM_LBUTTONDOWN,WPARAM(0),LPARAM((header<<16)|((80.*app.scale) as isize)));
+    app.draw(hwnd).unwrap();
+    let y=((HEADER+36.+18.)*app.scale) as isize;
+    let right=app.size.0 as f32/app.scale-28.-12.;
+    // 在写入系统剪贴板之前核对完整内容，不覆盖用户剪贴板。
+    let copy=LPARAM((y<<16)|((right-80.)*app.scale) as isize);
+    app.event(hwnd,WM_LBUTTONDOWN,WPARAM(0),copy);
+    let Ok(Ok(Detail::Copy(text)))=app.details.take().unwrap().recv_timeout(Duration::from_secs(5)) else { panic!() };
+    assert!(text.ends_with(&body));
+    let x=((right-30.)*app.scale) as isize;
     let click=LPARAM((y<<16)|x);
     app.event(hwnd,WM_LBUTTONDOWN,WPARAM(0),click);
     let start=Instant::now();

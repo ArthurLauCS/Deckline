@@ -1,0 +1,498 @@
+//! 两块屏幕复用同一组原生子窗口。切换布局只改父窗口和位置，不重建会话和输入控件。
+use super::*;
+mod picker;
+pub(super) mod dock;
+pub(super) use dock::Dock;
+pub(super) use picker::menu_input;
+
+pub(super) const PICK:u32=WM_APP+51;
+pub(super) const JOIN:u32=WM_APP+52;
+
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub(super) enum Mode { #[default] Joined, Overview, Chats }
+
+#[derive(Clone,Copy,Default)]
+struct Hosts {
+    main:HWND,
+    second:HWND,
+    mode:Mode,
+    second_left:bool,
+}
+
+impl Hosts {
+    fn pane(self,side:usize) -> HWND {
+        if self.mode==Mode::Chats && self.second_left==(side==0) { self.second } else { self.main }
+    }
+
+    fn projects(self) -> HWND { if self.mode==Mode::Overview { self.second } else { self.pane(0) } }
+}
+
+thread_local! {
+    static BACKDROPS:RefCell<Vec<(HWND,Surface)>>=const { RefCell::new(Vec::new()) };
+    static HOSTS:Cell<Hosts>=Cell::new(Hosts::default());
+    static SWITCHING:Cell<bool>=const { Cell::new(false) };
+    static DIFF_PLACEMENT:Cell<Option<WINDOWPLACEMENT>>=const {Cell::new(None)};
+    static MINIMIZED:Cell<[bool;2]>=const { Cell::new([false;2]) };
+}
+
+pub(super) fn start(main:HWND) {
+    dock::init(Default::default());
+    splitter::init(Default::default());
+    HOSTS.set(Hosts { main,..Default::default() });
+    DIFF_PLACEMENT.set(None);
+    MINIMIZED.set([false;2]);
+}
+pub(super) fn minimized()->bool { unsafe { IsIconic(HOSTS.get().main).as_bool() } }
+
+pub(super) fn mode() -> Mode { HOSTS.get().mode }
+pub(super) fn host(side:usize) -> HWND { HOSTS.get().pane(side) }
+
+pub(super) fn diff_host()->HWND {
+    let hosts=HOSTS.get();
+    if hosts.second.is_invalid() { hosts.main } else { hosts.second }
+}
+
+pub(super) fn covered(hwnd:HWND)->bool {
+    changes::zen() && unsafe { GetAncestor(hwnd,GA_ROOT)==diff_host() }
+}
+
+// 只临时最大化副屏，不改常驻布局和窗体锁定偏好。
+pub(super) fn diff_zoom(enter:bool) {
+    let hosts=HOSTS.get();
+    let second=hosts.second;
+    if second.is_invalid() { return }
+    unsafe {
+        if !enter {
+            if let Some(old)=DIFF_PLACEMENT.take() { let _=SetWindowPlacement(second,&old); }
+            return
+        }
+        if DIFF_PLACEMENT.get().is_some() || !IsWindowVisible(hosts.main).as_bool() ||
+            MonitorFromWindow(second,MONITOR_DEFAULTTONEAREST)==MonitorFromWindow(hosts.main,MONITOR_DEFAULTTONEAREST) && bounds(second).is_ok_and(|r|r.right>=minimum(second).x) { return }
+        let mut old=WINDOWPLACEMENT { length:size_of::<WINDOWPLACEMENT>() as u32,..Default::default() };
+        if GetWindowPlacement(second,&mut old).is_ok() {
+            DIFF_PLACEMENT.set(Some(old));
+            if other_screen(hosts.main).is_some() { let _=ShowWindow(second,SW_MAXIMIZE); }
+            else { adjust(second); }
+        }
+    }
+}
+
+pub(super) fn finish() {
+    sidebar::menu::dismiss();
+    sidebar::monitor::close();
+    picker::dismiss();
+    let state=HOSTS.take();
+    if !state.second.is_invalid() { unsafe { let _=DestroyWindow(state.second); } }
+}
+
+fn work_area(monitor:HMONITOR) -> Option<RECT> {
+    let mut info=MONITORINFO { cbSize:size_of::<MONITORINFO>() as u32,..Default::default() };
+    unsafe { GetMonitorInfoW(monitor,&mut info).as_bool().then_some(info.rcWork) }
+}
+
+fn other_screen(main:HWND) -> Option<(RECT,bool)> {
+    neighbor(unsafe { MonitorFromWindow(main,MONITOR_DEFAULTTONEAREST) })
+}
+
+fn neighbor(current:HMONITOR) -> Option<(RECT,bool)> {
+    unsafe extern "system" fn collect(h:HMONITOR,_:HDC,_:*mut RECT,data:LPARAM) -> windows::core::BOOL {
+        unsafe { (*(data.0 as *mut Vec<HMONITOR>)).push(h); }
+        TRUE
+    }
+    unsafe {
+        let here=work_area(current)?;
+        let mut monitors=Vec::<HMONITOR>::new();
+        let _=EnumDisplayMonitors(None,None,Some(collect),LPARAM(&mut monitors as *mut _ as isize));
+        monitors.into_iter().filter(|&m|m!=current).filter_map(work_area)
+            .min_by_key(|r|(r.right!=here.left || r.top.max(here.top)>=r.bottom.min(here.bottom),r.left.abs_diff(here.left)+r.top.abs_diff(here.top)))
+            .map(|r|(r,r.left<here.left))
+    }
+}
+
+fn create(state:Hosts) -> Result<(HWND,bool)> {
+    unsafe {
+        let (rect,left)=match other_screen(state.main) {
+            Some((area,left))=>(area,left),
+            None=>{
+                // 只有一块屏幕时仍可打开第二个独立窗口。
+                let area=work_area(MonitorFromWindow(state.main,MONITOR_DEFAULTTONEAREST)).ok_or_else(windows::core::Error::from_thread)?;
+                let mut r=area;
+                r.left+=(area.right-area.left)/3;
+                r.top+=(area.bottom-area.top)/10;
+                r.bottom-=(area.bottom-area.top)/10;
+                (r,false)
+            }
+        };
+        let hwnd=CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP,w!("DecklineSecond"),w!("Deckline"),
+            WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,rect.left,rect.top,rect.right-rect.left,rect.bottom-rect.top,
+            Some(state.main),None,Some(GetModuleHandleW(None)?.into()),None)?;
+        if let Some(desk)=current() && let Ok(app)=desk.apps[0].try_borrow() { backdrop(hwnd,&app.gfx); }
+        caption(hwnd);
+        Ok((hwnd,left))
+    }
+}
+
+pub(super) fn backdrop(hwnd:HWND,gfx:&Gfx) {
+    if let Ok(surface)=gfx.backdrop(hwnd,color(PAL.bg)) {
+        BACKDROPS.with_borrow_mut(|layers|layers.push((hwnd,surface)));
+    }
+}
+
+pub(super) fn release_backdrop(hwnd:HWND) {
+    BACKDROPS.with_borrow_mut(|layers|layers.retain(|(h,_)|*h!=hwnd));
+}
+
+pub(super) fn caption(hwnd:HWND) {
+    super::chrome::install(hwnd);
+    colors(hwnd);
+}
+
+fn colors(hwnd:HWND) {
+    use windows::Win32::Graphics::Dwm::*;
+    unsafe {
+        for (attribute,value) in [(DWMWA_USE_IMMERSIVE_DARK_MODE,u32::from(!PAL.light)),(DWMWA_CAPTION_COLOR,bgr(PAL.panel)),(DWMWA_TEXT_COLOR,bgr(PAL.muted))] {
+            let _=DwmSetWindowAttribute(hwnd,attribute,(&value as *const u32).cast(),4);
+        }
+    }
+}
+
+pub(super) fn restyle(gfx:&Gfx) {
+    BACKDROPS.with_borrow(|layers|for (_,surface) in layers {
+        if gfx.bind(&surface.swap,96.).is_ok() {
+            unsafe {
+                gfx.dc.BeginDraw();
+                gfx.dc.Clear(Some(&color(PAL.bg)));
+                if gfx.dc.EndDraw(None,None).is_ok() { let _=gfx.present(&surface.swap); }
+            }
+        }
+    });
+    let hosts=HOSTS.get();
+    for h in [hosts.main,hosts.second] {
+        if h.is_invalid() { continue }
+        colors(h);
+        chrome::resize(h);
+        unsafe { let _=RedrawWindow(Some(h),None,None,RDW_INVALIDATE|RDW_FRAME|RDW_ALLCHILDREN); }
+    }
+}
+
+fn reparent(next:Hosts) -> Result<()> {
+    let panes=DESKS.with_borrow(|list|list.iter().map(|d|d.panes).collect::<Vec<_>>());
+    let children=panes.iter().flat_map(|pair|[(pair[0].hwnd,next.pane(0)),(pair[1].hwnd,next.pane(1))])
+        .chain(sidebar::window().map(|h|(h,next.projects())))
+        .chain(changes::window().map(|(h,side)|(h,if changes::zen() { diff_host() } else { next.pane(side) })));
+    unsafe {
+        for (child,parent) in children {
+            if GetParent(child)?!=parent { SetParent(child,Some(parent))?; }
+        }
+    }
+    Ok(())
+}
+
+fn adjust(hwnd:HWND) {
+    unsafe {
+        if IsIconic(hwnd).as_bool() { let _=ShowWindow(hwnd,SW_RESTORE); }
+        if IsZoomed(hwnd).as_bool() { return }
+        let mut r=RECT::default();
+        if GetWindowRect(hwnd,&mut r).is_err() { return }
+        let Some(area)=work_area(MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST)) else { return };
+        let min=minimum(hwnd);
+        let w=(r.right-r.left).max(min.x).min(area.right-area.left);
+        let h=(r.bottom-r.top).max(min.y).min(area.bottom-area.top);
+        let x=r.left.clamp(area.left,area.right-w);
+        let y=r.top.clamp(area.top,area.bottom-h);
+        if (x,y,w,h)!=(r.left,r.top,r.right-r.left,r.bottom-r.top) {
+            let _=SetWindowPos(hwnd,None,x,y,w,h,SWP_NOACTIVATE|SWP_NOZORDER);
+        }
+    }
+}
+
+pub(super) fn title(name:&str,project:Option<&str>) {
+    let state=HOSTS.get();
+    let suffix=|window|match state.mode {
+        Mode::Joined=>"",
+        Mode::Overview if window==state.second=>"项目总览",
+        Mode::Overview=>"双栏对话",
+        Mode::Chats if window==state.pane(0)=>"左栏",
+        Mode::Chats=>"右栏",
+    };
+    for h in [state.main,state.second] {
+        if h.is_invalid() { continue }
+        let role=if h==state.main { "主窗口" } else { "副窗口" };
+        let label=if state.mode==Mode::Joined { name.to_owned() } else {
+            let specific=if state.mode==Mode::Chats { project.unwrap_or(name) } else { name };
+            if dock::locked() && h==state.second { "Deckline    /    项目总览    ·    已锁定".into() }
+            else { format!("{}   ·   {role}    /    {specific}",suffix(h)) }
+        };
+        unsafe { let _=SetWindowTextW(h,&windows::core::HSTRING::from(label)); }
+        chrome::resize(h);
+    }
+}
+
+fn change(next_mode:Mode) -> Result<()> {
+    let old=HOSTS.get();
+    if old.mode==next_mode { return Ok(()) }
+    let focus=unsafe { GetFocus() };
+    let mut next=Hosts { mode:next_mode,..old };
+    if next_mode==Mode::Joined {
+        next.second=HWND::default();
+        next.second_left=false;
+    } else if old.second.is_invalid() {
+        (next.second,next.second_left)=create(old)?;
+    } else {
+        unsafe {
+            let left=work_area(MonitorFromWindow(old.second,MONITOR_DEFAULTTONEAREST));
+            let right=work_area(MonitorFromWindow(old.main,MONITOR_DEFAULTTONEAREST));
+            next.second_left=left.zip(right).is_some_and(|(a,b)|a.left<b.left);
+        }
+    }
+    if old.mode==Mode::Overview { dock::detach(true); }
+    HOSTS.set(next);
+    let result=reparent(next).and_then(|_|{
+        adjust(next.main);
+        if !next.second.is_invalid() { adjust(next.second); }
+        arrange()
+    });
+    if let Err(e)=result {
+        HOSTS.set(old);
+        reparent(old)?;
+        dock::attach();
+        if old.second.is_invalid() && !next.second.is_invalid() { unsafe { let _=DestroyWindow(next.second); } }
+        let _=arrange();
+        return Err(e)
+    }
+    unsafe {
+        if !next.second.is_invalid() && IsWindowVisible(next.main).as_bool() {
+            let _=ShowWindow(next.second,SW_SHOWNOACTIVATE);
+        }
+        if next_mode==Mode::Joined { DestroyWindow(old.second)?; }
+        dock::attach();
+        dock::remember();
+        arrange()?;
+        sidebar::changed();
+        if let Some(pair)=panes::visible() {
+            for pane in pair {
+                let _=InvalidateRect(Some(pane.hwnd),None,false);
+                let _=UpdateWindow(pane.hwnd);
+            }
+        }
+        if !focus.is_invalid() && IsWindowVisible(focus).as_bool() { let _=SetFocus(Some(focus)); }
+    }
+    Ok(())
+}
+
+pub(super) fn switch(mode:Mode) -> Result<()> {
+    sidebar::monitor::close();
+    splitter::cancel();
+    if SWITCHING.replace(true) { return Ok(()) }
+    picker::dismiss();
+    diff_zoom(false);
+    let result=change(mode);
+    if changes::zen() { diff_zoom(true); }
+    SWITCHING.set(false);
+    if changes::zen() { resize()?; }
+    result
+}
+
+fn apply(mode:Mode) {
+    if let Err(e)=switch(mode) {
+        let message=windows::core::HSTRING::from(format!("无法切换显示器布局，请重试。\n{e}"));
+        unsafe { MessageBoxW(Some(HOSTS.get().main),&message,w!("Deckline"),MB_ICONWARNING); }
+    }
+}
+
+fn bounds(hwnd:HWND) -> Result<RECT> {
+    let mut rect=RECT::default();
+    unsafe { GetClientRect(hwnd,&mut rect)?; }
+    Ok(rect)
+}
+
+fn place(pane:Pane,x:i32,width:i32,height:i32) -> Result<()> {
+    if width<1 || height<1 { return Ok(()) }
+    let title=super::chrome::height(pane.hwnd);
+    unsafe { SetWindowPos(pane.hwnd,None,x,title,width,(height-title).max(1),SWP_NOACTIVATE|SWP_NOZORDER|SWP_SHOWWINDOW) }
+}
+
+fn arrange() -> Result<()> {
+    let hosts=HOSTS.get();
+    let projects=hosts.projects();
+    let area=bounds(projects)?;
+    let hide=changes::zen() && projects==diff_host() && hosts.mode!=Mode::Joined;
+    if let Some(bar)=sidebar::window() {
+        unsafe { let _=ShowWindow(bar,if hide { SW_HIDE } else { SW_SHOWNOACTIVATE }); }
+    }
+    let offset=if hide { 0 } else { sidebar::position(projects,area.right-changes::width(projects,area.right),area.bottom)? };
+    sidebar::monitor::align();
+    layout_pair(offset)
+}
+
+pub(super) fn resize_pair() -> Result<()> {
+    let Some([first,_])=panes::visible() else { return Ok(()) };
+    let mut origin=POINT::default();
+    unsafe { MapWindowPoints(Some(first.hwnd),Some(host(0)),std::slice::from_mut(&mut origin)); }
+    layout_pair(origin.x.max(0))
+}
+
+fn layout_pair(offset:i32) -> Result<()> {
+    let hosts=HOSTS.get();
+    let Some(pair)=panes::visible() else { return Ok(()) };
+    if changes::zen() {
+        let host=diff_host();
+        let mut area=bounds(host)?;
+        if hosts.mode==Mode::Joined { area.left=offset; }
+        changes::position(host,area)?;
+        if hosts.mode==Mode::Joined && let Some(bar)=sidebar::window() {
+            unsafe { SetWindowPos(bar,Some(HWND_TOP),0,0,0,0,SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE)?; }
+        }
+        for (i,pane) in pair.iter().enumerate() {
+            if hosts.pane(i)==host { unsafe { let _=ShowWindow(pane.hwnd,SW_HIDE); } }
+        }
+        if hosts.mode==Mode::Joined { return Ok(()) }
+        if hosts.mode==Mode::Chats {
+            let main=bounds(hosts.main)?;
+            let i=usize::from(hosts.second_left);
+            let x=if i==0 { offset } else { 0 };
+            return place(pair[i],x,main.right-x,main.bottom)
+        }
+    }
+    let mut left=bounds(hosts.pane(0))?;
+    left.right=changes::position(hosts.pane(0),left)?;
+    if hosts.mode==Mode::Chats {
+        let mut right=bounds(hosts.pane(1))?;
+        right.right=changes::position(hosts.pane(1),right)?;
+        place(pair[0],offset,left.right-offset,left.bottom)?;
+        place(pair[1],0,right.right,right.bottom)?;
+    } else {
+        let mid=splitter::mid((left.right-offset).max(0),unsafe { GetDpiForWindow(hosts.pane(0)) } as f32/96.);
+        let title=super::chrome::height(hosts.pane(0));
+        let height=(left.bottom-title).max(1);
+        if mid>0 {
+            // 同一父窗口内，两栏的边界一次生效，避免先收窄的一侧露出空隙。
+            unsafe {
+                let flags=SWP_NOACTIVATE|SWP_NOZORDER|SWP_SHOWWINDOW;
+                let batch=BeginDeferWindowPos(2)?;
+                let batch=DeferWindowPos(batch,pair[0].hwnd,None,offset,title,mid,height,flags)?;
+                let batch=DeferWindowPos(batch,pair[1].hwnd,None,offset+mid,title,left.right-offset-mid,height,flags)?;
+                EndDeferWindowPos(batch)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn size_changed(frame:HWND,minimized:bool) {
+    let mut flags=MINIMIZED.get();
+    let index=usize::from(frame!=HOSTS.get().main);
+    let restored=flags[index] && !minimized;
+    flags[index]=minimized;
+    MINIMIZED.set(flags);
+    if minimized { return }
+    if restored {
+        if !changes::zen() { dock::restored(); }
+        mark_visible(frame);
+        let hosts=HOSTS.get();
+        if frame==hosts.main && !hosts.second.is_invalid() {
+            unsafe {
+                if IsIconic(hosts.second).as_bool() { let _=ShowWindow(hosts.second,SW_SHOWNOACTIVATE); }
+            }
+            mark_visible(hosts.second);
+        }
+    }
+    let _=resize();
+}
+
+// 从任务栏激活时，Windows 有时把焦点交给上次使用的副窗口。
+// 把另一个窗口也带到前面，同时保留当前输入焦点。
+pub(super) fn activated(frame:HWND) {
+    let hosts=HOSTS.get();
+    if !SWITCHING.get() && !hosts.second.is_invalid() && !minimized() && !changes::zen() {
+        let peer=if frame==hosts.main { hosts.second } else { hosts.main };
+        unsafe {
+            if IsWindowVisible(peer).as_bool() && !IsIconic(peer).as_bool() {
+                let after=if peer==hosts.main { frame } else { HWND_TOP };
+                let _=SetWindowPos(peer,Some(after),0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOOWNERZORDER);
+            }
+        }
+    }
+    mark_visible(frame);
+}
+
+pub(super) fn mark_visible(frame:HWND) {
+    if unsafe { IsIconic(frame).as_bool() } { return }
+    if let Some(pair)=panes::visible() {
+        for pane in pair {
+            with_app(pane.hwnd,|a|if unsafe { IsChild(frame,a.hwnd).as_bool() } && !covered(a.hwnd) && a.chat.unread && a.shows_reply() {
+                a.chat.unread=false;
+                sidebar::seen(a.chat.key);
+                unsafe { let _=InvalidateRect(Some(pane.hwnd),None,false); }
+            });
+        }
+    }
+}
+
+pub(super) fn resize() -> Result<()> {
+    if SWITCHING.get() || HOSTS.get().main.is_invalid() { return Ok(()) }
+    sidebar::menu::dismiss();
+    picker::dismiss();
+    arrange()
+}
+
+pub(super) fn minimum(hwnd:HWND) -> POINT {
+    let hosts=HOSTS.get();
+    let width=match hosts.mode {
+        _ if changes::zen() && hwnd==diff_host()=>640.,
+        Mode::Overview if hwnd==hosts.second=>320.,
+        Mode::Chats=>520.,
+        _=>944.,
+    };
+    let scale=unsafe { GetDpiForWindow(hwnd) } as f32/96.;
+    POINT { x:(width*scale) as i32,y:(420.*scale) as i32 }
+}
+
+pub(super) fn focus(hwnd:HWND) {
+    unsafe {
+        if changes::zen() && hwnd==diff_host() && let Some((diff,_))=changes::window() {
+            let _=SetFocus(Some(diff));
+            return
+        }
+        let last=HWND(GetWindowLongPtrW(hwnd,GWLP_USERDATA) as _);
+        if IsChild(hwnd,last).as_bool() && IsWindowVisible(last).as_bool() {
+            let _=SetFocus(Some(last));
+        } else if let Some(pair)=panes::visible() && let Some(p)=pair.iter().find(|p|IsChild(hwnd,p.hwnd).as_bool()) {
+            let _=SetFocus(Some(p.hwnd));
+        } else if let Some(side)=sidebar::window() && IsChild(hwnd,side).as_bool() { let _=SetFocus(Some(side)); }
+    }
+}
+
+pub(super) fn show_target(child:HWND) {
+    unsafe {
+        let frame=GetAncestor(child,GA_ROOT);
+        let hosts=HOSTS.get();
+        if frame==hosts.second && IsIconic(hosts.main).as_bool() { let _=ShowWindow(hosts.main,SW_RESTORE); }
+        if IsIconic(frame).as_bool() { let _=ShowWindow(frame,SW_RESTORE); }
+        if IsWindowVisible(frame).as_bool() { let _=SetForegroundWindow(frame); }
+    }
+}
+
+pub(super) fn command(hwnd:HWND,msg:u32) {
+    match msg {
+        PICK=>{ if picker::open(hwnd).is_err() { sidebar::error("无法打开双屏菜单"); } }
+        JOIN=>apply(Mode::Joined),
+        WM_DISPLAYCHANGE if mode()!=Mode::Joined && other_screen(HOSTS.get().main).is_none()=>{
+            unsafe { let _=PostMessageW(Some(HOSTS.get().main),JOIN,WPARAM(0),LPARAM(0)); }
+        }
+        WM_DISPLAYCHANGE|WM_SETTINGCHANGE if dock::locked()=>dock::refresh(),
+        _=>{}
+    }
+}
+
+pub(super) extern "system" fn second_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM) -> LRESULT {
+    match msg {
+        WM_SYSCOMMAND if wp.0 as u32&0xfff0==SC_MINIMIZE=>{
+            unsafe { SendMessageW(HOSTS.get().main,msg,Some(wp),Some(lp)) }
+        }
+        WM_CLOSE if changes::zen()=>{ let _=changes::from_layout(); LRESULT(0) }
+        WM_CLOSE=>{ apply(Mode::Joined); LRESULT(0) }
+        WM_DESTROY=>LRESULT(0),
+        _=>frame_proc(hwnd,msg,wp,lp),
+    }
+}

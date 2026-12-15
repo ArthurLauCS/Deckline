@@ -316,13 +316,25 @@ impl Scanner {
     /// 用编辑器 `ed` 打开目录 `dir`：编辑器已在运行时它把请求转给运行中的那个、开一个新窗口（这个目录已开着时切到那个窗口）。
     /// 程序先用见过在运行的，再去默认安装位置找；找不到或起不来返回假
     pub fn launch(&self, ed: Editor, dir: &Path) -> bool {
+        self.launch_at(ed, dir, None)
+    }
+
+    pub fn launch_at(&self, ed: Editor, path: &Path, at: Option<(u32, u32)>) -> bool {
         let exe = self.exes.get(&ed).cloned().into_iter().chain(ed.default_exes()).find(|p| p.exists());
         let Some(exe) = exe else { return false };
         // 新窗口由编辑器的进程开：让它能拿到前台
         unsafe {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
         }
-        std::process::Command::new(exe).arg(dir).spawn().is_ok()
+        let mut command = std::process::Command::new(exe);
+        if let Some((line, column)) = at {
+            let mut target = path.as_os_str().to_os_string();
+            target.push(format!(":{line}:{column}"));
+            command.arg("--goto").arg(target);
+        } else {
+            command.arg(path);
+        }
+        command.spawn().is_ok()
     }
 }
 

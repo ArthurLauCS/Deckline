@@ -297,6 +297,17 @@ impl Gfx {
         self.surface_at(hwnd,w,h,true)
     }
 
+    /// 通知淡出时只调整合成图层，保留原始绘制内容。
+    #[allow(dead_code)]
+    pub fn surface_opacity(&self,s:&Surface,alpha:f32)->Result<()> {
+        unsafe {
+            let group=self.dcomp.CreateEffectGroup()?;
+            group.SetOpacity2(alpha)?;
+            s.visual.SetEffect(&group)?;
+            self.dcomp.Commit()
+        }
+    }
+
     /// 带原生输入框的窗口把交换链放在子窗口下方，避免覆盖输入法和选区。
     pub fn surface_at(&self, hwnd: HWND, w: u32, h: u32, above_children: bool) -> Result<Surface> {
         unsafe {
@@ -308,6 +319,26 @@ impl Gfx {
             self.dcomp.Commit()?;
             Ok(Surface { swap, _target: target, visual })
         }
+    }
+
+    /// 无重定向位图的父窗在子窗口重新布局时也要遮住桌面。只放大纯色底，不缩放文字。
+    #[allow(dead_code)]
+    pub fn backdrop(&self, hwnd: HWND, color: D2D1_COLOR_F) -> Result<Surface> {
+        let s = self.surface_at(hwnd, 4, 4, false)?;
+        self.bind(&s.swap, 96.)?;
+        unsafe {
+            self.dc.BeginDraw();
+            self.dc.Clear(Some(&color));
+            self.dc.EndDraw(None, None)?;
+            self.present(&s.swap)?;
+            // 每边留一个采样像素，中间两个覆盖 Win32 窗口坐标范围。合成器按客户区裁剪。
+            let mut m = windows_numerics::Matrix3x2::scale(16384., 16384.);
+            m.M31 = -16384.;
+            m.M32 = -16384.;
+            s.visual.SetTransform2(&m)?;
+            self.dcomp.Commit()?;
+        }
+        Ok(s)
     }
 
     /// 把绘制目标切到交换链 `swap` 的后台缓冲，按 `dpi` 换算 DIP；之后正常 BeginDraw

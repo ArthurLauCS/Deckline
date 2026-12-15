@@ -535,7 +535,10 @@ mod tests {
         let _dir = crate::config::TempDir(base.clone());
         let (remote, work) = (base.join("remote.git"), base.join("work"));
         let git_ok = |dir: &Path, args: &[&str]| {
-            let ok = Command::new("git").arg("-C").arg(dir).args(args).env("GIT_AUTHOR_DATE", "2026-11-01T00:00:00Z").env("GIT_COMMITTER_DATE", "2026-11-01T00:00:00Z").output().unwrap();
+            // 图形程序没有常驻控制台，测试建仓也沿用工作台的无窗口启动方式。
+            use std::os::windows::process::CommandExt;
+            let ok = Command::new("git").creation_flags(0x0800_0000).arg("-C").arg(dir).args(args)
+                .env("GIT_AUTHOR_DATE", "2026-11-01T00:00:00Z").env("GIT_COMMITTER_DATE", "2026-11-01T00:00:00Z").output().unwrap();
             assert!(ok.status.success(), "{args:?}：{}，{}", ok.status, String::from_utf8_lossy(&ok.stderr));
         };
         std::fs::create_dir_all(&work).unwrap();

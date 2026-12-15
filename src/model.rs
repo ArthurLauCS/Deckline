@@ -129,6 +129,11 @@ fn dir_name(path: &str) -> String {
 /// 读一个代理会话，只取界面用得到的字段；缺失的字段取空值
 fn agent(a: &Json) -> Agent {
     let address = a.get("address").str().unwrap_or("");
+    // Orca 的空启动记录也可能是 done + unread。只排除明确没列入活动的 Claude 空壳，
+    // 有提问、回复、工具或待确认的记录仍按原来的未读标记判断。
+    let empty_start = a.get("agentType").str() == Some("claude") && a.get("state").str() == Some("done")
+        && matches!(a.get("activity").get("listed"), Json::Bool(false))
+        && ["prompt", "lastAssistantMessage", "toolName"].iter().all(|k| a.get(k).str().unwrap_or("").trim().is_empty());
     Agent {
         kind: match a.get("agentType").str() {
             Some("claude") => AgentKind::Claude,
@@ -143,8 +148,7 @@ fn agent(a: &Json) -> Agent {
         },
         live: a.get("hasLivePty").bool() || a.get("structuredHostOwned").bool(),
         chat: a.get("paneKey").str().unwrap_or("").starts_with("structured-agent-session-"),
-        // 未读以 activity.unread 为准，activity.listed 为假时也算
-        unread: a.get("activity").get("unread").bool(),
+        unread: !empty_start && a.get("activity").get("unread").bool(),
         prompt: text(a.get("prompt")),
         reply: text(a.get("lastAssistantMessage")),
         since: a.get("stateStartedAt").num().unwrap_or(0.0) as i64,
@@ -1297,6 +1301,21 @@ mod tests {
 
     fn wt(agents: Vec<Agent>) -> Worktree {
         Worktree { agents, ..row("feature-login", false) }
+    }
+
+    #[test]
+    fn claude_start_and_wake_are_not_finished_replies() {
+        for field in ["prompt","lastAssistantMessage","toolName"] {
+            let j=parse(&format!(r#"{{"agentType":"claude","state":"done","{field}":"真实活动","activity":{{"listed":false,"unread":true}}}}"#));
+            assert_eq!(agent_need(&agent(&j)),Need::Unseen);
+        }
+        for live in [false,true] {
+            let snapshot=parse(&format!(r#"{{"worktrees":[{{"status":"inactive","agents":[{{
+                "agentType":"claude","state":"done","hasLivePty":{live},"prompt":null,"lastAssistantMessage":null,
+                "activity":{{"listed":false,"unread":true}} }}]}}]}}"#));
+            let work=&decode_ps(&snapshot)[0].2;
+            assert_eq!(row_state(work),if live { RowState::Idle } else { RowState::Asleep });
+        }
     }
 
     #[test]

@@ -2,7 +2,7 @@
 use super::*;
 use crate::codex::Prompt;
 use std::{io::Read,sync::atomic::{AtomicUsize,Ordering}};
-mod picture;
+pub(crate) mod picture;
 pub(super) mod clipboard;
 mod preview;
 #[cfg(test)]
@@ -12,10 +12,12 @@ type Checked<T> = std::result::Result<T,String>;
 const MAX_BYTES:usize=48*1024*1024;
 const MAX_TEXT:usize=1<<20;
 const MAX_ITEMS:usize=32;
-const PREFIX:&str="⟦粘贴 #";
+static NEXT:AtomicUsize=AtomicUsize::new(1);
+pub(super) const PREFIX:&str="⟦粘贴 #";
 const LIMIT:&str="一条消息最多 32 项，附件合计最多 48 MB（含预览）";
 
 enum Item {
+    Skill(String,String),
     Paste(String,String),
     File(String,String),
     Image(String,picture::Picture),
@@ -24,8 +26,8 @@ enum Item {
 impl Item {
     fn bytes(&self) -> usize {
         match self {
-            Self::Paste(_,s)|Self::File(_,s)=>s.len(),
-            Self::Image(_,p)=>p.pixels.len()+p.url.len(),
+            Self::Paste(_,s)|Self::File(_,s)|Self::Skill(_,s)=>s.len(),
+            Self::Image(_,p)=>(p.width*p.height*4) as usize+p.url.len(),
         }
     }
 
@@ -33,6 +35,7 @@ impl Item {
         match self {
             Self::Paste(marker,_)=>marker.clone(),
             Self::File(name,_)=>format!("文件正文 · {name}"),
+            Self::Skill(name,_)=>format!("技能 · {name}"),
             Self::Image(name,p)=>format!("图片 · {}×{} · {name}",p.original.0,p.original.1),
         }
     }
@@ -75,18 +78,70 @@ fn read_files(paths:Vec<PathBuf>,mut budget:usize) -> Checked<Vec<Item>> {
     Ok(items)
 }
 
+struct PendingSkill {
+    path:PathBuf,
+    manual_dir:Option<PathBuf>,
+}
+
 #[derive(Default)]
 pub(super) struct Attachments {
     items:Vec<Item>,
     undo:Vec<Item>,
     current:usize,
     incoming:Option<Receiver<Checked<Vec<Item>>>>,
+    pending_skill:Option<PendingSkill>,
     pub(super) reader:Option<Box<Reader>>,
     bitmap:Option<ID2D1Bitmap1>,
+    thumbnail:Option<(usize,Option<ID2D1Bitmap1>)>,
 }
 
 impl Attachments {
+    // 只保存已经读进这份草稿的内容，恢复时不根据旧路径重新读文件。
+    pub(super) fn snapshot(&self)->Option<String> {
+        use crate::json::quote;
+        if self.incoming.is_some() { return None }
+        let items=self.items.iter().map(|item| {
+            let (kind,name,value)=match item {
+                Item::Paste(m,text)=>(0,m,text.as_str()),
+                Item::File(name,text)=>(1,name,text.as_str()),
+                Item::Skill(name,text)=>(3,name,text.as_str()),
+                Item::Image(name,p)=>return format!("[2,{},{},{},{}]",quote(name),quote(&p.url),p.original.0,p.original.1),
+            };
+            format!("[{kind},{},{}]",quote(name),quote(value))
+        }).collect::<Vec<_>>();
+        Some(format!("[{}]",items.join(",")))
+    }
+
+    pub(super) fn restore(data:&crate::json::Json)->Option<Self> {
+        let mut files=Self::default();
+        for v in data.arr() {
+            if let [kind,name,url,w,h]=v.arr() && kind.u64()==2 {
+                let pic=picture::saved(url.str()?,w.u64().try_into().ok()?,h.u64().try_into().ok()?)?;
+                files.add(vec![Item::Image(name.str()?.into(),pic)]).ok()?;
+                continue
+            }
+            let [kind,k,t]=v.arr() else { return None };
+            let (name,value)=(k.str()?,t.str()?);
+            let item=match kind.u64() {
+                0=>{
+                    let n=name.strip_prefix(PREFIX)?.split_whitespace().next()?.parse::<usize>().ok()?;
+                    NEXT.fetch_max(n.checked_add(1)?,Ordering::Relaxed);
+                    Item::Paste(name.into(),value.into())
+                }
+                1=>Item::File(name.into(),value.into()),
+                3=>Item::Skill(name.into(),value.into()),
+                _=>return None,
+            };
+            files.add(vec![item]).ok()?;
+        }
+        Some(files)
+    }
     pub fn empty(&self) -> bool { self.items.is_empty() && self.incoming.is_none() }
+
+    pub(super) fn relay_text_only(&self)->bool {
+        self.incoming.is_none() && self.items.iter().all(|i|matches!(i,Item::Skill(..)|Item::Paste(..)))
+            && self.items.iter().map(Item::bytes).sum::<usize>()<=chat::MAX_HANDOFF
+    }
 
     fn budget(&self) -> usize { MAX_BYTES-self.items.iter().map(Item::bytes).sum::<usize>() }
 
@@ -117,7 +172,6 @@ impl Attachments {
     pub fn prepare(&self,draft:&str) -> Checked<(Prompt,String)> {
         if self.incoming.is_some() { return Err("正在读取附件，请稍后发送".into()) }
         let mut prompt=Prompt::from("");
-        let mut summary=draft.to_string();
         let mut rest=draft;
         let mut used=vec![false;self.items.len()];
         // 只扫描输入框里的标记，不再次解释粘贴内容里的标记。
@@ -132,10 +186,16 @@ impl Attachments {
             rest=&rest[marker.len()..];
         }
         prompt.text.push_str(rest);
+        // 已发送的提问保留粘贴原文，文件和技能仍只显示名称。
+        let mut summary=prompt.text.clone();
         for (i,item) in self.items.iter().enumerate() {
             match item {
                 Item::Paste(_,_) if !used[i]=>return Err("摘要已被改动，请撤销或移除对应粘贴项".into()),
                 Item::Paste(..)=>continue,
+                Item::Skill(name,text)=>{
+                    prompt.text.push_str(&format!("\n\n〔请按技能 {name} 处理本次请求〕\n"));
+                    prompt.text.push_str(text);
+                }
                 Item::File(name,text)=>{
                     prompt.text.push_str(&format!("\n\n〔文件 · {name}〕\n"));
                     prompt.text.push_str(text);
@@ -151,16 +211,32 @@ impl Attachments {
     }
 }
 
-impl App {
-    pub(super) fn poll_files(&mut self) {
-        let Some(rx)=&self.files.incoming else { return };
+impl Attachments {
+    pub(super) fn collect_ready(&mut self)->Option<String> {
+        let rx=self.incoming.as_ref()?;
         let result=match rx.try_recv() {
-            Err(mpsc::TryRecvError::Empty)=>return,
+            Err(mpsc::TryRecvError::Empty)=>return None,
             Err(_)=>Err("读取附件失败".into()),
             Ok(r)=>r,
         };
-        self.files.incoming=None;
-        self.info=result.and_then(|items|self.files.add(items)).err().unwrap_or_default();
+        self.incoming=None;
+        let added=result.and_then(|items|self.add(items));
+        if let Some(skill)=self.pending_skill.take() && added.is_ok() {
+            workspace::skills::used(&skill.path,skill.manual_dir.as_deref());
+        }
+        Some(added.err().unwrap_or_default())
+    }
+}
+
+impl App {
+    pub(super) fn poll_files(&mut self) {
+        if let Some(info)=self.files.collect_ready() { self.info=info; }
+        for chat in std::iter::once(&mut self.chat).chain(&mut self.sessions.others) {
+            if let Some(error)=chat.files.collect_ready().filter(|s|!s.is_empty()) { chat.status=error; }
+            for (_,files) in &mut chat.spare {
+                if let Some(error)=files.collect_ready().filter(|s|!s.is_empty()) { chat.status=error; }
+            }
+        }
     }
 
     fn can_attach(&self) -> Checked<()> {
@@ -173,8 +249,27 @@ impl App {
         self.files.load(hwnd,paths.len(),move |budget|read_files(paths,budget))
     }
 
+    pub(super) fn attach_skill(&mut self,hwnd:HWND,paths:Vec<PathBuf>,manual:bool)->Checked<()> {
+        self.can_attach()?;
+        let [path]=paths.as_slice() else { return Err("请一次选择一份技能说明".into()) };
+        if !path.file_name().is_some_and(|s|s.eq_ignore_ascii_case("SKILL.md")) {
+            return Err("请打开技能目录，选择其中的 SKILL.md".into())
+        }
+        let name=path.parent().and_then(|p|p.file_name()).unwrap_or_default().to_string_lossy().into_owned();
+        let record=(!self.chat.temporary).then(||PendingSkill {
+            path:path.clone(),manual_dir:manual.then(||self.directory.clone()),
+        });
+        self.files.load(hwnd,1,move |budget|{
+            match read_files(paths,budget)?.pop() {
+                Some(Item::File(_,text)) if !text.trim().is_empty()=>Ok(vec![Item::Skill(name,text)]),
+                _=>Err("技能文件为空或不是文本".into()),
+            }
+        })?;
+        self.files.pending_skill=record;
+        Ok(())
+    }
+
     pub(super) fn paste_text(&mut self,text:String) -> Checked<()> {
-        static NEXT:AtomicUsize=AtomicUsize::new(1);
         self.can_attach()?;
         let replacing=self.draft.selection();
         let chars=text.chars().count();

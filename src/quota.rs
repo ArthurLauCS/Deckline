@@ -105,7 +105,9 @@ pub fn parse_value(j: &Json) -> Option<Vec<Window>> {
             },
             _ => continue,
         };
-        v.push(Window { kind, pct: l.get("percent").num().unwrap_or(0.0), resets: resets(l) });
+        if let Some(pct) = l.get("percent").num() {
+            v.push(Window { kind, pct, resets: resets(l) });
+        }
     }
     if v.is_empty() {
         for (k, kind) in [("five_hour", Kind::Session), ("seven_day", Kind::Week), ("seven_day_opus", Kind::WeekModel("Opus".into())), ("seven_day_sonnet", Kind::WeekModel("Sonnet".into()))] {
@@ -211,8 +213,8 @@ pub fn http(method: &str, host: &str, path: &str, headers: &str, body: Option<&[
     }
 }
 
-/// 按最近 30 分钟的用量走势（最小二乘直线）估算 5 小时额度什么时候用完（Unix 秒）。样本跨度不到 5 分钟或没在涨时为空
-pub fn eta(samples: &[(i64, f64)], now: i64) -> Option<i64> {
+/// 最近 30 分钟同一周期的额度消耗速率（百分点/秒），至少需要 5 分钟样本。
+pub fn burn_rate(samples: &[(i64, f64)], now: i64) -> Option<f64> {
     let s: Vec<_> = samples.iter().filter(|(t, _)| now - t <= 1800).collect();
     let (t0, t1) = (s.first()?.0, s.last()?.0);
     if t1 - t0 < 300 {
@@ -224,11 +226,14 @@ pub fn eta(samples: &[(i64, f64)], now: i64) -> Option<i64> {
     let sxy: f64 = s.iter().map(|(t, p)| ((t - t0) as f64 - mx) * (p - my)).sum();
     let sxx: f64 = s.iter().map(|(t, _)| ((t - t0) as f64 - mx).powi(2)).sum();
     let k = sxy / sxx;
-    if k.is_nan() || k <= 0.0 {
-        return None;
-    }
+    (k.is_finite() && k >= 0.0).then_some(k)
+}
+
+/// 按最近用量走势估算 5 小时额度什么时候用完（Unix 秒）。
+pub fn eta(samples: &[(i64, f64)], now: i64) -> Option<i64> {
+    let k = burn_rate(samples, now).filter(|k| *k > 0.0)?;
     // 从最新一个点按斜率外推
-    let last = s.last()?;
+    let last = samples.last()?;
     Some(last.0 + ((100.0 - last.1).max(0.0) / k) as i64)
 }
 
@@ -248,6 +253,7 @@ mod tests {
         let old = parse(r#"{"five_hour":{"utilization":5,"resets_at":null},"seven_day":null}"#).unwrap();
         assert_eq!(old, vec![Window { kind: Kind::Session, pct: 5.0, resets: None }]);
         assert!(parse("{}").is_none());
+        assert!(parse(r#"{"limits":[{"kind":"session","percent":null}]}"#).is_none());
         assert_eq!(plan_name("max", "default_claude_max_5x"), "Max 5x");
         assert_eq!(plan_name("pro", "default"), "Pro");
     }

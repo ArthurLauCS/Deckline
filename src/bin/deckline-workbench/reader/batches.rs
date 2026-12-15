@@ -1,0 +1,230 @@
+//! 摘要只改变阅读顺序。原始行号、操作详情和回执保持不动。
+use super::*;
+
+pub(super) const BATCH:usize=usize::MAX;
+
+pub(super) struct Batch {
+    pub label:Row,
+    pub end:usize,
+    pub open:bool,
+    pub warning:bool,
+}
+
+impl Batch {
+    fn new(history:&History,start:usize,end:usize,open:bool)->Self {
+        let mut paths=HashSet::new();
+        let (mut add,mut del,mut known)=(0,0,true);
+        let (mut failed,mut denied,mut stopped,mut unknown,mut running)=(0,0,0,0,0);
+        let mut last="";
+        for i in start..end {
+            let row=&history.rows[i];
+            match row.state {
+                State::Running=>{ running+=1; last=row.text.lines().next().unwrap_or("").trim_start_matches("运行中").trim(); }
+                State::Failed=>failed+=1,
+                State::Declined=>denied+=1,
+                State::Stopped=>stopped+=1,
+                State::Unknown=>unknown+=1,
+                State::Passed=>{
+                    let edits=&history.tools[&i];
+                    paths.extend(edits.paths.iter());
+                    if let Some((a,d))=edits.lines { add+=a; del+=d; }
+                    else if !edits.paths.is_empty() { known=false; }
+                }
+            }
+        }
+        let count=end-start;
+        let warning=failed+denied>0;
+        let state=if running>0 { State::Running } else if failed>0 { State::Failed } else if denied>0 { State::Declined }
+            else if stopped>0 { State::Stopped } else if unknown>0 { State::Unknown } else { State::Passed };
+        let mut text=if running>0 { format!("已完成 {} 步",count-running) } else { format!("已执行 {count} 步") };
+        for (n,s) in [(failed,"失败"),(denied,"被拒"),(stopped,"停止"),(unknown,"结果未知")] {
+            if n>0 { text+=&format!(" · {n} 次{s}"); }
+        }
+        if running>0 { text+=&format!(" · 正在{last}"); }
+        else if !paths.is_empty() {
+            text+=&format!(" · 改 {} 个文件",paths.len());
+            if known { text+=&format!(" (+{add} -{del})"); }
+        }
+        let label=Row { kind:Kind::Label,state,number:None,continued:false,details:None,text };
+        Self {label,end,open,warning}
+    }
+}
+
+impl Reader {
+    pub(super) fn group_tools(&mut self,from:usize) {
+        let mut start=from;
+        if let Some((&head,b))=self.batches.range(..=from).next_back() && b.end>=from { start=head; }
+        let mut end=from+1;
+        while self.history.tools.contains_key(&end) { end+=1; }
+        self.rebuild_tools(start,end,false);
+    }
+
+    pub(super) fn rebuild_tools(&mut self,start:usize,end:usize,show:bool) {
+        let at=self.order.partition_point(|&(n,_)|n<start);
+        let until=self.order.partition_point(|&(n,_)|n<end);
+        let previous=self.batches.range(start..end).map(|(&k,b)|(k,b.open)).collect::<Vec<_>>();
+        for &(k,_) in &previous { self.batches.remove(&k); }
+        let mut rows=Vec::new();
+        let mut i=start;
+        while i<end {
+            if self.history.agent_controls.contains(&i) { i+=1; continue }
+            let mut stop=i;
+            while stop<end && self.history.tools.contains_key(&stop) && !self.history.agent_rows.contains_key(&stop) { stop+=1; }
+            if stop>i {
+                let open=show || previous.iter().any(|&(k,open)|open && (i..stop).contains(&k));
+                self.batches.insert(i,Batch::new(&self.history,i,stop,open));
+                rows.push((i,BATCH));
+                if !open { i=stop; continue }
+            }
+            stop=stop.max(i+1);
+            for n in i..stop {
+                rows.push((n,0));
+                if self.expanded.contains(&n) {
+                    let len=self.history.rows[n].details.as_ref().map_or(0,Vec::len);
+                    rows.extend((1..=len).map(|d|(n,d)));
+                }
+            }
+            i=stop;
+        }
+        let new_end=at+rows.len();
+        let old=self.order.splice(at..until,rows).collect::<Vec<_>>();
+        let remap=|pos:usize| {
+            if pos<at { return pos }
+            let Some(&(row,detail))=old.get(pos-at) else { return pos-until+new_end };
+            let first=self.order.partition_point(|&(n,_)|n<row);
+            if self.order.get(first).is_none_or(|v|v.0!=row) { return first.saturating_sub(1) }
+            if detail==BATCH { return first }
+            let header=usize::from(self.order[first].1==BATCH);
+            if header>0 && !self.batches[&row].open { first } else { first+header+detail }
+        };
+        self.first=remap(self.first);
+        if let Some(Anchor::Text((row,_),_))=&mut self.anchor { *row=remap(*row); }
+        if let Some((a,b))=&mut self.select { a.0=remap(a.0); b.0=remap(b.0); }
+        self.cache.retain(|&idx,_|idx<at);
+        self.visible.clear();
+        self.invalidate(at);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tool(n:usize,state:State)->Operation {
+        Operation::local(&n.to_string(),"Bash",format!("第{n}次检查"),state,"pwd","输出内容")
+    }
+
+    #[test]
+    fn asynchronous_workers_keep_the_original_row_until_result_or_turn_end() {
+        let mut r=Reader::new(History::default());
+        let codex=|item:&str|Operation::new(crate::json::Json::parse(item).unwrap().into(),Default::default(),true).unwrap();
+        r.operation(tool(1,State::Passed),true);
+        r.operation(codex(r#"{"id":"spawn","type":"collabAgentToolCall","tool":"spawnAgent","agent_role":"核对员","prompt":"查引用","receiver_thread_ids":["child"],"status":"completed"}"#),true);
+        r.operation(tool(2,State::Passed),true);
+        assert_eq!(r.order,[(0,BATCH),(1,0),(2,BATCH)]);
+        assert!(r.history.live_agent().unwrap().contains("核对员"));
+        r.operation(codex(r#"{"id":"poll","type":"collabAgentToolCall","tool":"wait","status":"completed","receiverThreadIds":["child"],"timedOut":true}"#),true);
+        assert_eq!(r.history.agents.len(),1);
+        r.operation(codex(r#"{"id":"wait","type":"collabAgentToolCall","tool":"wait","status":"completed","agents_states":{"child":{"status":"failed","message":"未通过"}}}"#),true);
+        assert!(r.history.agents.is_empty());
+        assert_eq!(r.history.rows[1].state,State::Failed);
+        assert_eq!(r.order,[(0,BATCH),(1,0),(2,BATCH)]);
+        let details=r.history.outputs[&1].load().unwrap();
+        for text in ["查引用","未通过"] { assert!(details.iter().any(|v|v.text==text)); }
+        for id in ["gem","gem2"] {
+            r.operation(Operation::local(id,"invoke_subagent","子代理 · 审查".into(),State::Passed,"任务",r#"{"conversationId":"g"}"#),true);
+            assert!(r.history.agents.contains_key("g"));
+            if id=="gem" {
+                r.operation(Operation::local("result","manage_subagents","结果".into(),State::Passed,"",r#"{"conversationId":"g","result":"通过"}"#),true);
+                assert_eq!(r.history.rows[5].state,State::Passed);
+            } else { r.finish(false); }
+            assert!(r.history.agents.is_empty());
+        }
+    }
+
+    #[test]
+    fn all_operations_share_one_summary_with_failures_and_denials() {
+        let mut r=Reader::new(History::default());
+        for n in 0..20 {
+            r.operation(tool(n,State::Running),true);
+            assert_eq!(r.row(r.order.len()-1).state,State::Running);
+            r.operation(tool(n,State::Passed),true);
+        }
+        assert_eq!(r.order,[(0,BATCH)]);
+        assert_eq!(r.row(0).text,"已执行 20 步");
+        r.operation(tool(21,State::Failed),true);
+        r.operation(tool(22,State::Declined),true);
+        r.operation(Operation::local("23","Bash","测试".into(),State::Passed,"cargo test","ok"),true);
+        r.operation(Operation::local("24","Edit","写入".into(),State::Passed,"a.txt","ok"),true);
+        for n in 25..28 { r.operation(tool(n,State::Passed),true); }
+        assert_eq!(r.order,[(0,BATCH)]);
+        assert_eq!(r.row(0).text,"已执行 27 步 · 1 次失败 · 1 次被拒 · 改 1 个文件");
+        r.append("接下来",true);
+        r.operation(Operation::local("28","Read","最后一步".into(),State::Passed,"b.txt","唯一输出"),true);
+        let mut restored=Reader::new(r.history);
+        assert_eq!(restored.order,r.order);
+        restored.start_search("第13次".into());
+        while restored.searching() { restored.search_slice(); }
+        assert_eq!(restored.selected(),"第13次");
+        assert!(restored.batches[&0].open && !restored.batches[&28].open);
+        restored.start_search("唯一输出".into());
+        while restored.searching() { restored.search_slice(); }
+        assert_eq!(restored.selected(),"唯一输出");
+        assert!(restored.batches[&28].open && restored.is_expanded(28));
+    }
+
+    #[test]
+    fn mcp_search_opens_one_step_and_locates_nested_arguments() {
+        let mut r=Reader::new(History::default());
+        let raw=r#"{"type":"mcpToolCall","id":"call","status":"completed","tool":"inspect","arguments":{"items":["目标文件"]},"result":{"structuredContent":{"ok":true}}}"#;
+        r.operation(Operation::new(crate::json::Json::parse(raw).unwrap().into(),Default::default(),true).unwrap(),true);
+        assert_eq!(r.order,[(0,BATCH)]);
+        r.start_search("目标文件".into());
+        while r.searching() { r.search_slice(); }
+        assert_eq!(r.selected(),"目标文件");
+        assert!(r.is_expanded(0));
+    }
+
+    #[test]
+    fn one_file_two_edits_count_real_lines_once_per_change() {
+        let mut r=Reader::new(History::default());
+        let diff="--- a/f.rs\n+++ b/f.rs\n@@ -1,1 +1,2 @@\n-old\n+first\n+second\n";
+        for id in ["a","b"] {
+            r.operation(Operation::with_patch(id,"Edit","改文件".into(),State::Passed,"f.rs","成功",diff),true);
+        }
+        assert_eq!(r.row(0).text,"已执行 2 步 · 改 1 个文件 (+4 -2)");
+        r.operation(tool(3,State::Running),true);
+        assert!(r.row(0).text.contains("已完成 2 步"));
+        r.finish(true);
+        assert_eq!(r.row(0).state,State::Stopped);
+        r.start_search("second".into());
+        while r.searching() { r.search_slice(); }
+        assert_eq!(r.selected(),"second");
+        assert_eq!(r.search_count(),Some((1,2)));
+    }
+
+    #[test]
+    fn group_clicks_and_nested_details_keep_question_positions() {
+        let fonts=Fonts::new().unwrap();
+        let mut r=Reader::new(History::default());
+        r.width=430.;
+        r.height=600.;
+        for i in 0..4 { r.operation(tool(i,State::Passed),true); }
+        r.begin("下一轮","Codex");
+        r.layout(&fonts).unwrap();
+        r.down(60.,HEADER+18.);
+        assert_eq!(r.order[1],(0,0));
+        r.expand(0,r.history.outputs[&0].load().unwrap());
+        assert_eq!(r.order[2],(0,1));
+        r.layout(&fonts).unwrap();
+        r.down(60.,HEADER+18.);
+        assert_eq!(r.order[1],(4,0));
+        r.jump(r.history.questions[0].0);
+        assert_eq!(r.order[r.first],(4,0));
+        r.jump(0);
+        r.layout(&fonts).unwrap();
+        r.down(60.,HEADER+18.);
+        assert_eq!(r.order[2],(0,1));
+        assert!(r.history.outputs[&0].load().unwrap().iter().any(|row|row.text=="输出内容"));
+    }
+}

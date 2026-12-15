@@ -14,6 +14,8 @@ pub struct Question {
 
 #[derive(Debug)]
 pub enum RequestKind {
+    Relay { text:String },
+    RelayEdit { path:String },
     Ask { questions: Vec<Question>, blocking: bool },
     Approval { once: bool, file: bool },
     Permissions,
@@ -44,7 +46,7 @@ impl Plan {
     }
 }
 
-pub(super) fn tag(id: &Json) -> Option<String> {
+pub(crate) fn tag(id: &Json) -> Option<String> {
     match id {
         Json::Str(s) => Some(quote(s)),
         Json::Num(n) if n.fract()==0. && n.abs()<9_007_199_254_740_992. => Some((*n as i64).to_string()),
@@ -53,8 +55,23 @@ pub(super) fn tag(id: &Json) -> Option<String> {
 }
 
 impl Request {
+    // 工作台内部提问只在本地解除，不能作为权限或命令回执发给服务。
+    pub(crate) fn relay(text:String)->Arc<Self> {
+        Arc::new(Self { tag:String::new(),item:String::new(),kind:RequestKind::Relay { text } })
+    }
+
+    pub(crate) fn relay_edit(path:String)->Arc<Self> {
+        Arc::new(Self { tag:String::new(),item:String::new(),kind:RequestKind::RelayEdit {path} })
+    }
+
+    pub(crate) fn local_approval(tag:&str,item:&str,file:bool)->Arc<Self> {
+        Arc::new(Self { tag:tag.into(),item:item.into(),kind:RequestKind::Approval { once:true,file } })
+    }
+
     pub fn label(&self) -> &'static str {
         match self.kind {
+            RequestKind::Relay {..} => "接力等回答",
+            RequestKind::RelayEdit {..} => "修改待审批",
             RequestKind::Ask { blocking:true,.. } => "等待回答",
             RequestKind::Ask { blocking:false,.. } => "有问题待答",
             RequestKind::Approval { file:true,.. } => "文件待审批",
@@ -108,8 +125,10 @@ fn command_review(p: &Json,h: &mut History) -> bool {
     let host=field(p.get("networkApprovalContext"),"host");
     if !host.is_empty() { h.line(Kind::Text,&format!("网络访问    {host}")); }
     let choices=p.get("availableDecisions");
-    matches!(field(p,"kind"),""|"command") && !cmd.trim().is_empty() && !cwd.is_empty()
-        && ["networkApprovalContext","additionalPermissions","environmentId"].iter().all(|k|matches!(p.get(k),Json::Null))
+    let local=matches!(p.get("environmentId"),Json::Null) || p.get("environmentId").str()==Some("local");
+    let command=matches!(p.get("kind"),Json::Null) || p.get("kind").str()==Some("command");
+    local && command && !cmd.trim().is_empty() && !cwd.trim().is_empty()
+        && ["networkApprovalContext","additionalPermissions"].iter().all(|k|matches!(p.get(k),Json::Null))
         && (matches!(choices,Json::Null) || choices.arr().iter().any(|d|d.str()==Some("accept")))
 }
 

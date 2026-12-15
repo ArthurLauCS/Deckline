@@ -14,6 +14,22 @@ use std::time::SystemTime;
 use crate::clock;
 use crate::json::Json;
 
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Agent { Codex, Claude, Gemini }
+
+pub fn agent(model:&str)->Agent {
+    if model.starts_with("codex:") { Agent::Codex }
+    else if is_agy(model) { Agent::Gemini }
+    else { Agent::Claude }
+}
+
+#[derive(Default)]
+struct CodexFile {
+    cwd:String,
+    model:String,
+    cumulative:Tok,
+}
+
 /// 输入、输出、缓存写入、缓存读取
 pub type Tok = [u64; 4];
 
@@ -49,6 +65,9 @@ pub struct Scanner {
     /// ~/.claude/projects 和反重力的数据目录
     root: PathBuf,
     agy_dir: PathBuf,
+    // 主程序继续用双列缓存，工作台开启第三个来源。
+    pub codex_dir: Option<PathBuf>,
+    codex_files: HashMap<PathBuf,CodexFile>,
     /// 反重力对话编号 → 工作目录；对话摘要库和 history.jsonl 的修改时间变了才重读
     agy_ws: HashMap<String, String>,
     agy_sig: [Option<SystemTime>; 3],
@@ -146,6 +165,18 @@ impl Scanner {
         for (p, len) in files {
             changed |= self.scan_file(p, len, |s, line| s.claude_line(line));
         }
+        if let Some(root)=&self.codex_dir {
+            let mut files=Vec::new();
+            for folder in ["sessions","archived_sessions"] { jsonl_files(&root.join(folder),&mut files); }
+            for (p,len) in files {
+                let offset=self.offsets.get(&p).copied().unwrap_or(0);
+                if offset==len { continue }
+                let mut file=self.codex_files.remove(&p).unwrap_or_default();
+                if offset>len { file=CodexFile::default(); }
+                changed|=self.scan_file(p.clone(),len,|s,line|s.codex_line(&mut file,line));
+                self.codex_files.insert(p,file);
+            }
+        }
         let brain = self.agy_dir.join("brain");
         if brain.is_dir() {
             let mtime = |name: &str| std::fs::metadata(self.agy_dir.join(name)).and_then(|m| m.modified()).ok();
@@ -162,6 +193,40 @@ impl Scanner {
             }
         }
         changed
+    }
+
+    fn codex_line(&mut self,file:&mut CodexFile,line:&[u8])->bool {
+        let Ok(s)=std::str::from_utf8(line) else { return false };
+        if !s.contains("\"token_count\"") {
+            if !s.contains("\"turn_context\"") && !s.contains("\"session_meta\"") { return false }
+            let Some(j)=Json::parse(s) else { return false };
+            if matches!(j.get("type").str(),Some("turn_context"|"session_meta")) {
+                let p=j.get("payload");
+                if let Some(cwd)=p.get("cwd").str() { file.cwd=cwd.into(); }
+                if let Some(model)=p.get("model").str() { file.model=model.into(); }
+            }
+            return false
+        }
+        let Some(j)=Json::parse(s) else { return false };
+        let p=j.get("payload");
+        if p.get("type").str()!=Some("token_count") { return false }
+        let Some(stamp)=j.get("timestamp").str() else { return false };
+        let Some(at)=clock::parse_iso(stamp) else { return false };
+        let usage=p.get("info").get("total_token_usage");
+        let input=usage.get("input_tokens").u64();
+        let cached=usage.get("cached_input_tokens").u64().min(input);
+        let total=[input-cached,usage.get("output_tokens").u64(),0,cached];
+        // 归档和分支重放前缀时也要推进各自的文件基线。
+        let delta=std::array::from_fn(|i|total[i].saturating_sub(file.cumulative[i]));
+        if delta==[0;4] { return false }
+        for (value,next) in file.cumulative.iter_mut().zip(total) { *value=(*value).max(next); }
+        let mut h=DefaultHasher::new();
+        ("codex",stamp,total).hash(&mut h);
+        if !self.seen.insert(h.finish()) { return false }
+        let project=if file.cwd.is_empty() { "Codex".into() } else { self.project(&file.cwd) };
+        let model=format!("codex:{}",file.model.replace(['|','\r','\n'],"_"));
+        add(self.days.entry(clock::local_day(at)).or_default().entry((project,model)).or_default(),&delta);
+        true
     }
 
     /// 反重力对话 `conv` 里的一行：只算完成了的模型回复
@@ -272,7 +337,7 @@ fn is_agy(model: &str) -> bool {
 pub fn split(days: &Days, from: i32, to: i32, cache_read: bool) -> (u64, u64) {
     let (mut c, mut a) = (0, 0);
     for ((_, md), t) in days.range(from..=to).flat_map(|(_, m)| m) {
-        if is_agy(md) { a += total(t, cache_read) } else { c += total(t, cache_read) }
+        match agent(md) { Agent::Gemini=>a+=total(t,cache_read), Agent::Claude=>c+=total(t,cache_read), Agent::Codex=>{} }
     }
     (c, a)
 }
@@ -282,7 +347,7 @@ pub fn projects(days: &Days, from: i32, to: i32, cache_read: bool, mix: Mix) -> 
     let mut by: HashMap<&str, (u64, u64)> = HashMap::new();
     for ((p, md), t) in days.range(from..=to).flat_map(|(_, m)| m) {
         let e = by.entry(p).or_default();
-        if is_agy(md) { e.1 += total(t, cache_read) } else { e.0 += total(t, cache_read) }
+        match agent(md) { Agent::Gemini=>e.1+=total(t,cache_read), Agent::Claude=>e.0+=total(t,cache_read), Agent::Codex=>{} }
     }
     let mut v: Vec<(String, u64, u64)> = by.into_iter().filter(|(_, (c, a))| mix.pick(*c, *a) > 0).map(|(k, (c, a))| (k.to_string(), c, a)).collect();
     v.sort_by(|x, y| mix.pick(y.1, y.2).cmp(&mix.pick(x.1, x.2)).then_with(|| x.0.cmp(&y.0)));
@@ -318,6 +383,26 @@ pub fn level(n: u64, q: &[u64; 3]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_cumulative_replay_and_fork_share_prefix_without_cache_inflation() {
+        let dir=crate::config::temp_path();
+        let _cleanup=crate::config::TempDir(dir.clone());
+        for f in ["sessions","archived_sessions"] { std::fs::create_dir_all(dir.join(f)).unwrap(); }
+        let event=|sec,input,cached,out|format!(r#"{{"timestamp":"2026-12-01T12:00:0{sec}Z","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":{input},"cached_input_tokens":{cached},"output_tokens":{out}}}}}}}}}"#);
+        let prefix=format!("{}\n{}\n{}\n",r#"{"type":"turn_context","payload":{"cwd":"C:/tools/sample","model":"model"}}"#,event(1,100,80,5),event(2,100,80,5));
+        for f in ["sessions/a","archived_sessions/a","sessions/fork"] { std::fs::write(dir.join(f).with_extension("jsonl"),&prefix).unwrap(); }
+        let mut scanner=Scanner::new(dir.join("empty"),dir.join("missing"));
+        scanner.codex_dir=Some(dir.clone());
+        assert!(scanner.scan());
+        assert!(!scanner.scan());
+        std::fs::write(dir.join("sessions/fork.jsonl"),format!("{prefix}{}\n",event(3,160,110,15))).unwrap();
+        assert!(scanner.scan());
+        let day=*scanner.days.keys().next().unwrap();
+        assert_eq!(scanner.days[&day][&("sample".into(),"codex:model".into())],[50,15,0,110]);
+        assert_eq!(split(&scanner.days,day,day,true),(0,0));
+        assert_eq!(from_text(&to_text(&scanner.days)),scanner.days);
+    }
 
     fn reply(id: &str, ts: &str, out: u64) -> String {
         format!(
