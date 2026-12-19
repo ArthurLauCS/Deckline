@@ -359,6 +359,65 @@ impl Gfx {
         }
     }
 
+    /// 局部重绘用：EndDraw 之后、呈现之前，把这一帧整幅存进 `last`（尺寸或 DPI 变了就重建）。
+    /// 下一帧只重画脏区时先用它铺底，脏区以外与上一帧逐像素一致。
+    pub fn keep_frame(&self, last: &mut Option<(ID2D1Bitmap1, f32)>) -> Result<()> {
+        unsafe {
+            let target: ID2D1Bitmap1 = self.dc.GetTarget()?.cast()?;
+            let size = target.GetPixelSize();
+            let (dpi, _) = { let (mut x, mut y) = (0., 0.); self.dc.GetDpi(&mut x, &mut y); (x, y) };
+            if !last.as_ref().is_some_and(|(b, d)| b.GetPixelSize() == size && *d == dpi) {
+                let props = D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                    dpiX: dpi,
+                    dpiY: dpi,
+                    ..Default::default()
+                };
+                *last = Some((self.dc.CreateBitmap(size, None, 0, &props)?, dpi));
+            }
+            last.as_ref().unwrap().0.CopyFromBitmap(None, &target, None)
+        }
+    }
+
+    /// 局部重绘：在 BeginDraw 之前调用。用上一帧铺满当前后台缓冲，再把之后的绘制限制在 `dirty`（DIP）以内。
+    /// 上一帧尺寸或 DPI 与当前目标不符时返回 false，调用方改画整帧。成功时须在 EndDraw 前调用 `PopLayer`。
+    pub fn begin_dirty(&self, last: &Option<(ID2D1Bitmap1, f32)>, dirty: &[D2D_RECT_F]) -> Result<bool> {
+        unsafe {
+            let Some((frame, dpi)) = last else { return Ok(false) };
+            let target: ID2D1Bitmap1 = self.dc.GetTarget()?.cast()?;
+            let (mut x, mut y) = (0., 0.);
+            self.dc.GetDpi(&mut x, &mut y);
+            if frame.GetPixelSize() != target.GetPixelSize() || *dpi != x || dirty.is_empty() { return Ok(false) }
+            target.CopyFromBitmap(None, frame, None)?;
+            let factory = self.dc.GetFactory()?;
+            let rects = dirty.iter().map(|r| factory.CreateRectangleGeometry(r).and_then(|g| g.cast::<ID2D1Geometry>()).map(Some)).collect::<Result<Vec<_>>>()?;
+            let group: ID2D1Geometry = factory.CreateGeometryGroup(D2D1_FILL_MODE_WINDING, &rects)?.cast()?;
+            self.dc.BeginDraw();
+            let layer = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: D2D_RECT_F { left: -f32::MAX, top: -f32::MAX, right: f32::MAX, bottom: f32::MAX },
+                geometricMask: std::mem::ManuallyDrop::new(Some(group)),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_ALIASED,
+                maskTransform: windows_numerics::Matrix3x2::identity(),
+                opacity: 1.,
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            self.dc.PushLayer(&layer, None::<&ID2D1Layer>);
+            drop(std::mem::ManuallyDrop::into_inner(layer.geometricMask));
+            Ok(true)
+        }
+    }
+
+    /// 局部重绘的呈现：只把 `dirty`（像素）交给合成器更新，其余沿用上一帧。
+    pub fn present_dirty(&self, swap: &IDXGISwapChain1, dirty: &[RECT]) -> Result<()> {
+        unsafe {
+            self.dc.SetTarget(None);
+            let mut rects = dirty.to_vec();
+            let params = DXGI_PRESENT_PARAMETERS { DirtyRectsCount: rects.len() as u32, pDirtyRects: rects.as_mut_ptr(), pScrollRect: std::ptr::null_mut(), pScrollOffset: std::ptr::null_mut() };
+            swap.Present1(0, DXGI_PRESENT(0), &params).ok()
+        }
+    }
+
     /// EndDraw 之后调用：解绑并呈现交换链 `swap`（不等垂直同步）
     pub fn present(&self, swap: &IDXGISwapChain1) -> Result<()> {
         unsafe {
