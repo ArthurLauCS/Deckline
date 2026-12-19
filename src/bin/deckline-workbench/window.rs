@@ -1,5 +1,9 @@
 //! 文件和 Codex 分别在后台运行。接收回复时合批更新，静置时停止轮询。
 use crate::codex::Access as Permission;
+#[cfg(test)]
+use crate::codex::Client;
+#[cfg(not(test))]
+use crate::bridge::Client;
 use crate::{gfx::{Gfx, Surface}, history::{self, History}, reader::Reader, style::*};
 use std::{cell::RefCell, path::PathBuf, sync::mpsc::{self, Receiver}, time::Instant};
 use windows::{core::{w, Result, PWSTR}, Win32::{
@@ -7,6 +11,30 @@ use windows::{core::{w, Result, PWSTR}, Win32::{
     System::{Com::*, DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*},
     UI::{Controls::Dialogs::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 }};
+
+/// 规则 6：本栏是否独占所在窗口（单栏）。按分栏器的真实布局判断，不按宽度比例猜：
+/// 两栏合在一个窗口里并排时一律是双栏（分隔条拖得再偏也不限宽），左右对话分屏时每栏各占一个窗口才是单栏。
+fn single_column(hwnd:HWND)->bool { workspace::single_column(hwnd) }
+
+#[cfg(test)]
+fn publish_guard(agent:&str,id:&str,title:&str,dir:&std::path::Path,main:HWND,pane:HWND)->Option<crate::guard::Session> {
+    crate::guard::Session::publish(agent,id,title,dir,main.0 as isize,pane.0 as isize)
+}
+
+pub(crate) fn focus_guard(handle:isize)->bool {
+    let hwnd=HWND(handle as _);
+    unsafe {
+        let mut name=[0;64];
+        let n=GetClassNameW(hwnd,&mut name);
+        if !name[..n as usize].iter().copied().eq("DecklineGitPrompt".encode_utf16()) { return false }
+        let _=ShowWindow(hwnd,SW_RESTORE);
+        // 后台进程不一定能取得键盘焦点。此时仍把已确认身份的弹窗放到最前并闪烁。
+        let _=SetForegroundWindow(hwnd);
+        let _=SetWindowPos(hwnd,Some(HWND_TOPMOST),0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
+        let _=FlashWindowEx(&FLASHWINFO { cbSize:size_of::<FLASHWINFO>() as u32,hwnd,dwFlags:FLASHW_ALL,uCount:4,dwTimeout:0 });
+    }
+    true
+}
 
 const LOADED: u32 = WM_APP + 1;
 const OPEN: u32 = WM_APP + 2;
@@ -17,7 +45,23 @@ const PASTE:u32=WM_APP+6;
 const ADD:u32=WM_APP+7;
 const SYNC_BLOCKS:u32=WM_APP+8;
 const MEASURED:u32=WM_APP+9;
-const CLAUDE_EXIT:u32=WM_APP+10;
+const BACKEND_READY:u32=WM_APP+10;
+
+#[cfg(test)]
+struct BackendWake {
+    handle:usize,
+    session:crate::protocol::SessionId,
+}
+
+#[cfg(test)]
+impl crate::events::Wake for BackendWake {
+    fn ready(&self,generation:usize) {
+        unsafe {
+            let _=PostMessageW(Some(HWND(self.handle as _)),BACKEND_READY,WPARAM(self.session as usize),LPARAM(generation as isize));
+        }
+    }
+}
+
 const CLAUDE_HISTORY:u32=WM_APP+11;
 const REOPENED:u32=WM_APP+12;
 const RELAY_MENU:u32=WM_APP+13;
@@ -26,14 +70,21 @@ const SKILLS:u32=WM_APP+14;
 const COMMAND_KEY:u32=WM_APP+15;
 const CHANGES:u32=WM_APP+16;
 const COPY_DRAFT:u32=WM_APP+17;
+/// 原生多行输入框被鼠标按下（不论是否已有焦点）。父窗口据此收起覆盖式抽屉，输入框照常定位光标。
+pub(super) const EDIT_PRESS:u32=WM_APP+18;
+/// BTW 输入框按 Enter：只发给 BTW 的只读通道，与主输入框的 SUBMIT 分开。
+const BTW_SUBMIT:u32=WM_APP+19;
 const HEADER_INFO:usize=20;
 const PULSE:usize=87;
 const NEW_NOTICE:u32=WM_APP+93;
 mod commands;
 mod composer;
+mod steer;
 mod links;
 mod toolbar;
 mod tabs;
+mod drawer;
+mod btw;
 const REPLAY: usize = 1;
 const COMPOSER: f32 = 88.;
 
@@ -50,13 +101,11 @@ impl ListWheel {
     }
 }
 mod motion;
+mod working;
+mod pulse;
 mod start;
-// 新会话还没连上时、同一栏重排或重开时也不会指向别的事项。
-fn next_key() -> u64 {
-    use std::sync::atomic::{AtomicU64,Ordering};
-    static NEXT:AtomicU64=AtomicU64::new(1);
-    NEXT.fetch_add(1,Ordering::Relaxed)
-}
+use crate::protocol::next_key;
+
 enum Detail {
     Expand(usize,history::Output,Vec<history::Row>,bool),
     Copy(String),
@@ -93,11 +142,30 @@ struct ComposerState {
 
 struct App {
     card_stamp:std::cell::Cell<Option<workspace::relay::Stamp>>,
+    /// 底部协作条固定按钮的实测字宽，按 (字体, 字号, 语言) 缓存。
+    bar_cache:std::cell::Cell<Option<((usize,u32,bool),[f32;4])>>,
+    drawer:Option<drawer::Drawer>,
+    /// 规则 14–17：各会话的 BTW 记录（只在内存里）与 BTW 自己的输入框。
+    btw:std::collections::HashMap<u64,btw::Log>,
+    btw_edit:edit::Edit,
+    /// BTW 输入框当前装的是哪个会话的草稿。
+    btw_bound:u64,
+    /// 下一帧把键盘焦点交给 BTW 输入框。
+    btw_focus:bool,
     shown_request:std::cell::Cell<Option<u64>>,
+    /// 本帧正文末尾是否完整画出了工作提示。为真时底部状态条不再重复同样的文案和第二份动效。
+    work_shown:std::cell::Cell<bool>,
+    /// 规则 22：脉冲局部重绘的上一帧、失效区域与会动的位置。
+    pulse:pulse::Pulse,
+    /// 启动页上次按紧凑排版布局（矮窗或窄窗），点击与绘制共用。
+    starter_compact:std::cell::Cell<bool>,
     commands:commands::Menu,
     painted:Option<ComposerState>,
     motion:motion::Motion,
     directory:PathBuf,
+    /// 规则 28：稳定工作区身份。主工作树与实际目录相同；通用对话是 `<根>\<general>` 虚拟路径，
+    /// 与主工作树共用实际目录，但历史归属、关闭后命名和后台接回都按它区分。
+    space:PathBuf,
     git:bool,
     hwnd: HWND,
     side: usize,
@@ -119,6 +187,7 @@ struct App {
     answer: edit::Edit,
     replay: Option<std::vec::IntoIter<String>>,
     follow: bool,
+    drop_hover:bool,
     selecting: bool,
     nav_drag:bool,
     link_press:Option<links::Press>,
@@ -153,14 +222,22 @@ impl App {
         let surface = gfx.surface_at(hwnd, 1, 1, false)?;
         let draft=edit::Edit::new(hwnd,true)?;
         attachments::clipboard::hook(hwnd,draft.hwnd)?;
+        // 草稿框的占位提示由 clipboard::hook 绘制，它会避开输入法组字。
+        let search=edit::Edit::new(hwnd,false)?;
+        search.hint("在对话中查找 · Ctrl+F","Find in chat · Ctrl+F");
+        let answer=edit::Edit::new(hwnd,true)?;
+        answer.hint("输入自定义回答 · Enter 确认","Type your own answer · Enter to confirm");
+        let btw_edit=edit::Edit::new(hwnd,true)?;
+        btw_edit.hint("顺便问 · Enter 发送 · Esc 收起","Ask BTW · Enter to send · Esc to close");
         Ok(Self {
-            commands:Default::default(),motion:Default::default(),painted:None,shown_request:Default::default(),card_stamp:Default::default(),
-            chat:chat::Chat::new(&directory,side),git:crate::projects::repository(&directory),directory,sessions:Default::default(),
+            commands:Default::default(),motion:Default::default(),painted:None,shown_request:Default::default(),work_shown:Default::default(),pulse:Default::default(),starter_compact:Default::default(),card_stamp:Default::default(),bar_cache:Default::default(),drawer:None,
+            btw:Default::default(),btw_edit,btw_bound:0,btw_focus:false,
+            chat:chat::Chat::new(&directory,side),git:crate::projects::repository(&directory),space:directory.clone(),directory,sessions:Default::default(),
             hwnd, side, gfx, surface, fonts, size: (1,1), buffer_width:1, scale: 1.,
             reader:Reader::new(History::default()),name:String::new(),info:String::new(),header_info:None,
-            search: edit::Edit::new(hwnd,false)?, draft, files:Default::default(), replay: None, follow: false,
-            answer:edit::Edit::new(hwnd,true)?,
-            selecting:false,nav_drag:false,link_press:None,link_tip:None,closing_panel:None,
+            search, draft, files:Default::default(), replay: None, follow: false,
+            answer,
+            drop_hover:false,selecting:false,nav_drag:false,link_press:None,link_tip:None,closing_panel:None,
             seeking:false,loading:None,details:None,reopening:None,cancel:Default::default(),
         })
     }
@@ -179,13 +256,13 @@ impl App {
         let cancel = self.cancel.clone();
         let (tx,rx) = mpsc::channel();
         self.loading = Some(rx);
-        self.info = "正在读取本地记录…".into();
+        self.info = crate::language::tr("正在读取本地记录…","Reading local history…").into();
         let handle = hwnd.0 as usize;
         std::thread::spawn(move || {
             let t = Instant::now();
             let result = history::read(&path,&cancel).map(|h| {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
-                (h, format!("{name}   ·   {} ms", t.elapsed().as_millis()))
+                (h, format!("{name} · {} ms", t.elapsed().as_millis()))
             });
             if tx.send(result).is_ok() {
                 unsafe { let _ = PostMessageW(Some(HWND(handle as _)), LOADED, WPARAM(0), LPARAM(0)); }
@@ -214,14 +291,14 @@ impl App {
     fn trial(&mut self, hwnd: HWND) {
         if self.replay.take().is_some() {
             unsafe { let _ = KillTimer(Some(hwnd),REPLAY); }
-            self.info = "已停止本地回放".into();
+            self.info = crate::language::tr("已停止本地回放","Replay stopped").into();
             return
         }
         let (input,prompt)=match self.files.prepare(&self.draft.text()) {
             Ok(data)=>data,
             Err(e)=>{ self.info=e; self.draft.focus(false); return }
         };
-        if self.loading.is_some() { self.info = "记录打开后再试发".into(); return }
+        if self.loading.is_some() { self.info = crate::language::tr("记录打开后再试发","Wait for the history to open").into(); return }
         let mut chunks = Vec::new();
         for line in [
             "已收到本地试发的文字。这是预设回放，没有调用 AI。",
@@ -235,11 +312,11 @@ impl App {
             chunks.push("\n".into());
         }
         if unsafe { SetTimer(Some(hwnd),REPLAY,60,None) } == 0 {
-            self.info = "未能开始回放，请重试".into();
+            self.info = crate::language::tr("未能开始回放，请重试","Replay failed to start. Try again.").into();
             return
         }
         self.files=Default::default();
-        self.reader.begin_with_images(&prompt,"本地回放    /    示例回复",input.images);
+        self.reader.begin_with_images(&prompt,"本地回放 / 示例回复",input.images);
         self.replay = Some(chunks.into_iter());
         self.follow = true;
         self.info.clear();
@@ -260,7 +337,11 @@ impl App {
     }
 
     fn composer(&self,h:f32) -> f32 {
-        if self.adjustable() { workspace::splitter::height(self.side,h) } else { COMPOSER }
+        if !self.adjustable() { return COMPOSER }
+        let preferred=workspace::splitter::height(self.side,h);
+        if self.chat.tasks.pending().is_some() || !unsafe { IsWindowVisible(self.draft.hwnd).as_bool() } { return preferred }
+        let lines=unsafe { SendMessageW(self.draft.hwnd,0xba,None,None).0 };
+        preferred.max((37.+lines.clamp(1,8) as f32*(self.fonts.metrics.body+6.)).min(h*0.4))
     }
 
     fn shows_reply(&self)->bool {
@@ -268,13 +349,111 @@ impl App {
             && !self.chat.tasks.open() && !self.files.open() && !self.reader.overlay_open()
     }
 
+    /// 阶段 1 规则 7：视口是否真的到了新内容。有未读起点（用户看过这条会话、知道读到哪里）时要看到起点这一行，
+    /// 用户正在上翻读旧内容时为否，新回复不会被误判为已读；没有起点（从没看过这条会话）时正文一显示即算看到。
+    pub(super) fn sees_unread(&self)->bool {
+        let rows=self.reader.history.rows.len();
+        match self.chat.unread_from {
+            Some(r) if r<rows=>self.reader.last_seen_row().is_some_and(|last|last>=r),
+            _=>true,
+        }
+    }
+
+    /// 阶段 1 规则 7：把这条会话记为已读。返回是否刚记为已读。
+    /// 有未读起点（用户看过这条会话、知道读到哪里）时，要用户真正滚到底部看完最新内容才算；刚定位到第一条未读
+    /// （超过一屏的新内容）时不清，用户往上翻仍能看到「回到未读」；显式离开时另由 leave_unread 处理。
+    /// 没有起点（从没看过这条会话）时以实际看到正文为准，正文一显示即算。
+    pub(super) fn acknowledge(&mut self)->bool {
+        // 接回后台任务、正文还在重放或未读起点尚未放回时不判断，免得先清标记、后放起点。
+        if self.chat.replaying || self.chat.pending_unread.is_some() { return false }
+        // 跟随到底的阅读器在用户离开期间已滚过第一条未读（跨项目从侧栏直达、窗口回到前台、生成中途切回）：
+        // 先定位到第一条未读，不把末屏当作看过。
+        if self.shows_reply() && self.skipped_unread() { self.revisit(); return false }
+        let start=self.chat.unread_from.is_some_and(|r|r<self.reader.history.rows.len());
+        if !self.chat.unread || !self.shows_reply() || start && !self.reader.sees_end() { return false }
+        self.chat.unread=false;
+        self.chat.unread_seen=false;
+        workspace::seen(self.chat.key);
+        true
+    }
+
+    /// 阶段 1 规则 7：回到有新回复的会话（切回页签、切回项目、窗口恢复显示、从本地预览返回）。离开前停在末尾的
+    /// 从第一条未读接着看；离开前上翻过的保持原处，由顶部「回到未读」带回。这里只定位，不清未读。
+    pub(super) fn revisit(&mut self) {
+        if !self.follow { return }
+        let Some(row)=self.unread_start() else { return };
+        self.reader.jump(row);
+        self.follow=false;
+    }
+
+    /// 阶段 1 规则 7：第一条未读所在行。已标为未读，或长回复仍在生成、用户离开期间已记下起点（尚未标为未读）时都算。
+    pub(super) fn unread_start(&self)->Option<usize> {
+        if !self.chat.unread && !self.chat.busy { return None }
+        self.chat.unread_from.filter(|&r|r<self.reader.history.rows.len())
+    }
+
+    /// 阶段 1 规则 7：用户没看到第一条未读，阅读器却因跟随到底已经越过它（起点在视口上方）。
+    fn skipped_unread(&self)->bool {
+        if !self.follow || self.chat.unread_seen { return false }
+        self.unread_start().is_some_and(|r|self.reader.passed(r))
+    }
+
+    /// 阶段 1 规则 7：接回后台任务的会话，等 Host 重放完正文再放回保存的阅读位置与未读起点，不被重放拉到底。
+    pub(super) fn settle_replayed(&mut self) {
+        let c=&mut self.chat;
+        if c.replaying || c.cold || c.loading { return }
+        if c.position.is_none() && c.pending_unread.is_none() { return }
+        if workspace::restore::settle(c,&mut self.reader) { self.follow=false; }
+    }
+
+    /// 阶段 1 规则 7：用户正在看的位置在第一条未读之上，顶部显示「回到未读」。
+    pub(super) fn unread_hint(&self)->bool {
+        self.unread_start().is_some() && self.shows_reply() && !self.sees_unread()
+    }
+
+    /// 点「回到未读」：跳到第一条未读。看完到底或离开时才记为已读。
+    pub(super) fn back_to_unread(&mut self)->bool {
+        let Some(row)=self.chat.unread_from.filter(|&r|r<self.reader.history.rows.len()) else { return false };
+        self.reader.jump(row);
+        self.follow=false;
+        self.chat.unread_seen=true;
+        workspace::restore::changed();
+        true
+    }
+
+    /// 阶段 1 规则 7：记下未读起点（已有更早的起点时保留）。用户还没看过这条会话时不猜。
+    pub(super) fn mark_unread_start(&mut self) {
+        if self.chat.unread_from.is_some() || self.chat.seen_rows==0 { return }
+        let rows=if self.chat.active { self.reader.history.rows.len() } else { self.chat.parked.history.rows.len() };
+        if self.chat.seen_rows<rows { self.chat.unread_from=Some(self.chat.seen_rows); }
+    }
+
+    /// 阶段 1 规则 7：记下真实看到的位置（只增不减）。生成中的末行还会继续变长，不算看完，
+    /// 新回复的第一段即使续写在这一行里也会落在未读分割线之后。
+    /// 长段落只露出开头时，这一行后面的内容不算看过。
+    fn note_seen(&mut self) {
+        let rows=self.reader.history.rows.len();
+        let Some(last)=self.reader.last_seen_row() else { return };
+        let seen=if self.chat.busy { (last+1).min(rows.saturating_sub(1)) } else { last+1 };
+        let seen=if self.reader.last_row_whole() { seen } else { seen.min(last) };
+        self.chat.seen_rows=self.chat.seen_rows.min(rows).max(seen);
+        // 第一条未读这一行真的出现在视口里：之后用户显式离开即算读过。跟随到底时只看到末屏，不算看过起点。
+        if self.chat.unread_from.is_some_and(|r|self.reader.shows_row(r)) { self.chat.unread_seen=true; }
+    }
+
     fn draw(&mut self, hwnd: HWND) -> Result<()> {
         self.reader.set_image_window(hwnd);
         self.reopen_if_needed();
-        if self.chat.unread && self.shows_reply() && workspace::reading(hwnd,&self.chat) {
-            self.chat.unread=false;
-            workspace::seen(self.chat.key);
+        self.settle_replayed();
+        workspace::relay::release_archived(self);
+        self.prime_settings();
+        // 阶段 1 规则 7：只有真实在看（前台、正文可见）时才记录读到哪一行；视口到了新内容才算已读。未读分割线随会话画出。
+        if self.shows_reply() && workspace::reading(hwnd,&self.chat) && !self.chat.replaying && self.chat.pending_unread.is_none() {
+            self.acknowledge();
+            self.note_seen();
         }
+        self.reader.unread_row=self.chat.unread_from;
+        self.reader.unread_hint=self.unread_hint();
         if !self.chat.menu && !self.reader.refresh.is_empty() { self.refresh_detail(hwnd); }
         let mut rc = RECT::default();
         unsafe { GetClientRect(hwnd,&mut rc)?; }
@@ -296,8 +475,12 @@ impl App {
         self.reader.nav_preference=workspace::questions(self.side).or(self.reader.nav_preference);
         let left=self.input_left(w);
         self.place_header(w,dpi as u32)?;
+        // 集中确认条展开时正文让出同样高度，说明与按钮不压在正文上。
+        self.reader.header=self.header_height()+self.pending_height();
         if self.chat.active && !self.chat.menu && !self.chat.stopping && !self.files.open() && !self.chat.meter.open() {
-            self.chat.tasks.present_question(&self.answer);
+            if !commands::composing(self.draft.hwnd) && !commands::composing(unsafe { GetFocus() }) {
+                self.chat.tasks.present_question(&self.answer);
+            }
         }
         let strip=self.file_bar();
         let bar=self.task_bar()+strip;
@@ -316,12 +499,22 @@ impl App {
         self.gfx.bind(&swap,dpi)?;
         let (gfx,fonts)=(self.gfx.clone(),self.fonts.clone());
         let dc = &gfx.dc;
-        unsafe { dc.BeginDraw(); dc.Clear(Some(&color(PAL.bg))); }
-        let p = Paint { gfx:&gfx,fonts:&fonts,press:self.motion.depth() };
         let reveal=if self.chat.meter.open() { 0. } else { self.motion.page_offset() };
+        // 规则 22：脉冲触发的这一帧只重画会动的位置，其余沿用上一帧。
+        let dirty=self.pulse.take(size,self.buffer_width,self.scale,dragging || reveal>0.);
+        let partial=match &dirty { Some((clip,_))=>gfx.begin_dirty(&self.pulse.frame,clip)?, None=>false };
+        if !partial { unsafe { dc.BeginDraw(); dc.Clear(Some(&color(PAL.bg))); } }
+        let p = Paint { gfx:&gfx,fonts:&fonts,press:self.motion.depth() };
+        if partial { p.fill(0.,0.,w,h,PAL.bg); }
+        #[cfg(test)]
+        if partial { self.pulse.partial_frames+=1; }
+        let mut areas=vec![[0.,0.,w,tabs::TOP]];
         if reveal>0. {
             unsafe { dc.SetTransform(&windows_numerics::Matrix3x2::translation(0.,(12.*reveal).round())); }
         }
+        self.work_shown.set(false);
+        let work=self.work_now(Instant::now());
+        self.reader.set_work(if work.is_some() { working::ROW } else { 0. });
         let result = if self.chat.menu {
             self.sessions(&p,w,h);
             Ok(())
@@ -330,22 +523,41 @@ impl App {
         } else if let Some(reader)=self.chat.tasks.reader() {
             reader.draw_rows(&p,w,h-composer-bar)
         } else if question>0. {
+            self.reader.single=single_column(self.hwnd);
             self.reader.draw(&p,w,h-composer-bar-question)?;
             self.chat.tasks.draw_question(&p,w,h-composer-bar-FOOT-question,question)
         } else if let Some(bounds)=self.starter(w,h) {
             self.draw_starter(&p,bounds);
             Ok(())
         } else {
-            let result=self.reader.draw(&p,w,h-composer-bar-self.feedback_height());
-            if result.is_ok() && self.chat.active && self.chat.busy && !self.chat.stopping && self.chat.tasks.pending().is_none()
-                && let Some(started)=self.chat.started {
-                self.reader.waiting(&p,started.elapsed().as_secs_f32(),motion::enabled());
+            workspace::relay::apply_retags(self);
+            self.sync_drawer();
+            // 有回执的会话：协作记录、成员状态、语言或主题没变时沿用上次的映射，不再每帧遍历收集。
+            let view=(!self.reader.receipts.is_empty() || !self.reader.relay_actions.is_empty())
+                .then(||(self.chat.relay.display_key(),self.reader.receipts.len(),self.reader.relay_actions.len()));
+            if view!=self.reader.view_key {
+                self.reader.receipt_states=if self.reader.receipts.is_empty() { Default::default() } else { self.chat.relay.receipt_states(&self.reader.receipts) };
+                self.reader.action_states=if self.reader.relay_actions.is_empty() { Default::default() } else { self.chat.relay.action_states(&self.reader.relay_actions) };
+                self.reader.view_key=view;
+            }
+            let drawer=self.drawer_frame(w,h-composer-FOOT-bar-self.feedback_height());
+            let docked=drawer.filter(|f|f.docked).map_or(w,|f|f.x);
+            self.reader.single=single_column(self.hwnd);
+            let result=self.reader.draw(&p,docked,h-composer-bar-self.feedback_height());
+            if result.is_ok() && self.chat.active && let Some(work)=&work && let Some((x,y,width))=self.reader.work_line() {
+                // 覆盖式抽屉压住工作行时，只按露出的宽度排字；露出不足一条简写时视为看不见，由状态条接管。
+                let width=working::visible_width(x,y,width,drawer);
+                if width>=working::MIN_VISIBLE {
+                    self.draw_work(&p,work,x,y,width);
+                    self.work_shown.set(true);
+                    areas.push([x,y,width,working::ROW]);
+                }
             }
             result
         };
         if reveal>0. {
             unsafe { dc.SetTransform(&windows_numerics::Matrix3x2::identity()); }
-            p.veil(0.,HEADER,w,h-HEADER-composer-FOOT,0.,PAL.bg,0.62*reveal);
+            p.veil(0.,self.header_height(),w,h-self.header_height()-composer-FOOT,0.,PAL.bg,0.62*reveal);
         }
         if result.is_ok() && !self.files.open() && !self.chat.menu && !self.chat.tasks.open() && !self.chat.meter.open() { self.follow = self.reader.following(); }
         let f = &fonts;
@@ -354,25 +566,36 @@ impl App {
         let pending=if self.chat.stopping { None } else { self.chat.tasks.pending() };
         let searching=focus==self.search.hwnd;
         self.toolbar(&p,w);
+        if let Some(frame)=self.drawer_frame(w,h-composer-FOOT-bar-self.feedback_height()) {
+            let hover=self.motion.hovered();
+            if let Some(d)=&mut self.drawer {
+                d.draw(&p,&frame,hover)?;
+                if d.sliding() { self.motion.start(hwnd); }
+            }
+            self.place_btw(dpi as u32,Some(frame))?;
+        } else { self.place_btw(dpi as u32,None)?; }
+        self.draw_pending(&p,w);
         let y = h-composer-FOOT;
         if self.feedback_height()>0. {
             self.draw_card(&p,w,y-bar-toolbar::FEEDBACK);
             self.status_line(&p,w,y-bar-toolbar::FEEDBACK);
+            areas.push([0.,y-bar-self.feedback_height(),w,self.feedback_height()]);
         }
         if bar>strip {
             self.chat.tasks.bar(&p,y-bar,w);
         }
-        if strip>0. { self.files.bar(&p,y-strip,w); }
+        if strip>0. { self.files.bar(&p,y-strip,w,hwnd); }
         p.fill(0.,y,w,composer,PAL.panel);
         p.fill(0.,y,w,1.,PAL.line);
         if self.adjustable() {
             let tone=if workspace::splitter::active(workspace::splitter::Handle::Input(self.side)) { PAL.link } else { PAL.track };
-            p.fill(w*0.5-18.,y-1.,36.,3.,tone);
+            // 手柄画在分隔线下方，不切入上方的协作或排队文字。
+            p.round(w*0.5-18.,y+2.,36.,3.,1.5,tone);
         }
         if answering {
             self.chat.tasks.controls(&p,w,y,&input);
         } else {
-            if left>0. && !live { p.label(16.,y+16.,left-20.,crate::language::tr("本地试发","Offline preview"),&f.bold,PAL.muted); }
+            if left>0. && !live { p.line(16.,y+14.,left-20.,crate::language::tr("本地试发","Offline preview"),&f.single_bold,PAL.muted); }
             p.field(left+20.,y+9.,w-left-input.width-54.,composer-18.,focus==self.draft.hwnd);
             if focus==self.draft.hwnd { self.motion.focus(&p,left+28.,y+composer-10.,w-left-input.width-70.); }
             self.draw_input(&p,&input);
@@ -380,40 +603,37 @@ impl App {
         p.fill(0.,h-FOOT,w,FOOT,PAL.panel);
         p.fill(0.,h-FOOT,w,1.,PAL.line);
         let his = &self.reader.history;
-        let stats = if his.calls==0 {
-            format!("{} 条提问     {} 项操作",his.questions.len(),his.operations)
-        } else if his.operations>0 {
-            format!("{} 条提问     {} 项操作     {} 次调用",his.questions.len(),his.operations,his.calls)
-        } else { format!("{} 条提问     {} 次调用     {} 次配对", his.questions.len(),his.calls,his.paired) };
+        let stats=offline_stats(his.questions.len(),his.operations,his.calls,his.paired);
         let live_status=if self.feedback_height()>0. { String::new() } else { pending.unwrap_or_else(||self.chat.display_status()).to_owned() };
         let reading=self.files.panel(&mut self.chat.tasks).unwrap_or(&mut self.reader);
-        let tip = if reading.history.cache_error { "正文缓存读取失败，请重新打开记录".into() } else if reading.searching() { crate::language::tr("正在搜索…","Searching…").into() } else if !self.info.is_empty() { self.info.clone() } else if reading.history.invalid > 0 { format!("已跳过 {} 行损坏记录",reading.history.invalid) }
+        let tip = if reading.history.cache_error { crate::language::tr("正文缓存读取失败，请重新打开记录","Cached text failed to load. Reopen the chat.").into() } else if reading.searching() { crate::language::tr("正在搜索…","Searching…").into() } else if !self.info.is_empty() { self.info.clone() } else if reading.history.invalid > 0 { format!("{} {}",crate::language::tr("已跳过损坏记录","Skipped damaged lines:"),reading.history.invalid) }
             else if searching { String::new() }
             else if live { live_status }
-            else if self.replay.is_some() { if self.follow { "正在回放示例回复".into() } else { "后台回放中".into() } }
+            else if self.replay.is_some() { if self.follow { crate::language::tr("正在回放示例回复","Replaying sample reply").into() } else { crate::language::tr("后台回放中","Replaying in background").into() } }
             else { String::new() };
         let color=if reading.history.invalid==0 { PAL.muted } else { PAL.neg };
         let search=reading.search_count();
-        if !self.chat.menu && !self.chat.meter.open() && let Some((index,total))=search {
+        if self.sessions.search_open && let Some((index,total))=search {
             let (x,right)=search_area(w,live);
-            if live { self.meter_footer(&p,w,h,"",PAL.muted,""); }
             for (l,mark) in [(x,"↑"),(right-32.,"↓")] {
-                p.button(l,h-28.,32.,24.,false);
-                p.paragraph(rect(l,h-28.,32.,24.),mark,&f.action,PAL.link);
+                p.button(l,42.,32.,24.,false);
+                p.paragraph(rect(l,42.,32.,24.),mark,&f.action,PAL.link);
             }
-            let label=if total==0 { "未找到".into() } else { format!("{index} / {total}") };
-            p.paragraph(rect(x+32.,h-28.,right-x-64.,24.),&label,&f.caption,PAL.text);
-        } else if self.chat.menu {
-            p.label(16.,h-26.,w-32.,&tip,&f.small,color);
+            p.paragraph(rect(x+32.,42.,right-x-64.,24.),&format!("{index} / {total}"),&f.caption,PAL.text);
+        }
+        if self.chat.menu {
+            p.line(16.,h-28.,w-32.,&tip,&f.single,color);
         } else if !live && !self.info.is_empty() && w<900. {
-            p.label(16.,h-26.,w-32.,&self.info,&f.small,PAL.text);
+            p.line(16.,h-28.,w-32.,&self.info,&f.single,PAL.text);
         } else if live {
             self.meter_footer(&p,w,h,&tip,color,"");
+            // 规则 22：运行中底栏的计时按秒变化，记为会动的位置，跨秒时只重画这一条。
+            if self.chat.busy { areas.push([0.,h-FOOT,w,FOOT]); }
         } else if w<590. {
-            p.label(16.,h-26.,w-32.,if self.replay.is_some() || searching || reading.searching() { &tip } else { &stats },&f.small,color);
+            p.line(16.,h-28.,w-32.,if self.replay.is_some() || searching || reading.searching() { &tip } else { &stats },&f.single,color);
         } else {
-            p.label(16.,h-26.,278.,&stats,&f.small,PAL.muted);
-            p.label(292.,h-26.,w-304.,&tip,&f.small,color);
+            p.line(16.,h-28.,278.,&stats,&f.single,PAL.muted);
+            p.line(292.,h-28.,w-304.,&tip,&f.single,color);
         }
         if self.chat.meter.open() || self.closing_panel.is_some() { self.draw_meter(&p,w,h); }
         if self.body_visible() && let Some(item)=&self.link_tip {
@@ -421,8 +641,17 @@ impl App {
         }
         self.draft.scroll_mark(&p);
         self.answer.scroll_mark(&p);
-        self.motion.paint_hover(&p);
+        // 顶栏的标签和按钮自己画悬停底色，这里只补按压，避免两层悬停叠影。
+        if self.motion.hovered().is_some_and(|a|a[1]<self.header_height()) { self.motion.paint_press(&p); } else { self.motion.paint_hover(&p); }
         self.draw_commands(&p,w,h);
+        if self.drop_hover {
+            p.fill(0.,0.,w,3.,PAL.link);
+            p.fill(0.,h-3.,w,3.,PAL.link);
+            p.fill(0.,0.,3.,h,PAL.link);
+            p.fill(w-3.,0.,3.,h,PAL.link);
+            p.bubble(w*0.5-112.,HEADER+12.,224.,38.,6.);
+            p.paragraph(rect(w*0.5-112.,HEADER+12.,224.,38.),crate::language::tr("松开添加附件","Drop to attach"),&self.fonts.caption,PAL.link);
+        }
         if !self.draw_header_info(&p,w) {
             self.control_tip(&p,w,h);
             self.tab_tip(&p,w);
@@ -432,26 +661,36 @@ impl App {
             p.fill(0.,0.,if dragging { 2. } else { 1. },h,if dragging { PAL.link } else { PAL.line });
             p.fill(1.,h*0.5-22.,2.,44.,if dragging { PAL.link } else { PAL.track });
         }
-        unsafe { dc.EndDraw(None,None)?; }
+        if partial { unsafe { dc.PopLayer(); } }
+        let ended=unsafe { dc.EndDraw(None,None) };
+        if ended.is_err() || result.is_err() || !self.keeps_frame() { self.pulse.frame=None; }
+        ended?;
         result?;
-        self.gfx.present(&swap)?;
+        if self.pulse.frame.is_some() || self.keeps_frame() { self.gfx.keep_frame(&mut self.pulse.frame)?; }
+        areas.extend(self.reader.live.iter().copied());
+        // 第一块是标签行，只随动效相位变化；其余位置都带按秒变化的文字。
+        self.pulse.seconds=areas[1..].to_vec();
+        self.pulse.areas=areas;
+        match &dirty { Some((_,rects)) if partial=>self.gfx.present_dirty(&swap,rects)?, _=>self.gfx.present(&swap)? }
         self.painted=Some(self.controls_state(y));
         Ok(())
     }
 
     fn read_detail(&mut self, hwnd: HWND, index: usize, copying: bool, refresh: bool) {
+        // 流式中的派单折叠块只在需要原文时同步一次。
+        self.reader.history.flush_protocol();
         let Some(output) = self.reader.history.outputs.get(&index).cloned() else {
             let text=copy_rows(self.reader.history.rows[index].details.as_deref().unwrap_or_default());
-            self.info=if copy(hwnd,&text).is_ok() { "已复制操作和输出" } else { "复制失败，请重试" }.into();
+            self.info=if copy(hwnd,&text).is_ok() { crate::language::tr("已复制操作和输出","Copied action and output") } else { crate::language::tr("复制失败，请重试","Copy failed. Try again.") }.into();
             return
         };
         if copying && let Some(text)=output.original() {
-            self.info=if copy(hwnd,text).is_ok() { "已复制提问原文" } else { "复制失败，请重试" }.into();
+            self.info=if copy(hwnd,text).is_ok() { crate::language::tr("已复制提问原文","Copied original prompt") } else { crate::language::tr("复制失败，请重试","Copy failed. Try again.") }.into();
             return
         }
         let (tx,rx) = mpsc::channel();
         self.details = Some(rx);
-        if !refresh { self.info = if output.original().is_some() { "正在展开原文…" } else { "正在读取工具输出…" }.into(); }
+        if !refresh { self.info = if output.original().is_some() { crate::language::tr("正在展开原文…","Expanding original…") } else { crate::language::tr("正在读取工具输出…","Reading tool output…") }.into(); }
         let handle = hwnd.0 as usize;
         std::thread::spawn(move || {
             let detail = output.load().map(|rows| if copying { Detail::Copy(copy_rows(&rows)) } else { Detail::Expand(index,output,rows,refresh) });
@@ -469,15 +708,20 @@ impl App {
     }
 
     fn control_at(&self,w:f32,h:f32,x:f32,y:f32)->Option<[f32;4]> {
-        if y<HEADER { return self.header_hit(w,x,y).map(|hit|self.header_layout(w).area(hit)) }
+        if y<self.header_height() { return self.header_hit(w,x,y).map(|hit|self.header_layout(w).area(hit)) }
+        if let Some((area,choice))=self.pending_hit(w,x,y) { return choice.map(|_|area) }
         let composer=self.composer(h);
+        if let Some(frame)=self.drawer_frame(w,self.drawer_bottom(h)) && frame.contains(x,y) {
+            return self.drawer.as_ref().and_then(|d|d.control(&frame,x,y))
+        }
         let contains=|&[l,t,width,height]:&[f32;4]|(l..l+width).contains(&x) && (t..t+height).contains(&y);
-        if y>=h-FOOT && self.body_visible() && self.reader.search_count().is_some() {
+        if (42. ..66.).contains(&y) && self.sessions.search_open && self.reader.search_count().is_some() {
             let (l,r)=search_area(w,self.chat.active);
-            if let Some(hit)=[[l,h-28.,32.,24.],[r-32.,h-28.,32.,24.]].into_iter().find(contains) { return Some(hit) }
+            if let Some(hit)=[[l,42.,32.,24.],[r-32.,42.,32.,24.]].into_iter().find(contains) { return Some(hit) }
         }
         if self.chat.active && !self.chat.menu && y>=h-FOOT {
-            return [[12.,h-28.,meter::model_end(w)-12.,24.],[w-meter::usage_width(w),h-28.,meter::usage_width(w)-12.,24.]].into_iter().find(contains)
+            return [[12.,h-28.,meter::model_end(w)-12.,24.],[w-meter::usage_width(w),h-28.,meter::usage_width(w)-12.,24.],
+                [meter::model_end(w),h-FOOT,w-meter::usage_width(w)-meter::model_end(w),FOOT]].into_iter().find(contains)
         }
         if self.chat.meter.open() { return self.meter_control(w,h,x,y) }
         if self.chat.menu && (HEADER..HEADER+48.).contains(&y) { return self.session_control(x,y).map(|v|v.0) }
@@ -487,8 +731,19 @@ impl App {
             return self.input_layout(w,input).hit(x,y).map(|v|v.1)
         }
         let status=input-self.file_bar()-self.task_bar();
+        let strip=input-self.file_bar();
+        if self.file_bar()>0. && (strip..input).contains(&y) {
+            return self.files.controls(w).into_iter().map(|[l,t,width,height]|[l,strip+t,width,height]).find(contains)
+        }
+        if self.task_bar()>0. && (status..strip).contains(&y) {
+            return self.chat.tasks.bar_controls(w).into_iter().map(|[l,t,width,height]|[l,status+t,width,height]).find(contains)
+        }
+        if self.feedback_height()>toolbar::FEEDBACK && (status-self.feedback_height()..status-toolbar::FEEDBACK).contains(&y) {
+            return self.card_control(w,status-toolbar::FEEDBACK,x,y)
+        }
         if self.feedback_height()>0. && y>=status-toolbar::FEEDBACK && y<status {
-            return self.peer_hit(w,status,x,y).map(|v|v.0)
+            if let Some((r,..))=self.send_controls(w,status).into_iter().find(|v|tabs::inside(v.0,x,y)) { return Some(r) }
+            return self.peer_hit(w,status,x,y).map(|v|v.0).or(Some([16.,status-toolbar::FEEDBACK,w-32.,toolbar::FEEDBACK]))
         }
         if !self.chat.menu && !self.chat.tasks.open() && !self.files.open() && self.starter(w,h).is_none()
             && let Some(hit)=self.reader.control_at(x,y) { return Some(hit) }
@@ -507,6 +762,31 @@ impl App {
         let ctrl = || unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
         if matches!(msg,WM_MOUSEWHEEL|WM_KEYDOWN|WM_SIZE|WM_KILLFOCUS|0x02a3) { self.link_tip=None; }
         if matches!(msg,WM_LBUTTONDOWN|WM_CAPTURECHANGED|WM_CANCELMODE|WM_MOUSEWHEEL|WM_SIZE) { self.link_press=None; }
+        if msg==WM_KEYDOWN && wp.0==0x42 && ctrl() && self.chat.active && !self.chat.menu {
+            self.toggle_btw();
+            unsafe { let _=InvalidateRect(Some(hwnd),None,false); }
+            return true
+        }
+        if msg==BTW_SUBMIT {
+            self.btw_submit();
+            return true
+        }
+        if msg==WM_TIMER && wp.0==btw::TIMER { return self.btw_poll() }
+        if msg==WM_KEYDOWN && wp.0==27 && self.drawer.as_ref().is_some_and(|d|d.owner==self.chat.key) {
+            self.close_drawer();
+            unsafe { let _=InvalidateRect(Some(hwnd),None,false); }
+            return true
+        }
+        if msg==WM_KEYDOWN && wp.0==27 && self.chat.compose.confirm.is_some() {
+            self.dismiss_interrupt();
+            unsafe { let _=InvalidateRect(Some(hwnd),None,false); }
+            return true
+        }
+        if msg==WM_KEYDOWN && wp.0==27 && self.sessions.pending.is_some() {
+            self.settle_pending(false);
+            unsafe { let _=InvalidateRect(Some(hwnd),None,false); }
+            return true
+        }
         if self.sessions.confirm.is_some() {
             if msg==WM_KEYDOWN && wp.0==27 { self.sessions.confirm=None; self.header_info=None; return true }
             if matches!(msg,0x02a3|WM_SIZE|WM_MOUSEWHEEL) || msg==WM_MOUSEMOVE && !self.chat.menu &&
@@ -523,6 +803,13 @@ impl App {
                     unsafe { SetTimer(Some(hwnd),PULSE,32,None); }
                 }
             }
+            WM_TIMER if wp.0==93=>{
+                if !self.selecting { unsafe { let _=KillTimer(Some(hwnd),93); } return false }
+                let mut pt=POINT::default();
+                unsafe { if GetCursorPos(&mut pt).is_err() || !ScreenToClient(hwnd,&mut pt).as_bool() { return false } }
+                let scale=self.scale;
+                return self.reading().is_some_and(|r|r.auto_drag(pt.x as f32/scale,pt.y as f32/scale))
+            }
             WM_TIMER if wp.0==PULSE=>{
                 let visible=motion::enabled() && unsafe { GetForegroundWindow()==GetAncestor(hwnd,GA_ROOT) && IsWindowVisible(hwnd).as_bool() };
                 self.sessions.pulses.retain(|_,(t,ask)|visible && t.elapsed().as_millis()<if *ask { 2400 } else { 400 });
@@ -534,28 +821,15 @@ impl App {
                 self.sessions.confirm=None;
                 return true
             }
+            commands::READY=>self.found_files(),
             ATTACHED => self.poll_files(),
             CLAUDE_HISTORY=>self.saved_ready(),
             REOPENED=>self.reopened(),
-            CLAUDE_EXIT=>{
-                for c in std::iter::once(&mut self.chat).chain(&mut self.sessions.others) {
-                    if c.key as usize==wp.0 && c.claude.as_ref().is_some_and(|s|s.generation==lp.0 as usize) && !c.disconnected && !c.asleep() {
-                        if c.busy {
-                            c.claude.as_mut().unwrap().exit_pending=true;
-                            return false
-                        }
-                        c.claude.as_mut().unwrap().sleep();
-                        if c.asleep() { c.status=crate::language::tr("已休眠，发送时恢复","Resumes on send").into(); }
-                        else {
-                            c.disconnected=true;
-                            c.status="Claude 已断开，请恢复或新建会话".into();
-                            workspace::record(hwnd,c,workspace::Change::Closed,&c.status);
-                        }
-                        workspace::notify();
-                        return true
-                    }
-                }
-                return false
+            BACKEND_READY=>{
+                let Some(c)=std::iter::once(&mut self.chat).chain(&mut self.sessions.others).find(|c|c.key as usize==wp.0) else { return false };
+                if c.disconnected || !c.claude.as_ref().is_some_and(|s|s.current(lp.0 as usize)) { return false }
+                c.woken=true;
+                return self.poll(hwnd)
             }
             MEASURED => {
                 let catalog=self.finish_catalog();
@@ -571,14 +845,35 @@ impl App {
                 self.loaded();
                 if self.replay.is_none() { unsafe { let _ = KillTimer(Some(hwnd),REPLAY); } }
             }
-            SUBMIT if self.chat.tasks.answering() => self.info="请点击确认按钮提交".into(),
+            SUBMIT if self.chat.tasks.answering() => self.info=crate::language::tr("请点击确认按钮提交","Click the confirm button to submit").into(),
             COMMAND_KEY if self.commands_visible()=>self.command_key(wp.0),
             SUBMIT if self.commands_visible()=>self.command_key(13),
+            // 顺便问草稿只发往 BTW，与主任务当前的审批、排队或停止状态无关。
+            SUBMIT if self.chat.active && !self.chat.menu && self.chat.compose.btw=>self.send_btw_draft(),
+            SUBMIT if self.compose_on()=>self.send_compose(),
             SUBMIT if self.chat.active && self.chat.busy=>self.send_busy(false),
             SUBMIT if !self.chat.active && self.replay.is_some() => {
-                self.info="本轮还在运行，草稿已保留".into();
+                self.info=crate::language::tr("本轮还在运行，草稿已保留","Turn still running. Draft kept.").into();
             }
             SUBMIT => self.submit(hwnd),
+            // 输入框是原生子窗口，点它不经过本窗口的鼠标消息；获得焦点时同样收起覆盖式抽屉。
+            WM_COMMAND if lp.0==self.btw_edit.hwnd.0 as isize && wp.0>>16==0x300=>{
+                if self.btw_bound==self.chat.key && !self.chat.temporary { workspace::restore::changed(); }
+                return false
+            }
+            WM_COMMAND if lp.0==self.draft.hwnd.0 as isize && wp.0>>16==0x100 => {
+                let (w,h)=(self.size.0 as f32/self.scale,self.size.1 as f32/self.scale);
+                if self.drawer_frame(w,self.drawer_bottom(h)).is_some_and(|f|!f.docked) { self.close_drawer(); return true }
+                return false
+            }
+            // 输入框已持有焦点时再点它不会有新的获得焦点通知，由输入框在按下时同步告知。
+            // BTW 输入框在抽屉里，点它不收起抽屉。
+            EDIT_PRESS if lp.0==self.btw_edit.hwnd.0 as isize => return false,
+            EDIT_PRESS => {
+                let (w,h)=(self.size.0 as f32/self.scale,self.size.1 as f32/self.scale);
+                if self.drawer_frame(w,self.drawer_bottom(h)).is_some_and(|f|!f.docked) { self.close_drawer(); return true }
+                return false
+            }
             WM_COMMAND if lp.0==self.draft.hwnd.0 as isize && wp.0>>16==0x300 => {
                 if self.chat.active && !self.chat.temporary { workspace::restore::changed(); }
                 self.sync_draft_badge();
@@ -594,6 +889,7 @@ impl App {
                 unsafe { let _=KillTimer(Some(hwnd),HEADER_INFO); }
                 return self.header_info.take().is_some()
             }
+            crate::guard::CHANGED=>return self.poll(hwnd),
             WM_TIMER if wp.0==chat::POLL => {
                 let changed=self.poll(hwnd);
                 if !self.chat.menu { self.refresh_detail(hwnd); }
@@ -605,11 +901,13 @@ impl App {
                 } else {
                     unsafe { let _ = KillTimer(Some(hwnd),REPLAY); }
                     self.replay = None;
-                    self.info = if self.follow { "回放完成".into() } else { "回放完成 · 未跟随".into() };
+                    self.info = if self.follow { crate::language::tr("回放完成","Replay finished").into() } else { crate::language::tr("回放完成 · 未跟随","Replay finished · Not following").into() };
                 }
             }
             WM_COMMAND if lp.0 == self.search.hwnd.0 as isize && wp.0>>16==0x300 => {
-                if let Some(reader)=self.reading() { reader.start_search(String::new()); }
+                let query=self.search.text();
+                if !query.is_empty() { self.follow=false; }
+                if let Some(reader)=self.reading() { reader.start_search(query); }
                 self.info.clear();
             }
             WM_COMMAND if wp.0>>16==0x100 => self.chat.meter.close(),
@@ -630,7 +928,7 @@ impl App {
                             }
                         }
                         Ok(Detail::Copy(text)) => {
-                            self.info = if copy(hwnd,&text).is_ok() { "已复制操作和输出" } else { "复制失败，请重试" }.into();
+                            self.info = if copy(hwnd,&text).is_ok() { crate::language::tr("已复制操作和输出","Copied action and output") } else { crate::language::tr("复制失败，请重试","Copy failed. Try again.") }.into();
                         }
                         Err(e) => self.info = e,
                     }
@@ -657,6 +955,15 @@ impl App {
                     self.scroll_tabs(w,steps as isize);
                     return true
                 }
+                // 抽屉上的滚轮只滚抽屉，不平移背后的代码块，也不交给命令面板。
+                if let Some(frame)=self.drawer_frame(w,self.drawer_bottom(h)) && frame.contains(pos.x as f32/self.scale,pos.y as f32/self.scale) {
+                    if msg==WM_MOUSEWHEEL && let Some(d)=&mut self.drawer { d.scroll(-((wp.0>>16) as i16 as f32/120.)*78.); }
+                    return true
+                }
+                if (msg==WM_MOUSEHWHEEL || wp.0&4!=0) && self.body_visible() {
+                    let delta=(wp.0>>16) as i16 as f32/120.*if msg==WM_MOUSEHWHEEL { 60. } else { -60. };
+                    if self.reader.pan_code(pos.y as f32/self.scale,delta) { return true }
+                }
                 if msg==WM_MOUSEHWHEEL { return false }
                 if self.command_wheel(w,h,pos.x as f32/self.scale,pos.y as f32/self.scale,(wp.0>>16) as i16) { return true }
                 let ticks = (wp.0 >> 16) as i16 as f32 / 120.;
@@ -675,9 +982,21 @@ impl App {
             }
             WM_LBUTTONDOWN => {
                 if self.chat.meter.open() { self.panel_click(hwnd,w,h,x,y); return true }
+                if self.closing_panel.take().is_some() { return true }
+                if let Some((_,choice))=self.pending_hit(w,x,y) {
+                    if let Some(close)=choice {
+                        self.settle_pending(close);
+                        self.show_header_info();
+                        workspace::restore::changed();
+                        workspace::notify();
+                    }
+                    return true
+                }
                 let top=h-composer-FOOT;
+                // 抽屉与正文共用同一个指针入口：抽屉内只给抽屉；覆盖时按在外面任何位置都先收起。
+                if self.drawer_pointer(hwnd,msg,lp) { return true }
                 if y>=top && y<h-FOOT && (self.chat.tasks.answering() || x>=w-245.) && self.painted!=Some(self.controls_state(top)) {
-                    self.info="任务状态已变化，请核对当前操作".into();
+                    self.info=crate::language::tr("任务状态已变化，请核对当前操作","Task changed. Check before acting.").into();
                     return true
                 }
                 let status=top-self.file_bar()-self.task_bar();
@@ -687,18 +1006,38 @@ impl App {
                 }
                 if self.feedback_height()>0. && (status-toolbar::FEEDBACK..status).contains(&y) {
                     if self.shown_request.get()!=self.request_target() {
-                        self.info="协作待办已变化，请核对后再点".into();
+                        self.info=crate::language::tr("协作待办已变化，请核对后再点","Team task changed. Check before clicking.").into();
+                        return true
+                    }
+                    if let Some((_,ctl,_))=self.send_controls(w,status).into_iter().find(|v|tabs::inside(v.0,x,y)) {
+                        self.click_send_control(ctl);
                         return true
                     }
                     if let Some((_,key))=self.peer_hit(w,status,x,y) {
+                        if let Some((local,_))=self.chat.local_request().filter(|v|v.0==key) {
+                            if let Some((_,handle,_))=&self.chat.git_wait {
+                                if self.chat.guard_label.as_ref().and_then(|s|s.pending_handle())!=Some(*handle) || !focus_guard(*handle) {
+                                    self.info=crate::language::tr("Git 确认已结束","Git confirmation ended").into();
+                                }
+                            } else { self.chat.tasks.show(local,&self.answer); }
+                            return true
+                        }
+                        if self.chat.display(false)==workspace::Change::Failed && self.chat.relay.can_resend() { self.resend_dispatch(); return true }
                         unsafe { let _=PostMessageW(Some(hwnd),RELAY_MENU,WPARAM(self.chat.key as usize),LPARAM(key as isize)); }
                     }
                     return true
                 }
                 self.info.clear();
                 unsafe { let _ = SetFocus(Some(hwnd)); }
-                if y < HEADER {
+                if y < self.header_height() {
                     use tabs::Hit;
+                    if self.sessions.search_open && (42. ..66.).contains(&y) && let Some((l,r))=self.search_buttons(w)
+                        && ((l..l+32.).contains(&x) || (r-32. ..r).contains(&x)) {
+                        let query=self.search.text();
+                        if let Some(reader)=self.reading() { reader.find(query,x<l+32.); }
+                        self.search.focus(false);
+                        return true
+                    }
                     match self.header_hit(w,x,y) {
                         Some(Hit::Tab(i))=>{
                             if !self.chat.active { self.switch(true); }
@@ -711,7 +1050,7 @@ impl App {
                         Some(Hit::Clear)=>self.hide_search(),
                         Some(Hit::More)=>{
                             if self.chat.menu { self.browse(hwnd,None); }
-                            self.commands.set(self.chat.key,"",true);
+                            self.commands.set(self.chat.key,"",true,self.chat.redirect());
                             self.draft.focus(false);
                         }
                         _=>{}
@@ -719,7 +1058,7 @@ impl App {
                 } else if self.chat.menu && y<h-FOOT-composer {
                     self.pick_session(hwnd,x,y,h);
                 } else if (h-FOOT-composer-self.file_bar() ..h-FOOT-composer).contains(&y) {
-                    self.click_file(x,w);
+                    self.file_action(x,y-(h-FOOT-composer-self.file_bar()),w);
                 } else if (h-FOOT-composer-self.file_bar()-self.task_bar() ..h-FOOT-composer).contains(&y) {
                     self.click_bar(x,w);
                 } else if self.chat.tasks.inline() && y<status && y>=status-self.chat.tasks.question_height(h) {
@@ -728,8 +1067,8 @@ impl App {
                 } else if y<h-FOOT-composer && (self.chat.tasks.open() && !self.chat.tasks.inline() || self.files.open()) {
                     if !self.choose_answer(x,y) && let Some(r)=self.files.panel(&mut self.chat.tasks) {
                         self.seeking=x>=w-14.;
-                        if self.seeking { r.seek(y); } else { self.selecting=r.down(x,y); }
-                        if self.selecting || self.seeking { unsafe { SetCapture(hwnd); } }
+                        if self.seeking { r.begin_seek(y); } else { self.selecting=r.down(x,y); }
+                        if self.selecting || self.seeking { unsafe { SetCapture(hwnd); if self.selecting { SetTimer(Some(hwnd),93,40,None); } } }
                     }
                 } else if y < h-FOOT-composer && !self.chat.tasks.inline() && self.starter(w,h).is_some() {
                     if let Some((i,_))=self.example_at(w,h,x,y) { self.insert_example(i); }
@@ -747,7 +1086,12 @@ impl App {
                         unsafe { SetCapture(hwnd); }
                         return true
                     }
+                    if self.reader.hint_at(x,y) && self.back_to_unread() { return true }
                     if self.reader.click_overlay(x,y) { self.follow=self.reader.following(); workspace::restore::changed(); return true }
+                    if let Some((index,action))=self.reader.relay_action_at(x,y) {
+                        self.relay_action(index,action);
+                        return true
+                    }
                     if let Some((task,peer))=self.reader.receipt_at(x,y) {
                         unsafe { let _=PostMessageW(Some(hwnd),RECEIPT,WPARAM(self.chat.key as usize),LPARAM((task*4+peer) as isize)); }
                         return true
@@ -757,12 +1101,12 @@ impl App {
                         return true
                     }
                     if let Some(code)=self.reader.code_at(x,y) {
-                        self.info=if code.is_empty() { "这段代码为空" } else if copy(hwnd,&code).is_ok() { "已复制整段代码" } else { "复制失败，请重试" }.into();
+                        self.info=if code.is_empty() { crate::language::tr("这段代码为空","This code block is empty") } else if copy(hwnd,&code).is_ok() { crate::language::tr("已复制整段代码","Copied code block") } else { crate::language::tr("复制失败，请重试","Copy failed. Try again.") }.into();
                         return true
                     }
                     self.follow = false;
                     self.seeking = x>=w-14.;
-                    if self.seeking { self.reader.seek(y); }
+                    if self.seeking { self.reader.begin_seek(y); }
                     else {
                         self.arm_link(x,y);
                         self.selecting = self.reader.down(x,y);
@@ -770,7 +1114,7 @@ impl App {
                             self.read_detail(hwnd,index,self.reader.copying,false);
                         }
                     }
-                    if self.selecting || self.seeking { unsafe { SetCapture(hwnd); } }
+                    if self.selecting || self.seeking { unsafe { SetCapture(hwnd); if self.selecting { SetTimer(Some(hwnd),93,40,None); } } }
                 } else if y<h-FOOT {
                     use composer::Input::*;
                     match self.input_layout(w,top).hit(x,y).map(|v|v.0) {
@@ -780,6 +1124,8 @@ impl App {
                         Some(Cancel)=>self.submit(hwnd),
                         Some(Main) if self.chat.menu=>self.browse(hwnd,None),
                         Some(Main) if self.chat.active && self.chat.tasks.pending().is_some()=>self.click_bar(32.,w),
+                        Some(Main) if self.chat.active && !self.chat.menu && self.chat.compose.btw=>self.send_btw_draft(),
+                        Some(Main) if self.compose_on()=>self.send_compose(),
                         Some(Main) if self.chat.active && self.chat.busy=>self.send_busy(true),
                         Some(Main)=>self.submit(hwnd),
                         Some(Stop)=>if !self.chat.stopping { self.submit(hwnd); },
@@ -791,11 +1137,6 @@ impl App {
                         None if self.chat.tasks.answering()=>self.chat.tasks.pick_approval(x,y-top,w),
                         None=>if x>self.input_left(w) { self.draft.focus(false); },
                     }
-                } else if !self.chat.menu && !self.chat.meter.open() && (h-28. ..h-4.).contains(&y)
-                    && let Some((l,r))=self.search_buttons(w) && ((l..l+32.).contains(&x) || (r-32. ..r).contains(&x)) {
-                    let query=self.search.text();
-                    self.follow=false;
-                    if let Some(reader)=self.reading() { reader.find(query,x<l+32.); }
                 } else if self.chat.active && !self.chat.menu {
                     let (model_end,usage)=(meter::model_end(w),meter::usage_width(w));
                     if (12. ..model_end).contains(&x) { self.open_meter(hwnd,meter::Tab::Models,false); }
@@ -818,6 +1159,7 @@ impl App {
             }
             WM_MOUSEMOVE if self.seeking => if let Some(r)=self.reading() { r.seek(y); }
             WM_MOUSEMOVE=>{
+                if self.drawer_pointer(hwnd,msg,lp) { return true }
                 if self.command_mouse(w,h,x,y,false) { return true }
                 if self.body_visible() && self.reader.divider(x,y) { unsafe { SetCursor(LoadCursorW(None,IDC_SIZEWE).ok()); } }
                 let hit=self.control_at(w,h,x,y);
@@ -831,7 +1173,7 @@ impl App {
                 return changed | self.hover_link(x,y) | self.motion.hover(hwnd,hit)
             }
             0x02a3=>{ self.commands.hover=None; self.reader.scroll_hot=false; self.motion.hover(hwnd,None); }
-            WM_SIZE=>{ self.motion.hover(hwnd,None); }
+            WM_SIZE=>{ self.motion.hover(hwnd,None); self.chat.meter.close(); self.closing_panel=None; }
             WM_LBUTTONUP | WM_CAPTURECHANGED | WM_CANCELMODE => {
                 self.motion.release();
                 if std::mem::take(&mut self.nav_drag) {
@@ -848,7 +1190,7 @@ impl App {
             WM_KEYDOWN if wp.0==9 && ctrl()=>self.cycle(unsafe { GetKeyState(VK_SHIFT.0 as i32)<0 }),
             WM_KEYDOWN => {
                 self.info.clear();
-                let page = (h-HEADER-FOOT-composer-self.chat.tasks.question_height(h)-self.task_bar()-self.file_bar()-40.).max(24.);
+                let page = (h-self.header_height()-FOOT-composer-self.chat.tasks.question_height(h)-self.task_bar()-self.file_bar()-40.).max(24.);
                 if self.chat.meter.open() && (wp.0==0x72 || wp.0==0x46 && ctrl()) { self.chat.meter.close(); }
                 if self.chat.meter.open() {
                     match wp.0 as u16 {
@@ -879,17 +1221,19 @@ impl App {
                     0x1b if self.chat.menu && !self.chat.loading => self.browse(hwnd,None),
                     0x4f if ctrl() => request_file(hwnd),
                     0x46 if ctrl() => self.show_search(),
+                    0x41 if ctrl()=>reader.select_all(),
                     0x43 if ctrl() => {
                         let s = reader.selected();
-                        self.info = if s.is_empty() { "请先选中文字" } else if copy(hwnd,&s).is_ok() { "已复制" } else { "复制失败，请重试" }.into();
+                        self.info = if s.is_empty() { crate::language::tr("请先选中文字","Select text first") } else if copy(hwnd,&s).is_ok() { crate::language::tr("已复制","Copied") } else { crate::language::tr("复制失败，请重试","Copy failed. Try again.") }.into();
                     }
-                    0x1b => { self.reader.start_search(String::new()); unsafe { let _ = SetFocus(Some(hwnd)); } }
+                    0x1b => { self.reader.start_search(String::new()); self.draft.focus(false); }
                     0x0d | 0x72 => {
                         if !panel { self.follow=false; }
                         reader.find(self.search.text(),unsafe { GetKeyState(VK_SHIFT.0 as i32)<0 });
                     }
                     0x24 => reader.jump(0),
-                    0x23 => { reader.tail(); if !panel { self.follow=true; } }
+                    // 用户自己按 End 跳到底：视为有意跳过，不再被拉回第一条未读。
+                    0x23 => { reader.tail(); if !panel { self.follow=true; self.chat.unread_seen=true; } }
                     0x21 => reader.scroll(-page),
                     0x22 => reader.scroll(page),
                     0x26|0x28 if ctrl() && !panel && !self.chat.menu=>reader.step_question(wp.0==0x28),
@@ -909,9 +1253,25 @@ impl App {
     }
 }
 
-fn search_area(w:f32,live:bool)->(f32,f32) {
-    if live { (meter::model_end(w)+8.,w-meter::usage_width(w)-8.) } else { (12.,w-12.) }
+/// 离线页脚的统计，按界面语言输出，统一用「 · 」分隔。
+fn offline_stats(questions:usize,operations:usize,calls:usize,paired:usize)->String {
+    use crate::language::tr;
+    let q=format!("{questions} {}",tr("条提问","prompts"));
+    if calls==0 { format!("{q} · {operations} {}",tr("项操作","actions")) }
+    else if operations>0 { format!("{q} · {operations} {} · {calls} {}",tr("项操作","actions"),tr("次调用","calls")) }
+    else { format!("{q} · {calls} {} · {paired} {}",tr("次调用","calls"),tr("次配对","paired")) }
 }
+
+#[test]
+fn offline_stats_use_single_separators_and_follow_the_language() {
+    assert_eq!(offline_stats(3,2,0,0),"3 条提问 · 2 项操作");
+    crate::language::set(true);
+    let en=offline_stats(3,0,4,1);
+    crate::language::set(false);
+    assert_eq!(en,"3 prompts · 4 calls · 1 paired");
+}
+
+fn search_area(w:f32,_live:bool)->(f32,f32) { (w-296.,w-144.) }
 
 fn copy(hwnd: HWND, text: &str) -> Result<()> {
     let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
@@ -955,6 +1315,7 @@ fn choose(hwnd: HWND) -> Option<PathBuf> {
 
 
 extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg==WM_DESTROY && !cfg!(test) { unsafe { let _=windows::Win32::System::Ole::RevokeDragDrop(hwnd); } }
     if msg==RECEIPT {
         workspace::relay::visit_history(hwnd,wp.0 as u64,lp.0 as usize/4,lp.0 as usize%4);
         return LRESULT(0)
@@ -966,7 +1327,7 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
             if msg==COPY_DRAFT { workspace::transfer(hwnd,side); }
             else if lp.0==0 { workspace::relay::open(hwnd); }
             else { workspace::relay::visit_peer(hwnd,lp.0 as u64); }
-        } else { workspace::feedback(hwnd,"请返回原对话再操作"); }
+        } else { workspace::feedback(hwnd,crate::language::tr("请返回原对话再操作","Return to the original chat first")); }
         return LRESULT(0)
     }
     if msg==WM_TIMER && wp.0==workspace::relay::TIMER {
@@ -974,6 +1335,19 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
         return LRESULT(0)
     }
     if workspace::splitter::event(hwnd,msg,lp) { return LRESULT(1) }
+    // 顶部提示盖住的区域截住按键，只收起提示，绝不把这次点击传给下面的确认条、标签或正文。
+    if matches!(msg,WM_LBUTTONDOWN|WM_LBUTTONDBLCLK|WM_RBUTTONDOWN|WM_RBUTTONUP|WM_MBUTTONDOWN) && with_app(hwnd,|a|{
+        let covered=a.header_info_hit(lp.0 as i16 as f32/a.scale,(lp.0>>16) as i16 as f32/a.scale);
+        if covered && msg!=WM_RBUTTONUP { a.header_info=None; unsafe { let _=InvalidateRect(Some(hwnd),None,false); } }
+        covered
+    })==Some(true) { return LRESULT(0) }
+    if let Some(handled)=with_app(hwnd,|a|a.drawer_pointer(hwnd,msg,lp)) && handled { return LRESULT(0) }
+    if msg==WM_RBUTTONUP && let Some(key)=with_app(hwnd,|a|{
+        (a.header_hit(a.size.0 as f32/a.scale,lp.0 as i16 as f32/a.scale,(lp.0>>16) as i16 as f32/a.scale)==Some(tabs::Hit::Changes)).then_some(a.chat.key)
+    }).flatten() {
+        let _=workspace::source_menu(hwnd,key);
+        return LRESULT(0)
+    }
     if msg==WM_RBUTTONUP && let Some(key)=with_app(hwnd,|a|{
         let hit=a.header_hit(a.size.0 as f32/a.scale,lp.0 as i16 as f32/a.scale,(lp.0>>16) as i16 as f32/a.scale)?;
         let (tabs::Hit::Tab(i)|tabs::Hit::Close(i))=hit else { return None };
@@ -990,6 +1364,11 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
             with_app(hwnd,|a|a.event(hwnd,msg,wp,lp));
             item.apply(links::Action::Open);
         }
+        return LRESULT(0)
+    }
+    // 规则 14：正文有选区时右键是轻量菜单（顺便问 / 复制 / 引用到草稿）。链接、标签与抽屉的右键已在前面各自处理。
+    if msg==WM_RBUTTONUP && let Some((key,text))=with_app(hwnd,|a|a.selection_at(lp.0 as i16 as f32/a.scale,(lp.0>>16) as i16 as f32/a.scale)).flatten() {
+        let _=workspace::text_menu(hwnd,key,text,lp);
         return LRESULT(0)
     }
     if msg==WM_LBUTTONDOWN {
@@ -1010,11 +1389,18 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
             let (w,h)=(a.size.0 as f32/a.scale,a.size.1 as f32/a.scale);
             let hit=a.control_at(w,h,lp.0 as i16 as f32/a.scale,(lp.0>>16) as i16 as f32/a.scale);
             a.motion.push(hwnd,hit);
-            a.chat.meter.open()
+            a.chat.meter.open() || a.closing_panel.is_some()
         }).unwrap_or(false);
         if !popup && workspace::panes::click(hwnd,lp) { return LRESULT(0) }
     }
-    if msg==WM_LBUTTONDBLCLK { return LRESULT(0) }
+    if msg==WM_LBUTTONDBLCLK {
+        with_app(hwnd,|a|{
+            let (x,y)=(lp.0 as i16 as f32/a.scale,(lp.0>>16) as i16 as f32/a.scale);
+            if let Some(r)=a.reading() { r.multi_click(x,y); }
+            unsafe { let _=InvalidateRect(Some(hwnd),None,false); }
+        });
+        return LRESULT(0)
+    }
     unsafe {
         if msg==WM_SETFOCUS || msg==WM_COMMAND && wp.0>>16==0x100 {
             workspace::remember(hwnd,GetFocus());
@@ -1029,13 +1415,13 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     match wp.0 {
                         0 if !a.git=>{ a.info=crate::language::tr("当前目录不是 Git 仓库","Not a Git repository").into(); a.show_header_info(); let _=InvalidateRect(Some(hwnd),None,false); None }
                         0=>Some(None),
-                        1 if !a.chat.busy=>if a.chat.patch.is_empty() { a.chat.reviews.turn().map(Some) } else { Some(Some(a.chat.patch.clone())) },
+                        1 if !a.chat.busy=>a.chat.review_patch().map(Some),
                         1=>None,
                         n=>a.reader.patches.get(&(n-2)).cloned().map(Some),
                     }
                 }).flatten();
                 if let Some(data)=patch && workspace::changes::open(hwnd,data).is_err() {
-                    workspace::feedback(hwnd,"暂时无法打开改动栏");
+                    workspace::feedback(hwnd,crate::language::tr("暂时无法打开改动栏","Unable to open changes now"));
                 }
                 return LRESULT(0)
             }
@@ -1076,9 +1462,11 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 return LRESULT(0)
             }
             WM_PAINT => {
+                let dirty=pulse::update_rects(hwnd);
                 let mut ps = PAINTSTRUCT::default();
                 BeginPaint(hwnd,&mut ps);
                 with_app(hwnd,|a| {
+                    a.pulse.dirty=Some(dirty);
                     if a.draw(hwnd).is_err() {
                         a.info = "绘图失败，请重新打开工作台".into();
                     }

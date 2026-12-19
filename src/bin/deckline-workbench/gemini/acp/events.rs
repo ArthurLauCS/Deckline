@@ -1,8 +1,9 @@
 use super::*;
-use crate::history::operation::{Operation,State};
+use crate::protocol::{Preview,Line as Kind};
+use crate::operation::{Operation,State};
 
 struct Pending {
-    tag:String,item:String,request:Arc<Request>,allow:String,reject:String,
+    tag:String,item:String,request:Request,allow:String,reject:String,
 }
 #[derive(Default)]
 pub(super) struct Stream {
@@ -25,7 +26,7 @@ fn readable(value:&str)->bool {
         !value.replace("\r\n","\n").contains('\r')
 }
 
-fn argument(h:&mut History,k:&str,v:&Json)->Option<()> {
+fn argument(h:&mut Preview,k:&str,v:&Json)->Option<()> {
     if !readable(k) { return None }
     let (label,kind)=match k {
         "Path"|"AbsolutePath"|"TargetFile"|"path"=>("文件位置",Kind::Code),
@@ -62,7 +63,7 @@ fn argument(h:&mut History,k:&str,v:&Json)->Option<()> {
     Some(())
 }
 
-fn approval(tag:&str,p:&Json)->Option<(Pending,History)> {
+fn approval(tag:&str,p:&Json)->Option<(Pending,Preview)> {
     let call=p.get("toolCall");
     let id=field(call,"toolCallId");
     let title=field(call,"title");
@@ -72,9 +73,9 @@ fn approval(tag:&str,p:&Json)->Option<(Pending,History)> {
     if id.is_empty() || title.is_empty() || allow.is_empty() || !unique(allow) || !reject.is_empty() && !unique(reject) { return None }
     let Json::Obj(args)=call.get("rawInput") else { return None };
     if args.is_empty() || !readable(title) { return None }
-    let mut h=History::default();
+    let mut h=Preview::default();
     let tool=Tool::read(field(call,"name"),"pending");
-    h.line(Kind::Heading,&format!("Gemini   /   {}",tool.label()));
+    h.line(Kind::Heading,&format!("Gemini / {}",tool.label()));
     if !args.values().any(|v|v.str()==Some(title)) { h.line(Kind::Text,title); }
     let mut fields=args.iter().collect::<Vec<_>>();
     fields.sort_by_key(|(k,_)|(match k.as_str() {
@@ -105,14 +106,14 @@ fn patch(tree:&str,target:&str,content:&Json)->Option<String> {
         _=>return None,
     };
     let new=content.get("newText").str()?.replace("\r\n","\n");
-    crate::history::file_patch(&local_name(tree,file),old.as_deref(),&new)
+    crate::patch::file_patch(&local_name(tree,file),old.as_deref(),&new)
 }
 
 impl Turn {
     pub(super) fn permission(&mut self,pipe:&mut Pipe,tag:String,p:&Json,ours:bool)->Checked<()> {
         if ours && pipe.gate.as_ref().is_none_or(|g|g.permits(p.get("toolCall"),&self.link.tree)) &&
             !self.state.pending.iter().any(|q|q.tag==tag) && let Some((q,h))=approval(&tag,p) {
-            self.emit(Event::Request(q.request.clone(),Box::new(h)))?;
+            self.emit(Event::Request(q.request.clone(),h))?;
             self.state.pending.push(q);
             return Ok(())
         }
@@ -121,7 +122,7 @@ impl Turn {
     }
     pub(super) fn decide(&mut self,mut send:impl FnMut(&str)->Checked<()>)->Checked<()> {
         while let Ok((r,choice))=self.clicks.try_recv() {
-            let Some(i)=self.state.pending.iter().position(|q|Arc::ptr_eq(&q.request,&r)) else { continue };
+            let Some(i)=self.state.pending.iter().position(|q|q.request.matches(&r)) else { continue };
             let q=self.state.pending.remove(i);
             let ok=matches!(choice,Decision::Accept) && !self.cancelled();
             send(&outcome(&q.tag,if ok { &q.allow } else { &q.reject }))?;
@@ -145,7 +146,7 @@ impl Turn {
         }
         let mut title=tool.label().to_owned();
         let detail=if summary.target.is_empty() { path.lines().next().unwrap_or("") } else { &summary.target };
-        if !detail.is_empty() { title+=&format!("   {detail}"); }
+        if !detail.is_empty() { title+=&format!(" {detail}"); }
         if tool.state=="readonly" { title=format!("只读已拦截 · {title}"); }
         else if tool.state()==State::Declined { title=format!("已拒绝 · {title}"); }
         if tool.state()!=State::Running {
@@ -267,7 +268,9 @@ impl Turn {
 fn edit_preview_and_patch_use_different_sources() {
     let raw=r#"{"toolCall":{"toolCallId":"a","name":"edit_file","kind":"edit","title":"File sample.txt","rawInput":{"Path":"C:\\Repo\\sample.txt","Replacement":"after","Target":"before"}},"options":[{"kind":"allow_once","optionId":"yes"}]}"#;
     let (_,h)=approval("1",&Json::parse(raw).unwrap()).unwrap();
-    let row=|kind,text:&str|h.rows.iter().position(|r|r.kind==kind && r.text==text).unwrap();
+    let h=crate::history::History::from(h);
+    let row=|kind:Kind,text:&str|h.rows.iter().position(|r|r.kind==kind.into() && r.text==text).unwrap();
+    assert!(h.rows[0].text.starts_with("Gemini / ") && !h.rows[0].text.contains("  "));
     assert!(row(Kind::Code,r"C:\Repo\sample.txt")<row(Kind::Remove,"before"));
     assert!(row(Kind::Remove,"before")<row(Kind::Add,"after"));
     let hidden=raw.replace("before",r"before\u202ehidden");
@@ -293,10 +296,10 @@ fn only_the_current_click_can_grant_one_operation() {
         let (input,clicks)=mpsc::channel();
         let mut turn=Turn { tx,clicks,title:None,cancel:Arc::new(AtomicBool::new(stop)),link:Default::default(),submitted:true,state:Default::default() };
         let (q,h)=approval("3",&data).unwrap();
-        assert!(h.rows.iter().any(|r|r.text=="pwd"));
-        let current=q.request.clone();
+        assert!(crate::history::History::from(h).rows.iter().any(|r|r.text=="pwd"));
+        let current=q.request.key();
         turn.state.pending.push(q);
-        input.send((approval("3",&data).unwrap().0.request,Decision::Accept)).unwrap();
+        input.send((approval("3",&data).unwrap().0.request.key(),Decision::Accept)).unwrap();
         input.send((current.clone(),choice)).unwrap();
         input.send((current.clone(),Decision::Accept)).unwrap();
         let mut replies=vec![];
@@ -304,7 +307,7 @@ fn only_the_current_click_can_grant_one_operation() {
         assert_eq!(replies.len(),1);
         assert_eq!(field(replies[0].get("result").get("outcome"),"optionId"),expected);
         if expected=="no" { assert!(matches!(rx.try_recv(),Ok(Update::Progress(Event::Denied(_))))); }
-        assert!(matches!(rx.try_recv(),Ok(Update::Progress(Event::Resolved(r))) if Arc::ptr_eq(&r,&current)));
+        assert!(matches!(rx.try_recv(),Ok(Update::Progress(Event::Resolved(r))) if r==current));
     }
 }
 
@@ -314,7 +317,7 @@ fn native_child_id_survives_ack_and_finishes_on_later_result() {
     let (tx,rx)=mpsc::channel();
     let (_,clicks)=mpsc::channel();
     let mut turn=Turn { tx,clicks,title:None,cancel:Arc::new(AtomicBool::new(false)),link:Default::default(),submitted:true,state:Default::default() };
-    let mut history=History::default();
+    let mut history=crate::history::History::default();
     for (msg,running) in [
         (r#"{"sessionUpdate":"tool_call","toolCallId":"a","name":"invoke_subagent","rawInput":{"Role":"校对","Prompt":"检查颜色"}}"#,true),
         (r#"{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed","rawOutput":{"conversationId":"worker"}}"#,true),
@@ -339,7 +342,7 @@ fn native_subagent_updates_retain_role_and_return_text() {
         let start=format!(r#"{{"sessionUpdate":"tool_call","toolCallId":"a","name":"{name}","rawInput":{{"Role":"审查","Action":"读代码","TypeName":"助手","Description":"检查边界"}}}}"#);
         t.update(&Json::parse(&start).unwrap()).unwrap();
         t.update(&Json::parse(r#"{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed","rawOutput":{"Result":"通过"}}"#).unwrap()).unwrap();
-        let mut h=History::default();
+        let mut h=crate::history::History::default();
         for msg in rx.try_iter() {
             if let Update::Operation(_,_,op)=msg {
                 assert!(op.title.contains("子代理") && op.title.contains("审查") && op.title.contains("检查边界"));

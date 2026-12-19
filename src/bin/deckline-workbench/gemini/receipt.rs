@@ -38,7 +38,7 @@ impl Session {
 }
 
 impl Receipt {
-    pub(super) fn show(&self,mut text:&str,h:&mut History)->Option<()> {
+    pub(super) fn record(&self,mut text:&str)->Option<Record> {
         let mut answers=vec![];
         for (label,size) in self.parts.iter().rev() {
             let pos=text.len().checked_sub(*size)?;
@@ -47,9 +47,8 @@ impl Receipt {
             answers.push((label.clone(),body.to_owned()));
         }
         answers.reverse();
-        if self.returning && self.followup { h.begin(text,&format!("追问 · {}",answers.first()?.0)); }
-        h.received((!self.returning).then_some(text),"Gemini",&answers);
-        Some(())
+        if self.returning && self.followup && answers.is_empty() { return None }
+        Some(Record::Receipt { prompt:text.into(),returning:self.returning,followup:self.followup,answers })
     }
 }
 
@@ -62,7 +61,7 @@ fn restore_receipts_without_adding_fake_questions() {
     s.mark_receipt(true,false,&[("左栏 Codex".into(),"检查结果".into()),("右栏 Claude".into(),"甲\n乙".into())]);
     s.append(format!("{prompt}\n\n〔来自 左栏 Codex 的回复〕\n检查结果\n\n〔来自 右栏 Claude 的回复〕\n甲\n乙"),"汇总".into(),vec![]);
     let data=Json::parse(&s.snapshot()).unwrap();
-    let h=Session::load(&data).unwrap().history(Path::new("."));
+    let h=crate::history::History::gemini(&Session::load(&data).unwrap(),Path::new("."));
     assert_eq!(h.questions.len(),1);
     assert_eq!(h.rows.iter().filter(|row|row.text.contains("已回传")).count(),2);
 }

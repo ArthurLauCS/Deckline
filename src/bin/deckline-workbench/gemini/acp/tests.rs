@@ -1,6 +1,20 @@
 use super::*;
 
 #[test]
+fn incremental_configuration_keeps_confirmed_settings() {
+    let mut config=Json::parse(r#"{"result":{"configOptions":[{"id":"mode","currentValue":"default"}]}}"#).unwrap();
+    let choice=Settings { model:MODEL.into(),effort:"low".into() };
+    for (name,value) in [("model",MODEL),("thought_level","low")] {
+        let v=Json::parse(&format!(r#"{{"result":{{"configOptions":[{{"id":"{name}","currentValue":"{value}"}}]}}}}"#)).unwrap();
+        merge_options(&mut config,&v);
+    }
+    assert_eq!(confirmed(&config,&choice),Ok(choice));
+    let changed=Json::parse(r#"{"result":{"configOptions":[{"id":"mode","currentValue":"untrusted"}]}}"#).unwrap();
+    merge_options(&mut config,&changed);
+    assert_eq!(option(&config,"mode"),"untrusted");
+}
+
+#[test]
 #[ignore="反复冷启动 Gemini 并核对配置，不提交提示词"]
 fn live_cold_configuration() {
     let dir=fixture(false);
@@ -8,7 +22,7 @@ fn live_cold_configuration() {
         let (tx,rx)=mpsc::channel();
         let mut turn=Turn { tx,clicks:mpsc::channel().1,title:None,submitted:false,link:Default::default(),cancel:Default::default(),state:Default::default() };
         let choice=Session::direct().settings();
-        let mut pipe=Pipe::open(&dir.0,Access::Read,&gate::scope().unwrap(),None).unwrap();
+        let mut pipe=Pipe::open(&dir.0,Access::Read,&gate::scope().unwrap(),None,false).unwrap();
         let session=turn.configure(&mut pipe,&dir.0,&choice,false).unwrap();
         assert!(!turn.submitted);
         let Update::Configured(link,actual)=rx.try_recv().unwrap() else { panic!("未收到配置回执") };
@@ -68,7 +82,7 @@ fn interruption_preserves_visible_text_and_tool_positions_without_replaying() {
         assert_eq!(op.at,Some("这部分已收到".len()));
         assert_eq!(op.state,"completed");
         assert_eq!(op.target,"sample.txt");
-        let history=restored.history(Path::new("."));
+        let history=crate::history::History::gemini(&restored,Path::new("."));
         assert!(history.outputs.values().any(|o|o.load().unwrap().iter().any(|r|r.text=="RAW-MARKER")));
         assert_eq!(final_text.as_deref(),(end=="complete").then_some("读完了这份资料"));
         assert!(restored.rx.is_none());
@@ -134,11 +148,11 @@ fn live_gemini_separate_modes() {
                 match s.next() {
                     Ok(Event::Request(r,_))=>{
                         asked+=1;
-                        assert!(s.reply(r,Decision::Decline));
+                        assert!(s.reply(r.key(),Decision::Decline));
                     }
                     Ok(Event::Text(t))=>text+=&t,
                     Ok(Event::Tool(o))=>{
-                        use crate::history::operation::State;
+                        use crate::operation::State;
                         eprintln!("{policy:?} {:?} {}",o.state,o.title);
                         read|=o.state==State::Passed && o.title.contains("读取文件");
                         assert_ne!(o.state,State::Failed);
@@ -188,6 +202,7 @@ fn run_consent(edit:bool) {
             match s.next() {
                 Ok(Event::Text(chunk))=>text+=&chunk,
                 Ok(Event::Request(r,h))=>{
+                    let h=crate::history::History::from(h);
                     asked+=1;
                     assert_eq!(asked,1);
                     if edit {
@@ -195,13 +210,13 @@ fn run_consent(edit:bool) {
                         assert!(h.rows.iter().any(|v|v.text.contains("SUMMER-419")));
                         assert_eq!(std::fs::read_to_string(&file).unwrap(),"first\nSPRING-673\nlast\n");
                     } else { assert!(h.rows.iter().any(|v|v.text=="Write-Output SPRING-673")); }
-                    assert!(s.reply(r,if accept { Decision::Accept } else { Decision::Decline }));
+                    assert!(s.reply(r.key(),if accept { Decision::Accept } else { Decision::Decline }));
                 }
                 Ok(Event::Resolved(_))=>resolved+=1,
                 Ok(Event::Patch(p))=>patches.push(p),
                 Ok(Event::Denied(reason))=>{ denied+=1; eprintln!("{reason}"); }
                 Ok(Event::Tool(o))=>{
-                    use crate::history::operation::State;
+                    use crate::operation::State;
                     if o.state==State::Declined { denied+=1; }
                     assert_ne!(o.state,State::Failed,"拒绝不应重复记为工具失败");
                     eprintln!("操作 {:?} {}",o.state,o.title);
@@ -234,7 +249,7 @@ fn live_interrupted_permission() {
     let path=dir.join("sample.txt");
     std::fs::write(&path,"BLUE-986").unwrap();
     let scope=gate::scope().unwrap();
-    let pipe=Pipe::open(&dir,Access::Review,&scope,None).unwrap();
+    let pipe=Pipe::open(&dir,Access::Review,&scope,None,false).unwrap();
     let handle=pipe.child.as_handle().try_clone_to_owned().unwrap();
     let mut s=Session::with_access(Access::Review);
     s.native.scope=scope;
@@ -269,15 +284,15 @@ fn live_interrupted_permission() {
     }
     worker.join().unwrap();
     let (snapshot,request)=pending.unwrap();
-    assert!(!s.reply(request,Decision::Accept));
+    assert!(!s.reply(request.key(),Decision::Accept));
     for data in [snapshot,s.snapshot()] {
         let restored=Session::load(&Json::parse(&data).unwrap()).unwrap();
         assert_eq!(restored.id(),s.id());
         assert!(restored.rx.is_none());
         assert_eq!(restored.usage(),(1,2));
-        let h=restored.history(&fixture.0);
+        let h=crate::history::History::gemini(&restored,&fixture.0);
         assert!(h.rows.iter().any(|r|r.text.contains("结果待核对")));
-        assert!(h.rows.iter().all(|r|r.state!=crate::history::operation::State::Running));
+        assert!(h.rows.iter().all(|r|r.state!=crate::operation::State::Running));
     }
     let mut restored=Session::load(&Json::parse(&s.snapshot()).unwrap()).unwrap();
     let q="The interrupted task is cancelled. No tools or edits. Only reply READY-183.";

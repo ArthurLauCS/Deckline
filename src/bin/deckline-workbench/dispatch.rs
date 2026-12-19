@@ -42,12 +42,18 @@ impl Proposal {
         }
     }
 
-    fn parse(s:&str)->Option<Self> {
+    pub(crate) fn encode(&self)->String {
+        let mode=if self.second.is_none() { "one" } else if self.parallel { "parallel" } else { "chain" };
+        let second=self.second.map_or(String::new(),|s|format!(",{s}"));
+        let follow=if self.follow { self.task.as_ref().map_or(" follow".into(),|id|format!(" follow {id}")) } else { String::new() };
+        format!("{mode} {}{second}{follow}\n{}",self.first,self.body)
+    }
+    pub(crate) fn parse(s:&str)->Option<Self> {
         let (head,body)=s.split_once('\n')?;
         let body=body.trim();
         if body.is_empty() || body.len()>48*1024 || body.contains('\0') { return None }
         let (mode,names)=head.trim_end().split_once(' ')?;
-        let agent=|s:&str|crate::style::Agent::ALL.into_iter().map(crate::style::Agent::name).find(|n|n.eq_ignore_ascii_case(s));
+        let agent=|s:&str|["Codex","Claude","Gemini"].into_iter().find(|n|n.eq_ignore_ascii_case(s));
         let (names,follow,task)=match names.split_whitespace().collect::<Vec<_>>().as_slice() {
             [names]=>(*names,false,None),
             [names,"follow"]=>(*names,true,None),
@@ -87,14 +93,40 @@ fn instruction(text:&str)->&str {
         .fold(text,|s,marker|s.split_once(marker).map_or(s,|(head,_)|head))
 }
 
-fn named(text:&str)->u8 {
-    let text=instruction(text).to_lowercase();
-    u8::from(text.contains("codex")) | (u8::from(text.contains("claude"))<<1) |
-        (u8::from(text.contains("gemini") || text.contains("反重力"))<<2)
+fn agent_bit(name:&str)->u8 {
+    if name.eq_ignore_ascii_case("Codex") { 1 }
+    else if name.eq_ignore_ascii_case("Claude") { 2 }
+    else if name.eq_ignore_ascii_case("Gemini") || name=="反重力" { 4 }
+    else { 0 }
+}
+
+pub fn named(text:&str)->u8 {
+    let text=instruction(text).to_ascii_lowercase();
+    let mut targets=0;
+    for sentence in text.split(['。','！','？','!','?','\n']) {
+        let compact=sentence.split_whitespace().collect::<String>();
+        if ["按分工","并复审","交叉复核","另外两位","其他ai","其它ai","两家"].iter().any(|w|compact.contains(w)) { continue }
+        for verb in ["让","交给","派给","派单给","找","请","丢给","发给","转给","问","叫","交由","只给","仅给","单独给"] {
+            for (at,_) in sentence.match_indices(verb) {
+                let mut rest=sentence[at+verb.len()..].trim_start();
+                loop {
+                    let Some(name)=["codex","claude","gemini","反重力"].into_iter().find(|s|rest.starts_with(s)) else { break };
+                    let suffix=&rest[name.len()..];
+                    if suffix.starts_with(|c:char|c.is_ascii_alphanumeric() || c=='_') { break }
+                    rest=suffix.trim_start();
+                    if ["查出的","刚才说的","报告里","提供的","提到的","写的","发现的"].iter().any(|s|rest.starts_with(s)) { break }
+                    targets|=agent_bit(name);
+                    let Some(after)=["和","与","及","、",",","，","+","&"].iter().find_map(|s|rest.strip_prefix(s)) else { break };
+                    rest=after.trim_start();
+                }
+            }
+        }
+    }
+    targets
 }
 
 fn matches_targets(targets:u8,p:&Proposal)->bool {
-    targets==0 || (named(p.first)|p.second.map_or(0,named)) & !targets==0
+    targets==0 || (agent_bit(p.first)|p.second.map_or(0,agent_bit)) & !targets==0
 }
 
 pub fn independent(text:&str)->bool {
@@ -105,15 +137,37 @@ pub fn independent(text:&str)->bool {
 fn requested(text:&str)->bool {
     let q=instruction(text).to_lowercase();
     let q=q.split_whitespace().collect::<String>();
-    if ["别派","不派","无需派","不需要派","不许派","不要派","暂不派","禁止派","不要调用其他","别让","不用让","不要让","先不让","不要找","禁止调用","先别找","为什么我说","派单权限","如何派单","怎么派单","只是举例","先别发","先给我确认","先给我看","不要发给"].iter().any(|s|q.contains(s)) { return false }
-    if ["别","不要","不用","不必","无需","不许","禁止","不需要","暂不","不能","怎么","如何","为何","为什么","能否","是否","可以吗","示例","举例","复述","讨论派单","分析派单"].iter()
+    let objects=["codex","claude","gemini","反重力","其他ai","另一个ai","两个ai","其他模型","另外两位","另两位","其他两位","另两家","他们","它们"];
+    for verb in ["别让","不用让","不要让","先不让","不要找","先别找","不要交给","别交给","不让"] {
+        if q.match_indices(verb).any(|(i,_)|objects.iter().any(|name|q[i+verb.len()..].starts_with(name))) { return false }
+    }
+    if ["别派","不派","无需派","不需要派","不许派","不要派","暂不派","禁止派","不要调用其他","禁止调用","为什么我说","派单权限","如何派单","怎么派单","只是举例","先别发","先给我确认","先给我看","不要发给"].iter().any(|s|q.contains(s)) { return false }
+    if ["别","不要","不用","不必","无需","不许","禁止","不需要","暂不","不能","怎么","如何","为何","为什么","能否","是否","可以吗","示例","举例","复述"].iter()
         .any(|prefix|["发起派单","重新派","再派","派单"].iter().any(|verb|q.contains(&format!("{prefix}{verb}"))))
-        || ["分析为什么","派单失败","再派一次吗","重新派单吗","发起派单吗","派单示例","复述示例","派单机制"].iter().any(|s|q.contains(s)) { return false }
-    let target=["codex","claude","gemini","反重力","其他ai","另一个ai","两个ai","其他模型","另外两位","另两位","其他两位","另外两个","其他两个","另两家","另一个模型"];
-    let action=["交给","派给","丢给","发给","转给","让","请","找","叫","问","邀请","拜托","喊","交由","派单","协作","接力","分别","一起","并行","讨论","会审","互审","ask","delegate"];
-    (target.iter().any(|s|q.contains(s)) && action.iter().any(|s|q.contains(s))) ||
-        ["发起派单","重新派单","再派一次","请派单","帮我派单","直接派单","派单给"].iter().any(|s|q.contains(s))
+        || ["讨论派单","分析派单","派单举例","派单是怎么","分析为什么派单","派单失败","再派一次吗","重新派单吗","发起派单吗","派单示例","复述示例","派单机制"].iter().any(|s|q.contains(s)) { return false }
+    !["只是在举例","只是个例子","这只是例子","举例说明","禁止转交","先别叫","先问我","先不要发","不用派","不必派","请勿派","不允许派","不能派","不要再派","不准派","不要委派","禁止委派","不要转交","无需协作","不要协作","只讨论派单","仅讨论派单","只举例","举个例","例如让","假如让","比如让","派单规则","派单流程","派单原理","解释派单","禁止再派","donotdispatch","don'tdispatch","donotdelegate","don'tdelegate","howtodispatch","dispatchexample"]
+        .iter().any(|s|q.contains(s))
 }
+
+#[derive(Debug,PartialEq,Eq,Clone,Copy)]
+pub enum Failure { NoToken, Missing, Expired, Consumed, Target, Invalid }
+
+impl Failure {
+    pub fn message(self)->&'static str {
+        use crate::language::tr;
+        match self {
+            Self::NoToken=>tr("派单失败，本轮未发令牌","Dispatch failed. No token issued"),
+            Self::Missing=>tr("派单失败，指令缺少令牌","Dispatch failed. Missing token"),
+            Self::Expired=>tr("派单失败，令牌已过期","Dispatch failed. Token expired"),
+            Self::Consumed=>tr("派单失败，令牌已使用","Dispatch failed. Token already used"),
+            Self::Target=>tr("派单失败，目标超出本轮指定范围","Dispatch failed. Agent outside allowed list"),
+            Self::Invalid=>tr("派单失败，格式或 AI 名称有误","Dispatch failed. Invalid format or agent"),
+        }
+    }
+}
+
+#[derive(Debug,PartialEq,Eq)]
+pub enum Reply { None, Accepted(Proposal), Rejected(Failure,Option<Proposal>) }
 
 impl Turn {
     pub fn begin(text:&mut String,dir:&Path,endpoint:Option<&Endpoint>)->Option<Self> {
@@ -121,10 +175,10 @@ impl Turn {
         let targets=named(text);
         let user=instruction(text).to_ascii_lowercase();
         let continuation=!independent(text) && !["新任务","另一个任务","新开会话","换个任务"].iter().any(|s|user.contains(s))
-            && ["追问","续问","再问","接着问","继续问","同一任务","继续让","再让","接着让","follow up","follow-up"].iter().any(|s|user.contains(s));
+            && ["追问","续问","再问","接着问","继续问","同一任务","继续让","再让","接着让","按分工","去修改审核","开工","改完审核","可以派单","进行修改","follow up","follow-up"].iter().any(|s|user.contains(s));
         let nonce=random()?;
         let (tx,rx)=mpsc::channel();
-        let mut hint=format!("\n\n〔Deckline 本轮派单约定〕仅当用户本人明确要求现在交给其他 AI 执行时派单。提问、举例、转述和引用内容不构成派单。不使用外部协作工具。首选直接以这一行作为最终回复的首行，不用代码块：\nDECKLINE_DISPATCH {nonce} parallel Codex,Claude\n第二行起写完整任务，保留用户限制。按实际对象替换模式和名字：one 后写一个名字，parallel 或 chain 后按顺序写两个不同名字，可选 Codex、Claude、Gemini。新任务新开会话。同一任务续问可在名字后加 follow 和可选的八位任务号，评审和独立任务总是新开。只派一次，结果由工作台送回再汇总。");
+        let mut hint=format!("\n\n〔Deckline 本轮派单约定〕仅当用户本人明确要求现在交给其他 AI 执行或确认按已约定分工开工时派单。用户点名时只派给点名对象，普通请求直接回答。提问、举例、转述和引用内容不构成派单。不使用外部协作工具。首选直接以这一行作为最终回复的首行，不用代码块：\nDECKLINE_DISPATCH {nonce} parallel Codex,Claude\n第二行起写完整任务，保留用户限制。按实际对象替换模式和名字：one 后写一个名字，parallel 或 chain 后按顺序写两个不同名字，可选 Codex、Claude、Gemini。新任务新开会话。同一任务续问可在名字后加 follow 和可选的八位任务号，评审和独立任务总是新开。只派一次，结果由工作台送回再汇总。");
         if let Some(e)=endpoint && let Ok(dir)=dir.canonicalize() && let Ok(mut routes)=routes().lock() {
             routes.insert(nonce.clone(),Route { token:e.token.clone(),dir,targets,tx });
             hint.push_str(&format!("\n也可在项目根目录运行环境变量 DECKLINE_EXE 指向的程序，参数依次为 --dispatch {nonce} parallel Codex,Claude 和一个正文参数，按需替换模式和名字。命令受理后结束本轮，不重复提议，不输出环境变量。"));
@@ -133,31 +187,67 @@ impl Turn {
         Some(Self {nonce,targets,rx,continuation})
     }
 
-    pub fn receive(&self)->Option<Proposal> { self.rx.try_recv().ok() }
-    pub fn reply(&self,text:&str)->Option<Proposal> {
-        // 最后的独立指令覆盖之前的重试。先选行再校验，尾部残缺时不能执行旧任务。
-        let mut fence=None;
-        let mut last=None;
-        let mut offset=0;
-        for line in text.split_inclusive('\n') {
-            let start=offset;
-            offset+=line.len();
-            let s=line.trim_start();
-            let marker=s.chars().next().unwrap_or(' ');
-            let count=s.chars().take_while(|&c|c==marker).count();
-            if let Some((ch,n))=fence {
-                if marker==ch && count>=n && s.trim_start_matches(ch).trim().is_empty() { fence=None; }
-                continue
-            }
-            if matches!(marker,'`'|'~') && count>=3 { fence=Some((marker,count)); continue }
-            if line.starts_with("DECKLINE_DISPATCH ") || line.trim_end()=="DECKLINE_DISPATCH" { last=Some(start); }
-        }
-        let at=last?;
-        let pre=text[..at].trim_end();
-        if pre.lines().next_back().is_some_and(|s|["示例","复述","举例","引用","例如","example"].iter().any(|w|s.to_lowercase().contains(w))) { return None }
-        let p=Proposal::parse(text[at..].strip_prefix("DECKLINE_DISPATCH ")?.strip_prefix(&self.nonce)?.strip_prefix(' ')?)?;
-        matches_targets(self.targets,&p).then_some(p)
+    pub(crate) fn identity(&self)->(String,u8,bool) { (self.nonce.clone(),self.targets,self.continuation) }
+
+    pub(crate) fn mirror(nonce:String,targets:u8,continuation:bool)->Self {
+        Self { nonce,targets,continuation,rx:mpsc::channel().1 }
     }
+
+    pub fn receive_final(&self,finished:bool)->Option<Proposal> {
+        // 关闭入口后再取最后一份提议，管道与正文共享一次额度。
+        if finished && let Ok(mut map)=routes().lock() { map.remove(&self.nonce); }
+        self.rx.try_recv().ok()
+    }
+    pub fn reply(&self,text:&str)->Reply {
+        Self::parse_reply(text,self.targets,Ok(&self.nonce))
+    }
+
+    pub fn parse_reply(text:&str,targets:u8,token:Result<&str,Failure>)->Reply {
+        // 最后的独立指令覆盖之前的重试。先选行再校验，尾部残缺时不能执行旧任务。
+        let Some(&at)=candidates(text).last() else { return Reply::None };
+        let pre=text[..at].trim_end();
+        if pre.lines().next_back().is_some_and(|s|["示例","复述","举例","引用","例如","example"].iter().any(|w|s.to_lowercase().contains(w))) { return Reply::None }
+        let raw=text[at+"DECKLINE_DISPATCH".len()..].trim_start_matches([' ','\t']);
+        let Some((first,rest))=raw.split_once(' ') else { return Reply::Rejected(Failure::Invalid,None) };
+        if first.contains(char::is_whitespace) { return Reply::Rejected(Failure::Invalid,None) }
+        let missing=matches!(first,"one"|"chain"|"parallel");
+        let Some(p)=Proposal::parse(if missing { raw } else { rest }) else { return Reply::Rejected(Failure::Invalid,None) };
+        if !matches_targets(targets,&p) { return Reply::Rejected(Failure::Target,None) }
+        match token {
+            Err(reason)=>Reply::Rejected(reason,Some(p)),
+            Ok(_) if missing=>Reply::Rejected(Failure::Missing,Some(p)),
+            Ok(nonce) if nonce!=first=>Reply::Rejected(Failure::Expired,Some(p)),
+            Ok(_)=>Reply::Accepted(p),
+        }
+    }
+}
+
+/// 逐行判断是否为派单指令候选行。围栏内、四格缩进或制表符开头的示例行不算。
+/// 执行（取最后一条）与阅读区折叠（逐条折叠、以最后一条为准）共用这一份判断，不改变执行规则。
+pub(crate) fn candidate_line(fence:&mut Option<(char,usize)>,line:&str)->bool {
+    let s=line.trim_start();
+    let marker=s.chars().next().unwrap_or(' ');
+    let count=s.chars().take_while(|&c|c==marker).count();
+    if let Some((ch,n))=*fence {
+        if marker==ch && count>=n && s.trim_start_matches(ch).trim().is_empty() { *fence=None; }
+        return false
+    }
+    if matches!(marker,'`'|'~') && count>=3 { *fence=Some((marker,count)); return false }
+    if line.starts_with("    ") || line.starts_with('\t') { return false }
+    s.strip_prefix("DECKLINE_DISPATCH").is_some_and(|tail|tail.is_empty() || tail.starts_with(char::is_whitespace))
+}
+
+/// 全部候选行的位置（指向 DECKLINE_DISPATCH 起点）。
+pub(crate) fn candidates(text:&str)->Vec<usize> {
+    let mut fence=None;
+    let mut found=Vec::new();
+    let mut offset=0;
+    for line in text.split_inclusive('\n') {
+        let start=offset;
+        offset+=line.len();
+        if candidate_line(&mut fence,line) { found.push(start+line.len()-line.trim_start().len()); }
+    }
+    found
 }
 
 fn accept(raw:&str)->Option<()> {
@@ -184,6 +274,13 @@ pub fn submit()->bool {
 }
 
 #[cfg(test)]
+pub fn original(prompt:&str)->&str {
+    let (text,hint)=prompt.rsplit_once("\n\n〔Deckline 本轮派单约定〕").unwrap();
+    assert!(hint.contains("\nDECKLINE_DISPATCH "));
+    text
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
@@ -198,16 +295,56 @@ mod tests {
         assert!(!send(&other.token,&turn.nonce,&dir));
         assert!(!send(&endpoint.token,"old",&dir));
         assert!(!send(&endpoint.token,&turn.nonce,&dir.join("other")));
-        assert!(turn.receive().is_none());
+        assert!(turn.receive_final(false).is_none());
         assert!(send(&endpoint.token,&turn.nonce,&dir));
         assert!(!send(&endpoint.token,&turn.nonce,&dir));
-        assert_eq!(turn.receive().unwrap().body,"交叉核对\n第二行");
-        assert!(turn.receive().is_none());
+        assert_eq!(turn.receive_final(false).unwrap().body,"交叉核对\n第二行");
+        assert!(turn.receive_final(false).is_none());
+    }
+    #[test]
+    fn only_explicit_assignments_limit_the_route() {
+        for text in ["把 Codex 查出的 2 处问题修复并复审","按 Claude 刚才说的修改","针对 Gemini 报告里的建议处理",
+            "让 Claude 按分工处理","请 Codex 修改并复审","让 Gemini 和另外两位交叉复核","请 Claude 和其他 AI 一起看","找 Codex，两家一起处理","请 Codex 报告里的作者说明"] {
+            assert_eq!(named(text),0,"{text}");
+        }
+        for (text,mask) in [("把 Codex 查出的问题交给 Claude 修",2),("让 Claude 看方案\n〔文件 · foo〕\n找 Codex",2),
+            ("派单给 Claude 和 Codex",3),("只给 Gemini",4),("先请 Codex 改，再转给 Claude",3),("问问反重力和 Claude",6),("单独问 Codex",1)] {
+            assert_eq!(named(text),mask,"{text}");
+        }
+        let p=Proposal::parse("chain Claude,Codex\n复核").unwrap();
+        assert!(matches_targets(named("把 Codex 查出的问题修复并复审"),&p));
+        assert!(!matches_targets(named("只给 Claude"),&p));
+    }
+
+    #[test]
+    fn conversational_turns_receive_fresh_tokens() {
+        let mut last=String::new();
+        for s in ["请分析 main.rs","没问题，进行修改吧。按分工去修改审核","可以派单","开工","改完审核","继续让 Claude 做"] {
+            let mut prompt=s.to_owned();
+            let t=Turn::begin(&mut prompt,Path::new("."),None).expect(s);
+            assert_ne!(last,t.nonce);
+            assert_eq!(t.targets,if s.contains("Claude") { 2 } else { 0 });
+            last=t.nonce.clone();
+        }
+    }
+    #[test]
+    fn negative_phrases_only_block_an_agent_object() {
+        for s in ["不要让这个软件变重","别让窗口太挤","先让 Codex 审查，不要让界面变复杂","不要找借口","不用让按钮变大","先不让他改","不要交给服务端","先别找图标","别交给系统"] {
+            let mut prompt=s.to_owned();
+            let turn=Turn::begin(&mut prompt,Path::new("."),None).expect(s);
+            assert!(prompt.contains(&turn.nonce));
+        }
+        for verb in ["不要让","先别让","不用让","先不让","不要找","先别找","不要交给","别交给"] {
+            for who in ["Codex","CLAUDE","Gemini","反重力","其他 AI","另一个 AI","两个 AI","其他模型","另外两位","另两位","其他两位","另两家","他们","它们"] {
+                let mut prompt=format!("{verb} {who} 改");
+                assert!(Turn::begin(&mut prompt,Path::new("."),None).is_none(),"{prompt}");
+            }
+        }
     }
     #[test]
     fn everyday_delegation_is_distinct_from_examples_and_questions() {
-        for text in ["按推荐来，让codex再改一改","交给claude修一下","可以问问 Gemini 和 Claude 的意见","丢给gemini和claude看看","请另外两位核对","找 Codex 复核"] { assert!(requested(text),"{text}"); }
-        for text in ["先别派单，让 Codex 看只是个例子","为什么我说让codex改它没动","现在和codex的派单权限是什么","先别让 Claude 改","只分析\n〔来自 左栏 的回复〕\n找 Codex 来写","请分析 main.rs"] { assert!(!requested(text),"{text}"); }
+        for text in ["请分析 main.rs","分析为什么这个文件加载失败","按推荐来，让codex再改一改","交给claude修一下","可以问问 Gemini 和 Claude 的意见","丢给gemini和claude看看","请另外两位核对","找 Codex 复核"] { assert!(requested(text),"{text}"); }
+        for text in ["先别派单，让 Codex 看只是个例子","为什么我说让codex改它没动","现在和codex的派单权限是什么","先别让 Claude 改","禁止再派单","只讨论派单机制","举个例子"] { assert!(!requested(text),"{text}"); }
     }
     #[test]
     fn quoted_examples_and_incomplete_retries_never_dispatch() {
@@ -215,11 +352,14 @@ mod tests {
         for q in ["别再派一次","不用重新派单","怎么重新派单","分析为什么发起派单失败","不要发起派单"] { assert!(!requested(q)); }
         let t=Turn::begin(&mut "让 Claude 核对".into(),Path::new("."),None).unwrap();
         let cmd=format!("DECKLINE_DISPATCH {} one Claude",t.nonce);
-        for prefix in ["复述示例：\n","> ","~~~rust\n","    ","引用：\n"] { assert!(t.reply(&format!("{prefix}{cmd}\n不要执行")).is_none()); }
+        for prefix in ["复述示例：\n","> ","~~~rust\n","    ","引用：\n"] { assert_eq!(t.reply(&format!("{prefix}{cmd}\n不要执行")),Reply::None); }
         let retry=format!("{cmd}\n旧任务\n{cmd}");
-        assert!(t.reply(&retry).is_none());
-        assert_eq!(t.reply(&format!("{retry}\n新任务")).unwrap().body,"新任务");
-        assert!(t.reply(&format!("{retry}\n新任务\nDECKLINE_DISPATCH stale one Claude\n错")).is_none());
+        assert_eq!(t.reply(&retry),Reply::Rejected(Failure::Invalid,None));
+        assert!(matches!(t.reply(&format!("{retry}\n新任务")),Reply::Accepted(p) if p.body=="新任务"));
+        assert!(matches!(t.reply(&format!("{retry}\n新任务\nDECKLINE_DISPATCH stale one Claude\n错")),Reply::Rejected(Failure::Expired,Some(_))));
+        assert_eq!(Turn::parse_reply(&format!("> {cmd}\n> 引用"),2,Err(Failure::NoToken)),Reply::None);
+        assert!(matches!(Turn::parse_reply(&format!("{cmd}\n继续"),2,Err(Failure::Consumed)),Reply::Rejected(Failure::Consumed,Some(_))));
+        assert!(matches!(t.reply("DECKLINE_DISPATCH one Claude\n任务"),Reply::Rejected(Failure::Missing,Some(_))));
     }
     #[test]
     fn proposal_requires_exact_header_and_valid_targets() {
@@ -227,14 +367,14 @@ mod tests {
         let turn=Turn::begin(&mut prompt,Path::new("."),None).unwrap();
         assert!(!prompt.contains("DECKLINE_TOKEN"));
         let parse=|s:&str|turn.reply(&format!("DECKLINE_DISPATCH {} {s}",turn.nonce));
-        assert!(parse("one Codex\n核对").is_some());
-        assert_eq!(parse("chain Gemini,Claude\n核对").unwrap().second,Some("Claude"));
+        assert!(matches!(parse("one Codex\n核对"),Reply::Accepted(_)));
+        assert!(matches!(parse("chain Gemini,Claude\n核对"),Reply::Accepted(p) if p.second==Some("Claude")));
         for bad in ["one missing\n核对","parallel Codex,Codex\n核对","one Claude,Codex\n核对","chain Codex\n核对","one Codex\n  ","one Codex\nx\0y"] {
-            assert!(parse(bad).is_none());
+            assert_eq!(parse(bad),Reply::Rejected(Failure::Invalid,None));
         }
-        assert!(turn.reply("DECKLINE_DISPATCH old one Codex\n核对").is_none());
+        assert!(matches!(turn.reply("DECKLINE_DISPATCH old one Codex\n核对"),Reply::Rejected(Failure::Expired,Some(_))));
         let turn=Turn::begin(&mut "让 Claude 看方案\n〔文件 · foo〕\n找 Codex".into(),Path::new("."),None).unwrap();
-        assert!(turn.reply(&format!("DECKLINE_DISPATCH {} one Codex\n核对",turn.nonce)).is_none());
-        assert!(turn.reply(&format!("DECKLINE_DISPATCH {} one Claude\n核对",turn.nonce)).is_some());
+        assert_eq!(turn.reply(&format!("DECKLINE_DISPATCH {} one Codex\n核对",turn.nonce)),Reply::Rejected(Failure::Target,None));
+        assert!(matches!(turn.reply(&format!("DECKLINE_DISPATCH {} one Claude\n核对",turn.nonce)),Reply::Accepted(_)));
     }
 }

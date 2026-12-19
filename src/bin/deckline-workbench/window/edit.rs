@@ -1,5 +1,7 @@
 //! 交给系统处理输入法、插入点、选区、粘贴和撤销。正文重绘时不改输入框文字。
 use super::*;
+mod undo;
+pub(super) use undo::Undo;
 
 // EDIT 的位置按 UTF-16 计数。中文连续成段，英数标识符成段，路径分隔符和标点各自停靠。
 fn word_target(text:&str,at:u32,right:bool)->u32 {
@@ -25,6 +27,7 @@ pub struct Edit {
     font: HFONT,
     dpi: u32,
     font_px:i32,
+    line_px:i32,
     multi:bool,
     theme:Theme,
     bounds: [i32;4],
@@ -33,6 +36,7 @@ pub struct Edit {
 // EDIT 没有系统滚动条时自己累计触控板的小步滚动，滚动不移动插入点或选区。
 unsafe extern "system" fn multiline(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM,_:usize,parent:usize)->LRESULT {
     unsafe {
+        super::commands::ime_event(hwnd,msg);
         if msg==WM_MOUSEWHEEL {
             let delta=GetWindowLongPtrW(hwnd,GWLP_USERDATA)-(wp.0>>16) as i16 as isize*3;
             SetWindowLongPtrW(hwnd,GWLP_USERDATA,delta%120);
@@ -41,15 +45,66 @@ unsafe extern "system" fn multiline(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM,_:usiz
             }
             return LRESULT(0)
         }
+        if msg==WM_CHAR && wp.0==127 { return LRESULT(0) }
+        // 点在输入框上也是点在覆盖抽屉外部：先同步告知父窗口收起抽屉，再交给系统定位光标、开始选择。
+        if matches!(msg,WM_LBUTTONDOWN|WM_RBUTTONDOWN|WM_LBUTTONDBLCLK) {
+            SendMessageW(HWND(parent as _),super::EDIT_PRESS,None,Some(LPARAM(hwnd.0 as isize)));
+        }
+        if matches!(msg,WM_SETTEXT|WM_NCDESTROY) { undo::discard(hwnd); }
+        let before=undo::before(hwnd,msg,wp,lp);
         let result=DefSubclassProc(hwnd,msg,wp,lp);
-        if matches!(msg,0xb6|WM_VSCROLL|WM_KEYDOWN|WM_CHAR|WM_LBUTTONUP|WM_SETTEXT|0xb1|0xc2) {
+        if let Some(step)=before { undo::record(hwnd,step); }
+        if matches!(msg,0xb6|WM_VSCROLL|WM_KEYDOWN|WM_CHAR|WM_IME_ENDCOMPOSITION|WM_LBUTTONUP|WM_SETTEXT|0xb1|0xc2) {
             let _=InvalidateRect(Some(HWND(parent as _)),None,false);
         }
         result
     }
 }
 
+thread_local! { static HINTS:RefCell<std::collections::HashMap<isize,(&'static str,&'static str)>>=RefCell::new(std::collections::HashMap::new()); }
+
+// 空输入框在系统绘制之后补一行淡色占位提示。多行 EDIT 不支持 EM_SETCUEBANNER，这里统一自绘。
+unsafe extern "system" fn hinted(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM,_:usize,_:usize)->LRESULT {
+    unsafe {
+        if msg==WM_NCDESTROY { HINTS.with_borrow_mut(|h|h.remove(&(hwnd.0 as isize))); }
+        // 只在会改动文字或焦点的消息前后比较是否为空；查询长度本身也会经过这里，不能再递归查询。
+        let watched=matches!(msg,WM_CHAR|WM_KEYDOWN|WM_SETTEXT|WM_CUT|WM_PASTE|WM_CLEAR|WM_UNDO|WM_IME_ENDCOMPOSITION|WM_IME_COMPOSITION|WM_SETFOCUS|WM_KILLFOCUS|0xc2|0xc7);
+        let empty=||DefSubclassProc(hwnd,WM_GETTEXTLENGTH,WPARAM(0),LPARAM(0)).0==0;
+        let before=watched && empty();
+        let result=DefSubclassProc(hwnd,msg,wp,lp);
+        if msg==WM_PAINT { if empty() { paint_hint(hwnd); } }
+        else if watched && (before!=empty() || matches!(msg,WM_SETFOCUS|WM_KILLFOCUS)) { let _=InvalidateRect(Some(hwnd),None,true); }
+        result
+    }
+}
+
+fn paint_hint(hwnd:HWND) {
+    let Some((zh,en))=HINTS.with_borrow(|h|h.get(&(hwnd.0 as isize)).copied()) else { return };
+    let mut text:Vec<u16>=crate::language::tr(zh,en).encode_utf16().collect();
+    unsafe {
+        let mut area=RECT::default();
+        SendMessageW(hwnd,0xb2,None,Some(LPARAM(&mut area as *mut RECT as isize))); // EM_GETRECT
+        let dc=GetDC(Some(hwnd));
+        let font=HFONT(SendMessageW(hwnd,WM_GETFONT,None,None).0 as _);
+        let previous=SelectObject(dc,font.into());
+        SetBkMode(dc,TRANSPARENT);
+        SetTextColor(dc,COLORREF(bgr(crate::style::hint_color())));
+        DrawTextW(dc,&mut text,&mut area,DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX|DT_LEFT|DT_TOP);
+        SelectObject(dc,previous);
+        ReleaseDC(Some(hwnd),dc);
+    }
+}
+
 impl Edit {
+    /// 输入框为空时显示的淡色提示，按当前界面语言取文字。
+    pub fn hint(&self,zh:&'static str,en:&'static str) {
+        let fresh=HINTS.with_borrow_mut(|h|h.insert(self.hwnd.0 as isize,(zh,en)).is_none());
+        unsafe {
+            if fresh { let _=SetWindowSubclass(self.hwnd,Some(hinted),3,0); }
+            let _=InvalidateRect(Some(self.hwnd),None,true);
+        }
+    }
+
     pub fn new(parent: HWND, multi: bool) -> Result<Self> {
         unsafe {
             let flags = if multi { ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN } else { ES_AUTOHSCROLL };
@@ -59,7 +114,7 @@ impl Edit {
             if multi { SetWindowSubclass(hwnd,Some(multiline),2,parent.0 as usize).ok()?; }
             // EM_SETLIMITTEXT，允许粘贴长代码。
             SendMessageW(hwnd,0x00c5,Some(WPARAM(if multi { 0 } else { 4096 })),None);
-            Ok(Self { hwnd,font: HFONT::default(),dpi:0,font_px:0,multi,theme:PAL.theme(),bounds:[0;4] })
+            Ok(Self { hwnd,font: HFONT::default(),dpi:0,font_px:0,line_px:1,multi,theme:PAL.theme(),bounds:[0;4] })
         }
     }
 
@@ -83,6 +138,13 @@ impl Edit {
                 if !self.font.is_invalid() { let _ = DeleteObject(self.font.into()); }
                 self.font = font;
                 self.font_px=size;
+                let dc=GetDC(Some(self.hwnd));
+                let previous=SelectObject(dc,self.font.into());
+                let mut tm=TEXTMETRICW::default();
+                let _=GetTextMetricsW(dc,&mut tm);
+                self.line_px=tm.tmHeight.max(1);
+                SelectObject(dc,previous);
+                ReleaseDC(Some(self.hwnd),dc);
                 self.dpi = dpi;
             }
             if self.bounds != bounds {
@@ -110,6 +172,11 @@ impl Edit {
         }
     }
 
+    pub fn overflow(&self)->bool {
+        let lines=unsafe { SendMessageW(self.hwnd,0xba,None,None).0 as i32 };
+        lines>1 && lines*self.line_px>self.bounds[3]
+    }
+
     pub fn scroll_mark(&self,p:&Paint) {
         let [x,y,w,h]=self.bounds;
         if h<=0 || self.dpi==0 { return }
@@ -117,13 +184,7 @@ impl Edit {
             let lines=SendMessageW(self.hwnd,0xba,None,None).0 as i32;
             if lines<=1 { return }
             let first=SendMessageW(self.hwnd,0xce,None,None).0 as i32;
-            let dc=GetDC(Some(self.hwnd));
-            let old=SelectObject(dc,self.font.into());
-            let mut metrics=TEXTMETRICW::default();
-            let _=GetTextMetricsW(dc,&mut metrics);
-            SelectObject(dc,old);
-            ReleaseDC(Some(self.hwnd),dc);
-            let visible=(h/metrics.tmHeight.max(1)).max(1);
+            let visible=(h/self.line_px).max(1);
             if visible>=lines { return }
             let scale=96./self.dpi as f32;
             let height=h as f32*scale;
@@ -151,6 +212,16 @@ impl Edit {
 
     pub fn select(&self,from:u32,to:u32) {
         unsafe { SendMessageW(self.hwnd,0xb1,Some(WPARAM(from as usize)),Some(LPARAM(to as isize))); }
+    }
+
+    pub fn delete_word(&self,right:bool) {
+        let (a,b)=self.selection();
+        if a==b {
+            let end=word_target(&self.text(),a,right);
+            if end==a { return }
+            self.select(a.min(end),a.max(end));
+        }
+        self.insert("");
     }
 
     pub fn word(&self,right:bool,extend:bool) {

@@ -4,6 +4,39 @@ mod agents;
 use std::{thread,time::Duration};
 
 #[test]
+fn five_thousand_tools_switch_and_draw() {
+    use crate::history::operation::{Operation,State};
+    let (frame,[pane,_])=build().unwrap();
+    let _window=TestWindow(frame);
+    pane.inspect(|a|{
+        let mut history=History::default();
+        history.begin("压测","Codex");
+        a.reader=Reader::new(history);
+        for n in 0..5000 {
+            for state in [State::Running,if n%100==0 { State::Failed } else { State::Passed }] {
+                a.reader.operation(Operation::local(&n.to_string(),"Bash",format!("检查 {n}"),state,"pwd","output"),true);
+            }
+        }
+        a.reader.finish(false);
+        a.draw(a.hwnd).unwrap();
+        assert!(a.create_slot());
+        a.draw(a.hwnd).unwrap();
+        let mut samples=Vec::new();
+        for n in 0..40 {
+            let start=Instant::now();
+            a.select_slot(n%2);
+            a.draw(a.hwnd).unwrap();
+            a.gfx.finish().unwrap();
+            samples.push(start.elapsed().as_micros());
+        }
+        a.select_slot(0);
+        assert_eq!(a.reader.history.operations,5000);
+        samples.sort_unstable();
+        eprintln!("40 tab switches + draw + GPU sync (us): median={}, p95={}, max={}",samples[19],samples[37],samples[39]);
+    });
+}
+
+#[test]
 fn switch_worktrees_preserves_both_readers_drafts_and_background_events() {
     let (frame,first)=build().unwrap();
     let _window=TestWindow(frame);
@@ -140,6 +173,16 @@ impl Drop for TestWindow {
 impl Pane {
     pub(super) fn inspect<T>(&self,f:impl FnOnce(&mut App)->T) -> T { with_app(self.hwnd,f).unwrap() }
     pub(super) fn draw(&self) { self.inspect(|a|a.draw(a.hwnd).unwrap()); }
+    pub(super) fn header_click(&self,hit:tabs::Hit) {
+        let [x,y,w,h]=self.inspect(|a|a.header_layout(a.size.0 as f32/a.scale).area(hit));
+        self.click((x+w/2.) as i32,(y+h/2.) as i32);
+    }
+    /// 按 DIP 坐标经真实窗口过程发一条鼠标消息。
+    pub(super) fn send(&self,msg:u32,x:f32,y:f32) {
+        let scale=unsafe { GetDpiForWindow(self.hwnd) } as f32/96.;
+        let pos=LPARAM((((y*scale).round() as i32)<<16 | ((x*scale).round() as i32&65535)) as isize);
+        unsafe { SendMessageW(self.hwnd,msg,None,Some(pos)); }
+    }
     pub(super) fn click(&self,x:i32,y:i32) {
         let scale=unsafe { GetDpiForWindow(self.hwnd) } as f32/96.;
         let pos=LPARAM((((y as f32*scale) as i32)<<16 | (x as f32*scale) as i32) as isize);
@@ -150,6 +193,107 @@ impl Pane {
 }
 
 #[test]
+fn click_send_mode_and_queue_preview_preserves_the_other_pane() {
+    let (frame,[left,right])=build().unwrap();
+    let _window=TestWindow(frame);
+    let default=right.inspect(|a|a.chat.redirect());
+    left.inspect(|a|{ a.chat.busy=true; a.chat.redirect=Some(false); });
+    use crate::window::steer::{Ctl,Mode};
+    let click=|want:Ctl|{
+        left.draw();
+        let (x,y)=left.inspect(|a|{
+            let (w,h)=(a.size.0 as f32/a.scale,a.size.1 as f32/a.scale);
+            let bottom=h-FOOT-a.composer(h)-a.file_bar()-a.task_bar();
+            let ([x,y,r,b],..)=a.send_controls(w,bottom).into_iter().find(|v|v.1==want).unwrap();
+            (x+r/2.,y+b/2.)
+        });
+        left.click(x as i32,y as i32);
+    };
+    click(Ctl::Mode(Mode::Steer));
+    left.inspect(|a|assert!(a.chat.redirect()));
+    click(Ctl::Mode(Mode::Later));
+    left.inspect(|a|{
+        assert!(!a.chat.redirect());
+        a.draft.replace("first");
+        a.toggle_queue();
+        a.draft.replace("next");
+    });
+    click(Ctl::View);
+    left.inspect(|a|{
+        assert!(a.files.queue_preview);
+        assert_eq!(a.draft.text(),"next");
+        a.chat.busy=false;
+    });
+    right.inspect(|a|assert_eq!(a.chat.redirect(),default));
+}
+
+#[test]
+fn disabled_frame_cannot_consume_a_relaunch() {
+    use windows::Win32::System::Threading::CreateMutexW;
+    let (frame,_)=build().unwrap();
+    let _window=TestWindow(frame);
+    let name=format!("Local\\Deckline.Disabled.{}",std::process::id());
+    let id=windows::core::HSTRING::from(&name);
+    let old=unsafe {
+        SetPropW(frame,&id,Some(HANDLE(1 as _))).unwrap();
+        let _=EnableWindow(frame,false);
+        CreateMutexW(None,false,&id).unwrap().0 as usize
+    };
+    let release=std::thread::spawn(move ||unsafe {
+        std::thread::sleep(std::time::Duration::from_millis(110));
+        CloseHandle(HANDLE(old as _)).unwrap();
+    });
+    let lock=crate::acquire(&name,Some(&id)).unwrap().unwrap();
+    release.join().unwrap();
+    unsafe { CloseHandle(lock).unwrap(); }
+}
+
+#[test]
+fn wide_header_hysteresis_draft_and_send_controls_stay_in_their_pane() {
+    let (frame,[left,right])=build().unwrap();
+    let _window=TestWindow(frame);
+    let default=right.inspect(|a|a.chat.redirect());
+    left.inspect(|a|{
+        assert_eq!(a.footer_identity(300.),format!("#{}",a.chat.number));
+        assert_eq!(a.footer_identity(1280.),format!("{} · #{}",crate::projects::name(&a.directory),a.chat.number));
+        a.draft.replace("untouched");
+        assert!(a.create_slot());
+        let c=a.slot(0);
+        assert!(a.slot_draft(c));
+        assert_eq!(c.display(a.slot_draft(c)),Change::Session("有草稿"));
+        a.place_header(1000.,96).unwrap();
+        let limit=(a.sessions.tab_width*2.+274.+if a.header_layout(1000.).back {34.} else {0.}).max(600.);
+        for (w,height) in [(1000.,36.),(limit+5.,36.),(limit-1.,72.),(limit+10.,72.),(1000.,36.)] {
+            a.place_header(w,96).unwrap();
+            assert_eq!(a.header_height(),height);
+            let layout=a.header_layout(w);
+            let [x,y,..]=layout.area(tabs::Hit::Changes);
+            assert_eq!(a.header_hit(w,x+10.,y+10.),Some(tabs::Hit::Changes));
+            if layout.compact { assert!(layout.add+28.<layout.permission); }
+        }
+        a.chat.busy=true;
+        a.set_send_mode(!default);
+        assert_ne!(a.chat.redirect(),default);
+        assert!(!a.send_controls(350.,444.).is_empty());
+        a.draft.replace("queued text。rest");
+        a.toggle_queue();
+        let summary=a.chat.queue_summary().unwrap();
+        assert!(summary.contains("queued text") && !summary.contains("rest"));
+        a.view_queue();
+        assert!(a.files.queue_preview && a.file_bar()>0.);
+        a.file_action(300.,10.,350.);
+        assert!(a.chat.queued() && !a.files.open());
+        a.toggle_queue();
+        assert_eq!(a.draft.text(),"queued text。rest");
+        a.chat.busy=false;
+        a.select_slot(0);
+        assert_eq!(a.chat.redirect(),default);
+        assert_eq!(a.draft.text(),"untouched");
+    });
+    right.inspect(|a|assert_eq!(a.chat.redirect(),default));
+}
+
+#[test]
 fn only_three_right_controls_and_both_manual_relay_routes_work() {
     let (frame,[pane,_])=build().unwrap();
     let _window=TestWindow(frame);
@@ -157,19 +301,22 @@ fn only_three_right_controls_and_both_manual_relay_routes_work() {
     pane.inspect(|a|{
         use tabs::Hit::*;
         for w in [300.,380.,446.,620.,960.] {
+            a.place_header(w,96).unwrap();
             let l=a.header_layout(w);
             let [permission,_,width,_]=l.area(Permission);
-            assert!(permission+width<=l.tools-14.);
-            for dx in (permission+width-l.tools) as i32..100 {
-                let expected=match dx { 0..=27=>Some(Changes),32..=59=>Some(Search),64..=91=>Some(More),_=>None };
-                assert_eq!(a.header_hit(w,l.tools+dx as f32,54.),expected);
+            let [left,y,..]=l.area(Changes);
+            assert!(permission+width<=left-14.);
+            for dx in (left-l.tools) as i32..100 {
+                let expected=match dx { ..=27=>Some(Changes),32..=59=>Some(Search),64..=91=>Some(More),_=>None };
+                assert_eq!(a.header_hit(w,l.tools+dx as f32,y+14.),expected);
             }
             a.sessions.search_open=true;
+            a.place_header(w,96).unwrap();
             assert_eq!(a.header_hit(w,l.tools-28.,54.),Some(Clear));
             a.sessions.search_open=false;
         }
     });
-    let x=pane.inspect(|a|a.header_layout(a.size.0 as f32/a.scale).tools as i32+78);
+    pane.draw();
     for slash in [false,true] {
         if slash {
             pane.inspect(|a|{
@@ -180,8 +327,9 @@ fn only_three_right_controls_and_both_manual_relay_routes_work() {
             });
         } else {
             pane.inspect(|a|a.draft.replace("保留任务"));
-            pane.click(x,54);
-            pane.click(x-70,HEADER as i32+25);
+            pane.header_click(tabs::Hit::More);
+            let (x,y)=pane.inspect(|a|(a.size.0 as f32/a.scale-92.,a.header_height()+25.));
+            pane.click(x as i32,y as i32);
             pane.inspect(|a|assert_eq!(a.draft.text(),"保留任务"));
         }
         unsafe {
@@ -201,8 +349,7 @@ fn caption_does_not_close_on_drag_from_maximize_and_more_toggles() {
     let _window=TestWindow(frame);
     pane.draw();
     for state in [true,false] {
-        let x=pane.inspect(|a|a.header_layout(a.size.0 as f32/a.scale).tools as i32+78);
-        pane.click(x,54);
+        pane.header_click(tabs::Hit::More);
         pane.inspect(|a|assert_eq!(a.commands_visible(),state));
     }
     unsafe {
@@ -246,6 +393,30 @@ fn word_shortcuts_reverse_selection_without_replacing_native_text() {
 }
 
 #[test]
+fn overflow_arrow_locates_the_indicated_approval() {
+    let (frame,[pane,_])=build().unwrap();
+    let _window=TestWindow(frame);
+    pane.draw();
+    let (x,key)=pane.inspect(|a|{
+        let w=a.size.0 as f32/a.scale;
+        let mut h=History::default();
+        h.line(crate::history::Kind::Label,"审批");
+        a.chat.tasks.push(crate::codex::Request::local_approval("1","a",false),h);
+        let key=a.chat.local_request().unwrap().0;
+        for _ in 0..8 { assert!(a.create_slot()); }
+        a.slot_mut(1).outcome=Some(Change::Failed);
+        a.slot_mut(2).unread=true;
+        a.sessions.first_tab=4;
+        let l=a.header_layout(w);
+        assert!(l.overflow && l.first>0);
+        assert_eq!(a.indicated_tab(w,tabs::Hit::Prev),Some((0,Change::Request(key,chat::waiting(true)))));
+        ((l.area(tabs::Hit::Prev)[0]+10.) as i32,key)
+    });
+    pane.click(x,15);
+    pane.inspect(|a|assert_eq!(a.chat.tasks.current_key(),Some(key)));
+}
+
+#[test]
 fn enter_shift_enter_and_held_enter_target_only_the_focused_draft() {
     let (frame,[pane,other])=build().unwrap();
     let _window=TestWindow(frame);
@@ -256,7 +427,7 @@ fn enter_shift_enter_and_held_enter_target_only_the_focused_draft() {
     assert!(!pane.key(&mut key,false,true));
     assert!(next().is_none());
     assert!(pane.key(&mut key,false,false));
-    assert_eq!(next().as_deref(),Some("发送一次"));
+    assert_eq!(next().as_deref().map(crate::dispatch::original),Some("发送一次"));
     pane.inspect(|a|a.draft.replace("不应误入队列"));
     key.lParam=LPARAM(1<<30);
     assert!(pane.key(&mut key,false,false));
@@ -335,7 +506,7 @@ fn panes_keep_focus_search_and_drafts_when_resized_or_switched() {
         assert_eq!(msg.hwnd,pane.hwnd);
         unsafe { DispatchMessageW(&msg); }
     }
-    while left.search_idle() | right.search_idle() {}
+    while [left.search_idle(),right.search_idle()]!=[SearchState::Idle;2] {}
     for w in [945,1296,1851,1000] {
         unsafe { SetWindowPos(frame,None,0,0,w,640,SWP_NOACTIVATE|SWP_NOZORDER|SWP_NOMOVE).unwrap(); }
         for (pane,query) in [(left,"99"),(right,"37")] {
@@ -484,4 +655,46 @@ fn live_dual_panes() {
     }
     assert_ne!(shared_pid,0);
     super::super::tests::report("dual",samples);
+}
+
+// 规则 14–17：真实窗格里，BTW 输入框的 Enter 只发给 BTW、Esc 只收起抽屉；选区菜单走同一条处理；BTW 问答不进现场快照。
+#[test]
+fn btw_keys_route_to_its_own_input_and_answers_stay_out_of_the_snapshot() {
+    use crate::codex::Event;
+    let (frame,[pane,_])=build().unwrap();
+    let _window=TestWindow(frame);
+    let key=pane.inspect(|a|{
+        a.draft.replace("主草稿");
+        a.open_btw_panel(None,true);
+        a.draw(a.hwnd).unwrap();
+        a.btw_edit.replace("BTW独有问题");
+        a.chat.key
+    });
+    let mut enter=MSG { hwnd:pane.btw,message:WM_KEYDOWN,wParam:WPARAM(13),..Default::default() };
+    assert!(pane.key(&mut enter,false,false),"Enter 由 BTW 输入框自己处理");
+    pane.inspect(|a|{
+        assert_eq!(a.btw[&key].exchanges.len(),1);
+        assert_eq!(a.draft.text(),"主草稿");
+        assert!(!a.chat.busy && a.chat.turn==0,"主会话没有发出任何一轮");
+        let fake=crate::window::btw::FAKES.with_borrow(|f|f.last().unwrap().clone());
+        fake.borrow_mut().events.extend([Event::FinalText("BTW独有回答".into()),Event::Done]);
+        a.btw_poll();
+    });
+    let snapshot=restore::snapshot().unwrap();
+    assert!(!snapshot.contains("BTW独有回答") && !snapshot.contains("BTW独有问题"),"BTW 不进现场快照");
+    let mut esc=MSG { hwnd:pane.btw,message:WM_KEYDOWN,wParam:WPARAM(0x1b),..Default::default() };
+    assert!(!pane.key(&mut esc,false,false));
+    assert_eq!(esc.hwnd,pane.hwnd,"Esc 交给本栏");
+    unsafe { SendMessageW(pane.hwnd,WM_KEYDOWN,Some(WPARAM(0x1b)),None); }
+    pane.inspect(|a|{
+        assert!(a.drawer.is_none());
+        assert_eq!(a.draft.text(),"主草稿");
+    });
+    // 选区菜单「引用到草稿」：与菜单点击同一分支，只追加不发送；会话变了就不操作。
+    sidebar::menu::run_text(pane.hwnd,key,crate::window::btw::TextAction::Quote,"引用一句".into());
+    sidebar::menu::run_text(pane.hwnd,key+1000,crate::window::btw::TextAction::Quote,"别的会话".into());
+    pane.inspect(|a|{
+        assert_eq!(a.draft.text().replace("\r\n","\n"),"主草稿\n\n> 引用一句\n");
+        assert!(!a.chat.busy);
+    });
 }

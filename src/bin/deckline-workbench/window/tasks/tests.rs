@@ -13,7 +13,7 @@ fn completed_reads_without_status_and_source_listings_allow_delivery() {
         r#"{"id":"e","type":"commandExecution","status":"completed","exitCode":0,"aggregatedOutput":"eprintln!(\"Deckline 已拦截未授权的 Git 操作\");"}"#,
         r#"{"id":"f","type":"commandExecution","status":"completed","exitCode":0,"stderr":"Deckline 已拦截未授权的 Git 操作"}"#,
     ] {
-        let op=Operation::new(crate::json::Json::parse(raw).unwrap().into(),Default::default(),true).unwrap();
+        let op=Operation::new(crate::json::Json::parse(raw).unwrap(),true).unwrap();
         assert_eq!(op.state,State::Passed,"{raw}");
         tasks.record_operation(&op);
     }
@@ -47,7 +47,7 @@ fn declined_guard_and_interrupted_tools_remain_terminal() {
         assert!(!tasks.end_turn(false,Some("有正文")));
     }
     let raw=r#"{"id":"a","type":"commandExecution","status":"failed","exitCode":126,"stderr":"Deckline 已拦截未授权的 Git 操作"}"#;
-    let op=Operation::new(crate::json::Json::parse(raw).unwrap().into(),Default::default(),true).unwrap();
+    let op=Operation::new(crate::json::Json::parse(raw).unwrap(),true).unwrap();
     assert_eq!(op.state,State::Declined);
 }
 
@@ -76,7 +76,7 @@ fn arrow_and_enter_advance_the_current_question_and_only_send_once() {
     key(&mut a,13);
     key(&mut a,13);
     let (tag,Reply::Answer(values))=rx.try_recv().unwrap() else { panic!("未收到提问回答") };
-    assert!(Arc::ptr_eq(&tag,&request));
+    assert!(request.matches(&tag));
     assert_eq!(values,["保留到次日 (Recommended)","跨天\r\n重开"]);
     assert!(rx.try_recv().is_err());
     assert_eq!(a.draft.text(),"不要发送");
@@ -84,7 +84,7 @@ fn arrow_and_enter_advance_the_current_question_and_only_send_once() {
     unsafe { DestroyWindow(hwnd).unwrap(); }
 }
 
-fn question() -> (Arc<Request>,History) {
+fn question() -> (Request,History) {
     sample_request("item/tool/requestUserInput",r#"{"turnId":"t","itemId":"q","isBlocking":false,"questions":[
         {"id":"rule","header":"跨天规则","question":"跨天后，未领取的奖励怎么处理？","isOther":true,"options":[
             {"label":"保留到次日 (Recommended)","description":"保留领取资格，直到玩家领取。"},
@@ -92,13 +92,90 @@ fn question() -> (Arc<Request>,History) {
         {"id":"note","header":"补充说明","question":"有哪些需要复测的情况？","isOther":true}]}"#)
 }
 
-fn approval() -> (Arc<Request>,History) {
+fn approval() -> (Request,History) {
     sample_request("item/commandExecution/requestApproval",r#"{"turnId":"t","itemId":"c","command":"cargo test --release --bin deckline-workbench","cwd":"C:/example","reason":"验证跨天补领奖励。"}"#)
 }
 
 fn click(app:&mut App,hwnd:HWND,x:i32,y:i32) {
     app.event(hwnd,WM_LBUTTONDOWN,WPARAM(0),LPARAM(((y<<16)|x) as isize));
     app.event(hwnd,WM_LBUTTONUP,WPARAM(0),LPARAM(((y<<16)|x) as isize));
+}
+
+#[test]
+#[ignore="英文设置进程共享，单独串行验证三套主题和大字号"]
+fn english_approval_and_question_dpi() {
+    let hwnd=create().unwrap();
+    crate::language::set(true);
+    let mut a=App::new(hwnd).unwrap();
+    a.switch(true);
+    assert_eq!(chat::git_label(),"Confirm Git action");
+    for theme in [Theme::Warm,Theme::Ink,Theme::Paper] {
+        PAL.set(theme);
+        for large in [false,true] {
+            let m=Metrics::for_size(large);
+            SIZE.set(m);
+            a.fonts=Rc::new(Fonts::from_metrics(m).unwrap());
+            let (q,h)=question();
+            a.chat.tasks.push(q.clone(),h);
+            assert_eq!(a.chat.tasks.pending(),Some("Waiting for answer"));
+            a.draw(hwnd).unwrap();
+            a.chat.tasks.resolve(&q.key());
+            let (req,h)=approval();
+            a.chat.tasks.push(req.clone(),h);
+            a.click_bar(40.,428.);
+            a.draw(hwnd).unwrap();
+            assert_eq!(a.chat.tasks.pending(),Some("Waiting for approval"));
+            for dpi in [96,120,144,192] {
+                let scale=dpi as f32/96.;
+                let span=(944.*scale-16.*scale-2.*(36.*scale).round()) as i32;
+                let left=workspace::splitter::mid(span,scale);
+                let w=left.min(span-left) as f32/scale;
+                let controls=a.input_layout(w,0.);
+                let edge=controls.buttons().map(|(_,r)|r[0]).fold(w,f32::min);
+                assert!(field_width(w)-26.>=150.);
+                let fits=|text:&str,width:f32,height:f32|unsafe {
+                    let line=a.fonts.dw.CreateTextLayout(&text.encode_utf16().collect::<Vec<_>>(),&a.fonts.action,1000.,height).unwrap();
+                    let mut metrics=Default::default();
+                    line.GetMetrics(&mut metrics).unwrap();
+                    assert!(metrics.width<width && metrics.height<=height,"{text} {width} {height} {dpi}");
+                };
+                for (_,label,[x,_,width,h]) in a.chat.tasks.approvals(w,0.) {
+                    assert!(x+width<edge);
+                    fits(&format!("●  {label}"),width,h);
+                }
+                for (key,[_,_,width,h]) in controls.buttons() {
+                    fits(if key==composer::Input::Answer { "Choose first" } else { "Stop" },width,h);
+                }
+            }
+            a.chat.tasks.resolve(&req.key());
+        }
+    }
+    crate::language::set(false);
+    drop(a);
+    unsafe { DestroyWindow(hwnd).unwrap(); }
+}
+
+#[test]
+fn ime_keeps_draft_visible_until_composition_ends() {
+    let hwnd=create().unwrap();
+    let mut a=App::new(hwnd).unwrap();
+    a.switch(true);
+    a.draft.replace("还在组字");
+    a.draw(hwnd).unwrap();
+    let draft=a.draft.hwnd;
+    let visible=||unsafe { GetWindowLongW(draft,GWL_STYLE) as u32 & WS_VISIBLE.0!=0 };
+    unsafe { SendMessageW(draft,WM_IME_STARTCOMPOSITION,None,None); }
+    let focus=unsafe { GetFocus() };
+    let (q,h)=question();
+    a.chat.tasks.push(q,h);
+    a.draw(hwnd).unwrap();
+    assert!(commands::composing(draft) && visible() && !a.chat.tasks.open());
+    assert_eq!(unsafe { GetFocus() },focus);
+    assert!(a.chat.tasks.pending().is_some());
+    unsafe { SendMessageW(draft,WM_IME_ENDCOMPOSITION,None,None); }
+    a.draw(hwnd).unwrap();
+    assert!(!commands::composing(draft) && !visible() && a.chat.tasks.inline());
+    assert_eq!(a.draft.text(),"还在组字");
 }
 
 #[test]
@@ -141,9 +218,9 @@ fn narrow_question_leaves_history_searchable_and_long_review_keeps_controls() {
         assert!(count.1>=5);
         a.draw(hwnd).unwrap();
         let (l,r)=a.search_buttons(w).unwrap();
-        press(&mut a,r-12.,h-16.);
+        press(&mut a,r-12.,54.);
         assert_eq!(a.reader.search_count(),Some((2,count.1)));
-        press(&mut a,l+12.,h-16.);
+        press(&mut a,l+12.,54.);
         assert_eq!(a.reader.search_count(),Some(count));
         a.draw(hwnd).unwrap();
         a.answer.replace("回答保留");
@@ -156,7 +233,7 @@ fn narrow_question_leaves_history_searchable_and_long_review_keeps_controls() {
         assert_eq!(a.draft.text(),draft);
         a.click_bar(40.,w);
         assert_eq!(a.answer.text(),"回答保留");
-        assert!(a.chat.tasks.resolve(&q));
+        assert!(a.chat.tasks.resolve(&q.key()));
         let mut preview=History::default();
         for i in 0..500 { preview.line(Kind::Add,&format!("+ 第 {i} 行修改")); }
         let req=Request::local_approval("7","file",true);
@@ -192,11 +269,11 @@ fn gemini_native_approval_keeps_draft_and_stops_queue_on_decline() {
     a.toggle_queue();
     assert!(a.chat.queued());
     let r=Request::local_approval("7","cmd",false);
-    let mut h=History::default();
-    h.line(Kind::Code,"pwd");
+    let mut h=crate::protocol::Preview::default();
+    h.line(crate::protocol::Line::Code,"pwd");
     let (rx,send)=a.chat.gemini.as_mut().unwrap().simulated_turn("输出代号");
     a.chat.last_reply=Some(String::new());
-    send(crate::codex::Event::Request(r.clone(),Box::new(h)));
+    send(crate::codex::Event::Request(r.clone(),h));
     a.poll(hwnd);
     assert!(!a.chat.queued() && a.chat.has_spare());
     a.draw(hwnd).unwrap();
@@ -217,15 +294,33 @@ fn gemini_native_approval_keeps_draft_and_stops_queue_on_decline() {
     a.reply(false);
     a.reply(false);
     let (tag,choice)=rx.try_recv().unwrap();
-    assert!(Arc::ptr_eq(&tag,&r) && matches!(choice,Reply::Decline) && rx.try_recv().is_err());
+    assert!(r.matches(&tag) && matches!(choice,Reply::Decline) && rx.try_recv().is_err());
     send(crate::codex::Event::Denied("已拒绝".into()));
-    send(crate::codex::Event::Resolved(r));
+    send(crate::codex::Event::Resolved(r.key()));
     send(crate::codex::Event::Done);
     a.poll(hwnd);
     assert!(!a.chat.busy && !a.chat.tasks.can_continue() && a.chat.tasks.pending().is_none() && !a.chat.unread);
     assert!(a.chat.backup_drafts().any(|d|d.0=="这条不要自动发出"));
     drop(a);
     unsafe { DestroyWindow(hwnd).unwrap(); }
+}
+
+#[test]
+fn duplicate_and_expired_request_events_do_not_replace_a_new_answer() {
+    let mut tasks=Tasks::default();
+    let (old,h)=question();
+    tasks.push(old.clone(),h);
+    tasks.push(old.clone(),History::default());
+    assert_eq!(tasks.items().count(),1);
+    assert!(tasks.resolve(&old.key()));
+    let (current,h)=question();
+    tasks.push(current.clone(),h);
+    tasks.queue[0].answers[0].text="新回答".into();
+    assert!(!tasks.resolve(&old.key()));
+    assert_eq!(tasks.items().next().unwrap().0,current.id);
+    assert_eq!(tasks.queue[0].answers[0].text,"新回答");
+    assert!(tasks.resolve(&current.clone().key()));
+    assert!(!tasks.resolve(&current.key()));
 }
 
 #[test]
@@ -251,7 +346,7 @@ fn pending_answers_do_not_move_to_a_different_slot() {
     for (index,request,answer) in [(0,&a,"第一条尚未确认"),(1,&b,"第二条不同回答")] {
         app.select_slot(index);
         app.click_bar(50.,800.);
-        assert!(Arc::ptr_eq(request,&app.chat.tasks.queue[0].request));
+        assert!(request.matches(&app.chat.tasks.queue[0].request.key()));
         assert_eq!(app.answer.text(),answer);
         assert!(!app.chat.tasks.queue[0].sending);
     }
@@ -271,7 +366,7 @@ fn approval_choices_stay_outside_long_diffs_and_respect_deny_only() {
     assert!(matches!(tasks.queue[0].reply(),Some(Reply::Accept)));
     tasks.pick_approval(70.,58.,456.);
     assert!(matches!(tasks.queue[0].reply(),Some(Reply::Decline)));
-    tasks.resolve(&req);
+    tasks.resolve(&req.key());
     let (req,h)=sample_request("item/commandExecution/requestApproval",r#"{"turnId":"t","itemId":"x","command":"pwd","cwd":"C:/example","additionalPermissions":{}}"#);
     tasks.push(req,h);
     tasks.view=View::Request;
@@ -313,9 +408,9 @@ fn navigate_requests_without_sending_or_losing_the_draft() {
     app.chat.tasks.edit_changed();
     press(&mut app,347,y-20);
     app.draw(hwnd).unwrap();
-    assert!(Arc::ptr_eq(&cmd,&app.chat.tasks.queue[0].request));
+    assert!(cmd.matches(&app.chat.tasks.queue[0].request.key()));
     assert!(app.chat.tasks.queue[0].reply().is_none());
-    assert!(app.chat.tasks.resolve(&cmd));
+    assert!(app.chat.tasks.resolve(&cmd.key()));
     app.answer.clear();
     press(&mut app,80,y-20);
     app.draw(hwnd).unwrap();
@@ -330,11 +425,11 @@ fn navigate_requests_without_sending_or_losing_the_draft() {
     app.draw(hwnd).unwrap();
     assert!(app.chat.tasks.view==View::Plan);
     assert_eq!(app.chat.tasks.queue[0].answers[0].text,"我有其他想法");
-    assert!(app.chat.tasks.resolve(&q));
+    assert!(app.chat.tasks.resolve(&q.key()));
     app.chat.tasks.finish();
     app.chat.tasks.record(State::Declined);
     app.chat.tasks.record(State::Failed);
-    assert!(app.chat.tasks.summary().contains("1 项失败  ·  1 项已拒绝"));
+    assert!(app.chat.tasks.summary().contains("1 项失败 · 1 项已拒绝"));
     app.chat.busy=false;
     press(&mut app,w-68,y-20);
     app.draw(hwnd).unwrap();

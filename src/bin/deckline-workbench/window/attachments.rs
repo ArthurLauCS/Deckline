@@ -4,6 +4,7 @@ use crate::codex::Prompt;
 use std::{io::Read,sync::atomic::{AtomicUsize,Ordering}};
 pub(crate) mod picture;
 pub(super) mod clipboard;
+pub(super) mod drop_target;
 mod preview;
 #[cfg(test)]
 mod tests;
@@ -14,7 +15,7 @@ const MAX_TEXT:usize=1<<20;
 const MAX_ITEMS:usize=32;
 static NEXT:AtomicUsize=AtomicUsize::new(1);
 pub(super) const PREFIX:&str="⟦粘贴 #";
-const LIMIT:&str="一条消息最多 32 项，附件合计最多 48 MB（含预览）";
+fn limit()->&'static str { crate::language::tr("一条消息最多 32 项，附件合计最多 48 MB（含预览）","Up to 32 items and 48 MB per message, including previews") }
 
 enum Item {
     Skill(String,String),
@@ -31,12 +32,23 @@ impl Item {
         }
     }
 
+    /// 文件名在前、类型与尺寸在后，窄栏省略时先丢次要信息。
+    fn parts(&self) -> (String,String) {
+        use crate::language::tr;
+        match self {
+            Self::Paste(marker,_)=>(marker.clone(),tr("粘贴","Paste").into()),
+            Self::File(name,_)=>(name.clone(),tr("文件正文","File").into()),
+            Self::Skill(name,_)=>(name.clone(),tr("技能","Skill").into()),
+            Self::Image(name,p)=>(name.clone(),format!("{} {}×{}",tr("图片","Image"),p.original.0,p.original.1)),
+        }
+    }
+
     fn label(&self) -> String {
         match self {
             Self::Paste(marker,_)=>marker.clone(),
-            Self::File(name,_)=>format!("文件正文 · {name}"),
-            Self::Skill(name,_)=>format!("技能 · {name}"),
-            Self::Image(name,p)=>format!("图片 · {}×{} · {name}",p.original.0,p.original.1),
+            Self::File(name,_)=>format!("{} · {name}",crate::language::tr("文件正文","File")),
+            Self::Skill(name,_)=>format!("{} · {name}",crate::language::tr("技能","Skill")),
+            Self::Image(name,p)=>format!("{} · {}×{} · {name}",crate::language::tr("图片","Image"),p.original.0,p.original.1),
         }
     }
 }
@@ -46,7 +58,7 @@ fn decode(name:String,data:Vec<u8>) -> Checked<Item> {
         || data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") || data.starts_with(b"RIFF") && data.get(8..12)==Some(b"WEBP") {
         return picture::load(&data).map(|p| Item::Image(name,p))
     }
-    let invalid="仅支持静态图片、UTF-8 或带 BOM 的 UTF-16 文本";
+    let invalid=crate::language::tr("仅支持静态图片、UTF-8 或带 BOM 的 UTF-16 文本","Use a still image, UTF-8, or UTF-16 text with a BOM");
     if data.starts_with(b"%PDF-") { return Err(invalid.into()) }
     let text=if data.starts_with(&[255,254]) || data.starts_with(&[254,255]) {
         if data.len()%2!=0 { return Err(invalid.into()) }
@@ -58,7 +70,7 @@ fn decode(name:String,data:Vec<u8>) -> Checked<Item> {
         s
     };
     if text.chars().any(|c| c.is_control() && !matches!(c,'\r'|'\n'|'\t'|'\x0c')) { return Err(invalid.into()) }
-    if text.chars().count()>MAX_TEXT { return Err("正文超过 1048576 字，请分段添加".into()) }
+    if text.chars().count()>MAX_TEXT { return Err(crate::language::tr("正文超过 1048576 字，请分段添加","Over 1,048,576 characters. Split the file.").into()) }
     Ok(Item::File(name,text))
 }
 
@@ -66,13 +78,13 @@ fn read_files(paths:Vec<PathBuf>,mut budget:usize) -> Checked<Vec<Item>> {
     let mut items=Vec::new();
     for path in paths {
         let name=path.file_name().unwrap_or_default().to_string_lossy().to_string();
-        if !path.is_file() { return Err(format!("请选择普通文件 · {name}")) }
+        if !path.is_file() { return Err(format!("{} · {name}",crate::language::tr("请选择普通文件","Select a regular file"))) }
         let mut data=Vec::new();
         std::fs::File::open(&path).and_then(|f| f.take(budget as u64+1).read_to_end(&mut data))
-            .map_err(|e|format!("{name} · 读取失败 · {e}"))?;
-        if data.len()>budget { return Err(LIMIT.into()) }
+            .map_err(|e|format!("{name} · {} · {e}",crate::language::tr("读取失败","Read failed")))?;
+        if data.len()>budget { return Err(limit().into()) }
         let item=decode(name.clone(),data).map_err(|e|format!("{e} · {name}"))?;
-        budget=budget.checked_sub(item.bytes()).ok_or(LIMIT)?;
+        budget=budget.checked_sub(item.bytes()).ok_or(limit())?;
         items.push(item);
     }
     Ok(items)
@@ -90,12 +102,24 @@ pub(super) struct Attachments {
     current:usize,
     incoming:Option<Receiver<Checked<Vec<Item>>>>,
     pending_skill:Option<PendingSkill>,
+    skipped:Option<Receiver<usize>>,
     pub(super) reader:Option<Box<Reader>>,
     bitmap:Option<ID2D1Bitmap1>,
     thumbnail:Option<(usize,Option<ID2D1Bitmap1>)>,
+    decoding:Option<(usize,picture::Preview)>,
+    image_open:bool,
+    pub(super) queue_preview:bool,
 }
 
 impl Attachments {
+    /// 测试用：模拟附件仍在读取。返回的发送端存活期间，草稿快照暂时无法保存。
+    #[cfg(test)]
+    pub(super) fn loading_for_test(&mut self)->Box<dyn std::any::Any> {
+        let (tx,rx)=std::sync::mpsc::channel::<Checked<Vec<Item>>>();
+        self.incoming=Some(rx);
+        Box::new(tx)
+    }
+
     // 只保存已经读进这份草稿的内容，恢复时不根据旧路径重新读文件。
     pub(super) fn snapshot(&self)->Option<String> {
         use crate::json::quote;
@@ -114,11 +138,14 @@ impl Attachments {
 
     pub(super) fn restore(data:&crate::json::Json)->Option<Self> {
         let mut files=Self::default();
-        for v in data.arr() {
+        for v in data.arr() { files.restore_item(v)?; }
+        Some(files)
+    }
+
+    pub(super) fn restore_item(&mut self,v:&crate::json::Json)->Option<()> {
             if let [kind,name,url,w,h]=v.arr() && kind.u64()==2 {
                 let pic=picture::saved(url.str()?,w.u64().try_into().ok()?,h.u64().try_into().ok()?)?;
-                files.add(vec![Item::Image(name.str()?.into(),pic)]).ok()?;
-                continue
+                return self.add(vec![Item::Image(name.str()?.into(),pic)]).ok()
             }
             let [kind,k,t]=v.arr() else { return None };
             let (name,value)=(k.str()?,t.str()?);
@@ -132,10 +159,9 @@ impl Attachments {
                 3=>Item::Skill(name.into(),value.into()),
                 _=>return None,
             };
-            files.add(vec![item]).ok()?;
-        }
-        Some(files)
+            self.add(vec![item]).ok()
     }
+    pub(super) fn count(&self)->usize { self.items.len() }
     pub fn empty(&self) -> bool { self.items.is_empty() && self.incoming.is_none() }
 
     pub(super) fn relay_text_only(&self)->bool {
@@ -146,8 +172,8 @@ impl Attachments {
     fn budget(&self) -> usize { MAX_BYTES-self.items.iter().map(Item::bytes).sum::<usize>() }
 
     fn add(&mut self,items:Vec<Item>) -> Checked<()> {
-        if items.is_empty() { return Err("未读取到附件".into()) }
-        if self.items.len()+items.len()>MAX_ITEMS || items.iter().map(Item::bytes).sum::<usize>()>self.budget() { return Err(LIMIT.into()) }
+        if items.is_empty() { return Err(crate::language::tr("未读取到附件","No attachments read").into()) }
+        if self.items.len()+items.len()>MAX_ITEMS || items.iter().map(Item::bytes).sum::<usize>()>self.budget() { return Err(limit().into()) }
         self.close();
         self.current=self.items.len();
         self.items.extend(items);
@@ -155,8 +181,8 @@ impl Attachments {
     }
 
     fn load(&mut self,hwnd:HWND,count:usize,read:impl FnOnce(usize)->Checked<Vec<Item>>+Send+'static) -> Checked<()> {
-        if self.incoming.is_some() { return Err("正在读取上一批附件".into()) }
-        if count+self.items.len()>MAX_ITEMS { return Err(LIMIT.into()) }
+        if self.incoming.is_some() { return Err(crate::language::tr("正在读取上一批附件","Still loading the previous files").into()) }
+        if count+self.items.len()>MAX_ITEMS { return Err(limit().into()) }
         let handle=hwnd.0 as usize;
         let budget=self.budget();
         let (tx,rx)=mpsc::channel();
@@ -170,7 +196,7 @@ impl Attachments {
     }
 
     pub fn prepare(&self,draft:&str) -> Checked<(Prompt,String)> {
-        if self.incoming.is_some() { return Err("正在读取附件，请稍后发送".into()) }
+        if self.incoming.is_some() { return Err(crate::language::tr("正在读取附件，请稍后发送","Wait for attachments before sending").into()) }
         let mut prompt=Prompt::from("");
         let mut rest=draft;
         let mut used=vec![false;self.items.len()];
@@ -179,8 +205,8 @@ impl Attachments {
             prompt.text.push_str(&rest[..at]);
             rest=&rest[at..];
             let Some((index,Item::Paste(marker,text)))=self.items.iter().enumerate().find(|(_,item)|
-                matches!(item,Item::Paste(m,_) if rest.starts_with(m))) else { return Err("粘贴摘要无效，请删除后重新粘贴".into()) };
-            if used[index] { return Err("粘贴摘要重复，请删除多余的摘要".into()) }
+                matches!(item,Item::Paste(m,_) if rest.starts_with(m))) else { return Err(crate::language::tr("粘贴摘要无效，请删除后重新粘贴","Invalid marker. Remove and paste again.").into()) };
+            if used[index] { return Err(crate::language::tr("粘贴摘要重复，请删除多余的摘要","Remove duplicate paste markers").into()) }
             used[index]=true;
             prompt.text.push_str(text);
             rest=&rest[marker.len()..];
@@ -190,7 +216,7 @@ impl Attachments {
         let mut summary=prompt.text.clone();
         for (i,item) in self.items.iter().enumerate() {
             match item {
-                Item::Paste(_,_) if !used[i]=>return Err("摘要已被改动，请撤销或移除对应粘贴项".into()),
+                Item::Paste(_,_) if !used[i]=>return Err(crate::language::tr("摘要已被改动，请撤销或移除对应粘贴项","Marker changed. Undo or remove the pasted item.").into()),
                 Item::Paste(..)=>continue,
                 Item::Skill(name,text)=>{
                     prompt.text.push_str(&format!("\n\n〔请按技能 {name} 处理本次请求〕\n"));
@@ -205,8 +231,8 @@ impl Attachments {
             if !summary.is_empty() { summary.push('\n'); }
             summary.push_str(&format!("〔{}〕",item.label()));
         }
-        if prompt.text.chars().count()>MAX_TEXT { return Err("合计超过 1048576 字，请分次发送".into()) }
-        if prompt.text.trim().is_empty() && prompt.images.is_empty() { return Err("请输入内容或添加附件".into()) }
+        if prompt.text.chars().count()>MAX_TEXT { return Err(crate::language::tr("合计超过 1048576 字，请分次发送","Over 1,048,576 characters. Send in parts.").into()) }
+        if prompt.text.trim().is_empty() && prompt.images.is_empty() { return Err(crate::language::tr("请输入内容或添加附件","Enter a message or add an attachment").into()) }
         Ok((prompt,summary))
     }
 }
@@ -216,7 +242,7 @@ impl Attachments {
         let rx=self.incoming.as_ref()?;
         let result=match rx.try_recv() {
             Err(mpsc::TryRecvError::Empty)=>return None,
-            Err(_)=>Err("读取附件失败".into()),
+            Err(_)=>Err(crate::language::tr("读取附件失败","Could not read attachment").into()),
             Ok(r)=>r,
         };
         self.incoming=None;
@@ -224,7 +250,10 @@ impl Attachments {
         if let Some(skill)=self.pending_skill.take() && added.is_ok() {
             workspace::skills::used(&skill.path,skill.manual_dir.as_deref());
         }
-        Some(added.err().unwrap_or_default())
+        let skipped=self.skipped.take().and_then(|rx|rx.try_recv().ok()).unwrap_or(0);
+        Some(added.err().unwrap_or_else(||if skipped>0 {
+            format!("{} · {skipped}",crate::language::tr("已跳过不支持或超限的附件","Unsupported or oversized files skipped"))
+        } else { String::new() }))
     }
 }
 
@@ -240,20 +269,38 @@ impl App {
     }
 
     fn can_attach(&self) -> Checked<()> {
-        if self.chat.menu || self.chat.tasks.answering() || self.chat.loading { return Err("请先返回对话再添加附件".into()) }
+        if self.chat.menu || self.chat.tasks.answering() || self.chat.loading { return Err(crate::language::tr("请先返回对话再添加附件","Return to the chat to add files").into()) }
         Ok(())
     }
 
     pub(super) fn attach(&mut self,hwnd:HWND,paths:Vec<PathBuf>) -> Checked<()> {
         self.can_attach()?;
-        self.files.load(hwnd,paths.len(),move |budget|read_files(paths,budget))
+        let (tx,rx)=mpsc::channel();
+        let available=MAX_ITEMS-self.files.items.len();
+        self.files.load(hwnd,1,move |mut budget|{
+            let count=paths.len();
+            if count==1 { return read_files(paths,budget) }
+            let mut items=Vec::new();
+            for path in paths {
+                if items.len()==available { break }
+                if let Ok(mut part)=read_files(vec![path],budget) && let Some(item)=part.pop() {
+                    budget-=item.bytes();
+                    items.push(item);
+                }
+            }
+            let _=tx.send(count-items.len());
+            if items.is_empty() { return Err(crate::language::tr("没有可用的附件，请检查格式和大小","No usable files. Check formats and sizes.").into()) }
+            Ok(items)
+        })?;
+        self.files.skipped=Some(rx);
+        Ok(())
     }
 
     pub(super) fn attach_skill(&mut self,hwnd:HWND,paths:Vec<PathBuf>,manual:bool)->Checked<()> {
         self.can_attach()?;
-        let [path]=paths.as_slice() else { return Err("请一次选择一份技能说明".into()) };
+        let [path]=paths.as_slice() else { return Err(crate::language::tr("请一次选择一份技能说明","Select one skill at a time").into()) };
         if !path.file_name().is_some_and(|s|s.eq_ignore_ascii_case("SKILL.md")) {
-            return Err("请打开技能目录，选择其中的 SKILL.md".into())
+            return Err(crate::language::tr("请打开技能目录，选择其中的 SKILL.md","Select SKILL.md in the skill folder").into())
         }
         let name=path.parent().and_then(|p|p.file_name()).unwrap_or_default().to_string_lossy().into_owned();
         let record=(!self.chat.temporary).then(||PendingSkill {
@@ -262,7 +309,7 @@ impl App {
         self.files.load(hwnd,1,move |budget|{
             match read_files(paths,budget)?.pop() {
                 Some(Item::File(_,text)) if !text.trim().is_empty()=>Ok(vec![Item::Skill(name,text)]),
-                _=>Err("技能文件为空或不是文本".into()),
+                _=>Err(crate::language::tr("技能文件为空或不是文本","Skill file is empty or not text").into()),
             }
         })?;
         self.files.pending_skill=record;
@@ -273,7 +320,7 @@ impl App {
         self.can_attach()?;
         let replacing=self.draft.selection();
         let chars=text.chars().count();
-        if chars>MAX_TEXT { return Err("粘贴内容超过 1048576 字，请分段粘贴".into()) }
+        if chars>MAX_TEXT { return Err(crate::language::tr("粘贴内容超过 1048576 字，请分段粘贴","Over 1,048,576 characters. Paste in parts.").into()) }
         let lines=text.lines().count();
         if chars<=1000 && lines<=5 {
             self.draft.insert(&text.replace("\r\n","\n").replace('\n',"\r\n"));
@@ -314,7 +361,7 @@ impl App {
         matched
     }
 
-    // 系统 EDIT 只有一级撤销。整块删除时暂存被移走的原文，撤销/重做时按标记同步。
+    // 大段粘贴的撤销只记录标记，附件区保留原文。
     pub(super) fn sync_blocks(&mut self) {
         let files=&mut self.files;
         if files.undo.is_empty() && !files.items.iter().any(|v|matches!(v,Item::Paste(..))) { return }
@@ -327,10 +374,15 @@ impl App {
             else { removed.push(files.items.remove(i)); }
         }
         let mut changed=!removed.is_empty();
-        for item in std::mem::take(&mut files.undo).into_iter().filter(present) {
-            changed=true;
-            let _=files.add(vec![item]);
+        for item in std::mem::take(&mut files.undo) {
+            if present(&item) {
+                changed=true;
+                let _=files.add(vec![item]);
+            } else { removed.push(item); }
         }
+        removed.truncate(MAX_ITEMS);
+        let mut remaining=MAX_BYTES;
+        removed.retain(|item|remaining.checked_sub(item.bytes()).is_some_and(|n|{ remaining=n; true }));
         files.undo=removed;
         if changed {
             files.close();
@@ -347,7 +399,7 @@ impl App {
                 let start=draft[..pos].encode_utf16().count() as u32;
                 self.draft.select(start,start+marker.encode_utf16().count() as u32);
                 self.draft.insert("");
-                self.files.undo=vec![item];
+                self.files.undo.insert(0,item);
             }
         }
         self.files.current=i.min(self.files.items.len().saturating_sub(1));

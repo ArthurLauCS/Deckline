@@ -38,12 +38,65 @@ fn a_saved_recipient_must_keep_the_same_permissions_and_scope() {
     assert!(!permissions_match(&c,&old) && !permissions_match(&c,&saved));
 }
 
-fn number(step:Step)->u64 {
+pub(in crate::window::workspace::relay) fn number(step:Step)->u64 {
     match step { Step::Plan=>1,Step::Work=>2,Step::Review=>3,Step::Revise=>4,Step::Report=>5,Step::Clarify=>6 }
 }
 
-fn step(n:u64)->Option<Step> {
+pub(in crate::window::workspace::relay) fn step(n:u64)->Option<Step> {
     [Step::Plan,Step::Work,Step::Review,Step::Revise,Step::Report,Step::Clarify].into_iter().find(|&s|number(s)==n)
+}
+
+/// 写入者按「栏位、编号」保存。本栏直接查；另一栏正被占用时查不到，记为 null（恢复时按待核对处理，不冒充他人）。
+fn writer_seat(a:&App,key:u64)->String {
+    if let Some(i)=(0..=a.sessions.others.len()).find(|&i|a.slot(i).key==key) { return format!("[{},{}]",a.side,a.slot(i).number) }
+    DESKS.with_borrow(|ds|ds.iter().flat_map(|d|d.apps.iter().enumerate()).find_map(|(side,cell)|{
+        let other=cell.try_borrow().ok()?;
+        (0..=other.sessions.others.len()).find(|&i|other.slot(i).key==key).map(|i|format!("[{side},{}]",other.slot(i).number))
+    })).unwrap_or_else(||"null".into())
+}
+
+/// 规则 12：手动协作停在本地等回答或选择回传时，未交接的补充随发起人那一行保存（可在之后的汇总送达）；
+/// 已附在已发出步骤上、还没确认接收的补充，以及待退回的原文，单独保存，恢复后退回写入者，不重新投递。
+fn held_notes(a:&App,j:&Job)->String {
+    let writer=|k:u64|writer_seat(a,k);
+    let notes=j.notes.iter().map(|n|parked::encode_note(n,&writer)).collect::<Vec<_>>().join(",");
+    let mut held=Vec::new();
+    for n in j.attached.iter().filter(|_|!j.attached_received) { held.push((n.from,n.text.as_str())); }
+    for (i,list) in j.branch_notes.iter().enumerate() { if !j.branch_received[i] { for n in list { held.push((n.from,n.text.as_str())); } } }
+    if let Some((_,_,text,from))=&j.redirect { held.push((*from,text.as_str())); }
+    if let Some((text,from))=&j.resend { held.push((*from,text.as_str())); }
+    for (from,text) in &j.returned { held.push((*from,text.as_str())); }
+    let held=held.iter().map(|(from,text)|format!("[{},{}]",writer(*from),quote(text))).collect::<Vec<_>>().join(",");
+    format!(r#","notes":[{notes}],"held":[{held}]"#)
+}
+
+/// 恢复保存的补充：写入者找不到时原文记进协作记录待核对，不冒充发起人；绑定的接收会话已不在时退回写入者。
+fn restore_notes(d:&Desk,j:&mut Job,data:&Json)->Option<()> {
+    let find=|w:&Json|->Option<u64> {
+        let [side,n]=w.arr() else { return None };
+        let a=d.apps.get(side.u64() as usize)?.try_borrow().ok()?;
+        (0..=a.sessions.others.len()).find(|&i|a.slot(i).number as u64==n.u64()).map(|i|a.slot(i).key)
+    };
+    let mut orphans=Vec::new();
+    for v in data.get("notes").arr() {
+        let [to,role,st,sends,from,text,rest @ ..]=v.arr() else { return None };
+        let text:String=text.str()?.into();
+        let Some(from)=find(from) else { orphans.push(text); continue };
+        let role=role.u64() as usize;
+        let key=match rest.first() { Some(t @ Json::Arr(_))=>find(t),_=>j.people.get(role).map(|p|p.key) };
+        let Some(key)=key else { j.returned.push((from,text)); continue };
+        j.notes.push(Note { to:match to.u64() { 0=>Target::Owner,1=>Target::Current,_=>Target::Next },role,key,step:step(st.u64())?,sends:sends.u64() as usize,from,text });
+    }
+    for pair in data.get("held").arr() {
+        let [from,text]=pair.arr() else { return None };
+        let text:String=text.str()?.into();
+        match find(from) { Some(from)=>j.returned.push((from,text)),None=>orphans.push(text) }
+    }
+    for text in orphans {
+        let at=j.log.len().saturating_sub(1);
+        j.log.insert(at,format!("{}{text}",crate::language::tr("待核对（写下它的会话已不在，未投递）：","Check (writer gone, not delivered): ")));
+    }
+    Some(())
 }
 
 pub(in crate::window::workspace) fn waiting(a:&App,c:&chat::Chat)->String {
@@ -64,6 +117,7 @@ pub(in crate::window::workspace) fn waiting(a:&App,c:&chat::Chat)->String {
             let log=j.log.iter().map(|s|quote(s)).collect::<Vec<_>>().join(",");
             let expanded=j.expanded.as_ref().map_or_else(||"null".into(),|p|format!("[{},{}]",quote(&p.0),quote(&p.1)));
             data.push_str(&format!(r#","id":{},"task":{},"expanded":{expanded},"log":[{log}]"#,quote(&j.id),quote(&j.question)));
+            data.push_str(&held_notes(a,&j));
         } else if let Some(Branch::Done(text))=j.branch(c.key) {
             data.push_str(&format!(r#","reply":{}"#,quote(text)));
         }
@@ -81,6 +135,7 @@ pub(in crate::window::workspace) fn waiting(a:&App,c:&chat::Chat)->String {
         data.push_str(&format!(concat!(r#","id":{},"count":{},"step":{},"resume":{},"asked":{},"paused":{},"task":{},"question":{},"answers":[{}],"log":[{}]"#),
             quote(&j.id),j.people.len(),number(j.step),number(j.resumable()),j.questions.owner_asked.map_or(0,number),
             !j.awake(),quote(&j.question),quote(&j.questions.question),answers,log));
+        data.push_str(&held_notes(a,&j));
     }
     data.push('}');
     data
@@ -140,6 +195,7 @@ fn bind(d:&Desk,members:&[Member])->Option<()> {
         let [label,answer]=entry.arr() else { return None };
         j.answers.push((label.str()?.into(),answer.str()?.into()));
     }
+    restore_notes(d,&mut j,data)?;
     let (title,question)=j.pending_text();
     let actor=&members[current.role()];
     let draft=actor.row.get("draft").str()?;
@@ -149,9 +205,10 @@ fn bind(d:&Desk,members:&[Member])->Option<()> {
         let c=a.slot_mut(m.slot);
         c.relay.job=Some(job.clone());
         if c.key==actor.address.key {
-            c.tasks.ask_relay(key,format!("重启后恢复 · {title}"),question.clone());
+            use crate::language::tr;
+            c.tasks.ask_relay(key,format!("{} · {title}",tr("重启后恢复","Restored after restart")),question.clone());
             c.tasks.restore_relay_draft(draft);
-            c.status="请核对恢复的问题，确认回答后继续".into();
+            c.status=tr("请核对恢复的问题，确认回答后继续","Check the restored question and confirm your answer to continue.").into();
         }
     }
     Some(())
@@ -191,6 +248,8 @@ fn restore_choice(d:&Desk,members:&[Member])->Option<()> {
         _=>Branch::Failed("未收到完整回复"),
     }));
     if !j.parallel.as_ref()?.iter().any(|b|matches!(b,Branch::Done(_))) { return None }
+    j.handed=Some(Vec::new());
+    restore_notes(d,&mut j,data)?;
     // Report 固定跳过发起人的初始回复，重开后无需再保存一遍正文。
     j.answers.push((owner.address.seat(),String::new()));
     let job=Rc::new(RefCell::new(j));

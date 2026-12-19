@@ -14,8 +14,8 @@ fn main() {
     let dir = env!("CARGO_MANIFEST_DIR");
     println!("cargo:rerun-if-changed=assets/app.res");
     println!("cargo:rerun-if-changed=assets/deckline.manifest");
-    println!("cargo:rustc-link-arg-bins={dir}/assets/app.res");
     for bin in ["deckline", "deckline-workbench"] {
+        println!("cargo:rustc-link-arg-bin={bin}={dir}/assets/app.res");
         println!("cargo:rustc-link-arg-bin={bin}=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg-bin={bin}=/MANIFESTINPUT:{dir}/assets/deckline.manifest");
     }

@@ -1,18 +1,25 @@
 //! 服务端请求独立于客户端的序号。只能回答当前这一次请求，不能把上轮的点击用在新请求上。
 use super::{Event,Turn,field};
-use crate::{history::{History,Kind},json::{Json,quote}};
-use std::{collections::HashSet,sync::Arc};
+use crate::{protocol::{Preview,Line as Kind,RequestId,next_key},json::{Json,quote}};
+use std::collections::HashSet;
 
-#[derive(Debug)]
+// tag 只能在原服务内解释，同一 tag 可在撤回、换轮或换会话后重用。
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct RequestKey {
+    pub id:RequestId,
+    pub(crate) tag:String,
+}
+
+#[derive(Clone,Debug)]
 pub struct Question {
-    id: String,
+    pub(crate) id: String,
     pub title: String,
     pub text: String,
     pub options: Vec<(String,String)>,
     pub custom: bool,
 }
 
-#[derive(Debug)]
+#[derive(Clone,Debug)]
 pub enum RequestKind {
     Relay { text:String },
     RelayEdit { path:String },
@@ -21,10 +28,11 @@ pub enum RequestKind {
     Permissions,
 }
 
-#[derive(Debug)]
+#[derive(Clone,Debug)]
 pub struct Request {
-    tag: String,
-    item: String,
+    pub id:RequestId,
+    pub(crate) tag: String,
+    pub(crate) item: String,
     pub kind: RequestKind,
 }
 
@@ -55,17 +63,20 @@ pub(crate) fn tag(id: &Json) -> Option<String> {
 }
 
 impl Request {
+    pub fn key(&self)->RequestKey { RequestKey { id:self.id,tag:self.tag.clone() } }
+    pub fn matches(&self,key:&RequestKey)->bool { self.id==key.id && self.tag==key.tag }
+
     // 工作台内部提问只在本地解除，不能作为权限或命令回执发给服务。
-    pub(crate) fn relay(text:String)->Arc<Self> {
-        Arc::new(Self { tag:String::new(),item:String::new(),kind:RequestKind::Relay { text } })
+    pub(crate) fn relay(text:String)->Self {
+        Self { id:next_key(),tag:String::new(),item:String::new(),kind:RequestKind::Relay { text } }
     }
 
-    pub(crate) fn relay_edit(path:String)->Arc<Self> {
-        Arc::new(Self { tag:String::new(),item:String::new(),kind:RequestKind::RelayEdit {path} })
+    pub(crate) fn relay_edit(path:String)->Self {
+        Self { id:next_key(),tag:String::new(),item:String::new(),kind:RequestKind::RelayEdit {path} }
     }
 
-    pub(crate) fn local_approval(tag:&str,item:&str,file:bool)->Arc<Self> {
-        Arc::new(Self { tag:tag.into(),item:item.into(),kind:RequestKind::Approval { once:true,file } })
+    pub(crate) fn local_approval(tag:&str,item:&str,file:bool)->Self {
+        Self { id:next_key(),tag:tag.into(),item:item.into(),kind:RequestKind::Approval { once:true,file } }
     }
 
     pub fn label(&self) -> &'static str {
@@ -115,15 +126,15 @@ fn questions(p: &Json) -> Option<RequestKind> {
     Some(RequestKind::Ask { questions,blocking:p.get("isBlocking").bool() })
 }
 
-fn command_review(p: &Json,h: &mut History) -> bool {
+fn command_review(p: &Json,h: &mut Preview) -> bool {
     let cmd=field(p,"command");
     let cwd=field(p,"cwd");
-    h.line(Kind::Heading,"执行命令    /    仅本次");
+    h.line(Kind::Heading,"执行命令 / 仅本次");
     h.line(Kind::Text,"允许后，命令可能在只读沙箱外运行，能够修改文件或访问网络。请核对完整命令。");
     h.line(Kind::Label,cwd);
     for line in cmd.lines() { h.line(Kind::Code,line); }
     let host=field(p.get("networkApprovalContext"),"host");
-    if !host.is_empty() { h.line(Kind::Text,&format!("网络访问    {host}")); }
+    if !host.is_empty() { h.line(Kind::Text,&format!("网络访问 · {host}")); }
     let choices=p.get("availableDecisions");
     let local=matches!(p.get("environmentId"),Json::Null) || p.get("environmentId").str()==Some("local");
     let command=matches!(p.get("kind"),Json::Null) || p.get("kind").str()==Some("command");
@@ -132,11 +143,11 @@ fn command_review(p: &Json,h: &mut History) -> bool {
         && (matches!(choices,Json::Null) || choices.arr().iter().any(|d|d.str()==Some("accept")))
 }
 
-fn file_review(p: &Json,patch: Option<&Json>,h: &mut History) -> bool {
-    h.line(Kind::Heading,"修改文件    /    仅本次");
+fn file_review(p: &Json,patch: Option<&Json>,h: &mut Preview) -> bool {
+    h.line(Kind::Heading,"修改文件 / 仅本次");
     h.line(Kind::Text,"请核对下方所有路径和改动。本次允许后，Codex 会尝试应用整份补丁。");
     let root=field(p,"grantRoot");
-    if !root.is_empty() { h.line(Kind::Label,&format!("请求持续写入目录    {root}")); }
+    if !root.is_empty() { h.line(Kind::Label,&format!("请求持续写入目录 · {root}")); }
     let Some(patch)=patch else { return false };
     let changes=patch.get("changes").arr();
     h.patch_preview(patch);
@@ -150,7 +161,7 @@ impl Turn {
     pub(super) fn receive(&mut self, method: &str, tag: String, p: &Json, review: bool) -> Option<Event> {
         let item=field(p,"itemId");
         if self.id.is_empty() || field(p,"turnId")!=self.id || item.is_empty() || self.requests.contains_key(&tag) || self.submitted.contains_key(&tag) { return None }
-        let mut h=History::default();
+        let mut h=Preview::default();
         let kind=match method {
             "item/tool/requestUserInput" => questions(p)?,
             "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
@@ -176,26 +187,28 @@ impl Turn {
             _ => return None,
         };
         if let Some(reason)=p.get("reason").str() { h.line(Kind::Text,&format!("申请理由    {reason}")); }
-        let request=Arc::new(Request { tag:tag.clone(),item:item.into(),kind });
+        let request=Request { id:next_key(),tag:tag.clone(),item:item.into(),kind };
         self.requests.insert(tag,request.clone());
-        Some(Event::Request(request,Box::new(h)))
+        Some(Event::Request(request,h))
     }
 
-    pub(super) fn answer(&mut self, request: &Arc<Request>, reply: Reply) -> Option<String> {
-        if self.id.is_empty() || !Arc::ptr_eq(self.requests.get(&request.tag)?,request) { return None }
+    pub(super) fn answer(&mut self, key: &RequestKey, reply: Reply) -> Option<String> {
+        let request=self.requests.get(&key.tag)?;
+        if self.id.is_empty() || !request.matches(key) { return None }
+        // 权限、问题和选项只取后端仍在等待的原件。
         let line=request.response(reply)?;
-        self.requests.remove(&request.tag);
-        self.submitted.insert(request.tag.clone(),request.clone());
+        self.requests.remove(&key.tag);
+        self.submitted.insert(key.tag.clone(),key.clone());
         Some(line)
     }
 
     pub(super) fn resolved(&mut self, p: &Json) -> Option<Event> {
         let id=tag(p.get("requestId"))?;
-        self.requests.remove(&id).or_else(||self.submitted.remove(&id)).map(Event::Resolved)
+        self.requests.remove(&id).map(|r|r.key()).or_else(||self.submitted.remove(&id)).map(Event::Resolved)
     }
 
     // 如果审批期间补丁内容变了，旧的确认按钮必须失效。等服务重新发出请求。
-    pub(super) fn replace_patch(&mut self, id: &str, item: &Json) -> Vec<Arc<Request>> {
+    pub(super) fn replace_patch(&mut self, id: &str, item: &Json) -> Vec<Request> {
         let mut stale=Vec::new();
         if self.patches.get(id).is_some_and(|j|j.get("changes")!=item.get("changes")) {
             self.requests.retain(|_,r| {

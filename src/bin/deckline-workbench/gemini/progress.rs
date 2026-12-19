@@ -1,6 +1,6 @@
 //! 工具调用摘要与回放。
 use super::*;
-use crate::history::operation::{Operation,State};
+use crate::operation::{Operation,State};
 
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub(super) struct Tool {
@@ -73,8 +73,8 @@ impl Tool {
             _=>(State::Unknown,"结果待核对"),
         };
         let mut title=self.label().to_string();
-        if !self.target.is_empty() { title+=&format!("   {}",local_name(tree,Path::new(&self.target))); }
-        title+=&format!("    ·    {label}");
+        if !self.target.is_empty() { title+=&format!(" {}",local_name(tree,Path::new(&self.target))); }
+        title+=&format!(" · {label}");
         if let Some(data)=Json::parse(&self.detail) && let [path,out,diff]=data.arr() {
             return Operation::with_patch("",&self.name,title,state,path.str().unwrap_or(""),out.str().unwrap_or(""),diff.str().unwrap_or(""))
         }

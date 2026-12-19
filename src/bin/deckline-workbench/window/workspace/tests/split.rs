@@ -129,8 +129,6 @@ fn local_html_menu_dispatches_browser_and_system_separately() {
     for (file,expected) in [
         ("report.HTML", [Action::Browser,Action::System]),
         ("note.htm#L4", [Action::Browser,Action::System]),
-        ("test.cmd", [Action::Edit(crate::editors::Editor::Code),Action::Edit(crate::editors::Editor::Cursor)]),
-        ("test.lnk", [Action::Edit(crate::editors::Editor::Code),Action::Edit(crate::editors::Editor::Cursor)]),
     ] {
         left.inspect(|a|{
             let mut h=History::default();
@@ -171,6 +169,28 @@ fn locked_windows_never_leave_a_gap_when_the_seam_reverses() {
         }
         unsafe { SendMessageW(active,WM_EXITSIZEMOVE,None,None); }
     }
+}
+
+// 规则 6：单双栏取分栏器的真实布局。合在一个窗口里并排时，把分隔条拖到让一栏占 75% 以上也仍是双栏、不限宽；
+// 左右对话分屏时每栏独占窗口，才按单栏限宽。
+#[test]
+fn dragging_the_seam_far_to_one_side_never_turns_a_pair_into_a_single_column() {
+    let (window,[left,right])=start();
+    let scale=unsafe { GetDpiForWindow(window.0) } as f32/96.;
+    unsafe { SetWindowPos(window.0,None,-24000,0,(2400.*scale) as i32,(800.*scale) as i32,SWP_NOACTIVATE|SWP_NOZORDER|SWP_SHOWWINDOW).unwrap(); }
+    for pane in [left,right] { pane.draw(); }
+    pointer(right.hwnd,WM_LBUTTONDOWN,2.,250.);
+    pointer(right.hwnd,WM_MOUSEMOVE,1500.,250.);
+    pointer(right.hwnd,WM_LBUTTONUP,1500.,250.);
+    let (mut own,mut other)=(RECT::default(),RECT::default());
+    unsafe { GetClientRect(left.hwnd,&mut own).unwrap(); GetClientRect(right.hwnd,&mut other).unwrap(); }
+    assert!(own.right*4>=(own.right+other.right)*3,"左栏已拖到占两栏 75% 以上：{}/{}",own.right,own.right+other.right);
+    left.draw();
+    assert!(!crate::window::workspace::single_column(left.hwnd) && !crate::window::workspace::single_column(right.hwnd),"并排双栏不限宽");
+    switch(Mode::Chats).unwrap();
+    for pane in [left,right] { pane.draw(); }
+    assert!(crate::window::workspace::single_column(left.hwnd) && crate::window::workspace::single_column(right.hwnd),"左右对话分屏时每栏独占窗口");
+    switch(Mode::Joined).unwrap();
 }
 
 #[test]

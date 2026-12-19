@@ -78,8 +78,10 @@ pub(in crate::window) fn height(side:usize,h:f32) -> f32 {
 
 fn max_input(h:f32) -> f32 { (h*0.43).clamp(COMPOSER,2400.) }
 
-pub(super) fn mid(span:i32,scale:f32) -> i32 {
-    let min=((448.*scale).ceil() as i32).min(span/2);
+pub(super) const MIN_PANE:f32=448.;
+
+pub(in crate::window) fn mid(span:i32,scale:f32) -> i32 {
+    let min=((MIN_PANE*scale).ceil() as i32).min(span/2);
     ((span as f32*current_layout().ratio) as i32).clamp(min,span-min)
 }
 
@@ -138,7 +140,7 @@ impl Drag {
             Handle::Projects=>layout.rows=((self.start+dy)/self.span).round().clamp(1.,128.) as usize,
             Handle::Middle=>{
                 if self.span<=0. { return }
-                let min=448f32.min(self.span/2.);
+                let min=MIN_PANE.min(self.span/2.);
                 layout.ratio=(self.start+dx).clamp(min,self.span-min)/self.span;
             }
             Handle::Input(i)=>layout.inputs[i]=(self.start-dy).clamp(COMPOSER,max_input(self.span)),

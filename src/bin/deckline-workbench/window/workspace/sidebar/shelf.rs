@@ -1,5 +1,9 @@
 //! 只持久化工作台自己的项目编排。项目身份是主工作树目录，不依赖显示名或扫描顺序。
 use super::*;
+
+/// 「不常用」分组以中文名保存，只在显示时翻译，切换语言不会另建一组。
+pub(super) const TUCKED:&str="不常用";
+pub(super) fn group_label(name:&str)->&str { if name==TUCKED { crate::language::tr(TUCKED,"Infrequent") } else { name } }
 use crate::deck::{Deck,Item,Key,Target as DropTo};
 use std::{fs,io};
 
@@ -14,7 +18,10 @@ pub(super) struct Shelf {
     pub deck:Deck,
     pub reserved:std::collections::BTreeMap<String,String>,
     pub roots:Vec<PathBuf>,
+    pub worktree_root:Option<PathBuf>,
     pub english:bool,
+    pub editor:Editor,
+    pub extensions:std::collections::BTreeMap<String,Program>,
     pub pins:Vec<String>,
     pub skills:skills::Marks,
     pub aliases:std::collections::BTreeMap<String,String>,
@@ -24,6 +31,8 @@ pub(super) struct Shelf {
     pub layouts:[splitter::Layout;3],
     pub dock:screens::Dock,
     pub reminders:Reminders,
+    /// 阶段 1 规则 6：自动归档期限（天）。0 为关闭（默认，仅手动）。
+    pub archive_days:u8,
     pub silent:bool,
     pub still:bool,
     pub redirect:bool,
@@ -36,12 +45,25 @@ pub(super) struct Shelf {
     saved:Option<String>,
 }
 
+pub(in crate::window) fn extension(value:&str)->Option<String> {
+    let value=value.trim();
+    let ext=value.strip_prefix('.').unwrap_or(value);
+    (!ext.is_empty() && ext.chars().all(|c|c.is_alphanumeric() || matches!(c,'_'|'-'|'+'))).then(||format!(".{}",ext.to_lowercase()))
+}
+
 impl Shelf {
+    // 空主题返回仓库的工作树父目录，供目录监听复用。
+    pub fn worktree_path(base:Option<&Path>,repo:&Path,topic:&str)->PathBuf {
+        let root=base.unwrap_or(Path::new(r"C:\WorkFile\CodeBase"));
+        let parent=root.join(projects::name(repo));
+        if topic.is_empty() { parent } else { parent.join(topic) }
+    }
+
     pub fn load() -> Self {
         Self::load_from(settings_path())
     }
 
-    fn load_from(file:Option<PathBuf>)->Self {
+    pub(super) fn load_from(file:Option<PathBuf>)->Self {
         let mut shelf=Self { file,..Default::default() };
         if let Some(file)=&shelf.file {
             match fs::read_to_string(file) {
@@ -83,10 +105,20 @@ impl Shelf {
     fn read(&mut self,text:&str) {
         let mut group=None;
         for (tag,value) in text.lines().filter_map(|s|s.split_once('|')) {
-            if matches!(tag,"theme"|"density"|"clock_tz2"|"font_size") { self.reserved.insert(tag.into(),value.into()); }
+            // reading_font：规则 5 的「纯等宽 / 阅读双字体」开关，写入时随保留项保存，读回也必须认。
+            if matches!(tag,"theme"|"density"|"clock_tz2"|"font_size"|"reading_font"|"heat_single"|"heat_dual"|"monitor_all") { self.reserved.insert(tag.into(),value.into()); }
+            else if tag=="worktree-root" {
+                if Path::new(value).is_absolute() && !value.contains('|') { self.worktree_root=Some(value.into()); }
+            }
             else if tag=="root" {
                 let path=PathBuf::from(value);
                 if path.is_absolute() && !self.roots.iter().any(|p|key(p)==key(&path)) { self.roots.push(path); }
+            }
+            else if tag=="editor" { self.editor=Editor::parse(value).unwrap_or_default(); }
+            else if tag=="open-ext" {
+                if let Some((ext,path))=value.split_once('|') && let Some(ext)=extension(ext) && let Some(program)=Program::read(path) {
+                    self.extensions.insert(ext,program);
+                }
             }
             else if tag=="language" { self.english=value=="en"; }
             else if tag=="pin" { self.pins.push(value.to_owned()); }
@@ -99,6 +131,7 @@ impl Shelf {
             else if tag=="quiet" && value=="1" { self.reminders=Reminders::Mute; }
             else if tag=="important" && value=="1" && self.reminders!=Reminders::Mute { self.reminders=Reminders::Important; }
             else if tag=="silent" { self.silent=value=="1"; }
+            else if tag=="auto-archive" { self.archive_days=value.parse::<u8>().ok().filter(|d|restore::catalog::PERIODS.contains(d)).unwrap_or(0); }
             else if tag=="still" { self.still=value=="1"; }
             else if tag=="redirect" { self.redirect=value=="1"; }
             else if tag=="questions" && let Some((side,width))=value.split_once('|')
@@ -137,15 +170,24 @@ impl Shelf {
         self.pins.retain(|id|self.deck.has(id) && self.deck.group_of(id).is_none() && seen.insert(id.clone()));
     }
 
+    #[cfg(test)]
+    pub(super) fn read_for_test(&mut self,text:&str) { self.read(text) }
+    #[cfg(test)]
+    pub(super) fn text_for_test(&self)->String { self.text() }
+
     fn text(&self) -> String {
         let mut s=self.deck.to_text();
         s+=&self.dock.line();
         for (key,value) in &self.reserved { s+=&format!("{key}|{value}\n"); }
         s+="roots|2\n";
+        if let Some(root)=&self.worktree_root { s+=&format!("worktree-root|{}\n",root.display()); }
+        s+=&format!("editor|{}\n",self.editor.key());
+        for (ext,program) in &self.extensions { s+=&format!("open-ext|{ext}|{}\n",program.stored()); }
         for root in &self.roots { s+=&format!("root|{}\n",root.display()); }
         s+=if self.english { "language|en\n" } else { "language|zh\n" };
         if self.reminders==Reminders::Mute { s+="quiet|1\n"; }
         if self.silent { s+="silent|1\n"; }
+        if self.archive_days>0 { s+=&format!("auto-archive|{}\n",self.archive_days); }
         if self.reminders==Reminders::Important { s+="important|1\n"; }
         if self.still { s+="still|1\n"; }
         if self.redirect { s+="redirect|1\n"; }
@@ -239,7 +281,7 @@ impl Shelf {
     }
 
     pub fn tuck(&mut self,id:&str) -> Option<String> {
-        let existing=self.deck.groups().find(|g|g.name=="不常用").map(|g|g.id.clone());
+        let existing=self.deck.groups().find(|g|g.name==TUCKED).map(|g|g.id.clone());
         self.pins.retain(|p|p!=id);
         let group=if let Some(g)=existing {
             if self.deck.group_of(id)!=Some(g.as_str()) { self.deck.move_project(id,&DropTo::Into { group:g.clone(),anchor:None }); }
@@ -247,7 +289,7 @@ impl Shelf {
         } else {
             self.deck.ungroup(id);
             let g=self.deck.new_group(&|p|p==id)?;
-            self.deck.rename(&g,"不常用");
+            self.deck.rename(&g,TUCKED);
             if let Some(last)=self.deck.items.last().map(Item::key) { self.deck.move_group(&g,&last,true); }
             g
         };
@@ -269,6 +311,35 @@ impl Shelf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn editor_and_rules_round_trip() {
+        let mut shelf=Shelf::default();
+        assert_eq!(shelf.editor,Editor::Code);
+        let path=r"C:\Program Files\中文 Typora\Typora.exe";
+        shelf.read(&format!("roots|2\neditor|cursor\nopen-ext| MD |{path}\nopen-ext|.rs|bad.exe\nopen-ext|.a|C:\\fake|app.exe\n"));
+        let mut copy=Shelf::default();
+        copy.read(&shelf.text());
+        assert_eq!(copy.editor,Editor::Cursor);
+        assert_eq!(copy.extensions.len(),1);
+        assert_eq!(copy.extensions[".md"],Program::Exe(path.into()));
+        assert_eq!(extension(".Md").as_deref(),Some(".md"));
+        for invalid in ["",".","..rs","*.exe","a|b","md\nfoo"] { assert_eq!(extension(invalid),None); }
+    }
+
+    #[test]
+    fn optional_worktree_location_defaults_to_repo_and_topic() {
+        let repo=Path::new(r"D:\Group\Example");
+        let mut s=Shelf::default();
+        s.read("roots|2\nroot|D:\\Group\nworktree-root|relative\n");
+        assert_eq!(Shelf::worktree_path(s.worktree_root.as_deref(),repo,"topic"),Path::new(r"C:\WorkFile\CodeBase\Example\topic"));
+        assert!(!s.text().contains("worktree-root|"));
+        s.worktree_root=Some(r"D:\工作 树".into());
+        let mut copy=Shelf::default();
+        copy.read(&s.text());
+        assert_eq!(copy.roots,s.roots);
+        assert_eq!(Shelf::worktree_path(copy.worktree_root.as_deref(),repo,"topic"),Path::new(r"D:\工作 树\Example\topic"));
+    }
+
     #[test]
     fn folders_and_language_survive_a_restart_and_removing_the_last_root() {
         let file=crate::config::temp_path();
@@ -333,6 +404,21 @@ mod tests {
         }
     }
 
+    // 规则 5：切到「纯等宽」后重启仍是纯等宽：保存的设置文件读回保留 reading_font。
+    #[test]
+    fn reading_font_choice_survives_a_restart() {
+        let tmp=crate::config::TempDir(crate::config::temp_path());
+        std::fs::create_dir_all(&tmp.0).unwrap();
+        let file=tmp.0.join("settings.txt");
+        for choice in ["mono","prose"] {
+            let mut shelf=Shelf::default();
+            shelf.reserved.insert("reading_font".into(),choice.into());
+            std::fs::write(&file,shelf.text()).unwrap();
+            let restored=Shelf::load_from(Some(file.clone()));
+            assert_eq!(restored.reserved.get("reading_font").map(String::as_str),Some(choice));
+        }
+    }
+
     #[test]
     fn saved_permissions_and_independent_question_widths_round_trip() {
         for permission in [None,Some(Permission::Read),Some(Permission::Full),Some(Permission::Review)] {
@@ -377,7 +463,7 @@ mod tests {
         restored.read(&s.text());
         assert_eq!(s.deck,restored.deck);
         assert_eq!(s.aliases,restored.aliases);
-        let projects=["c","b","a"].map(|name|Project { title:name.into(),trees:vec![Tree::folder(name.into())] });
+        let projects=["c","b","a"].map(|name|Project { prunable:0,title:name.into(),trees:vec![Tree::folder(name.into())] });
         restored.sync(&projects,true);
         restored.arrange(&[0,1,2],false);
         assert_eq!(restored.rows,[Row::Project(2),Row::Group(1)]);
@@ -397,7 +483,7 @@ mod tests {
         restored.read(&s.text());
         assert!(restored.deck.is_folded(&Key::Group(g)));
         assert_eq!(restored.colors,s.colors);
-        let projects=["a","b","c"].map(|name|Project { title:name.into(),trees:vec![Tree::folder(name.into())] });
+        let projects=["a","b","c"].map(|name|Project { prunable:0,title:name.into(),trees:vec![Tree::folder(name.into())] });
         restored.sync(&projects,true);
         restored.arrange(&[0,1,2],false);
         assert_eq!(restored.rows,[Row::Project(1),Row::Group(1)]);

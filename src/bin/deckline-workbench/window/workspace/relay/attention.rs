@@ -16,8 +16,8 @@ impl Attention {
     pub(in crate::window) fn compact(self)->String { format!("{} · {}",self.addr.short(),self.label) }
 
     pub(in crate::window) fn text(self)->String {
-        let more=if self.count>1 { format!("  +{}",self.count-1) } else { String::new() };
-        format!("{} · {}{more}",self.addr.seat(),self.label)
+        let more=if self.count>1 { format!(" +{}",self.count-1) } else { String::new() };
+        format!("{} · {}{more}",self.addr.display_seat(),self.label)
     }
 }
 
@@ -45,6 +45,12 @@ impl Job {
 }
 
 impl Ticket {
+    pub(in crate::window) fn problem(&self,owner:u64)->Option<&'static str> {
+        let job=self.job.as_ref()?.borrow();
+        if job.people[0].key!=owner || self.title.is_empty() { return None }
+        job.git_pause.map(shown).or(job.failure)
+    }
+
     pub(in crate::window) fn interruption(&self,owner:u64)->Option<(u64,String)> {
         let j=self.job.as_ref()?.borrow();
         if self.title.is_empty() || j.failure.is_none() || j.people[0].key!=owner || j.current().key==owner || j.both_failed() { return None }
@@ -70,7 +76,7 @@ pub(in crate::window) fn sync_request(c:&chat::Chat) {
     if !matches!(j.state,State::Parallel|State::Sent|State::Received) { return }
     let Some(i)=j.people.iter().position(|a|(a.key,a.turn)==(c.key,c.turn)) else { return };
     if i==0 { return }
-    let item=if c.stopping { None } else { c.tasks.items().next().map(|(key,label,_)|(key,label)) };
+    let item=c.local_request();
     if j.pending[i]==item { return }
     j.pending[i]=item;
     // 用户阅读审批内容所花的时间不计入客户端无响应时长。

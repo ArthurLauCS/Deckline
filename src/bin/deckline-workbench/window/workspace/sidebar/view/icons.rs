@@ -35,6 +35,17 @@ const SYMBOLS:&[Symbol]=&[
     ("moon",&[&[(12,3),(8,7),(8,12),(11,16),(16,17),(21,15),(18,20),(13,22),(7,21),(3,17),(2,12),(4,7),(8,4),(12,3)]],&[(18,7,3)]),
 ];
 
+const FILES:&[Symbol]=&[
+    ("folder",&[&[(2,5),(9,5),(12,8),(22,8),(22,20),(2,20),(2,5)]],&[]),
+    ("config",&[&[(9,3),(6,4),(6,10),(3,12),(6,14),(6,20),(9,21)],&[(15,3),(18,4),(18,10),(21,12),(18,14),(18,20),(15,21)]],&[]),
+    ("image",&[&[(2,4),(22,4),(22,20),(2,20),(2,4)],&[(2,17),(8,11),(13,16),(17,12),(22,17)]],&[(16,8,-2)]),
+    ("document",&[&[(5,2),(14,2),(20,8),(20,22),(5,22),(5,2)],&[(14,2),(14,8),(20,8)],&[(9,13),(16,13)],&[(9,17),(14,17)]],&[]),
+    ("open",&[&[(14,3),(21,3),(21,10)],&[(21,3),(10,14)],&[(10,5),(4,5),(4,20),(19,20),(19,14)]],&[]),
+    ("copy",&[&[(8,8),(21,8),(21,21),(8,21),(8,8)],&[(4,16),(3,16),(3,3),(16,3),(16,4)]],&[]),
+    ("stage",&[&[(4,12),(20,12)],&[(12,4),(12,20)]],&[]),
+    ("unstage",&[&[(4,12),(20,12)]],&[]),
+];
+
 #[derive(Default)]
 struct Cache {
     device:Option<ID2D1Device>,
@@ -85,7 +96,20 @@ fn render(dc:&ID2D1DeviceContext,(_,lines,circles):Symbol,tone:u32)->Result<ID2D
 }
 
 pub(in crate::window::workspace::sidebar) fn draw(p:&Paint,name:&str,tone:u32,x:f32,center:f32,scale:f32)->bool {
-    let Some(&symbol)=SYMBOLS.iter().find(|s|s.0==name) else { return false };
+    bitmap(p,name,tone,x,center,scale,24.)
+}
+
+/// 菜单行内的图标缩到 17px，和文字之间留出空隙。
+pub(in crate::window::workspace::sidebar) fn menu_icon(p:&Paint,name:&str,tone:u32,x:f32,center:f32,scale:f32)->bool {
+    bitmap(p,name,tone,x,center,scale,17.)
+}
+
+pub(in crate::window::workspace) fn file_icon(p:&Paint,name:&str,tone:u32,x:f32,center:f32,scale:f32) {
+    bitmap(p,name,tone,x,center,scale,14.);
+}
+
+fn bitmap(p:&Paint,name:&str,tone:u32,x:f32,center:f32,scale:f32,size:f32)->bool {
+    let Some(&symbol)=SYMBOLS.iter().chain(FILES).find(|s|s.0==name) else { return false };
     let dc=&p.gfx.dc;
     let Ok(device)=(unsafe { dc.GetDevice() }) else { return false };
     CACHE.with_borrow_mut(|cache| {
@@ -100,7 +124,7 @@ pub(in crate::window::workspace::sidebar) fn draw(p:&Paint,name:&str,tone:u32,x:
             }
         };
         let snap=|v:f32|(v*scale).round()/scale;
-        let area=rect(snap(x),snap(center-12.),24.,24.);
+        let area=rect(snap(x),snap(center-size/2.),size,size);
         unsafe { dc.DrawBitmap(&*image,Some(&area),1.,D2D1_INTERPOLATION_MODE_LINEAR,None,None); }
         true
     })

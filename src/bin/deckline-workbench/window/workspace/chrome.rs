@@ -35,6 +35,136 @@ pub(super) fn resize(hwnd:HWND) {
     }
 }
 
+#[derive(Default)]
+struct CaptionFonts(Vec<(usize,i32,HFONT)>);
+impl Drop for CaptionFonts {
+    fn drop(&mut self) {
+        for (_,_,font) in self.0.drain(..) { unsafe { let _=DeleteObject(font.into()); } }
+    }
+}
+thread_local! { static CAPTION_FONTS:RefCell<CaptionFonts>=RefCell::new(CaptionFonts::default()); }
+
+fn caption_font(face:PCWSTR,height:i32)->HFONT {
+    unsafe {
+        CAPTION_FONTS.with_borrow_mut(|fonts|{
+            let id=face.as_ptr() as usize;
+            if let Some(&(_,_,f))=fonts.0.iter().find(|&&(k,s,_)|k==id && s==height) { return f }
+            let f=CreateFontW(-height,0,0,0,FW_NORMAL.0 as i32,0,0,0,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,DEFAULT_PITCH.0 as u32,face);
+            if fonts.0.len()>=24 { let _=DeleteObject(fonts.0.remove(0).2.into()); }
+            if !f.is_invalid() { fonts.0.push((id,height,f)); }
+            f
+        })
+    }
+}
+
+thread_local! { static ICON_FACE:std::cell::Cell<Option<PCWSTR>>=const { std::cell::Cell::new(None) }; }
+
+/// 标题按钮与工作台图标同源：优先 Segoe Fluent Icons，旧系统退回 MDL2。
+fn icon_face()->PCWSTR {
+    ICON_FACE.with(|cell|*cell.get().get_or_insert_with(||{
+        use windows::Win32::Graphics::DirectWrite::*;
+        unsafe { DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) }.map_or(w!("Segoe MDL2 Assets"),|dw|crate::style::icon_face(&dw))
+    }))
+}
+
+thread_local! { static TIP:std::cell::Cell<Option<HWND>>=const { std::cell::Cell::new(None) }; }
+const TIP_PAD:f32=10.;
+
+fn hide_tip() {
+    if let Some(tip)=TIP.take() { unsafe { let _=DestroyWindow(tip); } }
+}
+
+/// 悬停时钟时，在时钟正下方弹出带边框的浮层，标题栏文字保持不变。
+fn show_tip(bar:HWND) {
+    if TIP.get().is_some_and(|t|unsafe { IsWindow(Some(t)).as_bool() }) { return }
+    unsafe {
+        let Ok(instance)=GetModuleHandleW(None) else { return };
+        let wc=WNDCLASSW { lpfnWndProc:Some(tip_proc),hInstance:instance.into(),hCursor:LoadCursorW(None,IDC_ARROW).unwrap_or_default(),
+            lpszClassName:w!("DecklineClockTip"),..Default::default() };
+        RegisterClassW(&wc);
+        let root=GetAncestor(bar,GA_ROOT);
+        let (w,h)=tip_size(bar);
+        let mut rc=RECT::default();
+        let _=GetClientRect(bar,&mut rc);
+        let scale=GetDpiForWindow(bar) as f32/96.;
+        let span=GetWindowLongPtrW(bar,CLOCK_SPAN) as i32;
+        let clock=rc.right-(138.*scale).round() as i32-span;
+        let mut pt=POINT { x:clock+span/2-w/2,y:rc.bottom+(4.*scale).round() as i32 };
+        let _=ClientToScreen(bar,&mut pt);
+        let mut frame=RECT::default();
+        let _=GetWindowRect(root,&mut frame);
+        let x=pt.x.min(frame.right-w-(6.*scale) as i32).max(frame.left);
+        let Ok(tip)=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,wc.lpszClassName,w!(""),WS_POPUP,x,pt.y,w,h,Some(root),None,Some(wc.hInstance),None) else { return };
+        round_window(tip,w,h,scale);
+        TIP.set(Some(tip));
+        if !cfg!(test) { let _=ShowWindow(tip,SW_SHOWNOACTIVATE); }
+    }
+}
+
+fn tip_font(scale:f32)->HFONT { caption_font(crate::fonts::FAMILY,(SIZE.get().small*scale).round() as i32) }
+
+fn tip_size(bar:HWND)->(i32,i32) {
+    unsafe {
+        let scale=GetDpiForWindow(bar) as f32/96.;
+        let dc=GetDC(Some(bar));
+        let old=SelectObject(dc,tip_font(scale).into());
+        let mut width=0;
+        let mut line=0;
+        for text in time::tip() {
+            let mut r=RECT::default();
+            DrawTextW(dc,&mut text.encode_utf16().collect::<Vec<_>>(),&mut r,DT_SINGLELINE|DT_NOPREFIX|DT_CALCRECT);
+            width=width.max(r.right-r.left);
+            line=line.max(r.bottom-r.top);
+        }
+        SelectObject(dc,old);
+        ReleaseDC(Some(bar),dc);
+        let pad=(TIP_PAD*scale).round() as i32;
+        (width+2*pad,2*line+(6.*scale).round() as i32+2*pad)
+    }
+}
+
+extern "system" fn tip_proc(tip:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
+    unsafe {
+        match msg {
+            WM_PAINT=>{
+                let mut ps=PAINTSTRUCT::default();
+                let dc=BeginPaint(tip,&mut ps);
+                let mut rc=RECT::default();
+                let _=GetClientRect(tip,&mut rc);
+                let scale=GetDpiForWindow(tip) as f32/96.;
+                let brush=|c:u32|{ SetDCBrushColor(dc,COLORREF(bgr(c))); HBRUSH(GetStockObject(DC_BRUSH).0) };
+                FillRect(dc,&rc,brush(PAL.edge));
+                FillRect(dc,&RECT { left:1,top:1,right:rc.right-1,bottom:rc.bottom-1 },brush(PAL.popup));
+                let old=SelectObject(dc,tip_font(scale).into());
+                SetBkMode(dc,TRANSPARENT);
+                let pad=(TIP_PAD*scale).round() as i32;
+                let half=(rc.bottom-2*pad)/2;
+                for (i,(text,tone)) in time::tip().into_iter().zip([PAL.text,PAL.muted]).enumerate() {
+                    SetTextColor(dc,COLORREF(bgr(tone)));
+                    let top=pad+i as i32*half;
+                    let mut r=RECT { left:pad,top,right:rc.right-pad,bottom:top+half };
+                    DrawTextW(dc,&mut text.encode_utf16().collect::<Vec<_>>(),&mut r,DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX|DT_END_ELLIPSIS);
+                }
+                SelectObject(dc,old);
+                let _=EndPaint(tip,&ps);
+                LRESULT(0)
+            }
+            WM_NCDESTROY=>{
+                if TIP.get()==Some(tip) { TIP.set(None); }
+                DefWindowProcW(tip,msg,wp,lp)
+            }
+            _=>DefWindowProcW(tip,msg,wp,lp),
+        }
+    }
+}
+
+fn clock_span(dc:HDC,text:&mut [u16],padding:i32)->i32 {
+    let mut r=RECT::default();
+    unsafe { DrawTextW(dc,text,&mut r,DT_SINGLELINE|DT_NOPREFIX|DT_CALCRECT); }
+    r.right-r.left+2*padding
+}
+
 fn paint(bar:HWND,dc:HDC) {
     unsafe {
         let Ok(hwnd)=GetParent(bar) else { return };
@@ -46,9 +176,8 @@ fn paint(bar:HWND,dc:HDC) {
         let px=|n:f32|(n*scale).round() as i32;
         let native=|rgb|COLORREF(bgr(rgb));
         let fill=|l:i32,t:i32,w:i32,h:i32,c:u32|{
-            let brush=CreateSolidBrush(native(c));
-            FillRect(dc,&RECT { left:l,top:t,right:l+w,bottom:t+h },brush);
-            let _=DeleteObject(brush.into());
+            SetDCBrushColor(dc,native(c));
+            FillRect(dc,&RECT { left:l,top:t,right:l+w,bottom:t+h },HBRUSH(GetStockObject(DC_BRUSH).0));
         };
         fill(0,top,width,bottom-top,PAL.panel);
         fill(inset,bottom-1,width,1,PAL.line);
@@ -59,30 +188,33 @@ fn paint(bar:HWND,dc:HDC) {
             fill(inset+px(14.+n as f32*5.),mid-h/2,px(3.),h,if active { PAL.text } else { PAL.muted });
         }
         let label=|x:i32,width:i32,text:&str,face:windows::core::PCWSTR,size:f32,c:u32,align:DRAW_TEXT_FORMAT|{
-            let font=CreateFontW(-px(size),0,0,0,FW_NORMAL.0 as i32,0,0,0,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY,DEFAULT_PITCH.0 as u32,face);
-            let old=SelectObject(dc,font.into());
+            let old=SelectObject(dc,caption_font(face,px(size)).into());
             SetBkMode(dc,TRANSPARENT);
             SetTextColor(dc,native(c));
             let mut r=RECT {left:x,top,right:x+width,bottom};
             DrawTextW(dc,&mut text.encode_utf16().collect::<Vec<_>>(),&mut r,DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX|DT_END_ELLIPSIS|align);
             SelectObject(dc,old);
-            let _=DeleteObject(font.into());
         };
         let tree=current().map(|d|sidebar::context(&d.dir).unwrap_or_else(||projects::name(&d.dir)));
         let title=match tree {
             Some(name) if name=="Deckline" || name.starts_with("Deckline / ") || name.starts_with("Deckline · ")=>name,
-            Some(name)=>format!("Deckline    /    {name}"),
+            Some(name)=>format!("Deckline / {name}"),
             None=>"Deckline".to_owned(),
         };
-        let (short,hint)=time::display();
+        let (short,_)=time::display();
         let hot=GetWindowLongPtrW(bar,GWLP_USERDATA)==4;
-        let span=px(clock_width(short.contains('·')));
+        let mut digits=short.encode_utf16().collect::<Vec<_>>();
+        let old=SelectObject(dc,caption_font(crate::fonts::FAMILY,px(SIZE.get().project)).into());
+        let span=clock_span(dc,&mut digits,px(12.));
         SetWindowLongPtrW(bar,CLOCK_SPAN,span as isize);
         let left=width-px(138.)-span;
-        label(inset+px(36.),(left-px(44.)).max(0),if hot { &hint } else { &title },crate::fonts::FAMILY,SIZE.get().action,if active || hot { PAL.text } else { PAL.muted },DT_LEFT);
+        SetBkMode(dc,TRANSPARENT);
         if hot { fill(left,0,span,bottom-1,PAL.hover); }
-        label(left,span,&short,crate::fonts::FAMILY,SIZE.get().project,PAL.text,DT_CENTER);
+        let mut clock=RECT { left,top,right:left+span,bottom };
+        SetTextColor(dc,native(PAL.text));
+        DrawTextW(dc,&mut digits,&mut clock,DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX|DT_CENTER);
+        SelectObject(dc,old);
+        label(inset+px(36.),(left-px(44.)).max(0),&title,crate::fonts::FAMILY,SIZE.get().action,if active { PAL.text } else { PAL.muted },DT_LEFT);
         for (i,glyph) in ["\u{e8bb}",if IsZoomed(hwnd).as_bool() { "\u{e923}" } else { "\u{e922}" },"\u{e921}"].iter().enumerate() {
             let x=width-px(46.*(i+1) as f32);
             let span=width-px(46.*i as f32)-x;
@@ -90,13 +222,9 @@ fn paint(bar:HWND,dc:HDC) {
             if over {
                 fill(x,0,span,bottom-1,if i==0 { PAL.danger } else { PAL.hover });
             }
-            label(x,span,glyph,w!("Segoe MDL2 Assets"),11.,if over && i==0 && PAL.light { PAL.bg } else { PAL.text },DT_CENTER);
+            label(x,span,glyph,icon_face(),11.,if over && i==0 && PAL.light { PAL.bg } else { PAL.text },DT_CENTER);
         }
     }
-}
-
-fn clock_width(dual:bool)->f32 {
-    if dual { 148.+(SIZE.get().project-METRICS.project)*12. } else { 68. }
 }
 
 fn hit(bar:HWND,x:i32)->isize {
@@ -117,10 +245,79 @@ fn hit_from_right(distance:i32,scale:f32,span:i32)->isize {
 }
 
 #[test]
+fn painted_title_stores_its_exact_hover_area() {
+    let (frame,_)=build().unwrap();
+    let _window=super::tests::TestWindow(frame);
+    sidebar::install(frame).unwrap();
+    sidebar::set_clock_zone("China Standard Time".into());
+    unsafe {
+        let bar=FindWindowExW(Some(frame),None,w!("DecklineTitle"),PCWSTR::null()).unwrap();
+        let mut r=RECT::default();
+        GetClientRect(bar,&mut r).unwrap();
+        let scale=GetDpiForWindow(bar) as f32/96.;
+        let dc=GetDC(Some(bar));
+        for large in [false,true] {
+            SIZE.set(Metrics::for_size(large));
+            SendMessageW(bar,WM_PRINTCLIENT,Some(WPARAM(dc.0 as usize)),None);
+            let span=GetWindowLongPtrW(bar,CLOCK_SPAN) as i32;
+            let edge=r.right-(138.*scale).round() as i32;
+            let old=SelectObject(dc,caption_font(crate::fonts::FAMILY,(SIZE.get().project*scale).round() as i32).into());
+            let mut digits=time::display().0.encode_utf16().collect::<Vec<_>>();
+            assert_eq!(span,clock_span(dc,&mut digits,(12.*scale).round() as i32));
+            SelectObject(dc,old);
+            for (x,expected) in [(edge,3),(edge-1,4),(edge-span,4),(edge-span-1,0)] {
+                SendMessageW(bar,WM_MOUSEMOVE,None,Some(LPARAM((10<<16)|x as isize)));
+                assert_eq!(GetWindowLongPtrW(bar,GWLP_USERDATA),expected);
+                SendMessageW(bar,WM_PRINTCLIENT,Some(WPARAM(dc.0 as usize)),None);
+            }
+        }
+        SIZE.set(METRICS);
+        ReleaseDC(Some(bar),dc);
+    }
+}
+
+#[test]
+fn clock_hover_opens_a_bordered_tip_below_and_keeps_the_title() {
+    let (frame,_)=build().unwrap();
+    let _window=super::tests::TestWindow(frame);
+    sidebar::install(frame).unwrap();
+    unsafe {
+        let bar=FindWindowExW(Some(frame),None,w!("DecklineTitle"),PCWSTR::null()).unwrap();
+        let mut r=RECT::default();
+        GetClientRect(bar,&mut r).unwrap();
+        let scale=GetDpiForWindow(bar) as f32/96.;
+        let dc=GetDC(Some(bar));
+        SendMessageW(bar,WM_PRINTCLIENT,Some(WPARAM(dc.0 as usize)),None);
+        ReleaseDC(Some(bar),dc);
+        let x=r.right-(138.*scale).round() as i32-2;
+        SendMessageW(bar,WM_MOUSEMOVE,None,Some(LPARAM((10<<16)|x as isize)));
+        let tip=TIP.get().expect("悬停时钟应弹出浮层");
+        let (mut t,mut b)=(RECT::default(),RECT::default());
+        GetWindowRect(tip,&mut t).unwrap();
+        GetWindowRect(bar,&mut b).unwrap();
+        assert!(t.top>=b.bottom && t.left>=b.left && t.right<=b.right,"{t:?} {b:?}");
+        assert!(time::tip().iter().all(|line|!line.is_empty() && !line.contains("  ")));
+        SendMessageW(bar,WM_MOUSEMOVE,None,Some(LPARAM((10<<16)|10)));
+        assert!(TIP.get().is_none() && !IsWindow(Some(tip)).as_bool());
+    }
+}
+
+#[test]
 fn clock_hit_matches_painted_pixels() {
-    for scale in [1.,1.25,1.5,1.75] {
-        for dual in [false,true] {
-            let span=(clock_width(dual)*scale).round() as i32;
+    let dc=unsafe { CreateCompatibleDC(None) };
+    for scale in [1.0f32,1.25,1.5,1.75,2.,3.,4.] {
+        for size in [METRICS.project,METRICS.project+2.,28.] {
+            let font=caption_font(crate::fonts::FAMILY,(size*scale).round() as i32);
+            let old=unsafe { SelectObject(dc,font.into()) };
+            let mut text="23:58".encode_utf16().collect::<Vec<_>>();
+            let pad=(12.*scale).round() as i32;
+            let span=clock_span(dc,&mut text,pad);
+            let mut actual=windows::Win32::Foundation::SIZE::default();
+            unsafe {
+                GetTextExtentPoint32W(dc,&text,&mut actual).ok().unwrap();
+                SelectObject(dc,old);
+            }
+            assert!(actual.cx>0 && span>=actual.cx+2*pad);
             let edge=(138.*scale).round() as i32;
             assert_eq!(hit_from_right(edge,scale,span),3);
             assert_eq!(hit_from_right(edge+1,scale,span),4);
@@ -128,12 +325,18 @@ fn clock_hit_matches_painted_pixels() {
             assert_eq!(hit_from_right(edge+span+1,scale,span),0);
         }
     }
+    unsafe { let _=DeleteDC(dc); }
 }
 
 extern "system" fn title_proc(bar:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
     unsafe {
         match msg {
-            WM_TIMER|WM_TIMECHANGE=>{ time::arm(bar); let _=InvalidateRect(Some(bar),None,false); }
+            WM_TIMER|WM_TIMECHANGE=>{
+                time::arm(bar);
+                let _=InvalidateRect(Some(bar),None,false);
+                if let Some(tip)=TIP.get() { let _=InvalidateRect(Some(tip),None,false); }
+            }
+            WM_DESTROY=>hide_tip(),
             WM_PAINT=>{
                 let mut ps=PAINTSTRUCT::default();
                 let dc=BeginPaint(bar,&mut ps);
@@ -144,10 +347,11 @@ extern "system" fn title_proc(bar:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
             WM_NCHITTEST=>{
                 let mut pt=POINT { x:lp.0 as i16 as i32,y:(lp.0>>16) as i16 as i32 };
                 let _=ScreenToClient(bar,&mut pt);
-                return LRESULT(if hit(bar,pt.x)==0 || pt.y<4 { HTTRANSPARENT as i32 as isize } else { HTCLIENT as isize })
+                return LRESULT(if hit(bar,pt.x)==0 || pt.y<4 && !IsZoomed(GetAncestor(bar,GA_ROOT)).as_bool() { HTTRANSPARENT as i32 as isize } else { HTCLIENT as isize })
             }
             WM_MOUSEMOVE|0x02a3=>{
                 let target=if msg==WM_MOUSEMOVE { hit(bar,lp.0 as i16 as i32) } else { 0 };
+                if target==4 && GetCapture()!=bar { show_tip(bar); } else { hide_tip(); }
                 if SetWindowLongPtrW(bar,GWLP_USERDATA,target)!=target {
                     let mut track=TRACKMOUSEEVENT { cbSize:std::mem::size_of::<TRACKMOUSEEVENT>() as u32,dwFlags:TME_LEAVE,hwndTrack:bar,..Default::default() };
                     let _=TrackMouseEvent(&mut track);
@@ -155,6 +359,7 @@ extern "system" fn title_proc(bar:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
                 }
             }
             WM_LBUTTONDOWN=>{
+                hide_tip();
                 SetWindowLongPtrW(bar,WINDOW_LONG_PTR_INDEX(0),hit(bar,lp.0 as i16 as i32));
                 SetCapture(bar);
             }

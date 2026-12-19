@@ -148,17 +148,22 @@ impl Motion {
         if hot { blend(base,PAL.menu_hover,self.hover_ease()) } else { base }
     }
 
+    /// 按压的内阴影。浅色主题用暖棕阴影，不显脏黑。
+    pub(super) fn paint_press(&self,p:&Paint)->bool {
+        let Some(([x,y,width,height],t))=self.depth() else { return false };
+        let p=Paint { gfx:p.gfx,fonts:p.fonts,press:None };
+        let k=if PAL.light { 0.55 } else { 1. };
+        p.veil(x,y,width,height,6.,PAL.shade,0.26*t*k);
+        p.veil(x+2.,y,width-4.,3.,1.5,PAL.shade,0.58*t*k);
+        p.veil(x+4.,y+height-2.,width-8.,1.5,0.75,if PAL.light { PAL.surface } else { PAL.text },0.42*t);
+        true
+    }
+
     pub(super) fn paint_hover(&self,p:&Paint) {
-        if let Some(([x,y,width,height],t))=self.depth() {
-            let p=Paint { gfx:p.gfx,fonts:p.fonts,press:None };
-            p.veil(x,y,width,height,6.,0x000000,0.26*t);
-            p.veil(x+2.,y,width-4.,3.,1.5,0x000000,0.58*t);
-            p.veil(x+4.,y+height-2.,width-8.,1.5,0.75,PAL.text,0.42*t);
-            return
-        }
+        if self.paint_press(p) { return }
         if let Some([x,y,width,height])=self.hovered {
             let t=self.hover_ease();
-            p.veil(x,y,width,height,6.,PAL.text,t*0.085);
+            p.veil(x,y,width,height,6.,if PAL.light { PAL.link } else { PAL.text },t*0.085);
         }
     }
 

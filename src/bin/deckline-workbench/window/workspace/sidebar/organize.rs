@@ -94,7 +94,7 @@ impl Sidebar {
                 shelf.deck=deck;
                 shelf.pins=pins;
                 self.naming=None;
-                self.notice="已撤销整理".into();
+                { let text=crate::language::tr("已撤销整理","Organization undone"); self.notice=text.into(); self.notice_tone=Some((text.into(),Tone::Good)); }
                 unsafe { let _=KillTimer(Some(self.hwnd),UNDO); }
             }
             Command::Toggle(id)=>{ shelf.deck.toggle(&id); focus=Some(id); }
@@ -108,7 +108,7 @@ impl Sidebar {
                 focus=Some(Key::Project(id));
             }
             Command::Tuck(id)=>{
-                if let Some(group)=shelf.tuck(&id) { focus=Some(Key::Group(group)); self.notice="已收进「不常用」".into(); }
+                if let Some(group)=shelf.tuck(&id) { focus=Some(Key::Group(group)); { let text=crate::language::tr("已收进「不常用」","Moved to Infrequent"); self.notice=text.into(); self.notice_tone=Some((text.into(),Tone::Good)); } }
             }
             Command::Icon(id,name)=>{
                 if name.is_empty() { shelf.icons.remove(&id); } else { shelf.icons.insert(id,name); }
@@ -150,7 +150,7 @@ impl Sidebar {
                         shelf.deck.rename(&id,&text);
                         if let Some((snapshot,_,label))=&mut self.undo {
                             if snapshot.groups().any(|g|g.id==id) { snapshot.rename(&id,&text); }
-                            else if let Some(g)=shelf.deck.groups().find(|g|g.id==id) { *label=format!("已放入「{}」",g.name); }
+                            else if let Some(g)=shelf.deck.groups().find(|g|g.id==id) { *label=format!("{}「{}」",crate::language::tr("已放入","Moved to "),shelf::group_label(&g.name)); }
                         }
                         focus=Some(Key::Group(id));
                     }
@@ -189,7 +189,7 @@ impl Sidebar {
                 None=>None,
             };
             let label=self.shelf.deck.groups().find(|g|Some(g.id.as_str())==group)
-                .map_or_else(||"项目已整理".to_owned(),|g|format!("已放入「{}」",g.name));
+                .map_or_else(||crate::language::tr("项目已整理","Projects organized").to_owned(),|g|format!("{}「{}」",crate::language::tr("已放入","Moved to "),shelf::group_label(&g.name)));
             self.undo=Some((before.0.clone(),before.1,label));
             unsafe { SetTimer(Some(self.hwnd),UNDO,5500,None); }
         } else if !accepting { self.undo=None; }
@@ -256,7 +256,7 @@ pub(super) fn key_down(msg:&MSG,ctrl:bool) -> bool {
 
 pub(super) fn menu(id:Key,point:(f32,f32)) {
     if let Key::Project(path)=&id && access(|b|b.shelf.deck.has(path))!=Some(true) {
-        return error("正在识别项目，读取完成后再整理")
+        return error(crate::language::tr("正在识别项目，读取完成后再整理","Wait for project scanning to finish"))
     }
     let Some(options)=access(|b| {
         let mut items:Vec<(String,Command)>=Vec::new();
@@ -264,34 +264,34 @@ pub(super) fn menu(id:Key,point:(f32,f32)) {
         match &id {
             Key::Project(path)=>{
                 let group=s.deck.group_of(path);
-                let pin=if s.pins.contains(path) { "取消置顶" } else if group.is_some() { "移出分组并置顶" } else { "置顶项目" };
+                let pin=if s.pins.contains(path) { crate::language::tr("取消置顶","Unpin") } else if group.is_some() { crate::language::tr("移出分组并置顶","Remove from group and pin") } else { crate::language::tr("置顶项目","Pin project") };
                 items.push((pin.into(),Command::Pin(path.clone())));
-                items.push(("设置项目简称".into(),Command::Rename(id.clone())));
+                items.push((crate::language::tr("设置项目简称","Set short name").into(),Command::Rename(id.clone())));
                 if let Some(&i)=s.by_id.get(path) && let Some(tree)=b.chosen_tree(i) {
-                    for (side,label) in ["打开工作树并定位左栏","打开工作树并定位右栏"].iter().enumerate() {
+                    for (side,label) in [crate::language::tr("打开工作树并定位左栏","Open worktree on left"),crate::language::tr("打开工作树并定位右栏","Open worktree on right")].iter().enumerate() {
                         items.push((label.to_string(),Command::Open(tree.dir.clone(),side)));
                     }
                 }
                 if let Some(t)=s.by_id.get(path).and_then(|i|b.feed.shortcuts.get(i)) {
-                    items.push(("前往当前任务".into(),Command::Jump(*t)));
+                    items.push((crate::language::tr("前往当前任务","Go to task").into(),Command::Jump(*t)));
                 }
-                items.push(("新建分组并放入".into(),Command::New(path.clone())));
-                items.push(("收进「不常用」".into(),Command::Tuck(path.clone())));
-                if group.is_some() { items.push(("移出分组".into(),Command::Out(path.clone()))); }
+                items.push((crate::language::tr("新建分组并放入","Move to new group").into(),Command::New(path.clone())));
+                items.push((crate::language::tr("收进「不常用」","Move to Infrequent").into(),Command::Tuck(path.clone())));
+                if group.is_some() { items.push((crate::language::tr("移出分组","Remove from group").into(),Command::Out(path.clone()))); }
                 for g in s.deck.groups().filter(|g|Some(g.id.as_str())!=group) {
-                    items.push((g.name.clone(),Command::Place(id.clone(),DropTo::Into { group:g.id.clone(),anchor:None })));
+                    items.push((shelf::group_label(&g.name).to_owned(),Command::Place(id.clone(),DropTo::Into { group:g.id.clone(),anchor:None })));
                 }
             }
             Key::Group(group)=>{
-                let label=if s.deck.is_folded(&id) { "展开分组" } else { "收起分组" };
+                let label=if s.deck.is_folded(&id) { crate::language::tr("展开分组","Expand group") } else { crate::language::tr("收起分组","Collapse group") };
                 items.push((label.into(),Command::Toggle(id.clone())));
-                items.push(("重命名分组".into(),Command::Rename(id.clone())));
-                items.push(("解散分组，保留项目".into(),Command::Split(group.clone())));
+                items.push((crate::language::tr("重命名分组","Rename group").into(),Command::Rename(id.clone())));
+                items.push((crate::language::tr("解散分组，保留项目","Ungroup and keep projects").into(),Command::Split(group.clone())));
             }
         }
         items
     }) else { return };
-    if menu::open(id,options,point).is_err() { error("无法打开项目菜单"); }
+    if menu::open(id,options,point).is_err() { error(crate::language::tr("无法打开项目菜单","Cannot open project menu")); }
 }
 
 fn destination(hwnd:HWND,lp:LPARAM) -> Option<usize> {
@@ -310,6 +310,7 @@ pub(super) fn pointer(hwnd:HWND,msg:u32,lp:LPARAM) {
         let row=b.row_at(x,y);
         match msg {
             WM_LBUTTONDOWN=>{
+                unsafe { SetTimer(Some(hwnd),94,100,None); }
                 b.motion.push(hwnd,b.hover_control(x,y));
                 b.shift.clear();
                 if let Some(path)=b.tree_at(x,y) {

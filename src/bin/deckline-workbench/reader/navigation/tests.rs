@@ -12,14 +12,14 @@ fn actual_glyphs_determine_web_and_file_hits_including_wrapped_table_cells() {
         r.draw(p,440.,540.).unwrap();
         for &(i,top) in &r.visible {
             let line=&r.cache[&i];
-            for (n,cell) in line.cells.iter().enumerate() {
+            for cell in &line.cells {
                 let link=&cell.links[0];
                 let range=link.range();
                 let mut hit=DWRITE_HIT_TEST_METRICS::default();
                 let (mut x,mut y)=(0.,0.);
                 let end=range.startPosition+link.label.encode_utf16().count() as u32-1;
                 unsafe { cell.layout.HitTestTextPosition(end,false,&mut x,&mut y,&mut hit).unwrap(); }
-                let x=32.+line.gutter+n as f32*r.width/line.cells.len() as f32+hit.left+0.75*hit.width;
+                let x=32.+line.gutter+cell.left+hit.left+0.75*hit.width;
                 let y=HEADER+top+line.pad+hit.top+hit.height/2.;
                 assert_eq!(r.link_at(x,y),Some(link));
                 assert!(r.link_at(14.,y).is_none());
@@ -30,7 +30,9 @@ fn actual_glyphs_determine_web_and_file_hits_including_wrapped_table_cells() {
 }
 
 // 用真实 DirectWrite 和 Direct2D 画到内存位图，点击上一帧实际显示的位置。
-fn viewport(test:impl FnOnce(&Paint)) {
+fn viewport(test:impl FnOnce(&Paint)) { viewport_at(Fonts::new().unwrap(),test) }
+
+fn viewport_at(fonts:Fonts,test:impl FnOnce(&Paint)) {
     unsafe {
         CoInitializeEx(None,COINIT_APARTMENTTHREADED).ok().unwrap();
         let factory:ID2D1Factory1=D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,None).unwrap();
@@ -42,7 +44,7 @@ fn viewport(test:impl FnOnce(&Paint)) {
         let target=gfx.dc.CreateBitmap(D2D_SIZE_U { width:1080,height:960 },None,0,&props).unwrap();
         gfx.dc.SetTarget(&target);
         gfx.dc.BeginDraw();
-        test(&Paint { gfx:&gfx,fonts:&Fonts::new().unwrap(),press:None });
+        test(&Paint { gfx:&gfx,fonts:&fonts,press:None });
         gfx.dc.EndDraw(None,None).unwrap();
         drop(target);
         drop(gfx);
@@ -163,5 +165,203 @@ fn posted_generated_and_archived_pictures_draw_and_zoom_without_following_links(
             assert!(r.navigation.thumbnails.is_empty());
             assert!(r.navigation.zoom.is_none());
         }
+    });
+}
+
+#[test]
+fn narrow_bottom_bar_never_overlaps_or_goes_negative_in_both_sizes() {
+    for large in [false,true] {
+        viewport_at(Fonts::from_metrics(crate::style::Metrics::for_size(large)).unwrap(),|p|{
+            for preference in [None,Some(160)] {
+                let mut r=Reader::new(History::demo(12));
+                r.nav_preference=preference;
+                for w in (300..=520).step_by(4).map(|w|w as f32) {
+                    r.draw(p,w,560.).unwrap();
+                    r.scroll(-400.);
+                    r.draw(p,w,560.).unwrap();
+                    r.append("后续",false);
+                    r.draw(p,w,560.).unwrap();
+                    let bar=r.bar_layout();
+                    assert!(bar.fresh.is_some() && bar.inputs.is_some(),"{w}");
+                    let mut rects=[bar.toggle,bar.fresh,bar.inputs].into_iter().flatten().collect::<Vec<_>>();
+                    rects.sort_by(|a,b|a[0].total_cmp(&b[0]));
+                    for r in &rects { assert!(r[2]>=30. && r[0]>=12. && r[0]+r[2]<=w-54.+0.01,"{w} {large} {r:?}"); }
+                    for pair in rects.windows(2) { assert!(pair[0][0]+pair[0][2]<=pair[1][0]+0.01,"{w} {large} {pair:?}"); }
+                    // 放得下时完整显示「有新内容」。
+                    if w>=480. && preference.is_none() { assert!(!bar.short[1],"{w} {large}"); }
+                    r.tail();
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn headings_grow_by_level_and_diff_blocks_keep_padding_and_a_gap() {
+    // 两档字号 × 阅读双字体 / 纯等宽：标题逐级变大，三级及以下至少半粗；双字体下三级标题也大于正文，正文用比例字体。
+    for (large,prose) in [(false,true),(true,true),(false,false),(true,false)] {
+        crate::style::PROSE.set(prose);
+        let fonts=Fonts::from_metrics(crate::style::Metrics::for_size(large)).unwrap();
+        crate::style::PROSE.set(true);
+        assert_eq!(fonts.prose_on,prose);
+        let size=|kind|{
+            let line=Line::new(kind,"标题 Title",&fonts,400.,None).unwrap();
+            let layout=&line.cells[0].layout;
+            let mut weight=DWRITE_FONT_WEIGHT_NORMAL;
+            unsafe { layout.GetFontWeight(0,&mut weight,None).unwrap(); let mut size=0.; layout.GetFontSize(0,&mut size,None).unwrap(); (size,weight) }
+        };
+        let body=size(Kind::Text).0;
+        for level in 3..=6 {
+            let (s,w)=size(Kind::Markdown(level));
+            assert!(s>=body && w.0>=DWRITE_FONT_WEIGHT_SEMI_BOLD.0,"{level}");
+            if prose { assert!(s>body); } else { assert_eq!(w,DWRITE_FONT_WEIGHT_BOLD); }
+        }
+        let family=|kind|{
+            let line=Line::new(kind,"正文 Body",&fonts,400.,None).unwrap();
+            let mut name=[0u16;64];
+            unsafe { line.cells[0].layout.GetFontFamilyName(0,&mut name,None).unwrap(); }
+            String::from_utf16_lossy(&name[..name.iter().position(|&c|c==0).unwrap()])
+        };
+        for kind in [Kind::Text,Kind::Table,Kind::User,Kind::Markdown(1)] {
+            let face=family(kind);
+            assert_eq!(face.starts_with("Segoe UI"),prose,"{kind:?} {face}");
+        }
+        assert_eq!(family(Kind::Code),"Maple Mono NF CN");
+        assert!(size(Kind::Markdown(2)).0>size(Kind::Markdown(3)).0 && size(Kind::Markdown(1)).0>size(Kind::Markdown(2)).0);
+    }
+    viewport(|p|{
+        let mut h=History::default();
+        h.begin("问题","Codex");
+        h.append("说明\n```diff\n-old\n+new\n```\n```rust\nlet n = 1;\n```\n结束");
+        h.finish(false);
+        let mut r=Reader::new(h);
+        r.draw(p,640.,700.).unwrap();
+        let rows=(0..r.order.len()).map(|i|(r.row(i).kind,r.cache[&i].band,r.cache[&i].outer)).collect::<Vec<_>>();
+        let remove=rows.iter().position(|v|v.0==Kind::Remove).unwrap();
+        assert_eq!(rows[remove].1.0,BLOCK_PAD);
+        assert_eq!((rows[remove+1].0,rows[remove+1].1.1,rows[remove+1].2),(Kind::Add,BLOCK_PAD,BLOCK_GAP));
+        assert_eq!(rows[remove+2].0,Kind::Label);
+        let code=rows.iter().position(|v|v.0==Kind::Code).unwrap();
+        assert_eq!((rows[code].1,rows[code].2),((BLOCK_PAD,BLOCK_PAD),BLOCK_GAP));
+    });
+}
+
+#[test]
+fn answer_copy_and_subagent_buttons_report_hover_targets_and_turn_time() {
+    viewport(|p|{
+        let mut r=Reader::new(History::default());
+        r.begin("问题","Claude");
+        r.append("回答",true);
+        r.finish(false);
+        r.draw(p,640.,500.).unwrap();
+        let answer=(0..r.order.len()).find(|&i|r.row(i).kind==Kind::Answer).unwrap();
+        let top=r.visible.iter().find(|v|v.0==answer).unwrap().1+HEADER;
+        let right=20.+r.width;
+        assert_eq!(r.control_at(right-40.,top+10.),Some([right-74.,top+3.,68.,23.]));
+        assert!(r.durations.contains_key(&r.order[answer].0));
+        assert_eq!(answer_tone("Claude"),Agent::Claude.tone());
+        assert_eq!(answer_tone("Codex / 回复"),Agent::Codex.tone());
+    });
+}
+
+// 规则 6：单栏宽窗正文最宽 820 居中，代码块与表格最宽 960 同中心；双栏或窄窗铺满。
+// 链接、选区、折叠批次行和协作四操作都按绘制时的同一套坐标命中。
+#[test]
+fn wide_single_column_centers_text_and_every_hit_follows_the_drawn_column() {
+    use crate::history::operation::{Operation,State};
+    viewport(|p|{
+        let build=||{
+            let mut h=History::default();
+            h.line(Kind::Text,"打开 [main.rs](file:///C:/Work/main.rs) 查看正文链接与选区。");
+            h.line(Kind::Code,"let wide_code_line = 1;");
+            let mut r=Reader::new(h);
+            for n in 0..3 { r.operation(Operation::local(&n.to_string(),"Bash",format!("第{n}次检查"),State::Passed,"pwd","输出"),true); }
+            r.relay_action_row(7,true);
+            r
+        };
+        for (single,w,expect) in [(true,1400.,Some((READ_MAX,WIDE_MAX))),(false,1400.,None),(true,900.,None)] {
+            let mut r=build();
+            r.single=single;
+            r.draw(p,w,900.).unwrap();
+            let (left,width)=r.column();
+            let avail=w-48.;
+            match expect {
+                Some((text,wide))=>{
+                    assert_eq!(width,text);
+                    assert!((left-(20.+((avail-text)/2.).floor())).abs()<0.01);
+                    let code=(0..r.order.len()).find(|&i|r.row(i).kind==Kind::Code).unwrap();
+                    let (sx,sw)=r.span(code);
+                    assert_eq!(sw,wide);
+                    assert!(((sx+sw/2.)-(left+width/2.)).abs()<=1.,"代码块与正文同中心");
+                }
+                None=>assert_eq!((left,width),(20.,avail)),
+            }
+            // 链接：按实际字形位置点中，正文左缘外不命中。
+            let text=(0..r.order.len()).find(|&i|r.row(i).kind==Kind::Text).unwrap();
+            let top=r.visible.iter().find(|v|v.0==text).unwrap().1;
+            let line=&r.cache[&text];
+            let link=line.cells[0].links[0].clone();
+            let mut hit=DWRITE_HIT_TEST_METRICS::default();
+            let (mut x,mut y)=(0.,0.);
+            unsafe { line.cells[0].layout.HitTestTextPosition(link.range().startPosition+1,false,&mut x,&mut y,&mut hit).unwrap(); }
+            let (lx,ly)=(left+12.+line.gutter+hit.left+hit.width/2.,HEADER+top+line.pad+hit.top+hit.height/2.);
+            assert_eq!(r.link_at(lx,ly).map(|l|l.label.clone()),Some(link.label.clone()),"{single} {w}");
+            assert!(r.link_at(left-14.,ly).is_none());
+            // 回执行：命中范围就是绘制的正文列，左缘外 20 DIP 不命中、右缘内（状态文字处）命中。
+            r.receipts.insert(r.order[text].0,(0,0));
+            let ry=HEADER+top+4.;
+            assert_eq!(r.receipt_at(left+1.,ry),Some((0,0)),"{single} {w}");
+            assert_eq!(r.receipt_at(left+width-2.,ry),Some((0,0)),"{single} {w} 右侧状态处");
+            assert!(r.receipt_at(left-10.,ry).is_none() && r.receipt_at(left-19.,ry).is_none(),"{single} {w} 左缘外");
+            assert!(r.receipt_at(left+width+1.,ry).is_none());
+            r.receipts.clear();
+            // 选区：点中第 1 个字后，选区起点就是这个字。
+            unsafe { line.cells[0].layout.HitTestTextPosition(1,false,&mut x,&mut y,&mut hit).unwrap(); }
+            assert!(r.down(left+12.+hit.left+1.,ly));
+            assert_eq!(r.select.map(|s|s.0),Some((text,1)));
+            // 协作四操作：中心点都命中对应操作，且都落在正文列内。
+            let points=r.relay_action_points();
+            assert_eq!(points.len(),4);
+            for (entry,n,x,y) in points {
+                assert!((left..left+width).contains(&x));
+                assert_eq!(r.relay_action_at(x,y),Some((entry,n)));
+            }
+            assert!(r.relay_action_at(left-30.,r.relay_action_points()[0].3).is_none());
+            // 折叠批次行：在列内点开，列外不动。
+            let batch=(0..r.order.len()).find(|&i|r.order[i].1==BATCH).unwrap();
+            let by=HEADER+r.visible.iter().find(|v|v.0==batch).unwrap().1+18.;
+            let row=r.order[batch].0;
+            r.down(left-10.,by);
+            assert!(!r.batches[&row].open);
+            r.down(left+TOOL_INSET+40.,by);
+            assert!(r.batches[&row].open,"{single} {w}");
+        }
+    });
+}
+
+// 规则 2、4：长路径只显示末两级，复制与搜索仍取完整原文，悬停和打开拿完整路径。
+#[test]
+fn short_paths_copy_and_search_the_full_source() {
+    viewport(|p|{
+        let source="改动在 src/bin/deckline-workbench/window/tabs.rs:128 和 `C:/Work/Deckline/reader/links.rs` 里。";
+        let mut h=History::default();
+        h.line(Kind::Text,source);
+        let mut r=Reader::new(h);
+        r.draw(p,640.,400.).unwrap();
+        let line=&r.cache[&0];
+        let mut m=DWRITE_TEXT_METRICS::default();
+        unsafe { line.cells[0].layout.GetMetrics(&mut m).unwrap(); }
+        let mut full=DWRITE_TEXT_METRICS::default();
+        let plain=crate::style::Fonts::new().unwrap();
+        unsafe { plain.dw.CreateTextLayout(&source.encode_utf16().collect::<Vec<_>>(),&plain.prose,10000.,100.).unwrap().GetMetrics(&mut full).unwrap(); }
+        assert!(m.widthIncludingTrailingWhitespace<full.widthIncludingTrailingWhitespace-60.,"显示应比原文短");
+        assert_eq!(line.cells[0].links.len(),2);
+        assert!(line.cells[0].links.iter().all(|l|source.contains(&l.label)));
+        r.select=Some(((0,0),(0,source.encode_utf16().count() as u32)));
+        assert_eq!(r.selected(),source);
+        r.start_search("deckline-workbench".into());
+        while r.searching() { r.search_slice(); }
+        assert_eq!(r.search_count(),Some((1,1)));
+        assert_eq!(r.selected(),"deckline-workbench");
     });
 }

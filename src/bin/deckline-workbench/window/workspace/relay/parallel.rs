@@ -32,8 +32,9 @@ impl Branch {
         if !matches!(self,Self::Pending { .. }) { return false }
         // 分支只按已确认结束的轮次和最终正文交付，不再用过程中的命令退出码判定。
         if success && let Some(text)=reply.filter(|s|!s.trim().is_empty()) {
+            // 超过 64 KB 的回复留着可查，但没有交接，不能算本步已交接。
             *self=Self::Done(text.into());
-            true
+            text.len()<=chat::MAX_HANDOFF
         } else {
             *self=Self::Failed(if success || reply.is_some_and(|s|s.trim().is_empty()) { EMPTY_REPLY } else { "本轮未完成" });
             false
@@ -52,6 +53,46 @@ impl Job {
         self.parallel.as_ref()?.get(i)
     }
 
+    /// 第 i 位并行成员的回复已经合并或被选中（已选择），排进了发给发起人的汇总，但不一定已实际发出。
+    pub(super) fn collected(&self,i:usize)->bool {
+        let label=source_label(self.people[i],i-1);
+        self.answers.iter().any(|(seat,_)|*seat==label)
+    }
+
+    /// 第 i 位并行成员的回复已实际发到发起会话。只在汇总真正发出后登记，暂停、取消或发送失败都不算。
+    pub(super) fn handed(&self,i:usize)->bool {
+        if i==0 || self.parallel.is_none() { return false }
+        // 07：任务自己的交接名单是唯一事实，从已有会话发起、没有协作记录时也一样。
+        if let Some(list)=&self.handed { return list.contains(&(i-1)) }
+        // 旧现场没有交接名单时，只在发起会话已确认接收汇总后推断；仅入队（待接收）不算。
+        if let Some(list)=self.entry.as_ref().and_then(|e|e.borrow().handed.clone()) { return list.contains(&(i-1)) }
+        self.collected(i) && (self.step==Step::Report && self.state==State::Received || self.state==State::Ended && self.delivered)
+    }
+
+    /// 汇总已被发起会话的模型真正接收（收到本轮 Running，或本轮已正常回复）：把已选择的分支登记为已交接，
+    /// 并排队把成员正文改成「已交接」。本地入队、Host 拒收、暂停、取消和发送失败都不会走到这里。
+    pub(super) fn hand_over(&mut self) {
+        if self.parallel.is_none() || self.step!=Step::Report || !(self.state==State::Received || self.delivered) { return }
+        let fresh=(1..self.people.len()).filter(|&i|self.collected(i) && !self.handed(i)).collect::<Vec<_>>();
+        self.handed.get_or_insert_default().extend(fresh.iter().map(|i|i-1));
+        if let Some(entry)=&self.entry { entry.borrow_mut().handed.get_or_insert_default().extend(fresh.iter().map(|i|i-1)); }
+        self.unsettled.extend(fresh.into_iter().map(|i|(i,chat::Retag::Handed)));
+    }
+
+    /// 并行成员已回复但还没实际交到发起会话：等另一位、合并超限待选择、已选择待发出，或最终未选中、未交接。
+    pub(super) fn held(&self,i:usize)->Option<&'static str> {
+        if i==0 || self.parallel.is_none() { return None }
+        let text=self.reply_at(i)?;
+        if text.len()>chat::MAX_HANDOFF || self.handed(i) { return None }
+        let picked=self.collected(i);
+        Some(match self.state {
+            State::Parallel=>"已收到",
+            State::Partial=>"已收到 · 待选择",
+            State::Ended=>if picked || !(1..self.people.len()).any(|n|self.collected(n)) { "未交接" } else { "未选中" },
+            _=>if picked { "已选择" } else { "未选中" },
+        })
+    }
+
     pub(super) fn branch_mut(&mut self,key:u64,turn:u64)->Option<&mut Branch> {
         if self.state!=State::Parallel { return None }
         let i=self.people[1..].iter().position(|a|(a.key,a.turn)==(key,turn))?;
@@ -62,8 +103,8 @@ impl Job {
         if self.state==State::Partial { return Some(self.decision_hint().into()) }
         if self.state!=State::Parallel { return None }
         let [first,second]=self.parallel.as_ref()?;
-        let prefix=if self.awake() { "" } else { "已暂停 · " };
-        Some(format!("{prefix}{} {} · {} {}",self.people[1].seat(),first.label(),self.people[2].seat(),second.label()))
+        let prefix=if self.awake() { "" } else { crate::language::tr("已暂停 · ","Paused · ") };
+        Some(format!("{prefix}{} {} · {} {}",self.people[1].display_seat(),first.display_label(),self.people[2].display_seat(),second.display_label()))
     }
 
     pub(super) fn decision_hint(&self)->&'static str {
@@ -87,7 +128,8 @@ impl Job {
             append_reply(&mut text,&source_label(self.people[i+1],i),reply);
             included=true;
         }
-        if self.ordered { text.push_str(super::REPORT_RULE); }
+        // 送回汇总时无论是否正文派单都附上汇总约束，按实际发送长度核对。
+        text.push_str(super::REPORT_RULE);
         included && !too_long(self.people[0],&text)
     }
 
@@ -95,6 +137,9 @@ impl Job {
         let Some(pair)=&mut self.parallel else { return };
         for (i,branch) in pair.iter_mut().enumerate() {
             if let Branch::Done(text)=branch && only.is_none_or(|index|index==i) {
+                // 合并或被选中只算「已选择」。实际发到发起会话后才由 hand_over 登记为已交接。
+                self.handed.get_or_insert_default();
+                if let Some(entry)=&self.entry { entry.borrow_mut().handed.get_or_insert_default(); }
                 self.answers.push((source_label(self.people[i+1],i),std::mem::take(text)));
             }
         }
@@ -139,7 +184,7 @@ fn delayed(job:&Shared,addr:Address,accepted:bool) {
     with_app(addr.pane,|a|{
         let Some(n)=addr.locate(a) else { return };
         let c=a.slot(n);
-        if c.tasks.pending().is_some() { return }
+        if c.git_request().is_some() || c.tasks.pending().is_some() { return }
         if let Some(Branch::Pending { warned,.. })=job.borrow_mut().branch_mut(addr.key,addr.turn) { *warned=true; }
         record(addr.pane,c,Change::Delayed,if accepted { "已接收，仍在等回复" } else { "还未确认接收，未重复发送" });
         repaint(job);
@@ -161,8 +206,11 @@ pub(super) fn drive(job:&Shared,now:Instant) {
                 _=>continue,
             }
         };
+        // 规则 12：手动并行先跑发起轮时排给「后续执行人」的补充，随被选定的那位成员自己的任务发出（不走串行附加）。
+        let held=job.borrow_mut().prepare_branch(index-1);
         let result=send_step(job,addr);
         let mut j=job.borrow_mut();
+        j.restore_branch(index-1,held);
         if j.state!=State::Parallel { return }
         let next=match result {
             Ok(Some(turn))=>{
@@ -184,7 +232,7 @@ pub(super) fn drive(job:&Shared,now:Instant) {
     for index in 1..=2 {
         let addr=j.people[index];
         let status=match j.branch(addr.key).unwrap() { Branch::Failed(reason)=>*reason,b=>b.label() };
-        j.log.push(format!("{}   {} · {status}",index,addr.seat()));
+        j.log.push(format!("{} · {} · {status}",index,addr.seat()));
     }
     match count {
         2 if j.fits(None)=>j.collect_replies(None),

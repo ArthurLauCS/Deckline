@@ -2,7 +2,7 @@
 use std::{io::Read,os::windows::process::CommandExt,path::{Path,PathBuf},process::{Command,Stdio},sync::{Arc,mpsc::Receiver}};
 
 type Load<T>=Result<T,&'static str>;
-const LIMIT:u64=8*1024*1024;
+pub(super) const LIMIT:u64=8*1024*1024;
 
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub(super) struct File {
@@ -22,19 +22,71 @@ pub(super) struct Line {
     pub new:Option<u32>,
     pub text:String,
     pub columns:usize,
-    offsets:Vec<usize>,
+    pub width:usize,
+    offsets:Vec<(usize,usize)>,
 }
 
-impl Line {
-    pub(super) fn slice(&self,column:usize,limit:usize)->String {
-        if column>=self.columns { return String::new() }
-        let offset=if column<256 { 0 } else { self.offsets[column/256-1] };
-        self.text[offset..].chars().skip(column%256).take(limit).collect::<String>().replace('\t',"    ")
+// 与 slice 的制表符展开及 Maple Mono 的中英文宽度一致。
+fn cells(c:char)->usize {
+    match c {
+        '\t'=>4,
+        '\u{1100}'..='\u{115f}'|'\u{2e80}'..='\u{a4cf}'|'\u{ac00}'..='\u{d7a3}'|'\u{f900}'..='\u{faff}'|'\u{fe10}'..='\u{fe6f}'|
+        '\u{ff01}'..='\u{ff60}'|'\u{ffe0}'..='\u{ffe6}'|'\u{1f300}'..='\u{1faff}'|'\u{20000}'..='\u{3ffff}'=>2,
+        _=>1,
     }
 }
 
-pub(super) enum Request { List, Read(usize) }
-pub(super) enum Reply { Files(Load<Arc<[File]>>,Vec<Option<(usize,usize)>>), Lines(Load<Vec<Line>>) }
+pub(super) fn display_width(s:&str)->usize { s.chars().map(cells).sum() }
+
+impl Line {
+    // 横移按显示列，着色按原文字符。落在宽字符或制表符中间时，空出剩余的格数。
+    pub(super) fn start(&self,column:usize)->(usize,usize) {
+        if column>=self.width { return (self.columns,0) }
+        if column==0 || self.width==self.columns { return (column,0) }
+        let block=self.offsets.partition_point(|&(_,x)|x<=column);
+        let (byte,mut x)=if block==0 { (0,0) } else { self.offsets[block-1] };
+        let mut index=block*256;
+        for c in self.text[byte..].chars() {
+            if x>=column { break }
+            index+=1;
+            x+=cells(c);
+        }
+        (index,x-column)
+    }
+
+    pub(super) fn slice(&self,column:usize,limit:usize)->String {
+        self.chars_from(column).take(limit).collect::<String>().replace('\t',"    ")
+    }
+
+    pub(super) fn chars_from(&self,column:usize)->std::iter::Skip<std::str::Chars<'_>> {
+        if column>=self.columns { return "".chars().skip(0) }
+        let offset=if column<256 { 0 } else { self.offsets[column/256-1].0 };
+        self.text[offset..].chars().skip(column%256)
+    }
+}
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(super) struct Change {
+    pub code:char,
+    pub from:Option<String>,
+    pub origin:String,
+}
+
+pub(super) const ORIGIN:&str="Deckline-Origin: ";
+
+fn patch_change(patch:&str)->Change {
+    let mut code='M';
+    for line in patch.lines().take_while(|s|!s.starts_with("@@")) {
+        if line.starts_with("new file mode ") || line=="--- /dev/null" { code='A'; break }
+        if line.starts_with("deleted file mode ") || line=="+++ /dev/null" { code='D'; break }
+        if line.starts_with("rename ") { code='R'; break }
+    }
+    let origin=patch.lines().nth(1).and_then(|s|s.strip_prefix(ORIGIN)).unwrap_or_default().to_owned();
+    Change { code,from:None,origin }
+}
+
+pub(super) enum Request { List, Read(usize), Index(File,Change,Vec<String>) }
+pub(super) enum Reply { Index(Load<()>), Files(Load<Arc<[File]>>,Vec<Change>,Vec<Option<(usize,usize)>>,PathBuf), Lines(Load<Vec<Line>>) }
 
 fn counts(root:&Path,files:&[File],parts:&[&str])->Vec<Option<(usize,usize)>> {
     if !parts.is_empty() {
@@ -53,20 +105,27 @@ fn counts(root:&Path,files:&[File],parts:&[&str])->Vec<Option<(usize,usize)>> {
         if !meta.is_file() || meta.len()>remaining { continue }
         let Ok(f)=std::fs::File::open(&path) else { continue };
         let mut data=Vec::new();
-        if f.take(remaining+1).read_to_end(&mut data).is_err() || data.len() as u64>remaining { break }
+        if f.take(remaining+1).read_to_end(&mut data).is_err() || data.len() as u64>remaining { continue }
         remaining-=data.len() as u64;
         if !data.contains(&0) && let Ok(text)=std::str::from_utf8(&data) { result[i]=Some((text.lines().count(),0)); }
     }
     for kind in ["已暂存","未暂存"] {
         let indices=files.iter().enumerate().filter(|(_,f)|f.kind==kind).map(|(i,f)|(f.path.as_str(),i)).collect::<std::collections::HashMap<_,_>>();
         if indices.is_empty() { continue }
-        let mut args=vec!["diff","--no-ext-diff","--no-textconv","--no-renames","--numstat","-z"];
+        let mut args=vec!["diff","--no-ext-diff","--no-textconv","--find-renames","--numstat","-z"];
         if kind=="已暂存" { args.push("--cached"); }
         let Ok(bytes)=git(root,&args,false) else { continue };
-        for row in bytes.split(|b|*b==0) {
+        let mut rows=bytes.split(|b|*b==0);
+        while let Some(row)=rows.next() {
             let Ok(s)=std::str::from_utf8(row) else { continue };
             let mut cols=s.splitn(3,'\t');
-            if let (Some(a),Some(d),Some(path))=(cols.next(),cols.next(),cols.next()) && let Some(&i)=indices.get(path) {
+            if let (Some(a),Some(d),Some(path))=(cols.next(),cols.next(),cols.next()) {
+                let path=if path.is_empty() {
+                    rows.next();
+                    let Some(new)=rows.next().and_then(|p|std::str::from_utf8(p).ok()) else { break };
+                    new
+                } else { path };
+                let Some(&i)=indices.get(path) else { continue };
                 result[i]=a.parse().ok().zip(d.parse().ok());
             }
         }
@@ -74,48 +133,57 @@ fn counts(root:&Path,files:&[File],parts:&[&str])->Vec<Option<(usize,usize)>> {
     result
 }
 
-fn git(dir:&Path,args:&[&str],untracked:bool)->Load<Vec<u8>> {
+pub(super) fn git(dir:&Path,args:&[&str],untracked:bool)->Load<Vec<u8>> {
     let mut child=Command::new("git").args(["--no-optional-locks","--literal-pathspecs","-c","core.quotePath=false","-C"]).arg(dir)
         .args(args).creation_flags(0x08000000).env("GIT_TERMINAL_PROMPT","0").env("GIT_NO_LAZY_FETCH","1")
-        .stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped()).spawn().map_err(|_|"无法启动 Git，请检查安装")?;
+        .stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped()).spawn().map_err(|_|crate::language::tr("无法启动 Git，请检查安装","Cannot start Git. Check installation."))?;
     let mut bytes=Vec::new();
     let result=child.stdout.take().unwrap().take(LIMIT+1).read_to_end(&mut bytes);
     if result.is_err() || bytes.len() as u64>LIMIT {
         let _=child.kill();
         let _=child.wait();
-        return Err(if result.is_err() { "读取 Git 输出失败" } else { "改动超过 8 MB，请在编辑器查看" })
+        return Err(if result.is_err() { crate::language::tr("读取 Git 输出失败","Could not read Git output") } else { crate::language::tr("改动超过 8 MB，请在编辑器查看","Diff over 8 MB. Open in editor.") })
     }
-    let status=child.wait().map_err(|_|"读取 Git 结果失败")?;
-    if !status.success() && !(untracked && status.code()==Some(1)) { return Err("无法读取改动，请检查 Git 工作区") }
+    let status=child.wait().map_err(|_|crate::language::tr("读取 Git 结果失败","Could not read Git status"))?;
+    if !status.success() && !(untracked && status.code()==Some(1)) { return Err(crate::language::tr("无法读取改动，请检查 Git 工作区","Cannot read changes. Check Git worktree.")) }
     Ok(bytes)
 }
 
-fn status(raw:&[u8])->Load<Vec<File>> {
-    let mut files=Vec::new();
-    for record in raw.split(|b|*b==0).filter(|r|!r.is_empty()) {
-        let path=std::str::from_utf8(record.get(3..).ok_or("Git 文件列表格式错误")?).map_err(|_|"文件名编码不支持")?;
-        let mut add=|kind|files.push(File { path:path.into(),kind });
+pub(super) fn status(raw:&[u8])->Load<(Vec<File>,Vec<Change>)> {
+    let (mut files,mut changes)=(Vec::new(),Vec::new());
+    let bad=crate::language::tr("Git 文件列表格式错误","Invalid Git file list");
+    let decode=|s|std::str::from_utf8(s).map_err(|_|crate::language::tr("文件名编码不支持","Unsupported filename encoding"));
+    let mut rows=raw.split(|b|*b==0).filter(|r|!r.is_empty());
+    while let Some(record)=rows.next() {
+        let path=decode(record.get(3..).ok_or(bad)?)?;
+        let mut add=|kind,code:u8|->Load<()> {
+            let from=if matches!(code,b'R'|b'C') { Some(decode(rows.next().ok_or(bad)?)?.to_owned()) } else { None };
+            changes.push(Change { code:match code { b'T'=> 'M',b'C'=>'A',_=>code as char },from,origin:String::new() });
+            files.push(File { path:path.into(),kind });
+            Ok(())
+        };
         match &record[..2] {
-            b"??"=>add("未跟踪"),
-            b"DD"|b"AA"|b"UU"|b"AU"|b"UA"|b"DU"|b"UD"=>add("冲突"),
+            b"??"=>add("未跟踪",b'?')?,
+            b"DD"|b"AA"|b"UU"|b"AU"|b"UA"|b"DU"|b"UD"=>add("冲突",b'U')?,
             xy=>{
-                if xy[0]!=b' ' { add("已暂存"); }
-                if xy[1]!=b' ' { add("未暂存"); }
+                if xy[0]!=b' ' { add("已暂存",xy[0])?; }
+                if xy[1]!=b' ' { add("未暂存",xy[1])?; }
             }
         }
     }
-    Ok(files)
+    Ok((files,changes))
 }
 
-fn read(root:&Path,file:&File)->Load<Vec<Line>> {
-    let mut args=vec!["diff","--no-ext-diff","--no-textconv","--no-color","--no-renames","--unified=3","--default-prefix"];
+pub(super) fn read(root:&Path,file:&File,from:Option<&str>)->Load<Vec<Line>> {
+    let mut args=vec!["diff","--no-ext-diff","--no-textconv","--no-color","--find-renames","--unified=3","--default-prefix"];
     let untracked=file.kind=="未跟踪";
     match file.kind {
         "未跟踪"=>{
             let path=root.join(&file.path);
-            let meta=path.symlink_metadata().map_err(|_|"文件已移动或无法访问，请刷新")?;
-            if !meta.is_file() { return Err("目录或链接不提供内容预览") }
-            if meta.len()>LIMIT { return Err("文件超过 8 MB，请在编辑器查看") }
+            let meta=path.symlink_metadata().map_err(|_|crate::language::tr("文件已移动或无法访问，请刷新","File moved or inaccessible. Refresh to retry."))?;
+            if !meta.is_file() { return Err(crate::language::tr("目录或链接不提供内容预览","No preview for folders or links")) }
+            if meta.len()==0 { return lines(crate::language::tr("空文件（0 字节）","Empty file (0 bytes)")) }
+            if meta.len()>LIMIT { return Err(crate::language::tr("文件超过 8 MB，请在编辑器查看","File over 8 MB. Open in editor.")) }
             args.extend(["--no-index","--","NUL"]);
         }
         "已暂存"=>args.extend(["--cached","--"]),
@@ -123,41 +191,48 @@ fn read(root:&Path,file:&File)->Load<Vec<Line>> {
         _=>args.push("--"),
     }
     args.push(&file.path);
+    args.extend(from);
     let patch=git(root,&args,untracked)?;
-    if patch.is_empty() { return Err("当前没有可显示的改动，请刷新列表") }
+    if patch.is_empty() { return Err(crate::language::tr("当前没有可显示的改动，请刷新列表","No changes to display. Refresh the list.")) }
     lines(&String::from_utf8_lossy(&patch))
 }
 
-pub(super) fn serve(dir:PathBuf,patch:Option<String>,rx:Receiver<(u64,Request)>,deliver:impl Fn((u64,Reply))->bool) {
+pub(super) fn serve(dir:PathBuf,patch:Option<Arc<str>>,rx:Receiver<(u64,Request)>,deliver:impl Fn((u64,Reply))->bool) {
     let mut root=dir.clone();
     let mut files=Arc::<[File]>::default();
+    let mut changes=Vec::<Change>::new();
     let parts=patch.as_deref().map(split).unwrap_or_default();
     while let Ok(mut job)=rx.recv() {
         // 快速滚动、切换或刷新时，只读取仍选中的文件。
-        while let Ok(newer)=rx.try_recv() { job=newer; }
+        while !matches!(job.1,Request::Index(..)) && let Ok(newer)=rx.try_recv() { job=newer; }
         let (id,request)=job;
         let reply=match request {
+            Request::Index(file,change,expected)=>{
+                let result=if patch.is_none() && files.iter().zip(&changes).any(|(f,c)|f==&file && c==&change) { super::index::apply(&root,&file,&change,&expected) }
+                    else { Err(crate::language::tr("文件已变，请刷新","File changed. Refresh.")) };
+                Reply::Index(result)
+            }
             Request::List=>{
                 let list=if patch.is_some() {
-                    Ok(parts.iter().map(|s|File { path:filename(s),kind:"本轮" }).collect())
+                    Ok(parts.iter().map(|s|(File { path:filename(s),kind:"本轮" },patch_change(s))).unzip())
                 } else {
                     git(&dir,&["rev-parse","--show-toplevel"],false).and_then(|bytes|{
-                        root=PathBuf::from(std::str::from_utf8(&bytes).map_err(|_|"目录名编码不支持")?.trim_end_matches(['\r','\n']));
-                        status(&git(&dir,&["status","--porcelain=v1","-z","--no-renames","--untracked-files=all","--","."],false)?)
+                        root=PathBuf::from(std::str::from_utf8(&bytes).map_err(|_|crate::language::tr("目录名编码不支持","Unsupported folder name encoding"))?.trim_end_matches(['\r','\n']));
+                        status(&git(&dir,&["status","--porcelain=v1","-z","--find-renames","--untracked-files=all","--","."],false)?)
                     })
                 };
-                let list=list.map(Arc::from);
+                let list=list.map(|(files,states)|{ changes=states; Arc::from(files) });
                 files=list.clone().unwrap_or_default();
-                Reply::Files(list,counts(&root,&files,&parts))
+                Reply::Files(list,changes.clone(),counts(&root,&files,&parts),root.clone())
             }
             Request::Read(i)=>Reply::Lines(if let Some(s)=parts.get(i) { lines(s) }
-                else if let Some(file)=files.get(i) { read(&root,file) } else { Err("找不到文件，请刷新列表") }),
+                else if let Some(file)=files.get(i) { read(&root,file,changes[i].from.as_deref()) } else { Err(crate::language::tr("找不到文件，请刷新列表","File not found. Refresh the list.")) }),
         };
         if !deliver((id,reply)) { break }
     }
 }
 
-fn split(patch:&str)->Vec<&str> {
+pub(super) fn split(patch:&str)->Vec<&str> {
     let mut chunks=vec![];
     let mut offset=0;
     for (i,_) in patch.match_indices("\ndiff --git ") {
@@ -186,8 +261,8 @@ fn unquote(path:&str)->String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn filename(patch:&str)->String {
-    let mut fallback="本轮改动".to_string();
+pub(super) fn filename(patch:&str)->String {
+    let mut fallback=crate::language::tr("本轮改动","Turn changes").to_string();
     for line in patch.lines().take_while(|s|!s.starts_with("@@")) {
         if let Some(path)=line.strip_prefix("+++ ").or_else(||line.strip_prefix("--- ")) {
             let path=unquote(path.split('\t').next().unwrap_or(path));
@@ -208,10 +283,12 @@ fn lines(text:&str)->Load<Vec<Line>> {
     let mut counters=None;
     let take=|n:&mut u32|{ let value=*n; *n=n.saturating_add(1); Some(value) };
     for line in text.lines() {
-        if rows.len()>=120_000 { return Err("改动超过 12 万行，请在编辑器查看") }
-        let mut row=Line { old:None,new:None,text:line.into(),columns:0,offsets:vec![] };
-        for (offset,_) in line.char_indices() {
-            if row.columns>0 && row.columns%256==0 { row.offsets.push(offset); }
+        let line=if line.starts_with("Binary files ") && line.ends_with(" differ") { crate::language::tr("二进制文件有改动，请在外部查看","Binary file changed. Open externally.") } else { line };
+        if rows.len()>=120_000 { return Err(crate::language::tr("改动超过 12 万行，请在编辑器查看","Over 120,000 lines. Open in editor.")) }
+        let mut row=Line { old:None,new:None,text:line.into(),columns:0,width:0,offsets:vec![] };
+        for (offset,c) in line.char_indices() {
+            if row.columns>0 && row.columns%256==0 { row.offsets.push((offset,row.width)); }
+            row.width+=cells(c);
             row.columns+=1;
         }
         if let Some(header)=line.strip_prefix("@@ -") {
@@ -224,10 +301,10 @@ fn lines(text:&str)->Load<Vec<Line>> {
                 Some(b' ')=>{ row.old=take(old); row.new=take(new); }
                 _=>{}
             }
-        } else if ["diff --git ","index ","--- ","+++ "].iter().any(|s|line.starts_with(s)) { continue }
+        } else if [ORIGIN,"diff --git ","index ","--- ","+++ "].iter().any(|s|line.starts_with(s)) { continue }
         rows.push(row);
     }
-    if rows.is_empty() { Err("没有可显示的改动") } else { Ok(rows) }
+    if rows.is_empty() { Err(crate::language::tr("没有可显示的改动","No changes to display")) } else { Ok(rows) }
 }
 
 // 并排视图只存原始行下标。每一段连续删除和紧随的新增配对，不跨上下文行或 @@。
@@ -289,6 +366,19 @@ fn comment(file:&File,rows:&[Line],lane:Lane,text:&str)->Load<String> {
 mod tests {
     use super::*;
     #[test]
+    fn horizontal_starts_use_display_cells_across_index_blocks() {
+        let rows=lines(&"中\tA".repeat(300)).unwrap();
+        let row=&rows[0];
+        assert_eq!(row.width,2100);
+        for i in [0,85,170,299] {
+            for (x,expected) in [(0,(0,0)),(1,(1,1)),(2,(1,0)),(3,(2,3)),(6,(2,0))] {
+                assert_eq!(row.start(7*i+x),(3*i+expected.0,expected.1));
+            }
+        }
+        assert_eq!(row.start(2100),(900,0));
+    }
+
+    #[test]
     fn horizontal_windows_match_unicode_across_boundaries() {
         let text="目录🍀a".repeat(500);
         let rows=lines(&text).unwrap();
@@ -299,11 +389,20 @@ mod tests {
 
     #[test]
     fn git_status_keeps_worktree_and_index_separate() {
-        let files=status("MM 目录/a b.rs\0?? 新文件.txt\0 D gone\0UU conflict\0".as_bytes()).unwrap();
+        let (files,codes)=status("MM 目录/a b.rs\0?? 新文件.txt\0 D gone\0UU conflict\0".as_bytes()).unwrap();
         assert_eq!(files.iter().map(|f|f.kind).collect::<Vec<_>>(),["已暂存","未暂存","未跟踪","未暂存","冲突"]);
         assert_eq!(files[0].path,"目录/a b.rs");
         assert_eq!(files[1].path,files[0].path);
+        assert_eq!(codes.iter().map(|c|c.code).collect::<String>(),"MM?DU");
+        let (list,codes)=status(b"RM new name\0old name\0A  added\0 D removed\0").unwrap();
+        assert_eq!(codes.iter().map(|c|c.code).collect::<String>(),"RMAD");
+        assert_eq!(codes[0].from.as_deref(),Some("old name"));
+        assert_eq!(list[2].path,"added");
         assert!(status(b"x").is_err());
+        assert!(status(b"R  incomplete\0").is_err());
+        for (s,c) in [("new file mode 100644",'A'),("deleted file mode 100644",'D'),("rename from a\nrename to b",'R'),("@@ -1 +1 @@\n+rename to foo",'M')] {
+            assert_eq!(patch_change(s).code,c);
+        }
     }
 
     #[test]
@@ -337,7 +436,7 @@ mod tests {
     #[test]
     fn no_index_reads_a_new_file_without_staging_it() {
         let root=Path::new(env!("CARGO_MANIFEST_DIR"));
-        let rows=read(root,&File { kind:"未跟踪",path:"Cargo.toml".into() }).unwrap();
+        let rows=read(root,&File { kind:"未跟踪",path:"Cargo.toml".into() },None).unwrap();
         assert!(rows.iter().any(|r|r.new.is_some() && r.text=="+[package]"));
     }
 }

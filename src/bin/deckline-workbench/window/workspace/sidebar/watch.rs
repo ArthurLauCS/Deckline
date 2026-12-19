@@ -8,14 +8,21 @@ pub(super) const RESCAN:usize=31;
 pub(super) const FOCUS:usize=32;
 
 #[derive(Clone,Copy,Eq,Ord,PartialEq,PartialOrd)]
-enum Kind { Root, Git, Trees }
+enum Kind { Root, Git, Trees, Parent }
 
 pub(super) struct Targets(BTreeSet<(PathBuf,Kind)>);
 impl Targets {
-    pub fn new(roots:&[PathBuf],list:&[Project])->Self {
+    pub fn new(roots:&[PathBuf],list:&[Project],base:Option<&Path>)->Self {
         let mut paths=BTreeSet::new();
         for root in roots { paths.insert((root.clone(),Kind::Root)); }
         for p in list {
+            let parent=Shelf::worktree_path(base,p.root(),"");
+            if p.trees.iter().any(|t|t.main) && parent.is_dir() { paths.insert((parent,Kind::Parent)); }
+            for t in &p.trees {
+                if !t.main && !t.general() && let Some(parent)=t.dir.parent() && !projects::under_roots(parent,roots) {
+                    paths.insert((parent.to_owned(),Kind::Parent));
+                }
+            }
             let git=p.root().join(".git");
             if !git.is_dir() { continue }
             paths.insert((git.clone(),Kind::Git));
@@ -37,6 +44,7 @@ fn relevant(kind:Kind,data:&[u32])->bool {
         let parts=path.split('\\').count();
         let leaf=path.rsplit('\\').next().unwrap_or("");
         let hit=match kind {
+            Kind::Parent=>parts==1,
             Kind::Root=>parts<=2 || leaf.eq_ignore_ascii_case(".git") && parts<=3,
             Kind::Git=>leaf.eq_ignore_ascii_case("HEAD") || leaf.eq_ignore_ascii_case("worktrees"),
             Kind::Trees=>parts==1 || parts==2 && (leaf.eq_ignore_ascii_case("HEAD") || leaf.eq_ignore_ascii_case("gitdir")),
@@ -70,12 +78,12 @@ impl Directory {
 
     fn arm(&mut self)->Result<()> {
         let mut filter=FILE_NOTIFY_CHANGE_DIR_NAME;
-        if self.kind!=Kind::Root { filter|=FILE_NOTIFY_CHANGE_FILE_NAME|FILE_NOTIFY_CHANGE_LAST_WRITE; }
+        if matches!(self.kind,Kind::Git|Kind::Trees) { filter|=FILE_NOTIFY_CHANGE_FILE_NAME|FILE_NOTIFY_CHANGE_LAST_WRITE; }
         unsafe {
             let r=&mut *self.request.get();
             r.op=OVERLAPPED::default();
             ReadDirectoryChangesW(HANDLE(self.file.as_raw_handle()),r.buffer.as_mut_ptr().cast(),std::mem::size_of_val(&r.buffer) as u32,
-                self.kind!=Kind::Git,filter,None,Some(&mut r.op),None)?;
+                matches!(self.kind,Kind::Root|Kind::Trees),filter,None,Some(&mut r.op),None)?;
         }
         Ok(())
     }
@@ -99,6 +107,11 @@ pub(super) struct Watch {
 }
 
 impl Watch {
+    #[cfg(test)]
+    pub(super) fn watches_trees(&self,repo:&Path)->bool {
+        self.targets.0.contains(&(repo.join(".git/worktrees"),Kind::Trees))
+    }
+
     pub fn matches(&self,targets:&Targets)->bool {
         self.targets.0==targets.0 && !self.worker.is_finished()
     }
@@ -145,6 +158,32 @@ impl Drop for Watch {
         // 打开网络目录或取消请求可能阻塞。端口和在途缓冲由后台线程持有，关窗无需等待。
         unsafe { let _=PostQueuedCompletionStatus(HANDLE(self.port.as_raw_handle()),0,0,None); }
     }
+}
+
+#[test]
+fn late_worktrees_directory_changes_watch_targets() {
+    let tmp=crate::config::TempDir(crate::config::temp_path());
+    let repo=tmp.0.join("main");
+    let git=repo.join(".git");
+    std::fs::create_dir_all(&git).unwrap();
+    let list=[Project { title:"repo".into(),prunable:0,trees:vec![Tree::folder(repo)] }];
+    let before=Targets::new(&[],&list,None);
+    assert!(before.0.contains(&(git.clone(),Kind::Git)));
+    let trees=git.join("worktrees");
+    assert!(!before.0.contains(&(trees.clone(),Kind::Trees)));
+    std::fs::create_dir(&trees).unwrap();
+    assert!(Targets::new(&[],&list,None).0.contains(&(trees,Kind::Trees)));
+}
+
+#[test]
+fn general_slot_adds_no_watch_of_its_own() {
+    let tmp=crate::config::TempDir(crate::config::temp_path());
+    let repo=tmp.0.join("main");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    let plain=[Project { title:"repo".into(),prunable:0,trees:vec![Tree::folder(repo.clone())] }];
+    let with=[Project { title:"repo".into(),prunable:0,trees:vec![Tree::general_of(&repo),Tree::folder(repo)] }];
+    // 外部根目录之外的项目：通用对话不把主仓库根目录当作工作树父目录额外监听。
+    assert!(Targets::new(&[],&with,None).0==Targets::new(&[],&plain,None).0);
 }
 
 #[test]

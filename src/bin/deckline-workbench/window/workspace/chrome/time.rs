@@ -2,7 +2,6 @@
 use super::*;
 use crate::clock;
 use windows::Win32::System::Time::*;
-use windows::core::HSTRING;
 
 type Zone=DYNAMIC_TIME_ZONE_INFORMATION;
 fn string(chars:&[u16])->String {
@@ -37,22 +36,18 @@ fn convert(t:i64,z:&Zone)->Option<(i32,String,String)> {
 }
 
 pub(super) fn display()->(String,String) {
-    let t=clock::now();
-    let mut local=Zone::default();
-    unsafe { GetDynamicTimeZoneInformation(&mut local); }
-    let (day,mut short,name)=convert(t,&local).unwrap_or_else(||(clock::local_day(t),clock::moment(t,clock::Tz::Local),string(&local.StandardName)));
-    let full=|date,name:&str,time:&str|{
-        let (y,m,d)=clock::civil(date);
-        format!("{name}  {y:04}-{m:02}-{d:02}  {time}")
-    };
-    let mut hint=full(day,&name,&short);
-    let key=sidebar::clock_zone();
-    if !key.is_empty() && let Some((_,zone))=zones().iter().find(|(name,_)|name==&key)
-        && let Some((date,time,name))=convert(t,zone) {
-        short+=&format!("   ·   {time}");
-        if date!=day { short+=&format!(" {:+}",date-day); }
-        hint+=&format!("     /     {}",full(date,&name,&time));
-    }
+    display_at(clock::now(),&sidebar::clock_zone())
+}
+
+fn display_at(t:i64,key:&str)->(String,String) {
+    let selected=if key.is_empty() { None } else { zones().iter().find(|(name,_)|name==key) };
+    let (day,short,name)=selected.and_then(|(_,zone)|convert(t,zone)).unwrap_or_else(||{
+        let mut local=Zone::default();
+        unsafe { GetDynamicTimeZoneInformation(&mut local); }
+        convert(t,&local).unwrap_or_else(||(clock::local_day(t),clock::moment(t,clock::Tz::Local),string(&local.StandardName)))
+    });
+    let (y,m,d)=clock::civil(day);
+    let hint=format!("{name}  {y:04}-{m:02}-{d:02}  {short}");
     (short,hint)
 }
 
@@ -61,34 +56,73 @@ pub(super) fn arm(bar:HWND) {
     unsafe { SetTimer(Some(bar),1,60000-(ms%60000) as u32,None); }
 }
 
-pub(super) fn choose(bar:HWND) {
-    let selected=sidebar::clock_zone();
-    unsafe {
-        let Ok(menu)=CreatePopupMenu() else { return };
-        let items=zones();
-        let add=|menu:HMENU,id:usize,key:&str,label:&str|{
-            let flag=if key==selected { MF_CHECKED } else { MF_UNCHECKED };
-            let _=AppendMenuW(menu,MF_STRING|flag,id,&HSTRING::from(label));
-        };
-        add(menu,1,"","仅本地时间");
-        for (key,label) in [("China Standard Time","北京"),("Pacific Standard Time","洛杉矶"),("Eastern Standard Time","纽约"),("GMT Standard Time","伦敦"),("Tokyo Standard Time","东京"),("UTC","UTC")] {
-            if let Some(i)=items.iter().position(|v|v.0==key) { add(menu,i+2,key,label); }
-        }
-        if let Ok(all)=CreatePopupMenu() {
-            for (i,(name,z)) in items.iter().enumerate() {
-                add(all,i+2,name,&format!("{}   ·   {}",string(&z.StandardName),name));
-            }
-            if AppendMenuW(menu,MF_POPUP,all.0 as usize,w!("全部时区")).is_err() { let _=DestroyMenu(all); }
-        }
-        let mut pt=POINT { x:0,y:height(bar) };
-        let _=GetCursorPos(&mut pt);
-        let id=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY|TPM_RIGHTALIGN,pt.x,pt.y,Some(0),bar,None).0;
-        let _=DestroyMenu(menu);
-        if id>0 {
-            sidebar::set_clock_zone(items.get((id-2) as usize).map_or_else(String::new,|v|v.0.clone()));
-            let _=InvalidateRect(Some(bar),None,false);
-        }
+/// 该时区此刻相对 UTC 的分钟数，夏令时按系统换算后的实际时刻计。
+fn offset(t:i64,z:&Zone)->Option<i64> {
+    let (y,m,d)=clock::civil(t.div_euclid(86400) as i32);
+    let utc=SYSTEMTIME { wYear:y as u16,wMonth:m as u16,wDay:d as u16,wHour:(t.rem_euclid(86400)/3600) as u16,
+        wMinute:(t.rem_euclid(3600)/60) as u16,..Default::default() };
+    let mut local=SYSTEMTIME::default();
+    unsafe { SystemTimeToTzSpecificLocalTimeEx(Some(z),&utc,&mut local).ok()?; }
+    let day=clock::days_from_civil(local.wYear as i32,local.wMonth as u32,local.wDay as u32);
+    Some(i64::from(day)*1440+i64::from(local.wHour)*60+i64::from(local.wMinute)-t.div_euclid(60))
+}
+
+fn utc(minutes:i64)->String {
+    let sign=if minutes<0 { '-' } else { '+' };
+    format!("UTC{sign}{:02}:{:02}",minutes.abs()/60,minutes.abs()%60)
+}
+
+fn local_zone()->Zone {
+    let mut local=Zone::default();
+    unsafe { GetDynamicTimeZoneInformation(&mut local); }
+    local
+}
+
+/// 悬停浮层的两行：完整时区名，以及日期、时刻和 UTC 偏移。
+pub(super) fn tip()->[String;2] { tip_at(clock::now(),&sidebar::clock_zone()) }
+
+fn tip_at(t:i64,key:&str)->[String;2] {
+    let (short,hint)=display_at(t,key);
+    let zone=zones().iter().find(|(name,_)|!key.is_empty() && name==key).map(|v|v.1).unwrap_or_else(local_zone);
+    let name=hint.split("  ").next().unwrap_or_default().to_owned();
+    let date=hint.split("  ").nth(1).unwrap_or_default();
+    let shift=offset(t,&zone).map(utc).unwrap_or_default();
+    let place=if key.is_empty() { crate::language::tr("本地时间","Local time").to_owned() } else { key.to_owned() };
+    [format!("{name} · {place}"),format!("{date} {short} · {shift}")]
+}
+
+/// 时区菜单的常用行与全部时区。标题含 UTC 偏移和该时区此刻的时间。
+fn rows_at(t:i64,selected:&str)->(Vec<sidebar::menu::ZoneRow>,Vec<sidebar::menu::ZoneRow>) {
+    use crate::language::tr;
+    use sidebar::menu::ZoneRow;
+    let items=zones();
+    let line=|label:&str,z:&Zone|{
+        let shift=offset(t,z).map(utc).unwrap_or_default();
+        let time=convert(t,z).map(|v|v.1).unwrap_or_default();
+        format!("{label} · {shift} · {time}")
+    };
+    let mut common=vec![ZoneRow { title:line(tr("本地时间","Local time"),&local_zone()),key:String::new(),checked:selected.is_empty() }];
+    for (key,label) in [("China Standard Time",tr("北京","Beijing")),("Pacific Standard Time",tr("洛杉矶","Los Angeles")),("Eastern Standard Time",tr("纽约","New York")),("GMT Standard Time",tr("伦敦","London")),("Tokyo Standard Time",tr("东京","Tokyo")),("UTC","UTC")] {
+        if let Some((_,z))=items.iter().find(|v|v.0==key) { common.push(ZoneRow { title:line(label,z),key:key.into(),checked:key==selected }); }
     }
+    let mut all:Vec<_>=items.iter().map(|(name,z)|(offset(t,z).unwrap_or_default(),name,z)).collect();
+    all.sort_by(|a,b|a.0.cmp(&b.0).then_with(||a.1.cmp(b.1)));
+    let all=all.into_iter().map(|(shift,name,z)|ZoneRow {
+        title:format!("{} · {} · {}",utc(shift),string(&z.StandardName),convert(t,z).map(|v|v.1).unwrap_or_default()),
+        key:name.clone(),checked:*name==selected,
+    }).collect();
+    (common,all)
+}
+
+pub(super) fn choose(bar:HWND) {
+    let (common,all)=rows_at(clock::now(),&sidebar::clock_zone());
+    let left=unsafe {
+        let mut rc=RECT::default();
+        let _=GetClientRect(bar,&mut rc);
+        let scale=GetDpiForWindow(bar) as f32/96.;
+        rc.right-(138.*scale).round() as i32-GetWindowLongPtrW(bar,CLOCK_SPAN) as i32
+    };
+    let _=sidebar::menu::zone_menu(bar,common,all,POINT { x:left.max(0),y:height(bar) });
 }
 
 #[test]
@@ -102,4 +136,45 @@ fn windows_pacific_spring_transition_and_cross_day() {
     assert_eq!(at("2026-11-01T08:30:00Z").2,string(&z.DaylightName));
     assert_eq!(at("2026-11-01T09:30:00Z").2,string(&z.StandardName));
     assert_eq!(at("2026-01-01T02:00:00Z").0,clock::days_from_civil(2025,12,31));
+}
+
+#[test]
+fn selected_zone_is_the_only_clock_and_hint() {
+    let t=clock::parse_iso("2026-01-01T02:00:00Z").unwrap();
+    for (key,expected,date) in [("Pacific Standard Time","18:00","2025-12-31"),("China Standard Time","10:00","2026-01-01"),
+        ("Eastern Standard Time","21:00","2025-12-31"),("GMT Standard Time","02:00","2026-01-01"),
+        ("Tokyo Standard Time","11:00","2026-01-01"),("UTC","02:00","2026-01-01"),("India Standard Time","07:30","2026-01-01")] {
+        let (short,hint)=display_at(t,key);
+        assert_eq!(short,expected);
+        let zone=&zones().iter().find(|z|z.0==key).unwrap().1;
+        assert_eq!(hint,format!("{}  {date}  {expected}",string(&zone.StandardName)));
+    }
+    assert_eq!(display_at(t,"missing"),display_at(t,""));
+    let (frame,_)=build().unwrap();
+    let _window=super::super::tests::TestWindow(frame);
+    sidebar::install(frame).unwrap();
+    for key in ["","China Standard Time","Pacific Standard Time","UTC","India Standard Time"] {
+        sidebar::set_clock_zone(key.into());
+        let (short,hint)=display();
+        assert_eq!(short.len(),5,"{key} {short}");
+        assert!(hint.ends_with(&short) && !hint.contains('/'));
+    }
+}
+
+#[test]
+fn zone_rows_carry_offsets_and_sort_all_zones_by_offset() {
+    let t=clock::parse_iso("2026-01-01T02:00:00Z").unwrap();
+    let (common,all)=rows_at(t,"China Standard Time");
+    assert!(!common[0].checked && common[0].key.is_empty());
+    let beijing=common.iter().find(|z|z.key=="China Standard Time").unwrap();
+    assert!(beijing.checked && beijing.title.contains("UTC+08:00") && beijing.title.ends_with("10:00"),"{}",beijing.title);
+    let india=all.iter().find(|z|z.key=="India Standard Time").unwrap();
+    assert!(india.title.starts_with("UTC+05:30") && india.title.ends_with("07:30"));
+    let shifts:Vec<i64>=all.iter().map(|z|offset(t,&zones().iter().find(|v|v.0==z.key).unwrap().1).unwrap()).collect();
+    assert!(shifts.windows(2).all(|w|w[0]<=w[1]));
+    assert_eq!(all.iter().filter(|z|z.checked).count(),1);
+    assert_eq!(utc(-210),"UTC-03:30");
+    let [name,when]=tip_at(t,"Pacific Standard Time");
+    assert!(name.ends_with("Pacific Standard Time"));
+    assert_eq!(when,"2025-12-31 18:00 · UTC-08:00");
 }

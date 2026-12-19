@@ -151,17 +151,19 @@ fn expanded_tool_uses_async_details_and_copies_soft_wraps_without_extra_breaks()
     let body="长输出😀".repeat(2400);
     let wire=format!(r#"{{"method":"item/completed","params":{{"item":{{"type":"commandExecution","id":"x","command":"cargo test","exitCode":1,"status":"failed","aggregatedOutput":"{body}"}}}}}}"#);
     let item=crate::json::Json::parse(&wire).unwrap().get("params").get("item").clone();
-    let mut op=history::operation::Operation::new(item.into(),Default::default(),true).unwrap();
+    let mut op=history::operation::Operation::new(item,true).unwrap();
     op.pack(&wire);
     let mut h=History::default();
     h.operation(op);
     app.reader=Reader::new(h);
     app.draw(hwnd).unwrap();
-    let header=((HEADER+18.)*app.scale) as isize;
-    app.event(hwnd,WM_LBUTTONDOWN,WPARAM(0),LPARAM((header<<16)|((80.*app.scale) as isize)));
+    let header=((app.header_height()+18.)*app.scale) as isize;
+    // 宽窗单栏时正文限宽居中，按正文实际左缘与宽度取点。
+    let (left,width)=app.reader.column();
+    app.event(hwnd,WM_LBUTTONDOWN,WPARAM(0),LPARAM((header<<16)|(((left+60.)*app.scale) as isize)));
     app.draw(hwnd).unwrap();
-    let y=((HEADER+36.+18.)*app.scale) as isize;
-    let right=app.size.0 as f32/app.scale-28.-12.;
+    let y=((app.header_height()+36.+18.)*app.scale) as isize;
+    let right=left+width-12.;
     // 在写入系统剪贴板之前核对完整内容，不覆盖用户剪贴板。
     let copy=LPARAM((y<<16)|((right-80.)*app.scale) as isize);
     app.event(hwnd,WM_LBUTTONDOWN,WPARAM(0),copy);

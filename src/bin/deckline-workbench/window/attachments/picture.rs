@@ -31,17 +31,17 @@ impl Picture {
 
 // CF_DIB 没有 BMP 的文件头。这里只接收未压缩的常用桌面位图或带颜色掩码的位图。
 pub fn bmp(mut dib:Vec<u8>) -> std::result::Result<Vec<u8>,String> {
-    if dib.len()<40 || dib.len()>super::MAX_BYTES { return Err("剪贴板位图大小异常".into()) }
+    if dib.len()<40 || dib.len()>super::MAX_BYTES { return Err(crate::language::tr("剪贴板位图大小异常","Invalid clipboard bitmap size").into()) }
     let u32_at=|i|u32::from_le_bytes(dib[i..i+4].try_into().unwrap()) as usize;
     let header=u32_at(0);
     let compression=u32_at(16);
     let bits=u16::from_le_bytes([dib[14],dib[15]]);
     if !(40..=124).contains(&header) || !matches!(compression,0|3) || !matches!(bits,1|4|8|16|24|32) {
-        return Err("不支持这种剪贴板位图，请改用 PNG 文件".into())
+        return Err(crate::language::tr("不支持这种剪贴板位图，请改用 PNG 文件","Unsupported bitmap. Try a PNG file.").into())
     }
     let colors=match u32_at(32) { 0 if bits<=8 => 1<<bits, n=>n };
     let offset=header+colors*4+if header==40 && compression==3 { 12 } else { 0 };
-    if offset>=dib.len() { return Err("剪贴板位图缺少像素".into()) }
+    if offset>=dib.len() { return Err(crate::language::tr("剪贴板位图缺少像素","Missing bitmap pixels").into()) }
     let size=dib.len()+14;
     let mut data=Vec::with_capacity(size);
     data.extend_from_slice(b"BM");
@@ -197,7 +197,7 @@ impl Preview {
     }
 
     pub fn status(&self)->&'static str {
-        match self { Self::Waiting {..}=>"正在加载图片…",Self::Failed=>"图片损坏或格式不支持",Self::Ready(_)=>"" }
+        match self { Self::Waiting {..}=>crate::language::tr("正在加载图片…","Loading image…"),Self::Failed=>crate::language::tr("图片损坏或格式不支持","Damaged or unsupported image"),Self::Ready(_)=>"" }
     }
 }
 
@@ -212,9 +212,9 @@ pub(crate) fn draw(p:&Paint,bitmap:&ID2D1Bitmap1,x:f32,y:f32,w:f32,h:f32,center:
 
 pub fn load(data:&[u8]) -> std::result::Result<Picture,String> {
     unsafe {
-        CoInitializeEx(None,COINIT_MULTITHREADED).ok().map_err(|_|"无法启动图片解码器")?;
+        CoInitializeEx(None,COINIT_MULTITHREADED).ok().map_err(|_|crate::language::tr("无法启动图片解码器","Cannot start image decoder"))?;
         let result=decode(data,None,1280);
         CoUninitialize();
-        result.map_err(|_|"图片无法解码，请使用不超过 3200 万像素的静态图片".into())
+        result.map_err(|_|crate::language::tr("图片无法解码，请使用不超过 3200 万像素的静态图片","Cannot decode. Use a still image up to 32 MP.").into())
     }
 }

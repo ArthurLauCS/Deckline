@@ -1,10 +1,12 @@
 //! 项目和工作树分别滚动。状态更新只变数字和颜色，不改变项目顺序。
 use super::*;
 use projects::{Project,Tree};
-use crate::editors::Editor;
+use links::{Editor,Program};
 use std::collections::HashMap;
 mod view;
-mod shelf;
+pub(super) use view::icons::file_icon;
+pub(super) mod shelf;
+pub(super) mod open_with;
 mod organize;
 pub(super) mod menu;
 pub(super) mod monitor;
@@ -13,27 +15,35 @@ mod heat;
 mod watch;
 use shelf::{Shelf,Row,Reminders};
 mod desktop;
+#[cfg(test)]
+pub(in crate::window) use desktop::{queued as queued_notices,deliverable as deliverable_notices};
 use organize::{Gesture,Command};
 use crate::deck::{Key,Target as DropTo};
 mod feed;
+mod fulltext;
 mod library;
-use feed::{Feed,Tab,Target};
+use feed::{Feed,Tab};
+pub(super) use feed::Target;
 pub(in crate::window) use feed::{Change,record};
 pub(super) use feed::next_item;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod feed_tests;
+#[cfg(test)]
+mod stage1_tests;
 
 pub(super) const WIDTH:f32=278.;
 const HOME_WIDTH:f32=312.;
-const RAIL:f32=36.;
+pub(super) const RAIL:f32=36.;
 const SCANNED:u32=WM_APP+40;
 const SAVE:usize=21;
 const ALERT:usize=22;
 const UNDO:usize=23;
 const RUNNING:usize=24;
 const COOLDOWN:usize=26;
+const INSPECT_TREES:usize=33;
+const INSPECT_MS:u32=45_000;
 const TOP:f32=120.;
 #[cfg(test)]
 const ROW:f32=METRICS.row;
@@ -70,7 +80,7 @@ impl SidebarLayout {
 }
 
 struct Sidebar {
-    editors:[bool;2],
+    editors:Vec<Editor>,
     shelf:Shelf,
     gesture:Option<Gesture>,
     tree_drag:Option<(PathBuf,f32,f32,bool)>,
@@ -91,6 +101,8 @@ struct Sidebar {
     clock:Option<crate::gfx::Pacer>,
     frame_pending:bool,
     alert:Option<(Target,String,u32)>,
+    /// 底部提示条的语义色，只在文字仍是当时那条提示时生效。
+    notice_tone:Option<(String,Tone)>,
     rename:edit::Edit,
     naming:Option<Key>,
     feed:Feed,
@@ -123,6 +135,9 @@ struct Sidebar {
 }
 
 enum Action {
+    Diagnostics,
+    DefaultRedirect(bool),
+    Shutdown,
     ChatOptions(Target,(f32,f32)),
     RenameChat(bool),
     Monitor,
@@ -148,15 +163,37 @@ enum Action {
     Editors,
     Toggle,
     Editor(Editor),
+    OpenEditor,
+    DefaultEditor(Editor),
+    OpenWith,
     Copy,
     More,
     Language(bool),
     Appearance(Theme,bool),
+    SystemTheme,
+    FontSize(bool),
+    /// 规则 5：true 为阅读双字体（默认），false 为纯等宽。
+    ReadingFont(bool),
     Forget(PathBuf),
+    ChatFilters,
+    ChatFilter(library::ChatButton),
+    /// 阶段 1 规则 1：窄栏筛选菜单直接选归属范围。
+    ChatScope(feed::Scope),
+    /// 阶段 1 规则 5：从会话列表重新打开已关闭的主会话（会话目录里的列表身份）。
+    Reopen(u64),
+    /// 阶段 1 规则 6：自动归档期限（天），0 为关闭。
+    AutoArchive(u8),
 }
 
 fn access<T>(f:impl FnOnce(&mut Sidebar)->T) -> Option<T> {
     BAR.with(|b|b.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+pub(in crate::window) fn file_preferences(path:&Path)->(Editor,Option<Program>) {
+    access(|b|{
+        let exe=path.extension().and_then(|e|e.to_str()).and_then(shelf::extension).and_then(|ext|b.shelf.extensions.get(&ext).cloned());
+        (b.shelf.editor,exe)
+    }).unwrap_or_default()
 }
 
 pub(in crate::window) fn questions(side:usize)->Option<i32> {
@@ -178,8 +215,34 @@ pub(in crate::window) fn remember_permission(value:Permission) {
     });
 }
 
+pub(in crate::window) fn branch(dir:&Path)->String {
+    access(|b|b.project(dir).map(|(_,tree)|tree.branch.clone())).flatten().unwrap_or_default()
+}
+
+// 只允许固定状态进入剪贴板。日志详情、请求文本和 CLI 路径均留在本机。
+fn diagnostic_summary(scale:f32,online:bool,available:[bool;3],recent:Option<Change>)->String {
+    use crate::language::tr;
+    let mut lines=vec![format!("Deckline {} · {} {:.0}%",env!("CARGO_PKG_VERSION"),tr("缩放","Scale"),scale*100.),
+        format!("Host · {}",if online { tr("已连接","Connected") } else if crate::bridge::incompatible() { tr("版本不兼容","Incompatible") } else { tr("未连接","Disconnected") })];
+    let active=DESKS.with_borrow(|ds|ds.iter().flat_map(|d|&d.apps).filter_map(|a|a.try_borrow().ok())
+        .map(|a|std::iter::once(&a.chat).chain(&a.sessions.others).filter(|c|c.busy).count()).sum::<usize>());
+    lines.push(format!("{} v{} · {} {active}",tr("后台协议","Host protocol"),crate::bridge::protocol(),tr("活跃会话","Active sessions")));
+    for (agent,found) in ["Claude","Codex","Gemini"].into_iter().zip(available) {
+        lines.push(format!("{agent} CLI · {}",if found { tr("已找到","Found") } else { tr("未找到","Not found") }));
+    }
+    let reason=recent.filter(|s|matches!(s,Change::Closed|Change::Failed|Change::Partial|Change::Interrupted|Change::Denied))
+        .map_or(tr("无","None"),|s|s.label().0);
+    lines.push(format!("{} · {reason}",tr("最近错误","Latest error")));
+    lines.join("\r\n")
+}
+
 pub(in crate::window) fn redirect()->bool {
     access(|b|b.shelf.redirect).unwrap_or_default()
+}
+
+/// 阶段 1 规则 6：全局自动归档期限（天），0 为关闭（仅手动）。对所有项目、所有主会话统一生效。
+pub(in crate::window) fn archive_days()->u8 {
+    access(|b|b.shelf.archive_days).unwrap_or_default()
 }
 
 pub(in crate::window) fn set_redirect(value:bool) {
@@ -214,7 +277,7 @@ pub(super) fn install(frame:HWND) -> Result<()> {
         editors:links::installed(),shelf:Shelf::load(),gesture:None,hover:None,motion:Default::default(),rename:edit::Edit::new(hwnd,false)?,naming:None,
         tree_drag:None,drop_side:None,shift:Vec::new(),undo:None,
         pulse:None,dirty:false,found:Default::default(),labels:HashMap::new(),tree_index:HashMap::new(),
-        monitor:monitor::List::default(),usage:Default::default(),heat:heat::Heat::start(hwnd),animation:None,clock:None,frame_pending:false,alert:None,
+        monitor:monitor::List::default(),usage:Default::default(),heat:heat::Heat::start(hwnd),animation:None,clock:None,frame_pending:false,alert:None,notice_tone:None,
         feed:Feed::default(),chat_input:edit::Edit::new(hwnd,false)?,editing:None,
         frame,hwnd,search:edit::Edit::new(hwnd,false)?,surface:gfx.surface_at(hwnd,1,1,false)?,gfx,fonts:desk.apps[0].borrow().fonts.clone(),
         size:(1,1),scale:1.,collapsed:false,before_zen:None,narrow:false,overlay:false,loading:None,watching:None,rescan:false,missing:Default::default(),
@@ -222,28 +285,38 @@ pub(super) fn install(frame:HWND) -> Result<()> {
         selected:desk.dir.clone(),recent:HashMap::new(),top:0,tree_top:0,notice:String::new(),
     };
     crate::language::set(bar.shelf.english);
+    bar.search.hint("项目或分支 · Ctrl+K","Project or branch · Ctrl+K");
+    bar.chat_input.hint(library::SEARCH_HINT.0,library::SEARCH_HINT.1);
     chrome::resize(frame);
     splitter::init(bar.shelf.layouts);
     screens::dock::init(bar.shelf.dock);
     motion::enable(!bar.shelf.still);
     bar.list=opened();
     bar.shelf.sync(&bar.list,false);
+    bar.heat.toggle=["heat_single","heat_dual"].map(|k|bar.shelf.reserved.get(k).and_then(|v|v.parse().ok()));
+    bar.monitor.all=bar.shelf.reserved.get("monitor_all").is_some_and(|v|v=="true");
     bar.label_projects();
     bar.reveal();
     BAR.with_borrow_mut(|b|*b=Some(bar));
-    let (theme,large)=access(|b|{
+    let (theme,large,prose)=access(|b|{
         let value=|k|b.shelf.reserved.get(k).map(String::as_str).unwrap_or_default();
-        (Theme::parse(value("theme")),value("font_size")=="large")
+        (Theme::parse(value("theme")),value("font_size")=="large",value("reading_font")!="mono")
     }).unwrap();
-    if theme!=Theme::Warm || large { appearance(theme,large,false)?; }
+    crate::style::PROSE.set(prose);
+    if follows_system() || theme!=Theme::Warm || large || !prose || crate::language::is_en() { appearance(if follows_system() { system_theme() } else { theme },large,false)?; }
     if !cfg!(test) {
-        unsafe { SetTimer(Some(hwnd),usage::TIMER,usage::INTERVAL as u32*1000,None); }
+        unsafe {
+            SetTimer(Some(hwnd),usage::TIMER,usage::INTERVAL as u32*1000,None);
+            SetTimer(Some(hwnd),INSPECT_TREES,INSPECT_MS,None);
+        }
         refresh_usage();
     }
     Ok(())
 }
 
-fn refresh_usage() {
+pub(in crate::window) fn quota_summary(agent:&str)->String { access(|b|b.usage.summary(agent)).unwrap_or_default() }
+
+pub(in crate::window) fn refresh_usage() {
     access(|b|b.usage.refresh(b.hwnd));
     progress();
 }
@@ -251,6 +324,7 @@ fn refresh_usage() {
 pub(super) fn refresh() { access(|b|b.refresh()); }
 
 pub(super) fn activated() {
+    changes::refresh();
     if let Some(h)=window() { unsafe { SetTimer(Some(h),watch::FOCUS,1500,None); } }
 }
 
@@ -317,8 +391,14 @@ pub(super) fn changed() {
     redraw();
 }
 
-pub(super) fn error(message:&str) {
-    access(|b|b.notice=message.into());
+#[derive(Clone,Copy,PartialEq,Eq,Debug)]
+pub(super) enum Tone { Good, Warn, Bad }
+
+pub(super) fn error(message:&str) { note(message,Tone::Bad); }
+
+/// 带语义色的底部提示：成功绿、警告金、错误红，未标注的普通提示用正文色。
+pub(super) fn note(message:&str,tone:Tone) {
+    access(|b|b.set_notice(message,tone));
     redraw();
 }
 
@@ -333,8 +413,10 @@ pub(super) fn visit_request(pane:HWND,session:u64,turn:u64,key:u64)->std::result
 pub(super) fn shutdown() {
     desktop::close();
     monitor::close();
-    if let Some(mut bar)=BAR.with_borrow_mut(Option::take) { bar.flush(); }
+    if let Some(mut bar)=BAR.with_borrow_mut(Option::take) { bar.usage.close(); bar.flush(); }
 }
+
+pub(in crate::window) fn main_frame()->HWND { access(|b|b.frame).unwrap_or_default() }
 
 pub(super) fn redraw() {
     access(|b|unsafe { let _=InvalidateRect(Some(b.hwnd),None,false); });
@@ -408,7 +490,7 @@ fn recoverable(desk:&Desk)->bool {
         let Ok(a)=cell.try_borrow() else { return true };
         if !a.files.empty() || unsafe { GetWindowTextLengthW(a.draft.hwnd)>0 } { return true }
         std::iter::once(&a.chat).chain(&a.sessions.others).any(|c|
-            !c.draft.is_empty() || !c.files.empty() || c.has_spare() || c.has_saved_drafts() || c.queued() || c.reviews.pending()
+            a.has_unsent(c) || a.btw_running(c) || c.queued() || c.reviews.pending()
             || c.tasks.pending().is_some() || c.busy || c.loading || c.agents>0 || c.relay.live() || c.relay.needs_decision(c.key))
     })
 }
@@ -420,9 +502,20 @@ fn opened()->Vec<Project> {
 }
 
 impl Sidebar {
+    fn wants_animation(&self,foreground:bool)->bool {
+        let monitoring=monitor::window().is_some();
+        if !motion::enabled() || !self.expanded() && !monitoring { return false }
+        // 未读仍有静态绿框。前台、进度窗或新提醒可见时才需要流动描边，运行中的任务继续刷新。
+        let animate_unread=foreground || monitoring || self.alert.is_some();
+        DESKS.with_borrow(|ds|ds.iter().flat_map(|d|&d.apps).any(|a|a.try_borrow().is_ok_and(|app|{
+            let [_,unread,busy]=activity(&app);
+            busy>0 || animate_unread && unread>0
+        })))
+    }
+
     fn update_animation(&mut self) {
-        let animate=motion::enabled() && (self.expanded() || monitor::window().is_some()) && DESKS.with_borrow(|ds|ds.iter().flat_map(|d|&d.apps)
-            .any(|a|a.try_borrow().is_ok_and(|app|{ let [_,unread,busy]=activity(&app); unread+busy>0 })));
+        let foreground=unsafe { GetWindowThreadProcessId(GetForegroundWindow(),None)==GetWindowThreadProcessId(self.hwnd,None) };
+        let animate=self.wants_animation(foreground);
         if animate {
             self.animation.get_or_insert_with(Instant::now);
             // 等上一次刷新到达后才请求下一帧，鼠标移动和流式输出不会积压节拍。
@@ -435,9 +528,22 @@ impl Sidebar {
         }
     }
 
+    pub(super) fn set_notice(&mut self,text:&str,tone:Tone) {
+        self.notice=text.into();
+        self.notice_tone=Some((text.into(),tone));
+    }
+
+    /// 当前提示文字的颜色。普通提示不再画灰，悬停与拖放说明仍用弱色。
+    pub(super) fn notice_color(&self)->u32 {
+        match self.notice_tone.as_ref().filter(|(text,_)|*text==self.notice).map(|v|v.1) {
+            Some(Tone::Good)=>PAL.pos,Some(Tone::Warn)=>PAL.gold,Some(Tone::Bad)=>PAL.neg,None=>PAL.text,
+        }
+    }
+
     fn flush(&mut self) {
         if self.dirty && let Err(e)=self.shelf.save() {
-            self.notice=if e.kind()==std::io::ErrorKind::AlreadyExists { "其他窗口已改布局，本窗口未覆盖" } else { "布局未能保存，本次使用仍有效" }.into();
+            let text=if e.kind()==std::io::ErrorKind::AlreadyExists { crate::language::tr("其他窗口已改布局，本窗口未覆盖","Layout changed in another window. Changes kept there.") } else { crate::language::tr("布局未能保存，本次使用仍有效","Layout could not be saved. Active until restart.") };
+            self.set_notice(text,Tone::Warn);
         } else { self.dirty=false; }
     }
 
@@ -469,7 +575,7 @@ impl Sidebar {
     }
     fn expanded(&self) -> bool { self.detached() || if self.narrow { self.overlay } else { !self.collapsed } }
     fn task_title<'a>(&'a self,dir:&Path)->&'a str {
-        self.labels.get(dir).map_or("本地项目",|s|s.split(" · ").next().unwrap_or(s))
+        self.labels.get(dir).map_or(crate::language::tr("本地项目","Local project"),|s|s.split(" · ").next().unwrap_or(s))
     }
 
     fn project_width(&self) -> f32 {
@@ -521,12 +627,13 @@ impl Sidebar {
         let hwnd=self.hwnd.0 as usize;
         let open=dirs();
         let roots=self.shelf.roots.clone();
+        let base=self.shelf.worktree_root.clone();
         std::thread::spawn(move || {
             use windows::Win32::System::Threading::{SetThreadPriority,GetCurrentThread,THREAD_MODE_BACKGROUND_BEGIN};
             unsafe { let _=SetThreadPriority(GetCurrentThread(),THREAD_MODE_BACKGROUND_BEGIN); }
             let list=projects::scan(&roots,open.clone());
-            let targets=watch::Targets::new(&roots,&list);
-            let repositories=open.iter().filter(|p|p.is_dir() && projects::repository(p)).map(|p|key(p)).collect();
+            let targets=watch::Targets::new(&roots,&list,base.as_deref());
+            let repositories=open.iter().filter(|p|projects::real(p).is_dir() && projects::repository(projects::real(p))).map(|p|key(p)).collect();
             if tx.send(Scan { roots,open,list,targets,repositories }).is_ok() {
                 unsafe { let _=PostMessageW(Some(HWND(hwnd as _)),SCANNED,WPARAM(0),LPARAM(0)); }
             }
@@ -554,6 +661,11 @@ impl Sidebar {
                 }
             }
         });
+        if self.notice.is_empty() && !scan.roots.is_empty() {
+            if let Some(path)=scan.roots.iter().find(|p|!p.is_dir()) {
+                self.set_notice(&format!("{} · {}",crate::language::tr("根目录失效","Missing root"),path.display()),Tone::Warn);
+            } else if scan.list.is_empty() { self.set_notice(crate::language::tr("根目录下没有仓库","No repositories in selected folders"),Tone::Warn); }
+        }
         self.merge_scan(scan.list);
         if self.rescan { self.scan(); }
     }
@@ -575,6 +687,7 @@ impl Sidebar {
             // 仅分支变化时保留项目顺序、滚动、悬停和拖放状态。
             self.missing=missing;
             for (project,updated) in self.list.iter_mut().zip(list) {
+                project.prunable=updated.prunable;
                 for (t,next) in project.trees.iter_mut().zip(updated.trees) {
                     if t.branch!=next.branch { t.branch=next.branch; }
                 }
@@ -600,7 +713,7 @@ impl Sidebar {
         let index=|id:String|self.found.1.iter().position(|&(i,j)|key(&self.list[i].trees[j].dir)==id);
         self.tree_top=tree.and_then(index).unwrap_or(self.tree_top).min(self.found.1.len().saturating_sub(self.tree_capacity()));
         self.highlight=highlight.and_then(index).unwrap_or_default();
-        if !self.title() { screens::title(&format!("Deckline    /    {}    ·    目录失效",projects::name(&self.selected)),None); }
+        if !self.title() { screens::title(&format!("Deckline / {} · {}",projects::name(&self.selected),crate::language::tr("目录失效","Folder missing")),None); }
         unsafe { let _=InvalidateRect(Some(self.hwnd),None,false); }
         monitor::invalidate();
     }
@@ -617,6 +730,10 @@ impl Sidebar {
     }
 
     fn label_projects(&mut self) {
+        if self.feed.filter.as_ref().is_some_and(|(root,_)|!self.shelf.by_id.contains_key(root)) {
+            self.feed.filter=None;
+            if self.tab()==Tab::Inbox { self.feed.top=0; }
+        }
         self.labels.clear();
         self.tree_index.clear();
         for (i,project) in self.list.iter().enumerate() {
@@ -643,8 +760,9 @@ impl Sidebar {
         let Some((p,t))=self.list.iter().enumerate().find_map(|(i,p)|p.trees.iter().find(|t|key(&t.dir)==selected).map(|t|(i,t))) else { return false };
         let project=&self.list[p];
         self.recent.insert(key(project.root()),self.selected.clone());
-        let title=if t.branch.is_empty() { format!("Deckline    /    {}",self.project_name(p)) }
-            else { format!("Deckline    /    {}    /    {}    ·    {}",self.project_name(p),t.label(),t.branch) };
+        let title=if t.general() { format!("Deckline / {} / {}",self.project_name(p),t.label()) }
+            else if t.branch.is_empty() { format!("Deckline / {}",self.project_name(p)) }
+            else { format!("Deckline / {} / {} · {}",self.project_name(p),t.label(),t.branch) };
         screens::title(&title,self.labels.get(&self.selected).map(String::as_str));
         true
     }
@@ -678,7 +796,7 @@ impl Sidebar {
             let before=trees.len();
             if !self.query.is_empty() || selected {
                 for (j,t) in p.trees.iter().enumerate() {
-                    if title || t.branch.to_lowercase().contains(&self.query) || key(&t.dir).contains(&self.query) {
+                    if title || t.branch.to_lowercase().contains(&self.query) || key(&t.dir).contains(&self.query) || t.general() && t.label().to_lowercase().contains(&self.query) {
                         trees.push((i,j));
                     }
                 }
@@ -688,7 +806,28 @@ impl Sidebar {
         (projects,trees)
     }
 
-    fn tab(&self) -> Tab { if self.query.is_empty() { self.feed.tab } else { Tab::Trees } }
+    fn tab(&self) -> Tab { self.feed.tab }
+
+    fn select_page(&mut self,tab:Tab) {
+        let old=self.tab();
+        self.feed.project_tops[old as usize]=self.top;
+        if old==Tab::Trees {
+            self.feed.tree_query=self.search.text();
+            self.feed.tree_position=(self.tree_top,self.highlight);
+        }
+        self.feed.select(tab);
+        if self.editing.take().is_some() { self.chat_input.hint(library::SEARCH_HINT.0,library::SEARCH_HINT.1); }
+        self.chat_input.replace(if self.feed.chat_query.trim().to_lowercase()==self.feed.search { &self.feed.chat_query } else { &self.feed.search });
+        let query=if tab==Tab::Trees { self.feed.tree_query.as_str() } else { "" };
+        self.search.replace(query);
+        self.query=query.trim().to_lowercase();
+        self.refilter();
+        if tab==Tab::Trees {
+            self.tree_top=self.feed.tree_position.0.min(self.found.1.len().saturating_sub(self.tree_capacity()));
+            self.highlight=self.feed.tree_position.1.min(self.found.1.len().saturating_sub(1));
+        }
+        self.top=self.feed.project_tops[tab as usize].min(self.shelf.rows.len().saturating_sub(self.capacity()));
+    }
     fn row_height(&self) -> f32 { if self.size.1 as f32/self.scale<420. { SIZE.get().compact } else { SIZE.get().row } }
     fn layout(&self)->SidebarLayout {
         let h=self.size.1 as f32/self.scale;
@@ -726,7 +865,8 @@ impl Sidebar {
             return p.trees.get(j)
         }
         let recent=self.recent.get(&self.shelf.ids[index]);
-        p.trees.iter().find(|t|Some(&t.dir)==recent).or_else(||p.trees.first())
+        // 点项目头默认回到主工作树，通用对话只在点它自己或最近用过时打开。
+        p.trees.iter().find(|t|Some(&t.dir)==recent).or_else(||p.trees.iter().find(|t|!t.general())).or_else(||p.trees.first())
     }
 
     fn header(&self)->impl Iterator<Item=(f32,f32,&'static str,Action)> {
@@ -738,7 +878,7 @@ impl Sidebar {
     fn footer(&self)->Vec<(f32,f32,&'static str,Action)> {
         use crate::language::tr;
         let mut entries=Vec::new();
-        if self.editors.contains(&true) { entries.push((tr("编辑器 ▾","Editor ▾"),Action::Editors)); }
+        if !self.editors.is_empty() { entries.push((tr("编辑器 ▾","Editor ▾"),Action::Editors)); }
         entries.push((tr("进度","Tasks"),Action::Monitor));
         if !self.docked() || self.usage.height(self.size.1 as f32/self.scale)<=0. { entries.push((tr("额度","Usage"),Action::Quota)); }
         entries.push(("\u{e713}",Action::More));
@@ -747,7 +887,8 @@ impl Sidebar {
     }
 
     fn hover_control(&self,x:f32,y:f32)->Option<[f32;4]> {
-        if !self.expanded() || self.gesture.is_some() || self.tree_drag.is_some() { return None }
+        if !self.expanded() { return self.rail_control(x,y) }
+        if self.gesture.is_some() || self.tree_drag.is_some() { return None }
         let pw=self.project_width();
         let h=self.size.1 as f32/self.scale;
         let hit=|l:f32,top:f32,w:f32,height:f32|
@@ -776,16 +917,38 @@ impl Sidebar {
         hit(self.list_left()+10.,self.tree_y()+step*n as f32,self.feed_width()-20.,step-5.)
     }
 
+    /// 收起窄边条的悬停区：展开按钮、待办/未读/运行三项与底部额度。
+    fn rail_control(&self,x:f32,y:f32)->Option<[f32;4]> {
+        let h=self.size.1 as f32/self.scale;
+        if !(0. ..RAIL).contains(&x) { return None }
+        let area=|top:f32,height:f32|(top..top+height).contains(&y).then_some([3.,top,RAIL-6.,height]);
+        if let Some(a)=area(4.,36.) { return Some(a) }
+        for i in 0..3 {
+            let top=view::rail_item(i);
+            if top+42.<=h-56. && let Some(a)=area(top,42.) { return Some(a) }
+        }
+        area(h-58.,50.)
+    }
+
     fn click(&mut self,x:f32,y:f32) -> Option<Action> {
         let h=self.size.1 as f32/self.scale;
         let pw=self.project_width();
-        if !self.expanded() { return Some(if (h-58. ..h-8.).contains(&y) { Action::Quota } else { Action::Toggle }) }
+        if !self.expanded() {
+            for rank in 0..3 {
+                let top=view::rail_item(rank);
+                if top+42.<=h-56. && (top..top+42.).contains(&y)
+                    && let Some(row)=if rank==2 { self.running_item() } else { self.items(false).into_iter().find(|r|r.kind.rank()==rank) } {
+                    return Some(Action::Visit(row.assist.unwrap_or(row.target)))
+                }
+            }
+            return Some(if (h-58. ..h-8.).contains(&y) { Action::Quota } else { Action::Toggle })
+        }
         if x<pw && (h-78. ..h-49.).contains(&y) && self.undo.is_some() {
             return (x>=pw-73.).then_some(Action::Organize(Command::Undo))
         }
         if self.docked() && x>=pw+self.list_width() {
             let local=x-pw-self.list_width();
-            if self.monitor.toggle_at(local,y) { return None }
+            if self.monitor.toggle_at(local,y) { self.shelf.reserved.insert("monitor_all".into(),self.monitor.all.to_string()); self.save_later(); return None }
             if monitor::bell(local,y) { return Some(Action::Bell) }
             if self.monitor.refresh_at(local,y) { return Some(Action::RefreshUsage) }
             return self.monitor.target(local,y).map(Action::Visit)
@@ -793,6 +956,11 @@ impl Sidebar {
         let l=self.layout();
         if x<pw && (l.heatmap..l.footer).contains(&y) {
             self.heat.click(x,y-l.heatmap,pw,l.footer-l.heatmap,separated());
+            let dual=separated() as usize;
+            if let Some(value)=self.heat.toggle[dual] {
+                self.shelf.reserved.insert(["heat_single","heat_dual"][dual].into(),value.to_string());
+                self.save_later();
+            }
             self.keep_visible();
             return None
         }
@@ -803,7 +971,7 @@ impl Sidebar {
             return self.header().find(|(l,width,_,_)|(*l..*l+width).contains(&x)).map(|v|v.3)
         }
         if (48. ..83.).contains(&y) {
-            if self.naming.is_some() { return Some(Action::Organize(if x>=pw-49. { Command::Cancel } else { Command::Accept })) }
+            if self.naming.is_some() { return Some(Action::Organize(if x>=self.rename_bar()[4]-1. { Command::Cancel } else { Command::Accept })) }
             self.search.focus(true);
         }
         if (87. ..TOP).contains(&y) && self.query.is_empty() && self.shelf.deck.groups().next().is_some() && (74. ..self.columns().0).contains(&x) {
@@ -823,7 +991,7 @@ impl Sidebar {
                 let root=key(p.root());
                 let any=DESKS.with_borrow(|desks|desks.iter().any(|d|p.trees.iter().any(|t|key(&t.dir)==key(&d.dir)) &&
                     d.apps.iter().any(|a|a.try_borrow().is_ok_and(|a|activity(&a)[rank]>0))));
-                if any { return Some(Action::Filter(root,rank)) }
+                if any { return Some(self.project_action(root,rank)) }
             }
             return Some(Action::Open(self.chosen_tree(index)?.dir.clone()))
         }
@@ -850,39 +1018,33 @@ impl Sidebar {
         if self.tab()!=Tab::Trees && x>=list_end && let Some(row)=&self.feed.peek {
             let end=self.list_left()+self.list_width();
             if (self.tree_y()-32. ..self.tree_y()-3.).contains(&y) {
-                if (end-88. ..end-10.).contains(&x) { self.feed.peek=None; }
-                else if (end-188. ..end-94.).contains(&x) { return Some(Action::Visit(row.target)) }
+                let [open_w,close_w]=library::peek_widths();
+                if (end-10.-close_w..end-10.).contains(&x) { self.feed.peek=None; }
+                else if (end-16.-close_w-open_w..end-16.-close_w).contains(&x) { return Some(Action::Visit(row.assist.unwrap_or(row.target))) }
             }
             return None
         }
-        if self.tab()==Tab::Chats && self.editing.is_some() {
-            if (self.tree_y()-32. ..self.tree_y()-3.).contains(&y) {
-                if x>=list_end-100. { return Some(Action::RenameChat(x<list_end-54.)) }
-                self.chat_input.focus(false);
+        if self.tab()==Tab::Chats && (self.tree_y()-32. ..self.tree_y()-3.).contains(&y) {
+            let pressed=self.chat_bar().buttons.into_iter().find(|&(l,w,_)|(l..l+w).contains(&x)).map(|v|v.2);
+            match pressed {
+                Some(library::ChatButton::Save)=>return Some(Action::RenameChat(true)),
+                Some(library::ChatButton::Cancel)=>return Some(Action::RenameChat(false)),
+                Some(library::ChatButton::Filters)=>return Some(Action::ChatFilters),
+                Some(b)=>self.toggle_chat_filter(b),
+                None=>self.chat_input.focus(false),
             }
             return None
         }
-        if self.tab()==Tab::Chats && (self.tree_y()-32. ..self.tree_y()-3.).contains(&y) && x<list_end-88. {
-            if x>=list_end-143. {
-                self.feed.archived=!self.feed.archived;
-                self.feed.peek=None;
-                self.feed.shown.clear();
-                self.feed.top=0;
-                self.notice.clear();
-            } else if x>=list_end-193. {
-                self.feed.collaboration=!self.feed.collaboration;
-                self.feed.peek=None;
-                self.feed.shown.clear();
-                self.feed.top=0;
-            } else { self.chat_input.focus(false); }
-            return None
-        }
-        if (self.tree_y()-32. ..self.tree_y()-3.).contains(&y) && (list_end-88. ..list_end-10.).contains(&x) {
+        if self.tab()==Tab::Chats && self.editing.is_some() { return None }
+        if (self.tree_y()-32. ..self.tree_y()-3.).contains(&y) && (list_end-10.-library::action_width()..list_end-10.).contains(&x) {
             match self.tab() {
-                Tab::Inbox if self.feed.filter.is_some()=>return Some(Action::Page(Tab::Inbox)),
+                Tab::Inbox if self.feed.filter.take().is_some()=>{
+                    self.feed.top=0;
+                    return Some(Action::Page(Tab::Inbox))
+                }
                 Tab::Inbox=>return Some(Action::Next),
                 Tab::Chats=>{
-                    self.feed.all_projects=!self.feed.all_projects;
+                    self.feed.scope=self.feed.scope.next();
                     self.feed.top=0;
                     self.feed.shown.clear();
                     self.feed.peek=None;
@@ -901,18 +1063,24 @@ impl Sidebar {
                     return Some(Action::Visit(target))
                 }
                 let last_line=offset>=SIZE.get().item-28.;
-                if row.children>0 && last_line && x<list_end-99. {
+                if self.tab()!=Tab::Log && matches!(row.kind,Change::Request(_,s) if s==chat::git_label()) {
+                    if self.tab()==Tab::Chats && last_line && x>=list_end-48. { return self.chat_options(x,y) }
+                    return Some(Action::Visit(row.assist.unwrap_or(row.target)))
+                }
+                if row.children>0 && !matches!(row.kind,Change::Request(..)) && last_line && x<list_end-53.-view::view_button().1 {
                     let k=row.target.session;
                     if !self.feed.expanded.remove(&k) { self.feed.expanded.insert(k); }
                     self.feed.shown.clear();
                     return None
                 }
                 if self.tab()==Tab::Chats && last_line && x>=list_end-48. { return self.chat_options(x,y) }
-                if self.feed.peek.is_some() || last_line && x>=list_end-if self.tab()==Tab::Chats { 99. } else { 65. } {
+                // 已关闭的主会话没有预览，点卡片任意处都是重新打开续聊。
+                if row.closed { return Some(Action::Reopen(row.target.session)) }
+                if self.feed.peek.is_some() || last_line && x>=list_end-19.-view::view_button().1-if self.tab()==Tab::Chats { 34. } else { 0. } {
                     self.feed.peek=Some(row.clone());
                     return None
                 }
-                return Some(Action::Visit(row.target))
+                return Some(Action::Visit(row.assist.unwrap_or(row.target)))
             }
             return None
         }
@@ -926,7 +1094,7 @@ fn pick(frame:HWND,root:bool) -> Option<PathBuf> {
     unsafe {
         let dialog:IFileOpenDialog=CoCreateInstance(&FileOpenDialog,None,CLSCTX_INPROC_SERVER).ok()?;
         dialog.SetOptions(FOS_PICKFOLDERS|FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST|FOS_DONTADDTORECENT|FOS_NOCHANGEDIR).ok()?;
-        dialog.SetTitle(if root { w!("添加扫描根目录") } else { w!("打开项目或工作树目录") }).ok()?;
+        dialog.SetTitle(&windows::core::HSTRING::from(if root { crate::language::tr("添加扫描根目录","Add scan root") } else { crate::language::tr("打开项目或工作树目录","Open project or worktree") })).ok()?;
         dialog.Show(Some(frame)).ok()?;
         let raw=dialog.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
         let path=raw.to_string().ok().map(PathBuf::from);
@@ -968,43 +1136,54 @@ fn refresh_panes() {
 
 pub(super) fn selected(dir:PathBuf) {
     let overlay=access(|b|b.overlay)==Some(true);
-    let search=access(|b| {
+    access(|b| {
         b.selected=dir;
         b.shift.clear();
         let page=if b.tab()==Tab::Chats { Tab::Chats } else { Tab::Trees };
-        b.feed.select(page);
-        b.editing=None;
-        b.chat_input.clear();
+        b.select_page(page);
         b.feed.back=None;
         b.feed.last=None;
         b.overlay=false;
-        b.query.clear();
         b.notice.clear();
-        if b.labels.contains_key(&b.selected) { b.reveal(); }
-        else { let list=std::mem::take(&mut b.list); b.update(list); b.scan(); }
+        if b.labels.contains_key(&b.selected) {
+            if b.query.is_empty() { b.reveal(); } else { b.title(); }
+        } else { let list=std::mem::take(&mut b.list); b.update(list); b.scan(); }
         b.pulse=b.hit_selected();
         if b.pulse.is_some() { b.motion.start(b.hwnd); }
-        b.search.hwnd
     });
-    if let Some(edit)=search && unsafe { GetWindowTextLengthW(edit)>0 } {
-        unsafe { let _=SetWindowTextW(edit,w!("")); }
-    }
     if overlay { let _=screens::resize(); }
     refresh_panes();
     notify();
 }
 
 fn open_in(dir:PathBuf,side:Option<usize>) {
-    if !dir.is_dir() && !dirs().iter().any(|d|key(d)==key(&dir)) { return error("目录不存在，请刷新列表") }
+    if !projects::real(&dir).is_dir() && !dirs().iter().any(|d|key(d)==key(&dir)) { return error(crate::language::tr("目录不存在，请刷新列表","Folder missing. Refresh the list.")) }
     let opened=if side.is_none() { activate(&dir) } else { panes::open(&dir,side) };
-    if opened.is_err() { return error("无法打开工作树，原对话已保留") }
+    if opened.is_err() { return error(crate::language::tr("无法打开工作树，原对话已保留","Could not open worktree. Previous chat kept.")) }
     selected(dir);
+}
+
+fn follows_system()->bool { access(|b|b.shelf.reserved.get("theme").is_some_and(|v|v=="system")).unwrap_or(false) }
+
+fn system_theme()->Theme {
+    use windows::Win32::System::Registry::*;
+    let mut light=0u32;
+    let mut bytes=4;
+    let result=unsafe { RegGetValueW(HKEY_CURRENT_USER,w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),w!("AppsUseLightTheme"),RRF_RT_REG_DWORD,None,Some((&raw mut light).cast()),Some(&mut bytes)) };
+    if result.is_ok() && light!=0 { Theme::Paper } else { Theme::Warm }
+}
+
+pub(super) fn sync_theme() {
+    if follows_system() {
+        let theme=system_theme();
+        if theme!=PAL.theme() { let _=appearance(theme,SIZE.get().body>METRICS.body,false); }
+    }
 }
 
 fn appearance(theme:Theme,large:bool,save:bool)->Result<()> {
     let previous=PAL.theme();
     let metrics=Metrics::for_size(large);
-    let fonts=if metrics.body!=SIZE.get().body { Rc::new(Fonts::from_metrics(metrics)?) } else { access(|b|b.fonts.clone()).unwrap() };
+    let fonts=Rc::new(Fonts::from_metrics(metrics)?);
     SIZE.set(metrics);
     PAL.set(theme);
     let gfx=access(|b|{
@@ -1018,11 +1197,16 @@ fn appearance(theme:Theme,large:bool,save:bool)->Result<()> {
         b.gfx.clone()
     }).unwrap();
     DESKS.with_borrow(|ds|for desk in ds {
-        for app in &desk.apps { app.borrow_mut().fonts=fonts.clone(); }
+        for app in &desk.apps {
+            let mut app=app.borrow_mut();
+            app.chat.meter.close();
+            app.fonts=fonts.clone();
+        }
     });
     changes::restyle(&fonts);
     skills::restyle(&fonts);
     monitor::restyle(&fonts);
+    open_with::restyle();
     desktop::restyle(&fonts,previous);
     screens::restyle(&gfx);
     if save && previous!=theme && !cfg!(test) {
@@ -1039,50 +1223,82 @@ fn appearance(theme:Theme,large:bool,save:bool)->Result<()> {
 }
 
 fn run_action(action:Action) {
-    let Some((frame,path))=access(|b|(b.frame,b.selected.clone())) else { return };
+    let Some((frame,path))=access(|b|(b.frame,projects::real(&b.selected).to_owned())) else { return };
     match action {
+        Action::Shutdown=>unsafe { let _=PostMessageW(Some(main_frame()),crate::bridge::QUIT,WPARAM(0),LPARAM(0)); },
         Action::ChatOptions(t,point)=>library::options(t,point),
         Action::RenameChat(save)=>library::finish(save),
+        Action::ChatFilters=>{ let _=menu::chat_filters(); }
+        Action::ChatFilter(b)=>{ access(|s|s.toggle_chat_filter(b)); redraw(); }
+        Action::ChatScope(scope)=>{ access(|s|s.set_scope(scope)); redraw(); }
+        Action::Reopen(key)=>{
+            if let Err(e)=feed::reopen(key) { error(e); }
+            redraw();
+        }
+        Action::AutoArchive(days)=>{
+            access(|b|{ b.shelf.archive_days=days; b.save_later(); });
+            auto_archive();
+            note(if days==0 { crate::language::tr("自动归档已关闭，仅手动归档","Auto-archive off. Archive manually.") } else { crate::language::tr("自动归档已开启，对所有项目生效","Auto-archive on for all projects") },Tone::Good);
+        }
         Action::Bell=>{ let _=menu::bell(); }
         Action::Reminder(mode)=>monitor::reminder(mode),
         Action::Sound=>monitor::sound(),
         Action::RefreshUsage=>refresh_usage(),
-        Action::Monitor=>if monitor::toggle().is_err() { error("无法打开任务进度") },
-        Action::Quota=>if monitor::show_panel(true).is_err() { error("无法打开额度") },
+        Action::Monitor=>if monitor::toggle().is_err() { error(crate::language::tr("无法打开任务进度","Cannot open tasks")) },
+        Action::Quota=>if monitor::show_panel(true).is_err() { error(crate::language::tr("无法打开额度","Cannot open quota")) },
         Action::Options(id,point)=>organize::menu(id,point),
         Action::Organize(cmd)=>organize::apply(cmd),
         Action::Displays=>if let Some(hwnd)=window() { pick_layout(hwnd); },
         Action::Refresh=>refresh(),
         Action::Next=>next_item(),
         Action::Visit(t)=>{
-            if let Err(e)=feed::visit(t,None) { error(e); }
+            if let Err(e)=feed::visit(t,None) { error(e); } else { fulltext::locate(t,t.session); }
         }
         Action::Back=>{
             if let Some(place)=access(|b|b.feed.back).flatten() && let Err(e)=feed::visit(place.target,Some(place)) { error(e); }
         }
         Action::Page(tab)=>{
             restore::changed();
-            if let Some(edit)=access(|b| {
+            access(|b| {
                 b.notice.clear();
                 b.shift.clear();
                 b.motion.change_page(b.hwnd);
-                b.feed.select(tab);
-                b.editing=None;
-                b.chat_input.clear();
-                b.search.hwnd
-            }) { unsafe { let _=SetWindowTextW(edit,w!("")); } }
+                b.select_page(tab);
+            });
         }
         Action::Filter(root,rank)=>{
             run_action(Action::Page(Tab::Inbox));
             access(|b|{
                 let project=b.tree_index.get(&root).map(|&(i,_)|b.shelf.ids[i].clone()).unwrap_or(root);
+                b.feed.top=0;
                 b.feed.filter=Some((project,rank));
             });
         }
-        Action::More=>if menu::settings().is_err() { error("无法打开设置"); },
-        Action::Appearance(theme,large)=>if appearance(theme,large,true).is_err() { error("无法更新显示设置"); },
+        Action::More=>if menu::settings().is_err() { error(crate::language::tr("无法打开设置","Cannot open settings")); },
+        Action::Appearance(theme,large)=>if appearance(theme,large,true).is_err() { error(crate::language::tr("无法更新显示设置","Cannot update display settings")); },
+        Action::SystemTheme=>{
+            access(|b|{ b.shelf.reserved.insert("theme".into(),"system".into()); b.save_later(); });
+            sync_theme();
+        }
+        Action::FontSize(large)=>{
+            if appearance(PAL.theme(),large,false).is_ok() {
+                access(|b|{ b.shelf.reserved.insert("font_size".into(),if large { "large" } else { "standard" }.into()); b.save_later(); });
+            }
+        }
+        Action::ReadingFont(prose)=>{
+            let previous=crate::style::PROSE.replace(prose);
+            if appearance(PAL.theme(),SIZE.get().body>METRICS.body,false).is_ok() {
+                access(|b|{ b.shelf.reserved.insert("reading_font".into(),if prose { "prose" } else { "mono" }.into()); b.save_later(); });
+                refresh_panes();
+            } else {
+                crate::style::PROSE.set(previous);
+                error(crate::language::tr("无法更新显示设置","Cannot update display settings"));
+            }
+        }
         Action::Language(en)=>{
             crate::language::set(en);
+            crate::bridge::control(crate::wire::Action::Language(en));
+            let _=appearance(PAL.theme(),SIZE.get().body>16.,false);
             access(|b|{ b.shelf.english=en; b.save_later(); });
             refresh_panes();
             unsafe {
@@ -1101,6 +1317,15 @@ fn run_action(action:Action) {
         }
         Action::Roots=>{ let _=menu::roots(); }
         Action::Editors=>{ let _=menu::editors(); }
+        Action::DefaultEditor(editor)=>{
+            if access(|b|{
+                let old=std::mem::replace(&mut b.shelf.editor,editor);
+                if b.shelf.save().is_ok() { return true }
+                b.shelf.editor=old;
+                false
+            })!=Some(true) { error(crate::language::tr("无法保存默认编辑器","Could not save default editor")); }
+        }
+        Action::OpenWith=>if open_with::show().is_err() { error(crate::language::tr("无法打开应用设置","Could not open app settings")); },
         Action::Pick|Action::AddRoot=>{
             let add=matches!(action,Action::AddRoot);
             let parent=window().map(|h|unsafe { GetAncestor(h,GA_ROOT) }).unwrap_or(frame);
@@ -1121,10 +1346,23 @@ fn run_action(action:Action) {
             access(|b|if b.narrow { b.overlay=!b.overlay; } else { b.collapsed=!b.collapsed; });
             let _=screens::resize();
         }
-        Action::Copy=>error(if copy(frame,&path.display().to_string()).is_ok() { "已复制当前工作树路径" } else { "无法复制，请重试" }),
+        Action::Diagnostics=>{
+            use crate::language::tr;
+            let recent=access(|b|b.feed.log.iter().find(|r|r.kind.priority()==1).map(|r|r.kind)).flatten();
+            let available=[crate::claude_exe::find().is_some(),crate::codex::executable().is_some(),crate::gemini::acp::executable().is_some()];
+            let text=diagnostic_summary(unsafe { GetDpiForWindow(frame) } as f32/96.,crate::bridge::online(),available,recent);
+            error(if copy(frame,&text).is_ok() { tr("已复制脱敏诊断摘要","Redacted diagnostics copied") } else { tr("复制失败，请重试","Copy failed. Try again.") });
+        }
+        Action::DefaultRedirect(value)=>set_redirect(value),
+        Action::Copy=>error(if copy(frame,&path.display().to_string()).is_ok() { crate::language::tr("已复制当前工作树路径","Worktree path copied") } else { crate::language::tr("无法复制，请重试","Copy failed. Try again.") }),
+        Action::OpenEditor=>{
+            if !path.is_dir() { return error(crate::language::tr("目录不存在，请刷新列表","Folder missing. Refresh the list.")) }
+            let message=links::open_file(&path,None);
+            if !message.is_empty() { error(message); }
+        }
         Action::Editor(editor)=>{
-            if !path.is_dir() { return error("目录不存在，请刷新列表") }
-            if !links::launch_editor(editor,&path,None) { error("未找到编辑器或无法启动"); }
+            if !path.is_dir() { return error(crate::language::tr("目录不存在，请刷新列表","Folder missing. Refresh the list.")) }
+            if !editor.launch(&path,None) { error(crate::language::tr("未找到编辑器或无法启动","Editor missing or failed to start")); }
         }
     }
     redraw();
@@ -1171,7 +1409,10 @@ pub(super) fn key_down(msg:&MSG,ctrl:bool) -> bool {
             redraw();
         }
         13=>{
-            if let Some(Some(path))=access(|b|if b.query.is_empty() { None } else { b.found.1.get(b.highlight).map(|&(i,j)|b.list[i].trees[j].dir.clone()) }) { run_action(Action::Open(path)); }
+            if let Some(Some(path))=access(|b|if b.query.is_empty() { None } else { b.found.1.get(b.highlight).map(|&(i,j)|b.list[i].trees[j].dir.clone()) }) {
+                unsafe { let _=SetWindowTextW(edit,w!("")); }
+                run_action(Action::Open(path));
+            }
         }
         27=>{
             unsafe { let _=SetWindowTextW(edit,w!("")); }
@@ -1205,15 +1446,28 @@ extern "system" fn side_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM) -> LRESULT {
                 access(|b|b.motion.hover(hwnd,None));
                 redraw();
             }
+            WM_TIMER if wp.0==INSPECT_TREES=>{
+                access(|b|{
+                    let active=GetForegroundWindow();
+                    if (active==b.frame || active==GetAncestor(b.hwnd,GA_ROOT) || [0,1].iter().any(|&i|screens::host(i)==active))
+                        && !active.is_invalid() && !screens::minimized() && !IsIconic(active).as_bool() && IsWindowVisible(active).as_bool()
+                        && GetCapture().is_invalid() && b.gesture.is_none() && b.tree_drag.is_none() && b.loading.is_none() {
+                        b.scan();
+                    }
+                });
+            }
             watch::CHANGED=>{ SetTimer(Some(hwnd),watch::RESCAN,300,None); }
             WM_TIMER if matches!(wp.0,watch::RESCAN|watch::FOCUS)=>{
                 let _=KillTimer(Some(hwnd),wp.0);
                 access(Sidebar::scan);
             }
             SCANNED=>if GetCapture()!=hwnd { access(Sidebar::receive); }
+            WM_TIMER if wp.0==fulltext::SCAN=>{ access(Sidebar::scan_text); }
             WM_COMMAND if wp.0>>16==0x300 && access(|b|b.chat_input.hwnd.0 as isize)==Some(lp.0)=>{
                 access(|b|if b.editing.is_none() {
-                    b.feed.search=b.chat_input.text().trim().to_lowercase();
+                    b.feed.chat_query=b.chat_input.text();
+                    b.feed.search=b.feed.chat_query.trim().to_lowercase();
+                    b.queue_search();
                     b.feed.top=0;
                     b.feed.peek=None;
                     b.feed.shown.clear();
@@ -1224,6 +1478,10 @@ extern "system" fn side_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM) -> LRESULT {
                 access(|b| {
                     let query=b.search.text().trim().to_lowercase();
                     if b.query==query { return }
+                    if b.tab()!=Tab::Trees && !query.is_empty() {
+                        b.feed.project_tops[b.tab() as usize]=b.top;
+                        b.feed.select(Tab::Trees);
+                    }
                     b.query=query;
                     b.shift.clear();
                     b.top=0;
@@ -1257,6 +1515,22 @@ extern "system" fn side_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM) -> LRESULT {
                     if msg==crate::gfx::WM_APP_FRAME && (background || wp.0==0) {
                         SetTimer(Some(hwnd),RUNNING,if background { 33 } else { 16 },None);
                     } else { progress(); }
+                }
+            }
+            WM_TIMER if wp.0==94=>{
+                let mut pt=POINT::default();
+                if GetCapture()!=hwnd { let _=KillTimer(Some(hwnd),94); }
+                else if GetCursorPos(&mut pt).is_ok() && ScreenToClient(hwnd,&mut pt).as_bool() {
+                    if access(|b|{
+                        let (x,y)=(pt.x as f32/b.scale,pt.y as f32/b.scale);
+                        let tree=b.tree_drag.as_ref().is_some_and(|t|t.3);
+                        if !tree && !b.gesture.as_ref().is_some_and(|g|g.dragging) { return false }
+                        let (top,bottom)=if tree { (b.tree_y(),b.layout().list_end) } else { (TOP,b.project_end()) };
+                        if x<0. || x>b.size.0 as f32/b.scale || !(top..bottom).contains(&y) { return false }
+                        let step=if y<top+20. { -1 } else if y>bottom-20. { 1 } else { return false };
+                        b.scroll(x,y,step);
+                        true
+                    })==Some(true) { redraw(); }
                 }
             }
             WM_TIMER if wp.0==motion::TICK=>if access(|b| {

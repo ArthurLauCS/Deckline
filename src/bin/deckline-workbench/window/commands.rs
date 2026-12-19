@@ -1,5 +1,7 @@
 //! 编辑区的命令在本机解析。选择条目后只执行对应的工作台动作，未知指令保留给用户。
 use super::*;
+mod files;
+pub(super) use files::READY;
 
 fn commands()->[(&'static str,&'static str);19] { [
     ("skills",crate::language::tr("查找技能，添加到当前草稿","Find skills for this draft")),
@@ -36,18 +38,20 @@ pub(super) struct Menu {
     pub(super) hover:Option<usize>,
     pub(super) more:bool,
     preserve:bool,
+    scan:Option<files::Scan>,
+    paths:Vec<PathBuf>,
 }
 
 impl Menu {
-    pub(super) fn set(&mut self,key:u64,token:&str,more:bool) {
+    pub(super) fn set(&mut self,key:u64,token:&str,more:bool,redirect:bool) {
         *self=Self { key,token:token.into(),more,..Default::default() };
         if more {
-            self.entries=vec!["relay","draft","resume","preview","layout","model","usage",if workspace::redirect() { "queue" } else { "steer" },"help"];
+            self.entries=vec!["relay","draft","resume","preview","layout","model","usage",if redirect { "queue" } else { "steer" },"help"];
         } else if let Some(q)=token.strip_prefix('/') {
             let q=q.to_ascii_lowercase();
             let q=match q.as_str() { "status"|"cost"=>"usage","models"=>"model","history"=>"resume","skill"=>"skills",_=>&q };
             for (name,title) in commands() {
-                if name.starts_with(q) || title.contains(q) { self.entries.push(name); }
+                if name.starts_with(q) || title.to_ascii_lowercase().contains(q) { self.entries.push(name); }
             }
             if self.entries.is_empty() && !q.contains(['/', '\\',':']) { self.filter=q.into(); self.entries.push("skills"); }
         } else if let Some(name)=token.strip_prefix('$') { self.filter=name.to_owned(); self.entries.push("skills"); }
@@ -63,12 +67,12 @@ impl Menu {
         self.first.min(self.entries.len().saturating_sub(rows))
     }
 
-    fn size(&self,w:f32,left:f32,bottom:f32)->(f32,f32,f32,usize) {
+    fn size(&self,w:f32,left:f32,bottom:f32,header:f32)->(f32,f32,f32,usize) {
         let x=if self.more { (w-418.).max(8.) } else { (left+20.).min((w-348.).max(8.)) };
         let width=(w-x-14.).min(404.);
-        let room=bottom-HEADER;
+        let room=bottom-header;
         let rows=(((room-19.)/34.) as usize).clamp(1,if self.more { 9 } else { 8 }).min(self.entries.len());
-        let y=if self.more { HEADER+2. } else { bottom-rows as f32*34.-15. };
+        let y=if self.more { header+2. } else { bottom-rows as f32*34.-15. };
         (x,y,width,rows)
     }
 }
@@ -76,20 +80,26 @@ impl Menu {
 impl App {
     pub(super) fn command_changed(&mut self) -> bool {
         let was=self.commands.open;
+        self.commands.scan=None;
         self.commands.open=false;
-        if self.chat.menu || self.chat.tasks.answering() { return was }
+        // 顺便问草稿只发往 BTW：不匹配本机指令，`/stop` 等按普通提问文字处理，不触碰主任务。
+        if self.chat.menu || self.chat.tasks.answering() || self.chat.compose.btw { return was }
         let len=unsafe { GetWindowTextLengthW(self.draft.hwnd) };
-        if !(1..=96).contains(&len) { return was }
+        if !(1..=8192).contains(&len) { return was }
         let text=self.draft.text();
-        if text.contains(char::is_whitespace) || !text.starts_with(['/','$','@']) { return was }
-        if text.starts_with('@') && text.len()>1 { return was }
-        self.commands.set(self.chat.key,&text,false);
+        let token=text.rsplit(char::is_whitespace).next().unwrap_or("");
+        if token.len()>96 || !(token.starts_with(['$','@']) || token==text && token.starts_with('/')) { return was }
+        self.commands.set(self.chat.key,token,false,self.chat.redirect());
+        if token.starts_with('@') && token.len()>1 {
+            self.commands.scan=Some(files::Scan::start(self.hwnd,self.directory.clone(),token));
+        }
+        self.commands.token=text;
         was || self.commands.open
     }
 
     pub(super) fn commands_visible(&self)->bool {
         self.commands.open && self.commands.key==self.chat.key && !self.chat.menu && !self.chat.tasks.answering()
-            && (self.commands.more || self.draft.text()==self.commands.token)
+            && (self.commands.more || !self.chat.compose.btw && self.draft.text()==self.commands.token)
     }
 
     pub(super) fn input_left(&self,w:f32)->f32 {
@@ -98,7 +108,7 @@ impl App {
     }
 
     fn command_area(&self,w:f32,h:f32)->(f32,f32,f32,usize) {
-        self.commands.size(w,self.input_left(w),h-FOOT-self.composer(h)-self.file_bar()-self.task_bar())
+        self.commands.size(w,self.input_left(w),h-FOOT-self.composer(h)-self.file_bar()-self.task_bar(),self.header_height())
     }
 
     pub(super) fn draw_commands(&self,p:&Paint,w:f32,h:f32) {
@@ -106,8 +116,7 @@ impl App {
         let menu=&self.commands;
         let (x,y,width,rows)=self.command_area(w,h);
         let height=rows as f32*34.+12.;
-        p.round(x,y,width,height,8.,PAL.edge);
-        p.round(x+1.,y+1.,width-2.,height-2.,7.,PAL.popup);
+        p.bubble(x,y,width,height,8.);
         let first=menu.first_row(rows);
         for (i,&cmd) in menu.entries.iter().skip(first).take(rows).enumerate() {
             let (name,label)=if cmd=="draft" {
@@ -117,15 +126,21 @@ impl App {
             let active=i+first==menu.selected;
             let hot=menu.hover==Some(first+i);
             if active || hot { p.round(x+6.,top,width-12.,32.,5.,self.motion.menu_color(active,hot)); }
-            let lead=if menu.more { 17. } else { 112. };
-            if !menu.more { p.label(x+17.,top+6.,96.,&format!("/{name}"),&p.fonts.bold,if active || hot { PAL.text } else { PAL.link }); }
+            // @ 文件补全的每行都是同一个指令，不再逐行重复 /attach，直接从路径开始。
+            let file_row=menu.paths.get(first+i).is_some();
+            let lead=if menu.more || file_row { 17. } else { 112. };
+            if !menu.more && !file_row { p.line(x+17.,top+4.,92.,&format!("/{name}"),&p.fonts.single_bold,if active || hot { PAL.text } else { PAL.link }); }
             let custom;
-            let label=if !menu.filter.is_empty() {
-                custom=format!("在技能中查找 {}",menu.filter);
+            let label=if let Some(path)=menu.paths.get(first+i) {
+                custom=path.display().to_string();
+                &custom
+            } else if menu.scan.is_some() { crate::language::tr("正在查找项目文件…","Finding project files…") }
+            else if !menu.filter.is_empty() {
+                custom=format!("{} {}",crate::language::tr("在技能中查找","Find skill"),menu.filter);
                 &custom
             } else { label };
-            p.label(x+lead,top+6.,width-lead-36.,label,&p.fonts.small,if active || hot { PAL.text } else { PAL.muted });
-            if hot || active && menu.hover.is_none() { p.label(x+width-34.,top+6.,24.,"›",&p.fonts.bold,PAL.text); }
+            p.line(x+lead,top+4.,width-lead-36.,label,&p.fonts.single,if active || hot { PAL.text } else { PAL.muted });
+            if hot || active && menu.hover.is_none() { p.line(x+width-34.,top+4.,24.,"›",&p.fonts.single_bold,PAL.text); }
         }
         if rows<menu.entries.len() {
             let unit=(height-12.)/menu.entries.len() as f32;
@@ -154,7 +169,7 @@ impl App {
         if !(l..l+width).contains(&x) || !(t..t+12.+rows as f32*34.).contains(&y) {
             self.commands.hover=None;
             if click { self.commands.open=false; }
-            return click && self.commands.more && self.header_hit(w,x,y)==Some(tabs::Hit::More)
+            return click
         }
         self.commands.hover=None;
         if y<t+6. { return true }
@@ -185,9 +200,18 @@ impl App {
             return
         }
         let Some(&name)=menu.entries.get(menu.selected) else { menu.open=false; return };
+        if menu.scan.is_some() { return }
+        // 兜底：输入框内的指令菜单在顺便问模式下一律不执行，只有右上角「更多」菜单不受发送方式影响。
+        if !menu.more && self.chat.compose.btw { menu.open=false; return }
+        let file=menu.paths.get(menu.selected).map(|p|self.directory.join(p));
         let more=menu.more;
         menu.open=false;
-        if !menu.more && !menu.preserve && menu.filter.is_empty() { self.draft.clear(); self.sync_draft_badge(); }
+        if !menu.more && !menu.preserve && menu.filter.is_empty() {
+            let prefix=menu.token.rsplit_once(char::is_whitespace).map_or(0,|(_,b)|menu.token[..menu.token.len()-b.len()].encode_utf16().count());
+            self.draft.select(prefix as u32,u32::MAX);
+            self.draft.insert("");
+            self.sync_draft_badge();
+        }
         self.info.clear();
         let hwnd=self.hwnd;
         let post=|msg,wp|unsafe { let _=PostMessageW(Some(hwnd),msg,WPARAM(wp),LPARAM(self.chat.key as isize)); };
@@ -196,7 +220,9 @@ impl App {
             "usage"=>self.open_meter(hwnd,meter::Tab::Usage,true),
             "skills"=>post(SKILLS,1),
             "diff"=>post(CHANGES,0),
-            "attach"=>post(ADD,0),
+            "attach"=>if let Some(path)=file {
+                if let Err(e)=self.attach(hwnd,vec![path]) { self.info=e; }
+            } else { post(ADD,0) },
             "search"=>self.show_search(),
             "clear"|"new"=>{
                 let agent=self.chat.agent();
@@ -209,11 +235,11 @@ impl App {
             "relay"|"draft"=>{
                 let (msg,arg)=if name=="relay" { (RELAY_MENU,0) } else { (COPY_DRAFT,self.chat.turn) };
                 if unsafe { PostMessageW(Some(hwnd),msg,WPARAM(self.chat.key as usize),LPARAM(arg as isize)) }.is_err() {
-                    self.info="操作未完成，请重试".into();
+                    self.info=crate::language::tr("操作未完成，请重试","Action failed. Try again.").into();
                 }
             }
             "stop" if self.chat.busy || self.replay.is_some()=>self.submit(hwnd),
-            "stop"=>self.info="当前没有运行中的任务".into(),
+            "stop"=>self.info=crate::language::tr("当前没有运行中的任务","No running task").into(),
             "preview"=>self.switch(!self.chat.active),
             "join"=>workspace::join(hwnd),
             "layout"=>workspace::pick_layout(hwnd),
@@ -225,7 +251,7 @@ impl App {
                 self.draft.focus(false);
             }
             _=>{
-                self.commands.set(self.chat.key,"/",true);
+                self.commands.set(self.chat.key,"/",true,self.chat.redirect());
                 self.commands.entries=commands().into_iter().map(|row|row.0).collect();
                 self.commands.more=false;
                 self.commands.preserve=true;
@@ -237,12 +263,24 @@ impl App {
     }
 
     pub(super) fn set_send_mode(&mut self,now:bool) {
-        workspace::set_redirect(now);
-        self.info=if now { "已切换为立即调整" } else { "已切换为排队发送" }.into();
+        self.set_mode(if now { super::steer::Mode::Steer } else { super::steer::Mode::Later });
+    }
+}
+
+// 组字开始到首个拼音、候选词提交到结束消息之间，IMM 的字符串都可能暂时为空。
+thread_local! { static COMPOSITION:std::cell::Cell<HWND>=std::cell::Cell::new(HWND::default()); }
+
+pub(super) fn ime_event(hwnd:HWND,msg:u32) {
+    match msg {
+        WM_IME_STARTCOMPOSITION=>COMPOSITION.set(hwnd),
+        WM_IME_ENDCOMPOSITION|WM_KILLFOCUS|WM_NCDESTROY if COMPOSITION.get()==hwnd=>COMPOSITION.set(HWND::default()),
+        _=>{}
     }
 }
 
 pub(super) fn composing(hwnd:HWND)->bool {
+    if hwnd.is_invalid() { return false }
+    if COMPOSITION.get()==hwnd { return true }
     use windows::Win32::UI::Input::Ime::*;
     unsafe {
         let ctx=ImmGetContext(hwnd);

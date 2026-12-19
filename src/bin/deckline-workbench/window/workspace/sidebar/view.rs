@@ -9,7 +9,11 @@ pub(super) const COLORS:[(u32,&str);10]=[
 
 pub(super) fn project_tone(id:&str,custom:Option<&usize>) -> u32 {
     let hash=id.bytes().fold(0u32,|n,v|n.wrapping_mul(16777619)^v as u32);
-    let tone=COLORS[custom.copied().unwrap_or(hash as usize%COLORS.len())].0;
+    shown_tone(COLORS[custom.copied().unwrap_or(hash as usize%COLORS.len())].0)
+}
+
+/// 暖纸主题把项目色压深到正文可读的程度。菜单样本与侧栏实际颜色同源。
+pub(super) fn shown_tone(tone:u32)->u32 {
     if PAL.light { blend(tone,PAL.text,0.63) } else { tone }
 }
 
@@ -21,6 +25,29 @@ fn monogram(name:&str) -> String {
     std::iter::once(first).chain(second).map(|c|c.to_ascii_uppercase()).collect()
 }
 
+/// 项目名与右侧计数之间的最小留白。
+pub(super) const NAME_GAP:f32=6.;
+
+/// 计数列内：状态标记中心、数字左缘、整列占用的左缘。运行列的转圈半径 7.5，比圆点宽，数字随之右移。
+pub(super) fn count_slot(x:f32,spinner:bool)->[f32;3] {
+    if spinner { [x+5.,x+12.,x-3.] } else { [x+3.,x+6.,x-1.] }
+}
+
+/// 选中行底色。暖纸主题用最亮的卡面并另画强调描边，选中项不会比未选更暗。
+pub(super) fn chosen_fill(dark:u32)->u32 { if PAL.light { PAL.surface } else { dark } }
+
+pub(super) fn menu_ink(hot:bool)->u32 { if hot { PAL.text } else if PAL.light { PAL.muted } else { PAL.track } }
+
+pub(super) fn stamp_width(stamp:&str,size:f32)->f32 { (super::library::span(stamp,size).ceil()+4.).max(66.) }
+
+/// 画一行卡片；选中时在暖纸主题下补 1px 强调描边。
+fn card(p:&Paint,x:f32,y:f32,w:f32,h:f32,r:f32,fill:u32,chosen:bool) {
+    if chosen && PAL.light {
+        p.round(x,y,w,h,r,PAL.accent_line);
+        p.round(x+1.,y+1.,w-2.,h-2.,r-1.,fill);
+    } else { p.round(x,y,w,h,r,fill); }
+}
+
 fn tinted(rgb:u32) -> u32 {
     blend(PAL.panel,rgb,if PAL.light { 0.10 } else { 0.25 })
 }
@@ -28,6 +55,14 @@ fn tinted(rgb:u32) -> u32 {
 fn button(p:&Paint,x:f32,y:f32,width:f32,label:&str,accent:bool) {
     p.round(x,y,width,29.,5.,if accent { PAL.accent_soft } else { PAL.surface });
     p.paragraph(rect(x,y,width,29.),label,&p.fonts.caption,if accent { PAL.accent } else { PAL.muted });
+}
+
+/// 收起窄边条上第 i 项（待办、未读、运行）的顶边。绘制、悬停与点击共用。
+pub(super) fn rail_item(i:usize)->f32 { 100.+i as f32*46. }
+
+/// 进度按钮的提示点：异常红优先，其次待确认金、未读绿。
+pub(super) fn progress_dot(issues:usize,asks:usize,unread:usize)->Option<u32> {
+    if issues>0 { Some(PAL.neg) } else if asks>0 { Some(PAL.gold) } else if unread>0 { Some(PAL.pos) } else { None }
 }
 
 pub(super) fn scrollbar(p:&Paint,right:f32,y:f32,unit:f32,top:usize,cap:usize,count:usize) {
@@ -55,14 +90,15 @@ impl Sidebar {
         }
         if self.expanded() && self.naming.is_some() {
             self.search.hide();
-            self.rename.place(dpi,68.,55.,self.project_width()-163.,21.)?;
+            let [x,width,..]=self.rename_bar();
+            self.rename.place(dpi,x,55.,width,21.)?;
         } else if self.expanded() {
             self.rename.hide();
             self.search.place(dpi,58.,55.,self.project_width()-78.,21.)?;
         } else { self.search.hide(); self.rename.hide(); }
         if resized { self.keep_visible(); }
         self.top=self.top.min(self.shelf.rows.len().saturating_sub(self.capacity()));
-        self.tree_top=self.tree_top.min(self.found.1.len().saturating_sub(self.tree_capacity()));
+        if self.tab()==Tab::Trees { self.tree_top=self.tree_top.min(self.found.1.len().saturating_sub(self.tree_capacity())); }
         let mut items=Vec::new();
         let cap=self.item_capacity();
         let count=match self.tab() {
@@ -104,7 +140,7 @@ impl Sidebar {
             self.feed.shortcuts=shortcuts;
             let y=self.tab_y()+5.;
             let log=crate::language::tr("动态","Log");
-            let pending=match total { 0=>crate::language::tr("待处理","Inbox").into(),1..=99=>format!("{} {total}",crate::language::tr("待处理","Ask")),_=>crate::language::tr("待办 99+","99+").into() };
+            let pending=match total { 0=>crate::language::tr("待处理","Inbox").into(),1..=99=>format!("{} {total}",crate::language::tr("待办","Ask")),_=>crate::language::tr("待办 99+","99+").into() };
             let chats=if self.tab()==Tab::Chats && count>0 && count<100 { format!("{} {count}",crate::language::tr("会话","Chat")) } else { crate::language::tr("会话","Chats").into() };
             for (x,width,tab) in self.tabs() {
                 let label=match tab { Tab::Trees=>crate::language::tr("工作树","Trees"),Tab::Inbox=>&pending,Tab::Chats=>&chats,Tab::Log=>log };
@@ -137,11 +173,13 @@ impl Sidebar {
                 .fold([0;3],|s,n|[s[0]+n[0],s[1]+n[1],s[2]+n[2]]));
             p.fill(0.,0.,RAIL,2.,PAL.muted);
             p.paragraph(rect(0.,6.,RAIL,34.),"››",&self.fonts.action,PAL.muted);
-            for (i,s) in (if crate::language::is_en(){["Pro","j"]}else{["项","目"]}).iter().enumerate() { p.paragraph(rect(0.,46.+i as f32*20.,RAIL,20.),s,&self.fonts.action,PAL.text); }
+            for (i,s) in (if crate::language::is_en(){["Proj",""]}else{["项","目"]}).iter().enumerate() { p.paragraph(rect(0.,46.+i as f32*20.,RAIL,20.),s,&self.fonts.action,PAL.text); }
             for (i,s) in (if crate::language::is_en(){["Use",""]}else{["额","度"]}).iter().enumerate() { p.paragraph(rect(0.,h-54.+i as f32*20.,RAIL,20.),s,&self.fonts.action,PAL.link); }
             for (i,label) in (if crate::language::is_en(){["Ask","New","Run"]}else{["待办","未读","运行"]}).iter().enumerate() {
-                let y=100.+i as f32*46.;
+                let y=rail_item(i);
                 if y+42.>h-56. { break }
+                // 状态用左缘 3px 色条表示，不压在文字上。
+                if counts[i]>0 { p.round(0.,y+4.,3.,34.,1.5,[PAL.gold,PAL.pos,PAL.link][i]); }
                 p.paragraph(rect(0.,y,RAIL,19.),label,&self.fonts.caption,PAL.muted);
                 p.paragraph(rect(0.,y+18.,RAIL,22.),&counts[i].to_string(),&self.fonts.action,if counts[i]==0 { PAL.muted } else { [PAL.gold,PAL.pos,PAL.link][i] });
             }
@@ -164,12 +202,13 @@ impl Sidebar {
         for (x,width,label,_) in self.header() { button(p,x,9.,width,label,false); }
         p.field(10.,48.,pw-20.,35.,unsafe { GetFocus()==self.search.hwnd || GetFocus()==self.rename.hwnd });
         if self.naming.is_some() {
-            p.label(17.,55.,50.,if matches!(self.naming,Some(Key::Project(_))) { crate::language::tr("简称","Alias") } else { crate::language::tr("分组名","Group") },&f.small,PAL.muted);
-            p.label(pw-84.,55.,34.,crate::language::tr("确定","OK"),&f.bold,PAL.muted);
-            p.label(pw-47.,55.,34.,crate::language::tr("取消","Cancel"),&f.small,PAL.muted);
-        } else { p.label(20.,55.,36.,crate::language::tr("搜索","Find"),&f.small,PAL.muted); }
+            let [input,_,ok,ok_w,cancel,cancel_w]=self.rename_bar();
+            p.line(17.,55.,input-21.,if matches!(self.naming,Some(Key::Project(_))) { crate::language::tr("简称","Alias") } else { crate::language::tr("分组名","Group") },&f.single,PAL.muted);
+            p.paragraph(rect(ok,51.,ok_w,29.),crate::language::tr("确定","OK"),&f.action,PAL.link);
+            p.paragraph(rect(cancel,51.,cancel_w,29.),crate::language::tr("取消","Cancel"),&f.caption,PAL.muted);
+        } else { p.line(20.,55.,36.,crate::language::tr("搜索","Find"),&f.single,PAL.muted); }
         let (columns,step)=self.columns();
-        p.label(13.,93.,60.,&format!("{} {}",crate::language::tr("项目","Proj"),projects.len()),&f.bold,PAL.text);
+        p.line(13.,93.,60.,&format!("{} {}",crate::language::tr("项目","Proj"),projects.len()),&f.single_bold,PAL.text);
         if self.query.is_empty() && self.shelf.deck.groups().next().is_some() {
             let fold=self.shelf.deck.groups().any(|g|!g.folded);
             p.paragraph(rect(74.,92.,columns-76.,24.),if fold { crate::language::tr("收起","Fold") } else { crate::language::tr("展开","Open") },&f.caption,PAL.muted);
@@ -179,6 +218,7 @@ impl Sidebar {
         let mut stats=HashMap::new();
         let mut sessions=HashMap::new();
         let mut summaries=HashMap::new();
+        let mut issues=0;
         DESKS.with_borrow(|ds|for desk in ds {
             let mut n=[0usize;3];
             let mut opened=0;
@@ -188,12 +228,14 @@ impl Sidebar {
                     for (value,count) in n.iter_mut().zip(activity(&a)) { *value+=count; }
                     for c in std::iter::once(&a.chat).chain(&a.sessions.others) {
                         if self.tab()==Tab::Trees && a.listed(c) { opened+=1; }
-                        let (rank,text,request)=if c.relay.needs_decision(c.key) { (0,crate::language::tr("协作待核对","Check collaboration"),None) }
-                            else if !c.stopping && let Some((k,_,s))=c.tasks.items().next() { (0,s,Some(k)) }
-                            else if c.unread { (1,c.subject.as_str(),None) }
-                            else if c.busy { (2,c.subject.as_str(),None) } else { continue };
+                        let state=c.display(a.slot_draft(c));
+                        let rank=state.priority();
+                        if rank==1 { issues+=1; }
+                        if rank>=5 { continue }
                         if first.as_ref().is_none_or(|(r,_,_,_)|rank<*r) {
-                            first=Some((rank,a.side,text.chars().take(40).collect::<String>(),Target::at(a.hwnd,c,request)));
+                            let target=Target::display(a.hwnd,c,state);
+                            let side=owner(target.pane).map_or(a.side,|(_,i)|i);
+                            first=Some((rank,side,state,target));
                         }
                     }
                 }
@@ -204,7 +246,9 @@ impl Sidebar {
                 stats.insert(index,n);
             }
         });
-        let total=stats.values().map(|n|n[0]+n[1]).sum();
+        let asks=stats.values().map(|n|n[0]).sum::<usize>();
+        let unread=stats.values().map(|n|n[1]).sum::<usize>();
+        let total=issues+asks+unread;
         let counts=|i,j|stats.get(&(i,j)).copied().unwrap_or_default();
         let mut project_counts=HashMap::new();
         for (&(i,_),counts) in &stats {
@@ -258,7 +302,7 @@ impl Sidebar {
                     }
                     group=Some((g.folded,members));
                     selected&=g.folded;
-                    (g.name.as_str(),[PAL.accent,PAL.pos,PAL.gold,PAL.link][g.color as usize])
+                    (shelf::group_label(&g.name),[PAL.accent,PAL.pos,PAL.gold,PAL.link][g.color as usize])
                 }
                 Row::Project(i)=>{
                     collect(i);
@@ -269,19 +313,20 @@ impl Sidebar {
                     let info=(0..project.trees.len()).filter_map(|j|summaries.get(&(i,j))).min_by_key(|s|s.0);
                     if let Some((_,_,_,target))=info { shortcuts.insert(i,*target); }
                     if hot {
-                        hovered=Some(if let Some((_,side,text,_))=info {
-                            format!("{}  ·  {text}",if *side==0 { crate::language::tr("左栏","Left") } else { crate::language::tr("右栏","Right") })
-                        } else { format!("{}   ·   {} 个工作区",project.title,project.trees.len()) });
+                        hovered=Some(if let Some((_,side,state,_))=info {
+                            let text=state.hint();
+                            format!("{} · {text}",if *side==0 { crate::language::tr("左栏","Left") } else { crate::language::tr("右栏","Right") })
+                        } else { format!("{} · {} {}",project.title,project.trees.len(),crate::language::tr("个工作区","workspaces")) });
                     }
                     (self.project_name(i),project_tone(id,self.shelf.colors.get(id)))
                 }
             };
             let target=landing.filter(|(index,_)|*index==r).map(|(_,to)|to);
             let merge=matches!(target,Some(DropTo::Merge(_)|DropTo::Into { anchor:None,.. }));
-            let base=if selected { PAL.accent_soft } else if group.is_some() { PAL.surface } else { PAL.panel };
+            let base=if selected { chosen_fill(PAL.accent_soft) } else if group.is_some() { PAL.surface } else { PAL.panel };
             let mut bg=if merge { blend(base,PAL.muted,0.12+0.13*t) } else if hot { blend(base,PAL.hover,t) } else { base };
             if self.pulse==Some(r) { bg=blend(bg,tone,0.32*(1.-progress)); }
-            p.round(8.,y+1.,pw-17.,height-2.,6.,bg);
+            card(p,8.,y+1.,pw-17.,height-2.,6.,bg,selected);
             if values[1]>0 { self.marquee(p,8.,y+1.,pw-17.,height-2.); }
             if values[2]>0 { self.runner(p,18.,y+height-5.,pw-37.); }
             if selected || hot || merge {
@@ -296,7 +341,7 @@ impl Sidebar {
                 let open=if shift.is_some_and(|s|s.rotate) { t } else { 1. };
                 p.chevron(24.,center,if folded { 1.-open } else { open },tone);
                 let x=if values==[0;3] { pw-67. } else { columns-30. };
-                p.label(x,center-10.,29.,&n.to_string(),&f.small,PAL.muted);
+                p.line(x,center-10.,29.,&n.to_string(),&f.single,PAL.muted);
                 if draw_icon(34.) { 62. } else { 39. }
             } else {
                 if indent>0. { p.fill(23.,y,1.,height,PAL.line); }
@@ -312,19 +357,23 @@ impl Sidebar {
             for (j,c) in [PAL.gold,PAL.pos,PAL.link].into_iter().enumerate() {
                 if values[j]==0 { continue }
                 let x=columns+j as f32*step+(step-30.)*0.5;
-                end=end.min(x-3.);
-                if j==2 { self.spinner(p,x+1.,center); }
-                else { p.round(x+1.,center-2.,4.,4.,2.,c); }
-                p.paragraph(rect(x+5.,center-10.,24.,20.),&values[j].to_string(),&f.caption,c);
+                let [mark,number,left]=count_slot(x,j==2);
+                end=end.min(left-NAME_GAP);
+                if j==0 && group.is_none() {
+                    p.round(x-1.,center-11.,32.,22.,5.,blend(base,c,if hot { 0.18 } else { 0.09 }));
+                }
+                if j==2 { self.spinner(p,mark,center); }
+                else { p.round(mark-2.,center-2.,4.,4.,2.,c); }
+                p.paragraph(rect(number,center-10.,x+31.-number,20.),&values[j].to_string(),&f.caption,c);
             }
             if group.is_some() { end=end.min(if values==[0;3] { pw-70. } else { columns-33. }); }
             if pinned {
-                p.label(end-15.,center-10.,16.,"★",&f.small,PAL.gold);
+                p.line(end-15.,center-10.,16.,"★",&f.single,PAL.gold);
                 end-=16.;
             }
             let slide=if shift.is_some_and(|s|s.appear) { 14.*(1.-t) } else { 0. };
             p.label(name_x+slide,center-11.,end-name_x-slide,title,&f.project,if selected { PAL.text } else if group.is_some() { tone } else { PAL.text });
-            if selected || hot || group.is_some() { p.label(pw-31.,center-12.,24.,"⋯",&f.caption,if hot { PAL.text } else { PAL.track }); }
+            if selected || hot || group.is_some() { p.label(pw-31.,center-12.,24.,"⋯",&f.caption,menu_ink(hot)); }
             if shift.is_some_and(|s|s.appear) { p.veil(8.,y+1.,pw-17.,height-2.,6.,PAL.panel,1.-t); }
             if let Some(g)=dragging {
                 p.veil(8.,y+1.,pw-17.,height-2.,6.,PAL.panel,0.62);
@@ -359,6 +408,14 @@ impl Sidebar {
         scrollbar(p,pw,TOP+fixed as f32*height,height,self.top,self.capacity()-fixed,rows.len()-fixed);
         p.fill(0.,self.layout().footer,pw,BOTTOM,PAL.bg);
         p.fill(10.,self.layout().footer,pw-20.,1.,PAL.line);
+        if let Some([left,y,_,_])=self.motion.hovered() {
+            if (y-self.tab_y()-5.).abs()<0.1 && self.tabs().iter().any(|(x,_,tab)|*tab==Tab::Inbox && *x==left) {
+                hovered=Some(crate::language::tr("下一条待办 · Alt+↓","Next task · Alt+↓").into());
+            } else if y>=self.tree_y() && matches!(self.tab(),Tab::Chats|Tab::Inbox)
+                && let Some(row)=self.feed.shown.get(((y-self.tree_y())/SIZE.get().item) as usize) && row.kind.priority()<=2 {
+                hovered=Some(row.kind.hint());
+            }
+        }
         let hint=if !self.notice.is_empty() { &self.notice } else if matches!(self.naming,Some(Key::Project(_))) { crate::language::tr("仅修改显示，清空恢复原名","Clear to reset the display name") }
             else if self.naming.is_some() { crate::language::tr("正在改名","Renaming") }
             else if self.tab()!=Tab::Inbox && !self.docked() && let Some((_,label,_))=&self.alert { label.as_str() }
@@ -370,9 +427,11 @@ impl Sidebar {
             else if self.loading.is_some() && self.list.is_empty() { crate::language::tr("正在读取本地工作树…","Loading worktrees…") }
             else if let Some(text)=&hovered { text.as_str() }
             else { "" };
-        let tone=PAL.muted;
+        let tone=if !self.notice.is_empty() { self.notice_color() }
+            else if self.naming.is_none() && self.tab()!=Tab::Inbox && !self.docked() && let Some((_,_,c))=&self.alert && landing.is_none() { *c }
+            else { PAL.muted };
         if let Some((_,_,label))=&self.undo {
-            p.label(13.,h-73.,pw-92.,label,&f.small,PAL.pos);
+            p.line(13.,h-73.,pw-92.,label,&f.single,PAL.pos);
             button(p,pw-73.,h-77.,63.,crate::language::tr("撤销","Undo"),true);
         } else {
             p.paragraph(rect(13.,h-77.,if self.feed.back.is_some() { dx+148. } else { pw-25. },29.),hint,&f.single,tone);
@@ -383,7 +442,7 @@ impl Sidebar {
             let y=self.layout().buttons;
             p.round(left,y,width,29.,5.,PAL.surface);
             p.paragraph(rect(left,y,width,29.),label,if matches!(action,Action::More) { &f.icons } else { &f.caption },tone);
-            if matches!(action,Action::Monitor) && total>0 { p.round(left+width-12.,y+5.,6.,6.,3.,PAL.neg); }
+            if matches!(action,Action::Monitor) && let Some(c)=progress_dot(issues,asks,unread) { p.round(left+width-12.,y+5.,6.,6.,3.,c); }
         }
         if self.tab()!=Tab::Trees { return total }
         let x=self.list_left();
@@ -391,34 +450,51 @@ impl Sidebar {
         let y=self.tree_y();
         let caption=if self.query.is_empty() {
             let title=trees.first().map(|&(i,_)|self.project_name(i)).unwrap_or("");
-            format!("{}   {}   /   {title}",crate::language::tr("工作树","Trees"),trees.len())
-        } else { format!("匹配的工作树   {}",trees.len()) };
-        p.label(x+13.,y-27.,w-26.,&caption,&f.small,PAL.muted);
-        if trees.is_empty() { p.label(x+15.,y+14.,w-30.,crate::language::tr("没有匹配的项目或分支","No matching projects or branches"),&f.body,PAL.muted); }
+            format!("{} {} / {title}",crate::language::tr("工作树","Trees"),trees.len())
+        } else { format!("{} {}",crate::language::tr("匹配的工作树","Matching worktrees"),trees.len()) };
+        p.line(x+13.,y-27.,w-26.,&caption,&f.single,PAL.muted);
+        if trees.is_empty() { p.line(x+15.,y+14.,w-30.,crate::language::tr("没有匹配的项目或分支","No matching projects or branches"),&f.single_body,PAL.muted); }
         for (row,&(i,j)) in trees.iter().skip(self.tree_top).take(self.tree_capacity()).enumerate() {
             let proj=&self.list[i];
             let t=&proj.trees[j];
             let y=y+row as f32*SIZE.get().tree;
             let selected=active==Some((i,j));
             let highlighted=!self.query.is_empty() && self.highlight==self.tree_top+row;
-            let [pending,unread,busy]=counts(i,j);
-            let (state,c)=if pending>0 { (crate::language::tr("待确认","Review"),PAL.gold) } else if unread>0 { (crate::language::tr("新回复","New"),PAL.pos) } else if busy>0 { (crate::language::tr("运行中","Running"),PAL.link) }
+            let [_,unread,busy]=counts(i,j);
+            let (state,c)=if let Some((_,_,state,_))=summaries.get(&(i,j)) { state.label() }
                 else if selected { (crate::language::tr("当前","Active"),PAL.muted) } else { (crate::language::tr("打开","Open"),PAL.muted) };
-            p.round(x+10.,y,w-20.,SIZE.get().tree-5.,6.,if highlighted { PAL.accent_soft } else if selected { PAL.hover } else { PAL.bg });
+            card(p,x+10.,y,w-20.,SIZE.get().tree-5.,6.,if highlighted { chosen_fill(PAL.accent_soft) } else if selected { chosen_fill(PAL.hover) } else { PAL.bg },selected || highlighted);
             if unread>0 { self.marquee(p,x+10.,y,w-20.,SIZE.get().tree-5.); }
             if selected || highlighted { p.round(x+10.,y+9.,3.,SIZE.get().tree-23.,2.,if highlighted { PAL.link } else { PAL.muted }); }
             let label=if self.query.is_empty() { t.label() } else { format!("{} / {}",self.project_name(i),t.label()) };
-            p.label(x+21.,y+4.,w-99.,&label,&f.bold,PAL.text);
-            p.label(x+w-67.,y+5.,50.,state,&f.small,c);
+            let span=(state.chars().count() as f32*if crate::language::is_en() { 8.5 } else { 15. }).clamp(50.,w*0.62);
+            p.line(x+21.,y+4.,w-span-49.,&label,&f.single_bold,PAL.text);
+            p.line(x+w-span-17.,y+5.,span,state,&f.single,c);
             if busy>0 { self.runner(p,x+21.,y+SIZE.get().tree-8.,w-42.); }
             let count=sessions.get(&(i,j));
             let width=w-if count.is_some() { 112. } else { 48. };
             let lost=self.missing.contains(&key(&t.dir));
-            p.label(x+21.,y+25.,width,if t.branch.is_empty() { crate::language::tr("本地目录","Folder") } else { &t.branch },&f.small,if lost { PAL.neg } else { PAL.muted });
-            if let Some(n)=count { p.label(x+w-82.,y+25.,68.,&format!("{n} {}",crate::language::tr("条会话","chats")),&f.small,PAL.link); }
+            let detail=if t.general() && !lost { crate::language::tr("项目根目录 · 独立会话","Repo root · separate chats") }
+                else if t.branch.is_empty() { crate::language::tr("本地目录","Folder") } else { &t.branch };
+            p.line(x+21.,y+25.,width,detail,&f.single,if lost { PAL.neg } else { PAL.muted });
+            if let Some(n)=count { p.line(x+w-82.,y+25.,68.,&format!("{n} {}",crate::language::tr("条会话","chats")),&f.single,PAL.link); }
         }
         scrollbar(p,x+w,y,SIZE.get().tree,self.tree_top,self.tree_capacity(),trees.len());
         total
+    }
+
+    /// 项目/分组改名条：[输入框左缘, 输入框宽, 确定左缘, 确定宽, 取消左缘, 取消宽]。按实际字号和语言留足宽度。
+    pub(super) fn rename_bar(&self)->[f32;6] {
+        use crate::language::tr;
+        let m=SIZE.get();
+        let pw=self.project_width();
+        let lead=super::library::span(tr("分组名","Group"),m.small).max(super::library::span(tr("简称","Alias"),m.small));
+        let cancel_w=(super::library::span(tr("取消","Cancel"),m.small)+12.).ceil();
+        let ok_w=(super::library::span(tr("确定","OK"),m.action)+12.).ceil();
+        let cancel=pw-13.-cancel_w;
+        let ok=cancel-2.-ok_w;
+        let input=(17.+lead+6.).ceil();
+        [input,(ok-4.-input).max(1.),ok,ok_w,cancel,cancel_w]
     }
 
     fn ghost_position(&self,x:f32,y:f32)->(f32,f32,f32) {
@@ -440,14 +516,15 @@ impl Sidebar {
             let x=x+w;
             let w=self.list_width()-w;
             let (kind,c)=row.kind.label();
-            p.label(x+13.,y-27.,w-206.,kind,&f.bold,c);
-            button(p,x+w-188.,y-32.,94.,crate::language::tr("前往会话","Open chat"),true);
-            button(p,x+w-88.,y-32.,78.,crate::language::tr("收起预览","Close preview"),false);
+            let [open_w,close_w]=super::library::peek_widths();
+            p.line(x+13.,y-27.,w-open_w-close_w-34.,kind,&f.single_bold,c);
+            button(p,x+w-10.-close_w-6.-open_w,y-32.,open_w,crate::language::tr("前往会话","Open chat"),true);
+            button(p,x+w-10.-close_w,y-32.,close_w,crate::language::tr("收起预览","Close preview"),false);
             let Some((d,side))=owner(row.target.pane) else { return };
-            let title=format!("{}    ·    {}",self.task_title(&d.dir),if side==0 { crate::language::tr("左栏","Left") } else { crate::language::tr("右栏","Right") });
+            let title=format!("{} · {}",self.task_title(&d.dir),if side==0 { crate::language::tr("左栏","Left") } else { crate::language::tr("右栏","Right") });
             p.fill(x+10.,y,w-20.,self.list_height().max(1.),PAL.bg);
             p.fill(x+10.,y,3.,self.list_height().max(1.),c);
-            p.label(x+23.,y+9.,w-44.,&title,&f.bold,PAL.text);
+            p.line(x+23.,y+9.,w-44.,&title,&f.single_bold,PAL.text);
             let text=if chats && row.target.request.is_none() {
                 d.apps[side].try_borrow().ok().and_then(|a| {
                     let chat=(0..=a.sessions.others.len()).map(|i|a.slot(i)).find(|c|c.key==row.target.session)?;
@@ -455,78 +532,132 @@ impl Sidebar {
                     let mut text=format!("{} #{} · {}\n\n{title}",chat.agent(),chat.number,chat.mode());
                     if let Some(item)=chat.relay.attention(chat.key) { text+=&format!("\n\n{}",item.text()); }
                     if !chat.temporary && !chat.subject.is_empty() && chat.subject!=title {
-                        text.push_str(&format!("\n\n最近动态\n{}",chat.subject));
+                        text.push_str(&format!("\n\n{}\n{}",crate::language::tr("最近动态","Recent activity"),chat.subject));
                     }
-                    if a.slot_draft(chat) || chat.has_spare() { text.push_str("\n\n有未发送的草稿，打开会话查看"); }
+                    if a.slot_draft(chat) || chat.has_spare() { text.push_str(&format!("\n\n{}",crate::language::tr("有未发送的草稿，打开会话查看","Unsent draft. Open the chat to review."))); }
                     Some(text)
-                }).unwrap_or_else(||"这条会话已关闭或已更换".into())
+                }).unwrap_or_else(||crate::language::tr("这条会话已关闭或已更换","Chat closed or replaced").into())
             } else if let Some(request)=row.target.request {
                 d.apps[side].try_borrow().ok().and_then(|a| {
                     let chat=(0..=a.sessions.others.len()).map(|i|a.slot(i)).find(|c|c.key==row.target.session)?;
-                    if chat.temporary { return Some("临时对话，请打开会话查看请求".into()) }
+                    if chat.temporary { return Some(crate::language::tr("临时对话，请打开会话查看请求","Open the temporary chat to view this request").into()) }
+                    if let Some((id,_,summary))=&chat.git_wait && request==*id { return Some(summary.clone()) }
                     chat.tasks.preview(request)
-                }).unwrap_or_else(||"这条请求已处理或撤回".into())
+                }).unwrap_or_else(||crate::language::tr("这条请求已处理或撤回","Request resolved or withdrawn").into())
             } else { row.detail.clone() };
             p.paragraph(rect(x+23.,y+39.,w-48.,self.list_height()-45.),&text,&f.body,PAL.text);
         }
         if w==0. { return }
         let (title,action)=if chats {
             let editing=self.editing.is_some();
-            p.field(x+10.,y-32.,w-if editing { 115. } else { 208. },29.,unsafe { GetFocus()==self.chat_input.hwnd });
-            p.label(x+18.,y-27.,34.,if editing { crate::language::tr("名称","Name") } else { crate::language::tr("搜索","Find") },&f.small,PAL.muted);
-            if editing {
-                button(p,x+w-100.,y-32.,44.,crate::language::tr("保存","Save"),true);
-                button(p,x+w-54.,y-32.,44.,crate::language::tr("取消","Cancel"),false);
-            } else {
-                button(p,x+w-193.,y-32.,46.,if self.feed.collaboration { "协作" } else { "全部" },self.feed.collaboration);
-                button(p,x+w-143.,y-32.,51.,if self.feed.archived { crate::language::tr("常用","Pinned") } else { crate::language::tr("归档","Archive") },self.feed.archived);
-                button(p,x+w-88.,y-32.,78.,if self.feed.all_projects { crate::language::tr("当前项目","Project") } else { crate::language::tr("全部项目","All projects") },self.feed.all_projects);
-            }
+            let bar=self.chat_bar();
+            p.field(bar.field[0],y-32.,bar.field[1],29.,unsafe { GetFocus()==self.chat_input.hwnd });
+            if editing { p.line(bar.field[0]+8.,y-27.,bar.input[0]-bar.field[0]-10.,crate::language::tr("名称","Name"),&f.single,PAL.muted); }
+            else { p.paragraph(rect(bar.field[0]+4.,y-32.,bar.input[0]-bar.field[0]-4.,29.),"\u{e721}",&f.icons,PAL.muted); }
+            for (left,width,b) in bar.buttons { button(p,left,y-32.,width,self.chat_label(b),self.chat_active(b)); }
             ("","")
         } else if log {
             (crate::language::tr("最近变化","Recent activity"),if self.feed.paused.is_some() { crate::language::tr("继续更新","Resume") } else { crate::language::tr("暂停更新","Pause") })
         } else if let Some((root,rank))=&self.feed.filter {
             let name=self.list.iter().find(|p|key(p.root())==*root).map(|p|p.title.as_str()).unwrap_or(crate::language::tr("项目","Projects"));
-            p.label(x+13.,y-26.,w-106.,&format!("{}   /   {name}",[crate::language::tr("待办","Ask"),crate::language::tr("未读","New"),crate::language::tr("运行中","Running")][*rank]),&f.small,PAL.muted);
+            p.line(x+13.,y-26.,w-super::library::action_width()-28.,&format!("{} / {name}",[crate::language::tr("待办","Ask"),crate::language::tr("未读","New"),crate::language::tr("运行中","Running")][*rank]),&f.single,PAL.muted);
             ("",crate::language::tr("清除筛选","Clear filter"))
         } else { (crate::language::tr("所有项目 · 待办和未读","Requests and unread replies"),crate::language::tr("下一条","Next")) };
-        if !title.is_empty() { p.label(x+13.,y-26.,w-106.,title,&f.small,PAL.muted); }
-        if !action.is_empty() { button(p,x+w-88.,y-32.,78.,action,false); }
+        let aw=super::library::action_width();
+        if !title.is_empty() { p.line(x+13.,y-26.,w-aw-28.,title,&f.single,PAL.muted); }
+        if !action.is_empty() { button(p,x+w-10.-aw,y-32.,aw,action,false); }
         if count==0 {
-            let empty=if !self.feed.search.is_empty() { crate::language::tr("没有匹配的会话","No matching chats") } else if self.feed.archived { crate::language::tr("还没有归档的会话","No archived chats") } else { crate::language::tr("暂无会话","No chats yet") };
-            p.label(x+16.,y+12.,w-38.,if chats { empty } else if log { crate::language::tr("还没有会话动态","No activity yet") } else if self.feed.filter.is_some() { crate::language::tr("没有符合筛选条件的会话","No matching chats") } else { crate::language::tr("暂无待办和未读回复","No pending requests or unread messages") },&f.body,PAL.muted);
+            let empty=if self.feed.body.pending { crate::language::tr("正在搜索正文…","Searching messages…") } else if !self.feed.search.is_empty() { crate::language::tr("没有匹配的会话","No matching chats") } else if self.feed.archived { crate::language::tr("还没有归档的会话","No archived chats") } else { crate::language::tr("暂无会话","No chats yet") };
+            p.line(x+16.,y+12.,w-38.,if chats { empty } else if log { crate::language::tr("还没有会话动态","No activity yet") } else if self.feed.filter.is_some() { crate::language::tr("没有符合筛选条件的会话","No matching chats") } else { crate::language::tr("暂无待办和未读回复","No pending requests or unread messages") },&f.single_body,PAL.muted);
         }
         for (i,row) in rows.iter().enumerate() {
-            let Some((d,side_index))=owner(row.target.pane) else { continue };
-            let context=self.task_title(&d.dir);
+            // 阶段 1：会话页里已关闭的主会话没有窗格，卡片文字全部取自行本身。
+            let owned=owner(row.target.pane);
+            if owned.is_none() && !row.closed { continue }
+            let side_index=owned.as_ref().map_or(0,|v|v.1);
+            let context=match &owned { Some((d,_)) if !chats || row.place.is_empty()=>self.task_title(&d.dir).to_owned(),_=>row.place.clone() };
+            let context=context.as_str();
             let top=y+i as f32*SIZE.get().item;
             let chosen=self.feed.peek.as_ref().map_or(Some(row.target)==self.feed.last,|r|r.target==row.target && r.kind==row.kind && r.stamp==row.stamp);
             let (mut label,c)=row.kind.label();
-            let slot=d.apps[side_index].try_borrow().ok().and_then(|a|{
+            let slot=owned.as_ref().and_then(|(d,_)|d.apps[side_index].try_borrow().ok()).and_then(|a|{
                 let i=(0..=a.sessions.others.len()).find(|&i|a.slot(i).key==row.target.session)?;
-                if chats && row.kind==Change::Running && let Some(phase)=a.slot(i).relay.phase(a.slot(i).key) { label=phase; }
+                if chats && row.kind==Change::Running && a.slot(i).relay.live() {
+                    let chat=a.slot(i);
+                    label=if chat.busy { chat.relay.phase(chat.key).unwrap_or(label) } else { chat.relay.progress(chat.key) };
+                }
                 Some(a.slot(i).number)
             });
             let side=if side_index==0 { crate::language::tr("左栏","Left") } else { crate::language::tr("右栏","Right") };
-            p.round(x+10.,top,w-20.,SIZE.get().item-4.,7.,if chosen { PAL.accent_soft } else { PAL.bg });
+            card(p,x+10.,top,w-20.,SIZE.get().item-4.,7.,if chosen { chosen_fill(PAL.accent_soft) } else { PAL.bg },chosen);
             p.round(x+10.,top+10.,3.,SIZE.get().item-24.,2.,c);
             if !log && row.kind==Change::Running { self.runner(p,x+18.,top+SIZE.get().item-7.,w-36.); }
-            let pin=if chats && row.pinned { p.label(x+19.,top+4.,17.,"★",&f.small,PAL.gold); 18. } else { 0. };
-            p.label(x+19.+pin,top+3.,w-124.-pin,if chats { &row.detail } else { context },&f.project,PAL.text);
-            if row.assist.is_some() {
+            let request=!log && matches!(row.kind,Change::Request(..));
+            let git=request && label==chat::git_label();
+            let pin=if chats && row.pinned { p.line(x+19.,top+4.,17.,"★",&f.single,PAL.gold); 18. } else { 0. };
+            // 右上状态和右下「预览 ›」按全等宽字宽留位，英文偏大也不截断；标题让出相应宽度。
+            let tag=if request { 79. } else { (super::library::span(label,f.metrics.small)+4.).clamp(80.,(w-150.).max(80.)).ceil() };
+            p.label(x+19.+pin,top+3.,w-44.-tag-pin,if chats || request { &row.detail } else { context },&f.project,PAL.text);
+            if request {
                 p.paragraph(rect(x+w-94.,top+2.,79.,21.),crate::language::tr("去处理 ›","Review ›"),&f.caption,PAL.link);
-            } else { p.label(x+w-95.,top+4.,80.,label,&f.small,c); }
-            let location=slot.map_or_else(||format!("{side} · 已关闭"),|number|format!("{side} · {} #{number}",row.agent));
-            p.label(x+19.,top+24.+(f.metrics.item-70.),w-110.,&location,&f.small,Agent::ALL.into_iter().find(|a|a.name()==row.agent).map_or(PAL.muted,Agent::tone));
-            p.label(x+w-81.,top+24.+(f.metrics.item-70.),66.,&row.stamp,&f.small,PAL.muted);
+            } else { p.line(x+w-15.-tag,top+4.,tag,label,&f.single,c); }
+            let (view,vw)=view_button();
+            let location=if chats && !row.location.is_empty() { row.location.clone() }
+                else { slot.map_or_else(||format!("{side} · {}",crate::language::tr("已关闭","Closed")),|number|format!("{side} · {} #{number}",row.agent)) };
+            let stamp=stamp_width(&row.stamp,f.metrics.small);
+            p.line(x+19.,top+24.+(f.metrics.item-70.),w-44.-stamp,&location,&f.single,Agent::ALL.into_iter().find(|a|a.name()==row.agent).map_or(PAL.muted,Agent::tone));
+            p.line(x+w-15.-stamp,top+24.+(f.metrics.item-70.),stamp,&row.stamp,&f.single,PAL.muted);
             let shift=if chats { 34. } else { 0. };
-            if row.children>0 {
+            // 阶段 1 规则 3/4：待审批与协作子项的提示和所属项目、工作树（含失效目录）排在同一行，归属不被替换掉。
+            // 阶段 1 规则 4：窄栏放不下时提示与归属（项目、工作树）分成左右两段各自省略，不把工作树名挤成一串被截掉。
+            let third=top+43.+(f.metrics.item-70.);
+            let split=|head:&str,room:f32,tone:u32|match third_split(head,context,room,f.metrics.small) {
+                None=>p.line(x+19.,third,room,&format!("{head} · {context}"),&f.single,tone),
+                Some((lead,tail))=>{
+                    p.line(x+19.,third,lead,head,&f.single,tone);
+                    p.line(x+19.+lead+8.,third,tail,&fit_place(context,tail,f.metrics.small),&f.single,PAL.muted);
+                }
+            };
+            if request {
+                split(label,w-if git { 38. } else { 92. }-shift,PAL.gold);
+            } else if row.children>0 {
                 let arrow=if self.feed.expanded.contains(&row.target.session) || !self.feed.search.is_empty() { "⌄" } else { "↳" };
-                p.label(x+19.,top+43.+(f.metrics.item-70.),w-121.,&format!("{arrow} {} 条协作",row.children),&f.small,PAL.link);
-            } else { p.label(x+19.,top+43.+(f.metrics.item-70.),w-92.-shift,if chats { context } else { &row.detail },&f.small,if matches!(row.kind,Change::Request(..)) { PAL.gold } else { PAL.text }); }
-            p.label(x+w-60.-shift,top+43.+(f.metrics.item-70.),46.,crate::language::tr("预览 ›","View ›"),&f.small,PAL.link);
-            if chats { p.label(x+w-40.,top+41.+(f.metrics.item-70.),26.,"···",&f.project,PAL.muted); }
+                let head=format!("{arrow} {} {}",row.children,crate::language::tr("条协作","tasks"));
+                if chats { split(&head,w-46.-vw-shift,PAL.link); } else { p.line(x+19.,third,w-46.-vw-shift,&head,&f.single,PAL.link); }
+            } else { p.line(x+19.,top+43.+(f.metrics.item-70.),w-46.-vw-shift,&if chats { fit_place(context,w-46.-vw-shift,f.metrics.small) } else { row.detail.clone() },&f.single,if matches!(row.kind,Change::Request(..)) { PAL.gold } else { PAL.text }); }
+            let view=if row.closed { crate::language::tr("打开 ›","Open ›") } else { view };
+            if !git { p.line(x+w-14.-vw-shift,top+43.+(f.metrics.item-70.),vw,view,&f.single,PAL.link); }
+            if chats { p.paragraph(rect(x+w-40.,top+37.+(f.metrics.item-70.),26.,28.),"⋯",&f.caption,PAL.muted); }
         }
         scrollbar(p,x+w,y,SIZE.get().item,self.feed.top,self.item_capacity(),count);
     }
+}
+
+/// 阶段 1 规则 4：会话卡第三行「提示 · 归属」放不下时左右两段的宽度（提示，归属），两段之间留 8 像素。
+/// 归属（项目、工作树）至少留 40 像素、最多占四成半，各自省略；放得下或没有归属时为 None，整行照常画。
+pub(super) fn third_split(head:&str,context:&str,room:f32,size:f32)->Option<(f32,f32)> {
+    if context.is_empty() || super::library::span(&format!("{head} · {context}"),size)<=room { return None }
+    let tail=(super::library::span(context,size)+4.).min((room*0.45).max(40.)).ceil();
+    Some(((room-tail-8.).max(1.),tail))
+}
+
+/// 阶段 1 规则 4：第三行的归属（项目 / 工作树 · 分支）放不下时，先省略项目名的末段，工作树名保留在后面仍可辨认；
+/// 只剩工作树也放不下时，再由绘制按末尾省略。
+pub(super) fn fit_place(context:&str,room:f32,size:f32)->String {
+    let span=|s:&str|super::library::span(s,size);
+    if span(context)<=room { return context.into() }
+    let Some((i,_))=[" / "," · "].iter().filter_map(|sep|context.find(sep).map(|i|(i,sep.len()))).min_by_key(|(i,_)|*i) else { return context.into() };
+    let (head,rest)=(&context[..i],&context[i..]);
+    let mut chars=head.chars().collect::<Vec<_>>();
+    while chars.pop().is_some() {
+        let s=format!("{}…{rest}",chars.iter().collect::<String>());
+        if span(&s)<=room { return s }
+    }
+    format!("…{rest}")
+}
+
+/// 会话卡右下「预览 ›」的文字与宽度，绘制与点击共用。
+pub(super) fn view_button()->(&'static str,f32) {
+    let view=crate::language::tr("预览 ›","View ›");
+    (view,(super::library::span(view,SIZE.get().small)+2.).max(46.).ceil())
 }

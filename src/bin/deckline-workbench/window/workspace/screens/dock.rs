@@ -29,8 +29,35 @@ impl Dock {
     pub fn line(self)->String { format!("dock|{}|{}|{}|{}|{}\n",self.enabled,self.reopen,self.outer,self.seam,self.inset) }
 }
 
+// 把副窗到主窗的方向映射到同一坐标轴，拖动、最小尺寸、保存偏移复用原计算。
+#[derive(Clone,Copy,Default)]
+struct Axis { vertical:bool, reverse:bool }
+
+impl Axis {
+    fn between(side:RECT,main:RECT)->Self {
+        let vertical=side.bottom<=main.top || main.bottom<=side.top;
+        Self { vertical,reverse:if vertical { side.top>main.top } else { side.left>main.left } }
+    }
+    fn transpose(r:RECT)->RECT { RECT { left:r.top,top:r.left,right:r.bottom,bottom:r.right } }
+    fn mirror(r:RECT)->RECT { RECT { left:-r.right,right:-r.left,..r } }
+    fn project(self,r:RECT)->RECT {
+        let r=if self.vertical { Self::transpose(r) } else { r };
+        if self.reverse { Self::mirror(r) } else { r }
+    }
+    fn screen(self,r:RECT)->RECT {
+        let r=if self.reverse { Self::mirror(r) } else { r };
+        if self.vertical { Self::transpose(r) } else { r }
+    }
+    fn edge(self,edge:u32)->u32 {
+        let (a,b)=if self.vertical { (matches!(edge,WMSZ_TOP|WMSZ_TOPLEFT|WMSZ_TOPRIGHT),matches!(edge,WMSZ_BOTTOM|WMSZ_BOTTOMLEFT|WMSZ_BOTTOMRIGHT)) }
+            else { (matches!(edge,WMSZ_LEFT|WMSZ_TOPLEFT|WMSZ_BOTTOMLEFT),matches!(edge,WMSZ_RIGHT|WMSZ_TOPRIGHT|WMSZ_BOTTOMRIGHT)) };
+        if !a && !b { 0 } else if a!=self.reverse { WMSZ_LEFT } else { WMSZ_RIGHT }
+    }
+}
+
 #[derive(Clone,Copy)]
 struct Pair {
+    axis:Axis,
     left:RECT,
     right:RECT,
     min:[i32;2],
@@ -45,7 +72,7 @@ impl Pair {
         if l.right!=r.left || l.right-l.left<min[0] || r.right-r.left<min[1] || l.top.max(r.top)>=l.bottom.min(r.bottom) { return None }
         let outer=(r.left-(s.outer as f32*scale).round() as i32).clamp(l.left,l.right-min[0]);
         let end=(r.right-(s.inset as f32*scale).round() as i32).clamp(r.left+min[1],r.right);
-        let mut pair=Self { left:l,right:r,min,scale,outer,seam:r.left,end };
+        let mut pair=Self { axis:Axis::default(),left:l,right:r,min,scale,outer,seam:r.left,end };
         pair.split(r.left+(s.seam as f32*scale).round() as i32);
         Some(pair)
     }
@@ -73,7 +100,7 @@ impl Pair {
         }
     }
     fn visible(self,side:usize)->RECT {
-        if side==0 { RECT { left:self.outer,right:self.seam,..self.left } } else { RECT { left:self.seam,right:self.end,..self.right } }
+        self.axis.screen(if side==0 { RECT { left:self.outer,right:self.seam,..self.left } } else { RECT { left:self.seam,right:self.end,..self.right } })
     }
     fn settings(self)->Dock {
         let dip=|v:i32|(v as f32/self.scale).round() as i32;
@@ -106,16 +133,22 @@ fn available()->Option<Pair> {
     // 中缝可以跨屏，主窗大半移到左屏后仍沿用原来的显示器对。
     let screen=unsafe {
         if let Some(p)=PAIR.get() {
-            MonitorFromPoint(POINT { x:p.right.left+1,y:(p.right.top+p.right.bottom)/2 },MONITOR_DEFAULTTONEAREST)
+            let area=p.axis.screen(p.right);
+            MonitorFromPoint(POINT { x:(area.left+area.right)/2,y:(area.top+area.bottom)/2 },MONITOR_DEFAULTTONEAREST)
         } else { MonitorFromWindow(main,MONITOR_DEFAULTTONEAREST) }
     };
-    let right=work_area(screen)?;
-    let left=neighbor(screen)?.0;
+    let home=work_area(screen)?;
+    let other=neighbor(screen)?.0;
+    let axis=Axis::between(other,home);
+    let (left,right)=(axis.project(other),axis.project(home));
     let second=HOSTS.get().second;
     let dpi=|h|unsafe { GetDpiForWindow(h).max(1) } as f32/96.;
     let scale=dpi(main);
-    let sidebar=if second.is_invalid() { (320.*scale).ceil() as i32 } else { minimum(second).x };
-    Pair::layout(left,right,[sidebar,minimum(main).x],scale,PREF.get())
+    let size=|hwnd|if axis.vertical { minimum(hwnd).y } else { minimum(hwnd).x };
+    let sidebar=if second.is_invalid() { (320.*scale).ceil() as i32 } else { size(second) };
+    let mut pair=Pair::layout(left,right,[sidebar,size(main)],scale,PREF.get())?;
+    pair.axis=axis;
+    Some(pair)
 }
 
 fn windows()->[HWND;2] { let hosts=HOSTS.get(); [hosts.second,hosts.main] }
@@ -205,7 +238,7 @@ pub(super) fn toggle() {
     } else {
         PREF.set(Dock { enabled:true,..PREF.get() });
         attach();
-        if !locked() { sidebar::error("请把主窗口放在右屏，并将两块屏幕左右相邻排列"); }
+        if !locked() { sidebar::error(crate::language::tr("请将两块屏幕的工作区相邻排列","Place the two work areas next to each other")); }
         remember();
     }
     sidebar::changed();
@@ -238,7 +271,9 @@ pub(in crate::window::workspace) fn event(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)
             let mut inner=*r;
             inner.left+=b.left;
             inner.right-=b.right;
-            pair.adjust(side,wp.0 as u32,inner);
+            inner.top+=b.top;
+            inner.bottom-=b.bottom;
+            pair.adjust(side,pair.axis.edge(wp.0 as u32),pair.axis.project(inner));
             *r=frame(pair.visible(side),b);
             PAIR.set(Some(pair));
             if pair.seam!=old {
@@ -257,7 +292,8 @@ pub(in crate::window::workspace) fn event(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)
         WM_MOVING=>{
             let r=unsafe { &mut *(lp.0 as *mut RECT) };
             let b=border(hwnd);
-            pair.translate(r.left+b.left-pair.visible(side).left);
+            let inner=RECT { left:r.left+b.left,top:r.top+b.top,right:r.right-b.right,bottom:r.bottom-b.bottom };
+            pair.translate(pair.axis.project(inner).left-pair.axis.project(pair.visible(side)).left);
             *r=frame(pair.visible(side),b);
             PAIR.set(Some(pair));
             put(pair,1-side);
@@ -268,7 +304,7 @@ pub(in crate::window::workspace) fn event(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)
             if let Some(before)=DRAG.take() {
                 let now=raw(hwnd);
                 let original=frame(before.visible(side),border(hwnd));
-                if now.left==original.left && now.right==original.right { pair=before; }
+                if now==original { pair=before; }
                 align(pair);
                 save(pair.settings());
                 refresh();
@@ -304,6 +340,19 @@ mod tests {
         assert_eq!(p.seam,140);
         assert_eq!(p.visible(1).right,1100);
     }
+    #[test]
+    fn reversed_and_vertical_axes_keep_the_shared_edge() {
+        let main=RECT { left:0,right:1200,top:0,bottom:900 };
+        for other in [RECT {left:1200,right:2400,..main},RECT {top:-900,bottom:0,..main},RECT {top:900,bottom:1800,..main}] {
+            let axis=Axis::between(other,main);
+            assert_eq!(axis.screen(axis.project(other)),other);
+            let mut pair=Pair::layout(axis.project(other),axis.project(main),[280,600],1.,Dock::default()).unwrap();
+            pair.axis=axis;
+            pair.split(pair.seam+40);
+            assert_eq!(axis.project(pair.visible(0)).right,axis.project(pair.visible(1)).left);
+        }
+    }
+
     #[test]
     fn outside_and_either_side_of_the_shared_edge() {
         let mut p=pair();

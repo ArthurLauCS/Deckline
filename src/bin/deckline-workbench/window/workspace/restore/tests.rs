@@ -3,6 +3,40 @@ use super::super::tests::TestWindow;
 use std::time::Duration;
 
 #[test]
+fn legacy_encrypted_desk_replays_receipts_and_interrupted_gemini_without_resending() {
+    let (window,_)=setup();
+    let dir=path(&current().unwrap().dir);
+    let old=r#"{"format":1,"selected":DIR,"desks":[{"dir":DIR,"panes":[[{"current":true,"number":7,"outcome":5,
+        "draft":{"text":"旧草稿","files":[]},"gemini":{"transport":"acp","access":"read","turns":[["旧问题","旧回答"],
+        ["汇总\n\n〔来自 左栏 的回复〕\n结果","已合并",[]]],"receipts":[[1,true,false,[["左栏",6]]]],
+        "notes":[[0,"完成旧轮次"]],"inflight":"未确认操作","partial":"保留片段","operations":[]}}],[]]}]}"#.replace("DIR",&dir);
+    let file=TestStore(file());
+    fs::write(&file.0,protect(old.as_bytes(),true).unwrap()).unwrap();
+    let (mut store,data)=Store::load(file.0.clone()).unwrap();
+    drop(window);
+    let (_next,[pane,_])=setup();
+    restore(&data.unwrap()).unwrap();
+    pane.inspect(|a|{
+        assert_eq!(a.chat.number,7);
+        assert_eq!(a.draft.text(),"旧草稿");
+        assert_eq!(a.chat.outcome,Some(Change::Interrupted));
+        assert!(!a.chat.busy && !a.chat.queued() && !a.chat.tasks.available());
+        let h=&a.reader.history;
+        assert_eq!(h.questions.len(),2);
+        for text in ["旧回答","完成旧轮次","已回传","已合并","保留片段","未自动重发"] {
+            assert!(h.rows.iter().any(|r|r.text.contains(text)),"{text}");
+        }
+    });
+    store.save(&snapshot().unwrap()).unwrap();
+    assert!(fs::read(&file.0).unwrap().starts_with(b"DLWB3\0"));
+    let saved=file.read();
+    let data=saved.get("desks").arr()[0].get("panes").arr()[0].arr()[0].get("gemini");
+    assert_eq!(data.get("turns").arr().len(),3);
+    assert_eq!(data.get("receipts").arr().len(),1);
+    assert_eq!(data.get("inflight").str(),Some(""));
+}
+
+#[test]
 fn unlinked_history_preserves_drafts_without_resuming_external_ids() {
     let (window,[left,right])=setup();
     left.inspect(|a|{ a.draft.replace("左栏草稿"); });
@@ -182,7 +216,8 @@ fn many_chats_soak() {
         activate(&root.join(dir)).unwrap();
         for pane in current().unwrap().panes {
             pane.inspect(|a|for n in 0..3 {
-                if n>0 { assert!(a.create_slot()); }
+                if n<=a.sessions.others.len() { a.select_slot(n); } else { assert!(a.create_slot()); }
+                assert_eq!(a.sessions.active,n);
                 a.reader=Reader::new(History::demo(80));
                 a.draft.replace(&format!("{}-{}-{n}",dir,a.side));
                 a.reader.tail();
@@ -223,6 +258,7 @@ fn many_chats_soak() {
     eprintln!("switches={n} p50_us={} p95_us={} peak_KiB={} last_KiB={}",samples[n/2],samples[n*95/100],peak,resources::Processes::app().bytes/1024);
     assert_eq!(Store::load(path.clone()).unwrap().1.unwrap().get("desks").arr().len(),8);
     fs::remove_file(path.with_extension("lock")).unwrap();
+    let _=fs::remove_file(path.with_extension("bak"));
     fs::remove_file(path).unwrap();
 }
 
@@ -261,6 +297,7 @@ impl Drop for TestStore {
     fn drop(&mut self) {
         reset();
         let _=fs::remove_file(self.0.with_extension("lock"));
+        let _=fs::remove_file(self.0.with_extension("bak"));
         let _=fs::remove_file(&self.0);
     }
 }
@@ -283,6 +320,88 @@ fn a_write_started_before_answering_cannot_authorize_the_next_turn() {
 }
 
 #[test]
+fn stage4_btw_only_input_arms_autosave_and_survives_restart() {
+    let saved={
+        let (window,[left,_])=setup();
+        let store=TestStore::install();
+        let edit=left.inspect(|a|{
+            a.open_btw_panel(None,false);
+            a.draw(a.hwnd).unwrap();
+            a.btw_edit.hwnd
+        });
+        AUTO.with_borrow_mut(|a|{a.window=window.0;a.since=None;});
+        // 多行 EDIT 的 WM_SETTEXT 不产生 EN_CHANGE，按用户实际插入文字的路径测试。
+        unsafe { SendMessageW(edit,0xc2,Some(WPARAM(1)),Some(LPARAM(w!("未发的旁聊").as_ptr() as isize))); }
+        assert!(AUTO.with_borrow(|a|a.since.is_some()),"单独输入顺便问未安排保存");
+        let now=Instant::now()-Duration::from_secs(4);
+        AUTO.with_borrow_mut(|a|a.since=Some((now,now)));
+        checkpoint().unwrap();
+        finish_write().unwrap();
+        store.read()
+    };
+    let (_window,[left,_])=setup();
+    restore(&saved).unwrap();
+    left.inspect(|a|{
+        assert_eq!(a.chat.btw_draft,"未发的旁聊");
+        assert!(a.draft.text().is_empty() && !a.chat.busy);
+    });
+}
+
+#[test]
+fn stage4_btw_draft_alone_keeps_a_blank_read_only_tab_in_snapshot() {
+    let (_window,[left,_])=setup();
+    left.inspect(|a|{
+        a.chat.access=Permission::Read;
+        a.chat.explicit=false;
+        a.open_btw_panel(None,false);
+        a.draw(a.hwnd).unwrap();
+        a.btw_edit.replace("只写在抽屉");
+        a.close_drawer();
+        assert!(a.has_unsent(&a.chat));
+    });
+    assert!(snapshot().unwrap().contains("只写在抽屉"));
+}
+
+#[test]
+fn deep_completed_turn_is_saved_on_next_tick_even_when_typing_continues() {
+    let (window,[pane,_])=setup();
+    let store=TestStore::install();
+    AUTO.with_borrow_mut(|a|a.window=window.0);
+    pane.inspect(|a|a.draft.replace("旧内容"));
+    start_write(true).unwrap();
+    completed();
+    pane.inspect(|a|a.draft.replace("新内容"));
+    changed();
+    finish_write().unwrap();
+    checkpoint().unwrap();
+    finish_write().unwrap();
+    let data=store.read();
+    let chat=&data.get("desks").arr()[0].get("panes").arr()[0].arr()[0];
+    assert_eq!(value(chat.get("draft"),"text"),"新内容");
+    pane.inspect(|a|a.draft.replace("未停笔"));
+    changed();
+    checkpoint().unwrap();
+    assert!(AUTO.with_borrow(|a|a.task.is_none()),"普通输入仍需等待停笔");
+}
+
+#[test]
+fn stage4_idle_notification_does_not_reencrypt_an_unchanged_workspace() {
+    let (_window,[pane,_])=setup();
+    let _store=TestStore::install();
+    pane.inspect(|a|a.draft.replace("没有新输入"));
+    start_write(false).unwrap();
+    finish_write().unwrap();
+    let n=next_write();
+    start_write(false).unwrap();
+    finish_write().unwrap();
+    assert_eq!(next_write(),n,"没有新内容时不应重写整个现场");
+    pane.inspect(|a|a.draft.replace("有新输入"));
+    start_write(false).unwrap();
+    finish_write().unwrap();
+    assert_eq!(next_write(),n+1);
+}
+
+#[test]
 fn closing_while_autosave_runs_does_not_lose_last_edits() {
     let (_window,[pane,_])=setup();
     let path=file();
@@ -297,6 +416,7 @@ fn closing_while_autosave_runs_does_not_lose_last_edits() {
     let chat=&j.get("desks").arr()[0].get("panes").arr()[0].arr()[0];
     assert_eq!(value(chat.get("draft"),"text"),"关窗前最后的草稿");
     fs::remove_file(path.with_extension("lock")).unwrap();
+    let _=fs::remove_file(path.with_extension("bak"));
     fs::remove_file(path).unwrap();
 }
 
@@ -317,6 +437,7 @@ fn encrypted_file_rejects_damage_and_stale_writers() {
     fs::write(&path,bytes).unwrap();
     assert!(Store::load(path.clone()).is_err());
     fs::remove_file(path.with_extension("lock")).unwrap();
+    let _=fs::remove_file(path.with_extension("bak"));
     fs::remove_file(path).unwrap();
 }
 
@@ -397,7 +518,7 @@ fn gemini_power_resume_and_approval_disconnect_restore_only_text_and_drafts() {
         power(PBT_APMSUSPEND);
         power(PBT_APMRESUMEAUTOMATIC);
         send(Event::Text("收到的片段\n".into()));
-        send(Event::Request(Request::local_approval("42","edit",true),Box::default()));
+        send(Event::Request(Request::local_approval("42","edit",true),Default::default()));
         pane.inspect(|a|{
             a.poll(a.hwnd);
             assert!(!a.chat.queued() && a.chat.has_spare());
@@ -434,6 +555,50 @@ fn gemini_power_resume_and_approval_disconnect_restore_only_text_and_drafts() {
 }
 
 #[test]
+fn reopen_before_running_keeps_inflight_out_of_composer() {
+    let (_window,[pane,_])=setup();
+    let (client,_events,receive)=crate::codex::Client::local_queue();
+    pane.inspect(|a|{
+        a.chat.client=Some(client);
+        a.draft.replace("in flight");
+        a.submit(a.hwnd);
+        assert!(receive().is_some());
+        let row=capture(a,&a.chat,true,&mut [1024;2],&mut 1024).unwrap();
+        let row=Json::parse(&row).unwrap();
+        assert_eq!(value(row.get("draft"),"text"),"");
+        assert_eq!(value(row.get("unsent"),"text"),"in flight");
+    });
+}
+
+#[test]
+fn reopen_subscribed_turn_never_replaces_new_typing_or_resends() {
+    for running in [false,true] {
+        for draft in ["","next draft"] {
+            let (window,[pane,_])=setup();
+            let (client,emit,receive)=crate::codex::Client::local_queue();
+            let row=pane.inspect(|a|{
+                a.chat.client=Some(client);
+                a.draft.replace("already sent");
+                a.submit(a.hwnd);
+                assert!(receive().is_some());
+                if running { emit.send(crate::codex::Event::Running).unwrap(); a.poll(a.hwnd); }
+                a.draft.replace(draft);
+                capture(a,&a.chat,true,&mut [1024;2],&mut 1024).unwrap()
+                    .replace(r#""subscription":null"#,r#""subscription":{"host":"test","session":8,"turn":9}"#)
+            });
+            drop(window);
+            let (_reopened,[pane,_])=setup();
+            pane.inspect(|a|{
+                install(a,&[Json::parse(&row).unwrap()]).unwrap();
+                assert_eq!(a.draft.text(),draft);
+                assert_eq!(a.chat.unsent.is_some(),!running);
+                assert!(!a.chat.has_spare());
+            });
+        }
+    }
+}
+
+#[test]
 fn unacknowledged_and_queued_messages_restore_as_manual_drafts_only() {
     let (window,[left,_])=setup();
     let (client,_emit,receive)=crate::codex::Client::local_queue();
@@ -441,7 +606,7 @@ fn unacknowledged_and_queued_messages_restore_as_manual_drafts_only() {
         a.chat.client=Some(client);
         a.draft.replace("正在初始化");
         a.submit(a.hwnd);
-        assert_eq!(receive().as_deref(),Some("正在初始化"));
+        assert_eq!(receive().as_deref().map(crate::dispatch::original),Some("正在初始化"));
         a.draft.replace("等候中");
         a.toggle_queue();
         assert!(a.chat.queued());
@@ -484,8 +649,8 @@ fn interrupted_first_claude_turn_cannot_silently_change_identity() {
     }
     pane.inspect(|a|{
         assert_eq!(a.chat.project().unwrap().id,id);
-        assert!(a.chat.disconnected && !a.chat.unread);
-        a.submit(a.hwnd);
+        assert!(!a.chat.disconnected && !a.chat.unread && !a.chat.cold);
+        assert!(a.chat.project().unwrap().resume && !a.chat.busy);
         assert_eq!(a.draft.text(),"不要丢失");
         assert!(!a.chat.claude.as_ref().unwrap().started());
     });
@@ -497,14 +662,14 @@ fn only_matching_workbench_rollouts_can_reopen() {
     let dir=Path::new("C:/example");
     let header=r#"{"type":"session_meta","payload":{"id":"one","cwd":"C:/example","originator":"deckline_workbench"}}"#;
     fs::write(&file,header).unwrap();
-    assert!(codex_history(dir,"one",&file).is_none());
+    assert!(codex_history(dir,"one",&file,Default::default()).is_none());
     let row=format!("{header}\n{}",r#"{"role":"user","content":"第一轮"}"#);
     fs::write(&file,&row).unwrap();
-    assert!(codex_history(dir,"one",&file).is_some());
-    assert!(codex_history(dir,"two",&file).is_none());
-    assert!(codex_history(Path::new("D:/elsewhere"),"one",&file).is_none());
+    assert!(codex_history(dir,"one",&file,Default::default()).is_some());
+    assert!(codex_history(dir,"two",&file,Default::default()).is_none());
+    assert!(codex_history(Path::new("D:/elsewhere"),"one",&file,Default::default()).is_none());
     fs::write(&file,row.replace("deckline_workbench","other")).unwrap();
-    assert!(codex_history(dir,"one",&file).is_none());
+    assert!(codex_history(dir,"one",&file,Default::default()).is_none());
     fs::remove_file(file).unwrap();
 }
 
@@ -550,4 +715,238 @@ fn missing_folders_are_skipped_unless_there_is_something_to_recover() {
     for row in [r#"{"spare":[{}]}"#,r#"{"reviews":[{"notes":[{}]}]}"#,r#"{"gemini":{"turns":[[]]}}"#,r#"{"waiting":true}"#] {
         assert!(needs_recovery(&data(row).get("desks").arr()[0]));
     }
+}
+
+#[test]
+fn general_slot_restores_its_own_tabs_and_drafts_apart_from_the_main_tree() {
+    let (window,[left,_])=setup();
+    let root=current().unwrap().dir.clone();
+    let general=crate::projects::general(&root);
+    left.inspect(|a|{ a.preset(); a.draft.replace("主草稿"); a.chat.marks.name="主会话".into(); });
+    panes::open(&general,Some(0)).unwrap();
+    let [g_left,g_right]=panes::visible().unwrap();
+    assert_ne!(g_left.hwnd,left.hwnd);
+    let first=g_left.inspect(|a|{
+        assert_eq!(a.directory,root);
+        assert_eq!(a.draft.text(),"");
+        a.draft.replace("通用草稿");
+        a.chat.marks.name="通用会话".into();
+        let first=a.sessions.active;
+        assert!(a.create_slot());
+        a.draft.replace("通用第二条");
+        first
+    });
+    g_right.inspect(|a|a.draft.replace("通用右栏"));
+    remember(g_left.hwnd,g_left.draft);
+    let data=snapshot().unwrap();
+    assert!(!general.exists());
+    drop(window);
+    let (_next,_)=setup();
+    restore(&Json::parse(&data).unwrap()).unwrap();
+    // 重启后仍停在通用对话，主工作树的会话与草稿各归各位。
+    assert_eq!(key(&current().unwrap().dir),key(&general));
+    let find=|dir:&Path|DESKS.with_borrow(|ds|ds.iter().find(|d|key(&d.dir)==key(dir)).cloned().unwrap());
+    let (g,m)=(find(&general),find(&root));
+    assert!(!Rc::ptr_eq(&g,&m));
+    g.panes[0].inspect(|a|{
+        assert_eq!(a.directory,root);
+        assert_ne!(a.sessions.active,first);
+        assert_eq!(a.draft.text(),"通用第二条");
+        assert_eq!(a.slot(first).marks.name,"通用会话");
+        assert_eq!(a.slot(first).draft,"通用草稿");
+    });
+    g.panes[1].inspect(|a|assert_eq!(a.draft.text(),"通用右栏"));
+    m.panes[0].inspect(|a|{
+        assert_eq!(a.directory,root);
+        assert_eq!(a.chat.marks.name,"主会话");
+        assert_eq!(a.draft.text(),"主草稿");
+        assert!((0..=a.sessions.others.len()).all(|i|a.slot(i).marks.name!="通用会话"));
+    });
+}
+
+// 规则 28：通用对话与主工作树共用实际目录，但 Codex/Claude 历史列表、关闭后的命名与归档按工作区身份各归各的，重启后仍分开；
+// 后台接回记录写实际目录和身份两项，只接回到身份对应的那组窗口。
+#[test]
+fn general_slot_history_names_and_owners_stay_apart_and_survive_restart() {
+    use crate::codex::{Client,Entry,Event};
+    let (window,[left,_])=setup();
+    let root=current().unwrap().dir.clone();
+    let general=crate::projects::general(&root);
+    panes::open(&general,Some(0)).unwrap();
+    let [g_left,_]=panes::visible().unwrap();
+    // 通用对话里发出的 Codex 会话（服务回 Ready）和 Claude 会话都登记归通用对话。
+    let (client,emit,_)=Client::local_queue();
+    g_left.inspect(|a|{ assert_eq!(a.space,general); a.chat.claude=None; a.chat.gemini=None; a.chat.client=Some(client); a.chat.busy=true; });
+    emit.send(Event::Ready { model:"m".into(),effort:"high".into(),id:"t-general".into(),path:Default::default() }).unwrap();
+    g_left.inspect(|a|{ a.poll(a.hwnd); assert_eq!(a.chat.id,"t-general"); a.chat.busy=false; });
+    restore::claim(&general,"Claude","c-general");
+    // 主工作树不登记，旧会话默认归主工作树。
+    restore::claim(&root,"Codex","t-main");
+    for (agent,id,main,side) in [("Codex","t-general",false,true),("Claude","c-general",false,true),("Codex","t-main",true,false),("Claude","c-old",true,false)] {
+        assert_eq!(restore::owns(&root,agent,id),main,"{agent} {id}");
+        assert_eq!(restore::owns(&general,agent,id),side,"{agent} {id}");
+    }
+    // 同一份按目录列出的 Codex 历史：两个槽位各自只看到自己的会话。
+    let rows=||["t-general","t-main"].map(|id|Entry { id:id.into(),title:id.into(),updated:1,path:Default::default(),model:String::new(),effort:String::new() }).to_vec();
+    let listed=|pane:Pane|{
+        let (client,emit,_)=Client::local_queue();
+        pane.inspect(|a|{ a.chat.claude=None; a.chat.gemini=None; a.chat.client=Some(client); a.chat.id.clear(); a.chat.menu=true; a.chat.listing=true; });
+        emit.send(Event::Listed(rows())).unwrap();
+        pane.inspect(|a|{ a.poll(a.hwnd); a.chat.entries.iter().map(|e|e.id.clone()).collect::<Vec<_>>() })
+    };
+    assert_eq!(listed(g_left),["t-general"]);
+    assert_eq!(listed(left),["t-main"]);
+    // 关闭后的命名、归档按身份记，另一个槽位看不到。
+    g_left.inspect(|a|{
+        a.chat.id="t-general".into();
+        a.chat.marks.name="通用命名".into();
+        a.chat.marks.archived=true;
+        restore::remember_closed(&a.space,&a.chat);
+    });
+    assert_eq!(restore::marks(&general,"Codex","t-general").name,"通用命名");
+    assert!(restore::marks(&root,"Codex","t-general").name.is_empty());
+    assert_eq!(restore::title(&root,"Codex","t-general","原标题"),"原标题");
+    // 后台接回记录：身份找到通用对话这组窗口，实际目录必须是它的主仓库根；旧格式按目录找主工作树。
+    let parked=|dir:&Path,space:Option<&Path>|{
+        let space=space.map_or(String::new(),|s|format!(r#","space":{}"#,crate::json::quote(&key(s))));
+        Json::parse(&format!(r#"{{"dir":{}{space}}}"#,crate::json::quote(&key(dir)))).unwrap()
+    };
+    let desk=|v:&Json|relay::desk_of(v).map(|d|key(&d.dir));
+    assert_eq!(desk(&parked(&root,Some(&general))),Some(key(&general)));
+    assert_eq!(desk(&parked(&root,Some(&root))),Some(key(&root)));
+    assert_eq!(desk(&parked(&root,None)),Some(key(&root)));
+    assert_eq!(desk(&parked(&general,Some(&general))),None,"虚拟路径不能当实际目录");
+    assert_eq!(desk(&parked(Path::new("C:/elsewhere"),Some(&general))),None,"实际目录与身份不符");
+    // 重启后归属和命名仍分开。
+    let data=snapshot().unwrap();
+    drop(window);
+    let (_next,_)=setup();
+    restore(&Json::parse(&data).unwrap()).unwrap();
+    assert!(restore::owns(&general,"Codex","t-general") && !restore::owns(&root,"Codex","t-general"));
+    assert!(restore::owns(&general,"Claude","c-general") && !restore::owns(&root,"Claude","c-general"));
+    assert_eq!(restore::marks(&general,"Codex","t-general").name,"通用命名");
+    assert!(restore::marks(&root,"Codex","t-general").name.is_empty());
+}
+
+// 规则 28：早于归属登记的旧快照里，保存在通用对话这组窗口的会话补登记；已有登记不改，主工作树不登记，无证据的不猜。
+#[test]
+fn old_snapshots_adopt_sessions_saved_in_the_general_slot_without_overriding_claims() {
+    let root=std::env::temp_dir().join("deckline-adopt-repo");
+    let general=crate::projects::general(&root);
+    OWNERS.with_borrow_mut(|m|{ m.clear(); m.insert(session_tag("Codex","t-moved"),key(&root.join("other"))); });
+    let desk=|dir:&Path,rows:&str|format!(r#"{{"dir":{},"panes":[[{rows}],[]]}}"#,crate::json::quote(&dir.to_string_lossy()));
+    let old=format!(r#"{{"desks":[{},{}]}}"#,
+        desk(&general,r#"{"id":"t-old"},{"id":"c-old","claude":true},{"id":"","claude":true},{"id":"t-moved"}"#),
+        desk(&root,r#"{"id":"t-main"}"#));
+    let j=Json::parse(&old).unwrap();
+    for d in j.get("desks").arr() { adopt(d); }
+    assert!(owns(&general,"Codex","t-old") && !owns(&root,"Codex","t-old"));
+    assert!(owns(&general,"Claude","c-old") && !owns(&root,"Claude","c-old"));
+    assert!(owns(&root,"Codex","t-main") && !owns(&general,"Codex","t-main"),"主工作树的会话不登记");
+    assert!(!owns(&general,"Codex","t-moved"),"已有登记不被覆盖");
+    assert!(owns(&root,"Codex","t-unknown") && !owns(&general,"Codex","t-unknown"),"无证据的旧会话仍归主工作树");
+    OWNERS.with_borrow_mut(|m|m.clear());
+}
+
+// 规则 28：Gemini 的会话编号在内层存档。补登记按内层编号，外层编号为空或另有值都不作数；已确认的登记不被覆盖。
+#[test]
+fn gemini_sessions_are_adopted_by_their_inner_archive_id_without_overriding_claims() {
+    let root=std::env::temp_dir().join("deckline-adopt-gemini");
+    let general=crate::projects::general(&root);
+    OWNERS.with_borrow_mut(|m|{ m.clear(); m.insert(session_tag("Gemini","g-claimed"),key(&root)); });
+    let rows=r#"{"id":"","gemini":{"id":"g-inner","turns":[]}},{"id":"outer-wrong","gemini":{"id":"g-other","turns":[]}},{"id":"x","gemini":{"id":"g-claimed","turns":[]}},{"id":"y","gemini":{"id":"","turns":[]}}"#;
+    let old=format!(r#"{{"dir":{},"panes":[[{rows}],[]]}}"#,crate::json::quote(&general.to_string_lossy()));
+    adopt(&Json::parse(&old).unwrap());
+    assert!(owns(&general,"Gemini","g-inner") && !owns(&root,"Gemini","g-inner"),"外层编号为空时按内层登记");
+    assert!(owns(&general,"Gemini","g-other"),"外层另有值时仍按内层登记");
+    assert!(owns(&root,"Gemini","outer-wrong") && !owns(&general,"Gemini","outer-wrong"),"外层编号不被当作 Gemini 编号");
+    assert!(owns(&root,"Gemini","g-claimed") && !owns(&general,"Gemini","g-claimed"),"已确认的登记不被覆盖");
+    assert!(!owns(&general,"Gemini","y") && !owns(&general,"Gemini",""),"内层没有编号的不猜");
+    OWNERS.with_borrow_mut(|m|m.clear());
+}
+
+// 07：Claude/Codex 成员轮次标记随现场保存，重启后按轮次改写、交给重建过程；Gemini 与临时对话不另存。
+#[test]
+fn member_turn_marks_survive_restart_and_are_rewritten_by_turn() {
+    let (window,[left,_])=setup();
+    left.inspect(|a|{
+        a.chat.claude=None; a.chat.gemini=None; a.chat.id="t-member".into();
+        restore::note_turn(&a.chat,41,0,"第 1/2 步已收到回复 · 尚未交接 · 用时 1.0s","");
+        restore::note_turn(&a.chat,42,1,"第 1/2 步已收到回复 · 尚未交接 · 用时 2.0s","");
+        // 同一轮再写一次只留最后一条。
+        restore::note_turn(&a.chat,42,1,"第 1/2 步已收到回复 · 尚未交接 · 用时 2.5s","");
+        a.chat.temporary=true;
+        restore::note_turn(&a.chat,43,2,"临时对话不保存","");
+        a.chat.temporary=false;
+    });
+    assert_eq!(restore::turn_notes("Codex","t-member").len(),2);
+    let data=snapshot().unwrap();
+    drop(window);
+    let (_next,[left,_])=setup();
+    restore(&Json::parse(&data).unwrap()).unwrap();
+    let notes=restore::turn_notes("Codex","t-member");
+    assert_eq!(notes.get(&1).map(String::as_str),Some("第 1/2 步已收到回复 · 尚未交接 · 用时 2.5s"));
+    left.inspect(|a|{
+        a.chat.claude=None; a.chat.gemini=None; a.chat.id="t-member".into();
+        let change=|t:&str|crate::window::chat::retag_received(t,1,2,crate::window::chat::Retag::Handed);
+        // 只改第 41 轮那一条，第 42 轮同步号的标记不动。
+        let (ordinal,hit,text)=restore::retouch_note(&a.chat,41,change).unwrap();
+        assert!(ordinal==0 && hit && text=="第 1/2 步已交接 · 用时 1.0s");
+        assert!(restore::retouch_note(&a.chat,99,change).is_none(),"没有这一轮时不猜");
+    });
+    let notes=restore::turn_notes("Codex","t-member");
+    assert_eq!(notes[&0],"第 1/2 步已交接 · 用时 1.0s");
+    assert!(notes[&1].contains("尚未交接"));
+}
+
+// 规则 11、14–17：快照恢复时顺便问草稿保持 BTW 身份：主输入框只恢复主草稿，BTW 文字单独保存，打开 BTW 抽屉时回到 BTW 输入框。
+#[test]
+fn restored_btw_drafts_keep_their_identity_and_never_become_main_drafts() {
+    let saved={
+        let (_window,[left,_])=setup();
+        let store=TestStore::install();
+        left.inspect(|a|{
+            a.chat.busy=true;
+            a.chat.redirect=Some(true);
+            a.draft.replace("主草稿");
+            a.set_mode(super::super::super::steer::Mode::Btw);
+            a.draft.replace("框里没发的顺便问");
+            a.chat.btw_draft="更早的顺便问".into();
+        });
+        store.overwrite();
+        let j=store.read();
+        left.inspect(|a|a.chat.busy=false);
+        j
+    };
+    let slot=saved.get("desks").arr().iter().flat_map(|d|d.get("panes").arr()).flat_map(Json::arr).find(|v|value(v,"btw").contains("顺便问")).cloned().unwrap();
+    assert_eq!(value(slot.get("draft"),"text"),"主草稿");
+    assert!(slot.get("spare").arr().iter().all(|d|!value(d,"text").contains("顺便问")));
+    let (_window,[left,_])=setup();
+    restore(&saved).unwrap();
+    left.inspect(|a|{
+        let n=(0..=a.sessions.others.len()).find(|&n|a.slot(n).btw_draft.contains("顺便问")).unwrap();
+        a.select_slot(n);
+        assert_eq!(a.draft.text(),"主草稿");
+        assert!(!a.chat.compose.btw && a.chat.spare.iter().all(|d|!d.0.contains("顺便问")));
+        assert!(a.chat.btw_draft.contains("框里没发的顺便问") && a.chat.btw_draft.contains("更早的顺便问"));
+        a.open_btw_panel(None,false);
+        assert!(a.btw[&a.chat.key].draft.contains("框里没发的顺便问"));
+        assert!(!a.chat.busy && a.chat.client.is_none());
+    });
+}
+
+/// 阶段 1 第四轮 #4：单独落盘的目录索引比工作现场新时，旧现场里已收进列表或已删除的会话页签不再装回，其余照常。
+#[test]
+fn a_newer_index_drops_tabs_that_were_closed_into_the_list_or_deleted() {
+    catalog::reset();
+    let space=Path::new("C:/example");
+    catalog::insert_for_test(space,0,"Codex","closed-one","关了",1,"{}");
+    catalog::insert_for_test(space,0,"Claude","deleted-one","删了",1,"{}");
+    catalog::delete(space,"Claude","deleted-one","").unwrap();
+    let j=Json::parse(r#"{"selected":"C:/example","desks":[{"dir":"C:/example","panes":[[{"id":"closed-one"},{"id":"keep"},{"id":"deleted-one","claude":true},{"id":"closed-one","claude":true}],[]]}]}"#).unwrap();
+    let out=superseded_removed(&j);
+    let rows=out.get("desks").arr()[0].get("panes").arr()[0].arr().iter().map(|v|value(v,"id").to_owned()).collect::<Vec<_>>();
+    assert_eq!(rows,["keep","closed-one"],"只去掉同一 AI、同一编号的会话");
+    assert_eq!(value(&out,"selected"),"C:/example","其余字段原样保留");
+    catalog::reset();
 }

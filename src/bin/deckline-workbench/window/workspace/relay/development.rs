@@ -26,6 +26,23 @@ impl Development {
         Ok(Self { target:file::Target::select(root,path)?,pending:None,writes:0,revised:false,incomplete:None,writing:None })
     }
 
+    // 仅驻留同一后台。接回时重新核对文件身份和原文，重新生成审批，绝不恢复写线程。
+    pub(super) fn park(&self)->String {
+        let edit=self.pending.as_ref().map_or("null".into(),|e|quote(&format!("EDIT resume\n<<<\n{}\n===\n{}\n>>>",e.old,e.new)));
+        format!("[{},{},{},{},{}]",self.target.checkpoint(),self.writes,self.revised,self.incomplete.is_some(),edit)
+    }
+    pub(super) fn resume(root:&Path,v:&Json)->Option<Self> {
+        let [target,count,revised,incomplete,edit]=v.arr() else { return None };
+        let [path,canonical,before]=target.arr() else { return None };
+        let mut d=Self::select(root,path.str()?.into()).ok()?;
+        if !d.target.same(Path::new(canonical.str()?),before.str()?) { return None }
+        d.writes=count.u64() as usize;
+        d.revised=revised.bool();
+        if incomplete.bool() { d.incomplete=Some(crate::language::tr("复核未完成，请核对文件","Review incomplete. Check the file.")); }
+        if let Some(raw)=edit.str() { d.pending=Some(d.target.parse(raw,"resume").ok()?); }
+        Some(d)
+    }
+
     pub fn message(&self,j:&Job,display:bool)->String {
         let name=self.target.name();
         let step=j.step.title();
@@ -41,7 +58,11 @@ impl Development {
                 text.push_str(&format!("\n你是执行者，先读取 {name}。工作台展示差异，由用户确认，工作台负责写入。只提一处连续整行替换，选择能唯一匹配的最小原文，保留缩进。只输出如下格式，禁止代码围栏、解释及省略号。若不能改请说明原因。\nEDIT {token}\n<<<\n原文整行\n===\n替换后的整行\n>>>"));
             }
             Step::Review=>text.push_str(&format!("你是独立复核者，重新读取 {name}，用工作台回读的差异对照实际文件和验收标准。只需读取目标文件，不做无关探测。首行只写 PASS 或 RECHECK，下一行写依据、未测项及需要修正的问题。")),
-            Step::Report=>text.push_str("你是原发起人，向用户汇总实际写入、独立复核结论、证据和未测试项目。复核未通过时明确说未通过。"),
+            Step::Report=>{
+                text.push_str("你是原发起人，向用户汇总实际写入、独立复核结论、证据和未测试项目。复核未通过时明确说未通过。");
+                // 规则 7：只给汇总这一步加精简排版引导，编辑与复核的固定格式不动。
+                text.push_str(crate::protocol::STYLE_GUIDE);
+            }
             Step::Clarify=>text.push_str("你是发起人，只答复已有技术事实，不代替用户做决定。"),
         }
         j.instructions(&mut text);
@@ -51,11 +72,11 @@ impl Development {
     pub fn preview(&self,j:&Job)->History {
         let edit=self.pending.as_ref().unwrap();
         let mut h=History::default();
-        h.line(Kind::Heading,&format!("{} 提议修改   ·   等你确认",j.current().seat()));
-        h.line(Kind::Label,&format!("任务 {}   ·   {}",j.id,j.subject()));
-        h.line(Kind::Text,&format!("{} 发起   →   {} 执行   →   {} 复核",j.people[0].seat(),j.people[1].seat(),j.people[2].seat()));
+        h.line(Kind::Heading,&format!("{} 提议修改 · 等你确认",j.current().seat()));
+        h.line(Kind::Label,&format!("任务 {} · {}",j.id,j.subject()));
+        h.line(Kind::Text,&format!("{} 发起 → {} 执行 → {} 复核",j.people[0].seat(),j.people[1].seat(),j.people[2].seat()));
         h.line(Kind::Code,&self.target.path.display().to_string());
-        h.line(Kind::Label,&format!("第 {} 行起   ·   仅替换下列内容，拒绝会结束接力",edit.line));
+        h.line(Kind::Label,&format!("第 {} 行起 · 仅替换下列内容，拒绝会结束接力",edit.line));
         for (kind,sign,block) in [(Kind::Remove,"−",&edit.old),(Kind::Add,"+",&edit.new)] {
             for line in block.split('\n') { h.line(kind,&format!("{sign}  {line}")); }
         }
@@ -70,7 +91,7 @@ impl Job {
     }
 
     pub(super) fn wait_label(&self)->&'static str {
-        if self.development.as_ref().is_some_and(|d|d.pending.is_some()) { "等你审批" } else { "等你回答" }
+        chat::waiting(self.development.as_ref().is_some_and(|d|d.pending.is_some()))
     }
 
     pub(super) fn incomplete_review(&mut self,reason:&'static str)->bool {
@@ -93,7 +114,7 @@ impl Job {
                 dev.target.parse(reply,&token).map(|edit|{
                     dev.pending=Some(edit);
                     self.state=State::Waiting(next_key());
-                    *self.log.last_mut().unwrap()=format!("{}   {actor} · 等你审批",self.step.title());
+                    *self.log.last_mut().unwrap()=format!("{} · {actor} · 等你审批",self.step.title());
                 })
             }
             Step::Review=>{
@@ -106,7 +127,7 @@ impl Job {
                         let retry=verdict=="RECHECK" && !dev.revised;
                         if !retry && verdict=="RECHECK" { dev.incomplete=Some("文件已改，返工后复核仍未通过"); }
                         let status=if retry { "退回原执行者" } else if verdict=="PASS" { "通过" } else { "仍未通过，请人工核对" };
-                        *self.log.last_mut().unwrap()=format!("复核   {actor} · {status}");
+                        *self.log.last_mut().unwrap()=format!("复核 · {actor} · {status}");
                         self.answers.push((format!("{actor} 独立复核 · {status}"),reply.into()));
                         self.step=if retry { dev.revised=true; Step::Revise } else { Step::Report };
                         self.state=State::Ready;
@@ -143,7 +164,7 @@ impl Job {
         }).map_err(|_|"无法开始写入，文件未修改")?;
         self.development.as_mut().unwrap().writing=Some(write);
         self.state=State::Writing;
-        *self.log.last_mut().unwrap()=format!("{}   {actor} · 已确认，正在写入",self.step.title());
+        *self.log.last_mut().unwrap()=format!("{} · {actor} · 已确认，正在写入",self.step.title());
         Ok(())
     }
 
@@ -153,7 +174,7 @@ impl Job {
         if dev.writing.as_ref().is_some_and(|w|!w.is_finished()) { return Ok(()) }
         dev.target=dev.writing.take().ok_or("未找到写入记录")?.join().map_err(|_|"写入中断，请核对目标文件")??;
         dev.writes+=1;
-        *self.log.last_mut().unwrap()=format!("{}   {actor} · 已写入并回读 · 第 {} 次",self.step.title(),dev.writes);
+        *self.log.last_mut().unwrap()=format!("{} · {actor} · 已写入并回读 · 第 {} 次",self.step.title(),dev.writes);
         self.step=Step::Review;
         self.state=State::Ready;
         Ok(())

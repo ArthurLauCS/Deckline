@@ -19,7 +19,7 @@ fn sent_paste_preserves_prompts_blank_lines_unicode_and_replay() {
     app.chat.client=Some(client);
     app.reader=Reader::new(History::default());
     app.submit(hwnd);
-    assert_eq!(receive().as_deref(),Some(display.as_str()));
+    assert_eq!(receive().as_deref().map(crate::dispatch::original),Some(display.as_str()));
     emit.send(crate::codex::Event::Running).unwrap();
     app.poll(hwnd);
     assert!(app.draft.text().is_empty());
@@ -40,7 +40,7 @@ fn sent_paste_preserves_prompts_blank_lines_unicode_and_replay() {
     send(crate::codex::Event::Done);
     while session.next().is_ok() {}
     let restored=crate::gemini::Session::load(&crate::json::Json::parse(&session.snapshot()).unwrap()).unwrap();
-    let history=restored.history(&app.directory);
+    let history=crate::history::History::gemini(&restored,&app.directory);
     assert!(history.outputs.values().any(|o|o.original()==Some(display.as_str())));
     drop(app);
     unsafe { DestroyWindow(hwnd).unwrap(); }
@@ -155,6 +155,30 @@ fn inline_blocks_preserve_position_selection_and_session() {
 }
 
 #[test]
+fn queue_preview_keeps_attachments_and_new_typing_separate() {
+    let hwnd=create().unwrap();
+    let mut app=App::new(hwnd).unwrap();
+    app.switch(true);
+    app.chat.busy=true;
+    let image=std::thread::spawn(||decode("queued.png".into(),solid())).join().unwrap().unwrap();
+    app.files.add(vec![image,Item::File("sample.txt".into(),"file contents".into())]).unwrap();
+    app.draft.replace("queued");
+    app.toggle_queue();
+    assert!(app.chat.queue_summary().unwrap().contains('2'));
+    app.draft.replace("still editing");
+    app.view_queue();
+    let history=&app.files.reader.as_ref().unwrap().history;
+    assert_eq!(history.images.len(),1);
+    assert!(history.rows.iter().any(|r|r.text=="file contents"));
+    app.draw(hwnd).unwrap();
+    app.toggle_queue();
+    assert_eq!(app.draft.text(),"still editing");
+    assert_eq!(app.chat.spare.front().unwrap().1.count(),2);
+    drop(app);
+    unsafe { DestroyWindow(hwnd).unwrap(); }
+}
+
+#[test]
 fn saved_image_and_text_restore_without_reading_external_files() {
     let hwnd=create().unwrap();
     let mut app=App::new(hwnd).unwrap();
@@ -172,6 +196,31 @@ fn saved_image_and_text_restore_without_reading_external_files() {
         unsafe { CoUninitialize(); }
     } else { panic!() }
     drop(app);
+    unsafe { DestroyWindow(hwnd).unwrap(); }
+}
+
+#[test]
+fn mixed_selection_keeps_supported_files_and_reports_skips() {
+    let root=crate::config::TempDir(crate::config::temp_path());
+    std::fs::create_dir_all(&root.0).unwrap();
+    let good=root.0.join("ok.txt");
+    let bad=root.0.join("bad.bin");
+    std::fs::write(&good,"sample").unwrap();
+    std::fs::write(&bad,[0u8,1,0]).unwrap();
+    let hwnd=create().unwrap();
+    let mut a=App::new(hwnd).unwrap();
+    a.switch(true);
+    a.attach(hwnd,vec![bad,good]).unwrap();
+    let start=Instant::now();
+    while a.files.incoming.is_some() {
+        assert!(start.elapsed()<Duration::from_secs(5));
+        a.poll_files();
+        std::thread::yield_now();
+    }
+    assert_eq!(a.files.items.len(),1);
+    assert!(a.info.contains('1'));
+    assert!(a.files.prepare("").unwrap().0.text.contains("sample"));
+    drop(a);
     unsafe { DestroyWindow(hwnd).unwrap(); }
 }
 
@@ -227,7 +276,7 @@ fn live_gemini_picture_and_read() {
             let session=a.chat.gemini.as_ref().unwrap();
             assert!(session.usage().1>0);
             let saved=crate::json::Json::parse(&session.snapshot()).unwrap();
-            let h=crate::gemini::Session::load(&saved).unwrap().history(&dir);
+            let h=crate::history::History::gemini(&crate::gemini::Session::load(&saved).unwrap(),&dir);
             assert_eq!(h.images.len(),1);
             assert_eq!(h.questions.len(),2);
             assert!(h.rows.iter().filter(|r|r.text.contains("秒") && r.text.contains("完成")).count()>=2);
@@ -377,4 +426,51 @@ fn live_picture_and_text() {
     }
     client.shutdown();
     assert!(output.contains('红') && output.contains("57291"),"{output}");
+}
+
+#[test]
+fn multi_attachment_bar_keeps_regions_apart_and_blank_clicks_harmless() {
+    let hwnd=create().unwrap();
+    let mut app=App::new(hwnd).unwrap();
+    app.switch(true);
+    app.paste_text("第一段".repeat(400)).unwrap();
+    app.paste_text("第二段".repeat(400)).unwrap();
+    assert_eq!(app.files.items.len(),2);
+    for w in [560.,700.,1130.] {
+        let (top,second)=app.files.rows();
+        let second=second.unwrap();
+        // 按钮行与「清空全部」行不重叠，都在附件条内且留有底边距。
+        assert!(top+28.<=second && second+28.<=app.file_bar()-6.);
+        let controls=app.files.controls(w);
+        for (i,a) in controls.iter().enumerate() {
+            for b in &controls[i+1..] {
+                let apart=a[0]+a[2]<=b[0] || b[0]+b[2]<=a[0] || a[1]+a[3]<=b[1] || b[1]+b[3]<=a[1];
+                assert!(apart,"{w} {a:?} {b:?}");
+            }
+        }
+        for (_,x,span) in app.files.slots(w) { assert!(x>=app.files.content_left(w) && x+span<=w-222.); }
+        // 移除按钮上方、清空按钮之间的空白都不会删掉附件。
+        app.file_action(w-50.,1.,w);
+        app.file_action(w-130.,second+10.,w);
+        // 紧贴移除按钮四边外侧的点（含原先多算的上 2、下 2、右缘）都不删除。
+        for (x,y) in [(w-50.,top-1.),(w-50.,top-0.5),(w-50.,top+28.),(w-50.,top+29.),(w-16.,top+10.),(w-93.,top+10.),(w-50.,second-1.)] {
+            assert_ne!(app.files.hit(w,x,y),Some(super::preview::Hit::Remove),"{w} {x} {y}");
+            app.file_action(x,y,w);
+            assert_eq!(app.files.items.len(),2,"{w} {x} {y}");
+        }
+        // 绘制矩形的四角内侧都算命中，与悬停反馈同一份矩形。
+        for (x,y) in [(w-92.,top),(w-16.1,top+27.9)] { assert_eq!(app.files.hit(w,x,y),Some(super::preview::Hit::Remove)); }
+        assert!(controls.contains(&[w-92.,top,76.,28.]));
+        // 窄栏缩略图让位给文字：说明区至少 120 DIP。
+        let thumb=super::preview::thumb_room(w);
+        assert!(w-222.-(if thumb>0. { 72.+thumb } else { 62. })>=120.,"{w}");
+    }
+    let (top,_)=app.files.rows();
+    app.file_action(448.-54.,top+10.,448.);
+    assert_eq!(app.files.items.len(),1);
+    app.paste_text("第三段".repeat(400)).unwrap();
+    app.file_action(600.,app.files.rows().1.unwrap()+10.,640.);
+    assert!(app.files.empty());
+    drop(app);
+    unsafe { DestroyWindow(hwnd).unwrap(); }
 }

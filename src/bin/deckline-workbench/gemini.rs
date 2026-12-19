@@ -1,8 +1,10 @@
 //! 通过本机 Antigravity 直连 Gemini，按项目和会话编号恢复。
-use crate::{codex::Event,history::{History,Kind},json::{Json,quote},projects::key};
+use crate::{codex::Event,protocol::Record,json::{Json,quote},projects::key};
 mod progress;
 mod receipt;
 mod archive;
+#[cfg(test)]
+pub use archive::display_note;
 pub(crate) mod gate;
 pub use gate::Access;
 pub(crate) mod acp;
@@ -23,7 +25,7 @@ fn local_name(tree:&str,file:&Path)->String {
 }
 
 fn field<'a>(v:&'a Json,k:&str)->&'a str { v.get(k).str().unwrap_or("") }
-fn valid(id:&str)->bool {
+pub(crate) fn valid(id:&str)->bool {
     id.len()==36 && id.bytes().enumerate().all(|(n,b)|if matches!(n,8|13|18|23) { b==b'-' } else { b.is_ascii_hexdigit() })
 }
 
@@ -35,13 +37,14 @@ struct Link {
 
 enum Update {
     Progress(Event),
-    Configured(Link,Settings), Submitted(String), Operation(usize,Tool,crate::history::operation::Operation), Completed,
+    Configured(Link,Settings), Submitted(String), Operation(usize,Tool,crate::operation::Operation), Completed,
 }
 
 #[derive(Default)]
 pub struct Session {
-    pub dispatch:Option<crate::dispatch::Endpoint>,
+    dispatch:Option<crate::dispatch::Endpoint>,
     native:acp::Native,
+    guard_id:String,
     link:Link,
     archive:archive::Archive,
     receipts:std::collections::BTreeMap<usize,receipt::Receipt>,
@@ -53,6 +56,21 @@ pub struct Session {
 }
 
 impl Session {
+    pub fn prepare_guard(&mut self)->&str {
+        self.guard_id=gate::scope().unwrap_or_default();
+        &self.guard_id
+    }
+
+    pub fn dispatch_endpoint(&mut self)->Option<&crate::dispatch::Endpoint> {
+        if self.dispatch.is_none() { self.dispatch=crate::dispatch::Endpoint::new(); }
+        self.dispatch.as_ref()
+    }
+
+    pub fn btw()->Self {
+        let mut session=Self::direct();
+        session.native.btw=true;
+        session
+    }
     pub fn direct()->Self { Self::with_access(Access::Read) }
     pub fn with_access(access:Access)->Self {
         let mut s=Self::default();
@@ -72,7 +90,7 @@ impl Session {
     pub fn permission_key(&self)->Option<String> {
         Some(format!("{}/{}",self.native.access.tag(),self.native.scope))
     }
-    pub fn reply(&self,r:Arc<crate::codex::Request>,choice:crate::codex::Reply)->bool {
+    pub fn reply(&self,r:crate::codex::RequestKey,choice:crate::codex::Reply)->bool {
         self.native.reply(r,choice)
     }
     pub fn shutdown(&mut self,limit:Instant) {
@@ -83,6 +101,8 @@ impl Session {
     pub fn settings(&self)->Settings {
         if self.settings.model.is_empty() { Settings { model:MODEL.into(),effort:String::new() } } else { self.settings.clone() }
     }
+    /// 各轮问答原文（没有服务编号的本地问答按它算固定的本地编号）。
+    pub fn texts(&self)->impl Iterator<Item=(&str,&str)> { self.turns.iter().map(|(q,a,_)|(q.as_str(),a.as_str())) }
     pub fn usage(&self)->(usize,usize) { (self.turns.len(),self.turns.iter().map(|(_,_,calls)|calls.len()).sum()) }
 
     fn append(&mut self,q:String,a:String,tools:Vec<Tool>) {
@@ -93,9 +113,9 @@ impl Session {
     }
 
     #[cfg(test)]
-    pub fn snapshot(&self)->String { let mut budget=usize::MAX; self.save_with_budget(&mut budget) }
+    pub fn snapshot(&self)->String { let mut budget=[usize::MAX;2]; self.save_with_budget(&mut budget) }
 
-    pub fn save_with_budget(&self,budget:&mut usize)->String {
+    pub fn save_with_budget(&self,budget:&mut [usize;2])->String {
         let n=&self.native;
         format!(r#"{{"id":{},"tree":{},"turns":[{}],"transport":"acp","access":{},"scope":{},"inflight":{},"receipts":[{}]{}{}{}}}"#,
             quote(&self.link.id),quote(&self.link.tree),self.encoded,quote(n.access.tag()),quote(&n.scope),quote(&n.inflight),
@@ -144,23 +164,10 @@ impl Session {
         Some(())
     }
 
-    pub fn history(&self,dir:&Path)->History {
-        let mut h=History::default();
-        {
-            let access=self.access();
-            h.line(Kind::Heading,&format!("Gemini   /   {}",access.label()));
-            h.line(Kind::Text,match access {
-                Access::Read=>"允许 Gemini 读取项目文件。工具钩子会阻止写入和命令。点顶部权限可切换为改动前询问。",
-                Access::Review=>"读取项目文件沿用本机检查。修改文件或运行命令前逐次确认，命令可能访问项目外的文件和网络。",
-                Access::Full=>"仅此会话可直接执行命令、联网和修改项目内外文件。点顶部权限可切回只读或改动前询问。",
-            });
-        }
-        h.line(Kind::Label,&format!("工作目录    ·    {}",dir.display()));
-        h.welcome=self.turns.is_empty() && self.id().is_empty();
+    pub fn replay(&self,mut emit:impl FnMut(Record)) {
         for (i,(q,a,tools)) in self.turns.iter().enumerate() {
-            self.replay(&mut h,i,q,a,tools);
+            self.replay_turn(&mut emit,i,q,a,tools);
         }
-        h
     }
 
     #[cfg(test)]
@@ -229,7 +236,7 @@ impl Session {
             }
             Update::Completed=>Event::FinalText(self.end_native(None)),
             Update::Progress(e)=>{
-                if matches!(e,Event::Stopped|Event::Done|Event::Failed(_)) { self.archive.staged.clear(); }
+                if matches!(e,Event::Stopped|Event::Done|Event::Failed(_)) { self.rx=None; self.archive.staged.clear(); }
                 if let Event::Text(chunk)=&e && !self.native.inflight.is_empty() { self.native.answer+=chunk; }
                 match &e {
                     Event::Stopped=>{ self.end_native(Some("本轮已停止")); }

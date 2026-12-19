@@ -1,4 +1,4 @@
-//! 派单记录只存项目内的栏、单调递增的会话号和当次正文。重启不会重建任务或自动发送。
+//! 派单记录只存项目内的栏、单调递增的会话号和当次正文。历史记录本身不授予自动发送权限。
 use super::*;
 
 pub(super) struct Answer {
@@ -16,11 +16,22 @@ pub(super) struct Record {
     pub parallel:bool,
     pub ended:u64,
     pub summary:String,
+    /// 并行协作里真正回传给发起人的分支序号。None 为旧记录，按是否有回复判断。
+    pub handed:Option<Vec<usize>>,
 }
 
 pub(super) type Entry=Rc<RefCell<Record>>;
 
 impl Record {
+    /// 第 peer 位成员的回复是否真正交给了发起人。并行时只有被合并或被选中、且发起会话确认接收的才算；超过 64 KB 的一律不算。
+    /// 旧的并行存档没有交接名单，无法确定交出的是哪一份，返回 None，不按长度猜测。
+    pub(super) fn handed(&self,peer:usize)->Option<bool> {
+        let Some(a)=self.answers.get(peer) else { return Some(false) };
+        if a.text.is_empty() || a.text.len()>chat::MAX_HANDOFF { return Some(false) }
+        if !self.parallel { return Some(true) }
+        self.handed.as_ref().map(|list|list.contains(&peer))
+    }
+
     pub(super) fn context(&self,answer:&Answer)->String {
         // 给下一次提问留空间，长答复保留开头结论和结尾待办。
         fn excerpt(text:&str)->String {
@@ -39,12 +50,14 @@ impl Record {
             answers.push(Answer { side:side.u64() as usize,number:n.u64().try_into().ok()?,agent:agent.str()?.into(),text:text.str()?.into() });
         }
         Some(Rc::new(RefCell::new(Self { id:v.get("id").str()?.into(),task:v.get("task").str()?.into(),answers,
-            ended:v.get("ended").u64(),parallel:v.get("parallel").bool(),delivered:v.get("delivered").bool(),summary:v.get("summary").str().unwrap_or_default().into() })))
+            ended:v.get("ended").u64(),parallel:v.get("parallel").bool(),delivered:v.get("delivered").bool(),summary:v.get("summary").str().unwrap_or_default().into(),
+            handed:matches!(v.get("handed"),Json::Arr(_)).then(||v.get("handed").arr().iter().map(|n|n.u64() as usize).collect()) })))
     }
 
     pub(super) fn save(&self)->String {
         let answers=self.answers.iter().map(|a|format!("[{},{},{},{}]",a.side,a.number,quote(&a.agent),quote(&a.text))).collect::<Vec<_>>().join(",");
-        format!(r#"{{"id":{},"task":{},"answers":[{answers}],"ended":{},"parallel":{},"delivered":{},"summary":{}}}"#,quote(&self.id),quote(&self.task),self.ended,self.parallel,self.delivered,quote(&self.summary))
+        let handed=self.handed.as_ref().map_or(String::new(),|list|format!(r#","handed":[{}]"#,list.iter().map(usize::to_string).collect::<Vec<_>>().join(",")));
+        format!(r#"{{"id":{},"task":{},"answers":[{answers}],"ended":{},"parallel":{},"delivered":{},"summary":{}{handed}}}"#,quote(&self.id),quote(&self.task),self.ended,self.parallel,self.delivered,quote(&self.summary))
     }
 }
 
@@ -52,7 +65,7 @@ impl Ticket {
     pub(super) fn track(&mut self,job:&Shared) {
         let mut j=job.borrow_mut();
         let answers=j.people[1..].iter().map(|a|Answer {side:a.side,number:a.number,agent:a.agent.into(),text:String::new()}).collect();
-        let entry=Rc::new(RefCell::new(Record { id:j.id.clone(),task:j.question.clone(),answers,summary:String::new(),ended:0,parallel:j.parallel.is_some(),delivered:false }));
+        let entry=Rc::new(RefCell::new(Record { id:j.id.clone(),task:j.question.clone(),answers,summary:String::new(),ended:0,parallel:j.parallel.is_some(),delivered:false,handed:j.parallel.is_some().then(Vec::new) }));
         j.entry=Some(entry.clone());
         self.history.push(entry);
     }
@@ -60,11 +73,25 @@ impl Ticket {
         let start=r.receipts.last_key_value().map_or(0,|(_,v)|v.0+1);
         for (index,entry) in self.history.iter().enumerate().skip(start) {
             let h=entry.borrow();
+            // 回执只写成员和入口，不带随机任务号；点回执仍定位到对应会话或原文。
+            use crate::language::tr;
             for (i,a) in h.answers.iter().enumerate() {
-                r.turn_info(&format!("协作 {}   ·   {} #{}   ·   打开会话 ›",h.id,a.agent,a.number),follow);
+                r.turn_info(&format!("{} · {} #{} · {}",tr("协作","Team"),a.agent,a.number,tr("打开会话 ›","Open chat ›")),follow);
                 r.receipts.insert(r.history.rows.len()-1,(index,i));
             }
+            r.relay_action_row(index,follow);
         }
+    }
+
+    // 成员页已经回收时，主会话仍持有这次协作的原文。
+    pub(in crate::window) fn find_answer<T>(&self,mut find:impl FnMut(&str,&str)->Option<T>)->Option<T> {
+        for entry in self.history.iter().rev() {
+            let h=entry.borrow();
+            for a in &h.answers {
+                if let Some(hit)=find(&a.agent,&a.text) { return Some(hit) }
+            }
+        }
+        None
     }
 
     pub(in crate::window) fn background(&self)->bool { self.dedicated }
@@ -103,12 +130,7 @@ pub(in crate::window) fn visit_history(from:HWND,key:u64,index:usize,peer:usize)
     let pane=desk.panes[ans.side].hwnd;
     let addr=with_app(pane,|a|std::iter::once(&a.chat).chain(&a.sessions.others).find(|c|c.number==ans.number && c.agent()==ans.agent)
         .map(|c|Address::at(a,c))).flatten();
-    if let Some(a)=addr && sidebar::visit_step(pane,a.key,a.turn).is_ok() {
-        with_app(pane,|app|{
-            let c=&mut app.chat;
-            if c.relay.dedicated && !c.relay.live() { c.marks.archived=true; restore::changed(); }
-        });
-    } else {
+    if !addr.is_some_and(|a|sidebar::visit_step(pane,a.key,a.turn).is_ok()) {
         with_app(from,|a|a.reader.show_reply(&ans.agent,if ans.text.is_empty() { &h.task } else { &ans.text }));
     }
 }

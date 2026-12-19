@@ -83,7 +83,7 @@ fn place(a:&mut App,source:&Source,(label,goal):(&str,&str))->std::result::Resul
     a.sync_draft_badge();
     a.draft.select(0,0);
     unsafe { SendMessageW(a.draft.hwnd,0xb7,None,None); }
-    a.info="已填入交接草稿，请核对后再发送".into();
+    a.info=crate::language::tr("已填入交接草稿，请核对后再发送","Handoff draft filled in · review before sending").into();
     a.show_header_info();
     a.motion.start(a.hwnd);
     Ok(())
@@ -159,7 +159,7 @@ fn options(source:Rc<Source>,a:&App)->Vec<OptionRow> {
         let blocked=unavailable(a,c);
         let title=if let Some(why)=blocked { format!("{} · {why}",c.agent()) }
             else { format!("{} {} · {}",c.agent(),c.mode(),a.slot_title(c).chars().take(28).collect::<String>()) };
-        add(format!("{}#{}   {title}",if c.active { "当前 " } else { "" },c.number),
+        add(format!("{}#{} · {title}",if c.active { "当前 " } else { "" },c.number),
             blocked.is_none().then_some(Recipient::Existing(c.key,c.turn)));
     }
     add("＋ 新建 Codex · 完整权限".into(),Some(Recipient::Codex));

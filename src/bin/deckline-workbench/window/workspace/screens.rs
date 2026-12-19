@@ -1,6 +1,7 @@
 //! 两块屏幕复用同一组原生子窗口。切换布局只改父窗口和位置，不重建会话和输入控件。
 use super::*;
 mod picker;
+pub(super) mod placement;
 pub(super) mod dock;
 pub(super) use dock::Dock;
 pub(super) use picker::menu_input;
@@ -60,10 +61,19 @@ pub(super) fn covered(hwnd:HWND)->bool {
 pub(super) fn diff_zoom(enter:bool) {
     let hosts=HOSTS.get();
     let second=hosts.second;
-    if second.is_invalid() { return }
+    if second.is_invalid() {
+        // 禅模式允许缩到 640 DIP。恢复同窗双栏前先恢复普通窗口的最小宽度。
+        let mut rect=RECT::default();
+        if !enter && !SWITCHING.get() && !hosts.main.is_invalid() && !minimized()
+            && unsafe { GetWindowRect(hosts.main,&mut rect).is_ok() } && rect.right-rect.left<minimum(hosts.main).x {
+            adjust(hosts.main);
+        }
+        return
+    }
     unsafe {
         if !enter {
             if let Some(old)=DIFF_PLACEMENT.take() { let _=SetWindowPlacement(second,&old); }
+            if dock::locked() { dock::refresh(); }
             return
         }
         if DIFF_PLACEMENT.get().is_some() || !IsWindowVisible(hosts.main).as_bool() ||
@@ -147,7 +157,7 @@ pub(super) fn caption(hwnd:HWND) {
     colors(hwnd);
 }
 
-fn colors(hwnd:HWND) {
+pub(super) fn colors(hwnd:HWND) {
     use windows::Win32::Graphics::Dwm::*;
     unsafe {
         for (attribute,value) in [(DWMWA_USE_IMMERSIVE_DARK_MODE,u32::from(!PAL.light)),(DWMWA_CAPTION_COLOR,bgr(PAL.panel)),(DWMWA_TEXT_COLOR,bgr(PAL.muted))] {
@@ -157,6 +167,7 @@ fn colors(hwnd:HWND) {
 }
 
 pub(super) fn restyle(gfx:&Gfx) {
+    dismiss_popups();
     BACKDROPS.with_borrow(|layers|for (_,surface) in layers {
         if gfx.bind(&surface.swap,96.).is_ok() {
             unsafe {
@@ -210,18 +221,18 @@ pub(super) fn title(name:&str,project:Option<&str>) {
     let state=HOSTS.get();
     let suffix=|window|match state.mode {
         Mode::Joined=>"",
-        Mode::Overview if window==state.second=>"项目总览",
-        Mode::Overview=>"双栏对话",
-        Mode::Chats if window==state.pane(0)=>"左栏",
-        Mode::Chats=>"右栏",
+        Mode::Overview if window==state.second=>crate::language::tr("项目总览","Projects"),
+        Mode::Overview=>crate::language::tr("双栏对话","Chats"),
+        Mode::Chats if window==state.pane(0)=>crate::language::tr("左栏","Left pane"),
+        Mode::Chats=>crate::language::tr("右栏","Right pane"),
     };
     for h in [state.main,state.second] {
         if h.is_invalid() { continue }
-        let role=if h==state.main { "主窗口" } else { "副窗口" };
+        let role=if h==state.main { crate::language::tr("主窗口","Main") } else { crate::language::tr("副窗口","Secondary") };
         let label=if state.mode==Mode::Joined { name.to_owned() } else {
             let specific=if state.mode==Mode::Chats { project.unwrap_or(name) } else { name };
-            if dock::locked() && h==state.second { "Deckline    /    项目总览    ·    已锁定".into() }
-            else { format!("{}   ·   {role}    /    {specific}",suffix(h)) }
+            if dock::locked() && h==state.second { crate::language::tr("Deckline / 项目总览 · 已锁定","Deckline / Projects · Locked").into() }
+            else { format!("{} · {role} / {specific}",suffix(h)) }
         };
         unsafe { let _=SetWindowTextW(h,&windows::core::HSTRING::from(label)); }
         chrome::resize(h);
@@ -284,7 +295,7 @@ pub(super) fn switch(mode:Mode) -> Result<()> {
     sidebar::monitor::close();
     splitter::cancel();
     if SWITCHING.replace(true) { return Ok(()) }
-    picker::dismiss();
+    dismiss_popups();
     diff_zoom(false);
     let result=change(mode);
     if changes::zen() { diff_zoom(true); }
@@ -295,7 +306,7 @@ pub(super) fn switch(mode:Mode) -> Result<()> {
 
 fn apply(mode:Mode) {
     if let Err(e)=switch(mode) {
-        let message=windows::core::HSTRING::from(format!("无法切换显示器布局，请重试。\n{e}"));
+        let message=windows::core::HSTRING::from(format!("{}\n{e}",crate::language::tr("无法切换显示器布局，请重试。","Could not switch layout. Try again.")));
         unsafe { MessageBoxW(Some(HOSTS.get().main),&message,w!("Deckline"),MB_ICONWARNING); }
     }
 }
@@ -420,19 +431,28 @@ pub(super) fn mark_visible(frame:HWND) {
     if unsafe { IsIconic(frame).as_bool() } { return }
     if let Some(pair)=panes::visible() {
         for pane in pair {
-            with_app(pane.hwnd,|a|if unsafe { IsChild(frame,a.hwnd).as_bool() } && !covered(a.hwnd) && a.chat.unread && a.shows_reply() {
-                a.chat.unread=false;
-                sidebar::seen(a.chat.key);
+            // 阶段 1 规则 7：窗口恢复显示时与其他入口同一判断：只定位到第一条未读，不替用户读掉新回复。
+            with_app(pane.hwnd,|a|if unsafe { IsChild(frame,a.hwnd).as_bool() } && !covered(a.hwnd) {
+                a.revisit();
+                a.acknowledge();
                 unsafe { let _=InvalidateRect(Some(pane.hwnd),None,false); }
             });
         }
     }
 }
 
-pub(super) fn resize() -> Result<()> {
-    if SWITCHING.get() || HOSTS.get().main.is_invalid() { return Ok(()) }
+fn dismiss_popups() {
     sidebar::menu::dismiss();
     picker::dismiss();
+    skills::dismiss();
+    if let Some(pair)=panes::visible() {
+        for pane in pair { with_app(pane.hwnd,|a|a.chat.meter.close()); }
+    }
+}
+
+pub(super) fn resize() -> Result<()> {
+    if SWITCHING.get() || HOSTS.get().main.is_invalid() { return Ok(()) }
+    dismiss_popups();
     arrange()
 }
 
@@ -463,6 +483,21 @@ pub(super) fn focus(hwnd:HWND) {
     }
 }
 
+pub(super) fn reveal_peer(child:HWND) {
+    if !panes::visible().is_some_and(|pair|pair.iter().any(|p|p.hwnd==child)) { return }
+    unsafe {
+        let frame=GetAncestor(child,GA_ROOT);
+        if covered(child) { changes::reveal_chats(); }
+        if frame==HOSTS.get().second && (!IsWindowVisible(frame).as_bool() || IsIconic(frame).as_bool()) {
+            let _=ShowWindow(frame,SW_SHOWNOACTIVATE);
+        }
+        if GetWindowLongW(child,GWL_STYLE) as u32 & WS_VISIBLE.0==0 {
+            let _=ShowWindow(child,SW_SHOWNOACTIVATE);
+            let _=resize_pair();
+        }
+    }
+}
+
 pub(super) fn show_target(child:HWND) {
     unsafe {
         let frame=GetAncestor(child,GA_ROOT);
@@ -475,10 +510,18 @@ pub(super) fn show_target(child:HWND) {
 
 pub(super) fn command(hwnd:HWND,msg:u32) {
     match msg {
-        PICK=>{ if picker::open(hwnd).is_err() { sidebar::error("无法打开双屏菜单"); } }
+        PICK=>{ if picker::open(hwnd).is_err() { sidebar::error(crate::language::tr("无法打开双屏菜单","Could not open display menu")); } }
         JOIN=>apply(Mode::Joined),
         WM_DISPLAYCHANGE if mode()!=Mode::Joined && other_screen(HOSTS.get().main).is_none()=>{
-            unsafe { let _=PostMessageW(Some(HOSTS.get().main),JOIN,WPARAM(0),LPARAM(0)); }
+            let second=HOSTS.get().second;
+            if !second.is_invalid() {
+                let mut rc=RECT::default();
+                unsafe {
+                    if GetWindowRect(second,&mut rc).is_ok() && MonitorFromRect(&rc,MONITOR_DEFAULTTONULL).is_invalid() {
+                        let _=SetWindowPos(second,None,48,48,0,0,SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOZORDER);
+                    }
+                }
+            }
         }
         WM_DISPLAYCHANGE|WM_SETTINGCHANGE if dock::locked()=>dock::refresh(),
         _=>{}

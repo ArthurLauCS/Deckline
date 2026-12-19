@@ -118,6 +118,15 @@ fn synced_copies_collapse_but_distinct_versions_and_project_stay() {
 }
 
 #[test]
+fn gemini_config_and_plugin_read_declared_names() {
+    let root=Folder::new();
+    root.add("home/.gemini/config/skills/a","---\nname: first\n---\n");
+    root.add("home/.gemini/config/plugins/demo/skills/b","---\nname: second\n---\n");
+    let items=scan(&root.0.join("project"),Some(&root.0.join("home")),||false);
+    assert_eq!(items.iter().map(|e|e.name.as_str()).collect::<Vec<_>>(),["first","second"]);
+}
+
+#[test]
 fn search_matches_chinese_metadata_and_preserves_same_named_project_and_user_skills() {
     let root=Folder::new();
     root.add("home/.codex/skills/check","---\ndescription: >-\n  check the\n  repo\nmetadata:\n  summary-zh: 检查改动\n---");

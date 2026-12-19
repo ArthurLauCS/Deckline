@@ -1,6 +1,6 @@
 //! 只枚举约定目录的直接子项。常规索引读文件头，同步副本额外比对内容。发送用的正文由附件模块在用户选择后读取。
 use super::*;
-use std::{fs,io::Read,os::windows::fs::MetadataExt};
+use std::{fs,io::Read};
 #[cfg(test)]
 mod tests;
 
@@ -38,13 +38,14 @@ impl Marks {
             let Some(parent)=path.parent() else { continue };
             let name=projects::name(parent);
             let summary=parent.display().to_string();
-            let source="手动选择".to_owned();
+            let source=crate::language::tr("手动选择","Manual").to_owned();
             let search=format!("{name} {source} {summary}").to_lowercase();
             items.push(Entry { path,id,name,source,summary,project:false,shortcut:false,search });
         }
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Entry {
     pub path:PathBuf,
     pub id:String,
@@ -64,7 +65,7 @@ fn description(header:&str)->String {
     for line in lines {
         if line=="---" { break }
         if line.trim().is_empty() { continue }
-        if let Some(zh)=line.trim().strip_prefix("summary-zh:").map(str::trim).filter(|s|!s.is_empty()) {
+        if !crate::language::is_en() && let Some(zh)=line.trim().strip_prefix("summary-zh:").map(str::trim).filter(|s|!s.is_empty()) {
             desc=zh.into();
             break
         }
@@ -80,12 +81,12 @@ fn description(header:&str)->String {
 }
 
 fn ordinary(path:&Path,dir:bool)->bool {
-    fs::symlink_metadata(path).is_ok_and(|m|m.file_attributes()&0x400==0 && if dir { m.is_dir() } else { m.is_file() })
+    fs::metadata(path).is_ok_and(|m|if dir { m.is_dir() } else { m.is_file() })
 }
 
 fn folders(root:&Path)->impl Iterator<Item=PathBuf> {
     fs::read_dir(root).into_iter().flatten().flatten()
-        .filter(|f|!f.file_name().to_string_lossy().starts_with('.') && f.file_type().is_ok_and(|t|t.is_dir()))
+        .filter(|f|!f.file_name().to_string_lossy().starts_with('.'))
         .map(|f|f.path()).filter(|p|ordinary(p,true))
 }
 
@@ -103,13 +104,15 @@ fn read_entries(root:&Path,source:&str,project:bool,limit:u64,cancel:&impl Fn()-
         let Ok(file)=fs::File::open(&path) else { continue };
         if file.take(limit).read_to_end(&mut buf).is_err() || buf.is_empty() { continue }
         let header=String::from_utf8_lossy(&buf[..buf.len().min(8192)]);
-        let name=projects::name(&folder);
+        let mut front=header.trim_start_matches('\u{feff}').lines();
+        let name=(front.next()==Some("---")).then(||front.take_while(|l|*l!="---").find_map(|l|l.strip_prefix("name:"))).flatten()
+            .map(|s|s.trim().trim_matches(['\'','"'])).filter(|s|!s.is_empty()).map(String::from).unwrap_or_else(||projects::name(&folder));
         let summary=description(&header);
         let id=key(&path);
         let shortcut=!project && source=="Agents" && header.contains("先读 ~/.claude/skills/");
         let source=if shortcut {
-            "本机 · Agents 入口".to_owned()
-        } else { format!("{} · {source}",if project { "项目" } else { "本机" }) };
+            crate::language::tr("本机 · Agents 入口","Local · Agents shortcut").to_owned()
+        } else { format!("{} · {source}",if project { crate::language::tr("项目","Project") } else { crate::language::tr("本机","Local") }) };
         let search=format!("{name} {source} {summary}").to_lowercase();
         add(Entry {path,id,name,source,project,summary,search,shortcut},buf);
     }
@@ -123,11 +126,11 @@ fn synced_entries(root:&Path,items:&mut Vec<Entry>,cancel:&impl Fn()->bool) {
     let mut versions=std::collections::HashMap::<String,usize>::new();
     for group in groups {
         if cancel() { return }
-        read_entries(&group,"Agents 同步",false,65537,cancel,|mut e,bytes|{
+        read_entries(&group,crate::language::tr("Agents 同步","Synced Agents"),false,65537,cancel,|mut e,bytes|{
             if bytes.len()<=65536 && !copies.insert((e.name.clone(),bytes)) { return }
             let version=versions.entry(e.name.clone()).or_default();
             *version+=1;
-            if *version>1 { e.source=format!("本机 · 同步版 {version}"); }
+            if *version>1 { e.source=format!("{} {version}",crate::language::tr("本机 · 同步版","Local · Synced version")); }
             items.push(e);
         });
     }
@@ -142,10 +145,18 @@ pub(super) fn scan(dir:&Path,home:Option<&Path>,cancel:impl Fn()->bool)->Vec<Ent
             if cancel() { return Vec::new() }
             let parent=base.join(folder);
             if !ordinary(&parent,true) { continue }
+            if folder==".gemini" {
+                let config=parent.join("config");
+                collect(&config.join("skills"),"Gemini",project,&mut items,&cancel);
+                for plugin in folders(&config.join("plugins")) {
+                    if cancel() { return Vec::new() }
+                    collect(&plugin.join("skills"),&format!("Gemini · {}",projects::name(&plugin)),project,&mut items,&cancel);
+                }
+            }
             let root=parent.join("skills");
             if !ordinary(&root,true) { continue }
             collect(&root,label,project,&mut items,&cancel);
-            if !project && folder==".codex" { collect(&root.join(".system"),"Codex 内置",false,&mut items,&cancel); }
+            if !project && folder==".codex" { collect(&root.join(".system"),crate::language::tr("Codex 内置","Built-in Codex"),false,&mut items,&cancel); }
             let synced=root.join("synced");
             if !project && folder==".agents" && ordinary(&synced,true) {
                 synced_entries(&synced,&mut items,&cancel);

@@ -36,21 +36,33 @@ impl App {
             }
         };
         if c.tasks.answering() {
-            let width=242.-m.margin;
+            let width=tasks::action_width(w)-m.margin;
             row(0,8.,width,[Some(Answer),None,None]);
             row(1,46.,width,[c.tasks.previous().then_some(Previous),(!c.tasks.relay_edit()).then_some(Cancel),None]);
-            return Layout { width:242.,buttons }
+            return Layout { width:tasks::action_width(w),buttons }
         }
         let wide=c.active && !c.menu && w-self.input_left(w)>=530.;
-        let width=if wide { 154. } else { 96. };
+        // 等宽字体下英文按钮更宽，大字号时一并放宽。
+        let width=if wide { 154. } else { 96. }+if m.body>METRICS.body { 12. } else { 0. };
+        // 输入框随多行增高时按钮贴底；协作中没有主按钮时，附件行顶上来，不在上排留空。
+        let grow=self.composer_growth();
+        // 规则 11：协作期间输入框和主按钮保持可用，按三态发送。
+        let main=true;
         if !c.menu {
             let extra=if c.active && c.busy { Some(Stop) } else if c.can_swap() { Some(Swap) } else { None };
-            row(1,49.,width,[Some(if !c.active || wide { Attach } else { Extras }),wide.then_some(Skills),extra]);
+            row(1,if main { 49. } else { 9. }+grow,width,[Some(if !c.active || wide { Attach } else { Extras }),wide.then_some(Skills),extra]);
         }
-        if !c.relay.live() || c.menu || !c.active || c.tasks.pending().is_some() || c.queued() || self.commands_visible() && !self.commands.more {
-            buttons[0]=Some((Main,[w-width-m.margin,y+9.,width,m.control+m.gap]));
+        if main {
+            buttons[0]=Some((Main,[w-width-m.margin,y+9.+grow,width,m.control+m.gap]));
         }
         Layout { width,buttons }
+    }
+
+    /// 输入框超过默认高度的部分。按钮整体下移这么多，与输入框底边对齐。
+    fn composer_growth(&self)->f32 {
+        if !self.adjustable() { return 0. }
+        let h=self.size.1 as f32/self.scale;
+        (self.composer(h)-workspace::splitter::height(self.side,h)).max(0.)
     }
 
     pub(super) fn draw_input(&self,p:&Paint,layout:&Layout) {
@@ -68,15 +80,16 @@ impl App {
                 Main if c.tasks.pending().is_some()=>tr("查看待办","Review"),
                 Main if c.queued()=>tr("撤回排队","Unqueue"),
                 Main if c.steering()=>tr("追加中…","Sending…"),
-                Main if c.busy && workspace::redirect()=>if c.claude.is_some() || c.native_gemini() { tr("停止并改发","Restart") } else { tr("追加指令","Steer") },
+                Main if self.compose_on()=>self.plan_label(layout.width>=150.),
+                Main if c.busy && c.redirect()=>if c.native_steer() { if layout.width>=150. { tr("运行中追加（不中断）","Steer (no stop)") } else { tr("追加·不中断","Steer") } } else { tr("中断并改发","Interrupt") },
                 Main if c.busy=>tr("排队发送","Queue"),
                 Main=>tr("发送","Send"),
                 _=>continue,
             };
             let (bg,fg)=if hit==Stop || hit==Main && !c.active && self.replay.is_some() { (PAL.minus,PAL.neg) }
                 else if hit!=Main || c.menu || c.queued() && c.tasks.pending().is_none() { (PAL.surface,PAL.text) }
-                else if c.stopping || c.steering() { (PAL.surface,PAL.muted) } else { (PAL.accent,PAL.panel) };
-            let bg=if hit==Main && self.motion.hovered()==Some([x,y,w,h]) { blend(bg,PAL.text,0.16) } else { bg };
+                else if c.stopping || c.steering() || self.compose_on() && matches!(self.plan(),super::steer::Plan::Blocked(_)) { (PAL.surface,PAL.muted) } else { (PAL.accent,PAL.panel) };
+            let bg=if hit==Main && self.motion.hovered()==Some([x,y,w,h]) { blend(bg,if PAL.light { PAL.shade } else { PAL.text },0.16) } else { bg };
             p.round(x,y,w,h,6.,bg);
             p.paragraph(rect(x,y,w,h),label,if hit==Main { &f.action } else { &f.caption },fg);
         }

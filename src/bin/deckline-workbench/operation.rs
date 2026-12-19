@@ -1,7 +1,6 @@
 //! 用协议字段判断结果。只有失败时才核对守卫的整行提示，避免读源码时误报拒绝。
-use super::{History,Kind,Row,content};
+use crate::{block::Block,protocol::Line as Kind};
 use crate::json::Json;
-use std::sync::{Arc,Mutex};
 
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 pub enum State {
@@ -10,11 +9,9 @@ pub enum State {
     Unknown,
 }
 
-pub type Stream = Arc<Mutex<String>>;
-
 pub(super) enum Body {
-    Item(Arc<Json>),
-    Packed(Arc<super::pages::Page>),
+    Item(Json),
+    Packed(Block),
 }
 
 #[derive(Default)]
@@ -23,8 +20,30 @@ pub struct Edits {
     pub lines:Option<(usize,usize)>,
 }
 
+/// 规则 18：工具的真实类别，来自服务给出的条目类型、命令解析结果或工具名，不按显示标题猜。
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub enum Activity { #[default] Command, Test, Read, Edit, Search, List, Web, Agent, Tool }
+
+impl Activity {
+    /// Claude、Gemini、Antigravity 的工具名。
+    pub fn of_tool(tool:&str)->Self {
+        match tool {
+            "Read"|"read_file"|"read_many_files"|"view_file"|"NotebookRead"=>Self::Read,
+            "Edit"|"Write"|"MultiEdit"|"NotebookEdit"|"edit_file"|"write_file"|"replace_file_content"|"multi_replace_file_content"|"write_to_file"|"replace"=>Self::Edit,
+            "Grep"|"Glob"|"grep_search"|"find_by_name"|"search_file_content"|"glob"|"codebase_search"=>Self::Search,
+            "LS"|"list_directory"|"list_dir"=>Self::List,
+            "Bash"|"run_command"|"run_shell_command"|"PowerShell"=>Self::Command,
+            "WebFetch"|"WebSearch"|"web_fetch"|"google_web_search"|"read_url_content"|"search_web"=>Self::Web,
+            "Agent"|"Task"|"invoke_subagent"|"send_message"|"manage_subagents"|"run_workflow"=>Self::Agent,
+            _=>Self::Tool,
+        }
+    }
+}
+
 pub struct Operation {
     pub id: String,
+    /// 工具真实类别与对象（文件名、查询词或工具名；命令为空）。
+    pub activity: (Activity,String),
     pub agent:Option<AgentCall>,
     pub edits:Edits,
     pub title: String,
@@ -32,7 +51,15 @@ pub struct Operation {
     // 只有能核对测试命令和退出码时，才在过程摘要中单列测试失败。
     pub test_failed:bool,
     pub(super) body: Body,
-    pub stream: Stream,
+    pub(crate) aggregate_bytes:usize,
+    pub(crate) summary:Option<Summary>,
+}
+
+// 只有前端知道增量是否比最终回执完整。保留重算摘要所需的小字段。
+pub(crate) struct Summary {
+    pub(crate) start:usize,
+    pub(crate) test:bool,
+    pub(crate) stderr:Option<String>,
 }
 
 pub struct AgentCall {
@@ -41,7 +68,7 @@ pub struct AgentCall {
     pub control:bool,
 }
 
-fn states(j:&Json)->&Json {
+pub(crate) fn states(j:&Json)->&Json {
     if matches!(j.get("agentsStates"),Json::Obj(_)) { j.get("agentsStates") } else { j.get("agents_states") }
 }
 
@@ -82,7 +109,7 @@ fn collab(j:&Json)->AgentCall {
     AgentCall { role,workers,control:matches!(verb,"等待"|"关闭"|"中断"|"发消息"|"查看") }
 }
 
-fn field<'a>(v: &'a Json, key: &str) -> &'a str { v.get(key).str().unwrap_or("") }
+pub(crate) fn field<'a>(v: &'a Json, key: &str) -> &'a str { v.get(key).str().unwrap_or("") }
 
 fn short(s: &str) -> String {
     let mut chars = s.trim().chars();
@@ -90,12 +117,12 @@ fn short(s: &str) -> String {
     if chars.next().is_some() { text+"…" } else { text }
 }
 
-fn command(item: &Json) -> &str {
+pub(crate) fn command(item: &Json) -> &str {
     let cmd = item.get("command");
     cmd.str().or_else(|| cmd.arr().last()?.str()).unwrap_or("")
 }
 
-fn actions(item: &Json) -> &[Json] {
+pub(crate) fn actions(item: &Json) -> &[Json] {
     if item.get("commandActions").arr().is_empty() { item.get("parsed_cmd").arr() } else { item.get("commandActions").arr() }
 }
 
@@ -109,6 +136,7 @@ fn guard_denial(line:&str)->bool {
 
 // Windows 的 commandActions 经常只有一条 unknown。只拆简单命令，组合脚本保留原样。
 fn words(cmd: &str) -> Vec<String> {
+    if cmd.trim().contains(['\n','\r']) { return Vec::new() }
     let mut result = Vec::new();
     let mut token = String::new();
     let mut quote = None;
@@ -128,7 +156,35 @@ fn words(cmd: &str) -> Vec<String> {
     result
 }
 
-fn classify(item: &Json,exit:Option<i64>) -> (String,bool) {
+// 跳过缺失的展示字段，保留查询、路径和命令内部的原始间距。
+fn tool_label(action:&str,fields:&[&str])->String {
+    let mut text=action.to_owned();
+    for field in fields {
+        let value=short(field);
+        if !value.is_empty() { text.push(' '); text.push_str(&value); }
+    }
+    text
+}
+
+// 分类和用量统计使用同一套读文件参数。选项的值（例如 UTF8）不是第二个文件。
+fn read_arguments(args:&[String])->Vec<String> {
+    let mut paths=Vec::new();
+    let mut rest=args.iter();
+    while let Some(arg)=rest.next() {
+        let (flag,value)=arg.split_once(':').map_or((arg.as_str(),None),|(k,v)|(k,Some(v).filter(|v|!v.is_empty())));
+        match flag.to_ascii_lowercase().as_str() {
+            "-literalpath"|"-path"=>if let Some(path)=value { paths.push(path.to_owned()); }
+            "-raw"|"-force"|"-wait"|"-asbytestream"|"-n"|"--number"|"-b"|"--number-nonblank"=>{}
+            "-encoding"|"-totalcount"|"-first"|"-head"|"-tail"|"-last"|"-readcount"|"-delimiter"|"-erroraction"|"-ea"=>if value.is_none() { rest.next(); }
+            "--"=>{ paths.extend(rest.cloned()); break }
+            _ if arg.starts_with('-')=>break,
+            _=>paths.push(arg.clone()),
+        }
+    }
+    paths
+}
+
+fn classify(item: &Json,exit:Option<i64>) -> (String,bool,(Activity,String)) {
     let mut reads=Vec::new();
     let mut cmd = command(item);
     let specs = actions(item);
@@ -139,8 +195,8 @@ fn classify(item: &Json,exit:Option<i64>) -> (String,bool) {
         }
     } else if let [a] = specs {
         match field(a,"type") {
-            "search" => return (format!("搜索  {}  {}",short(field(a,"query")),short(field(a,"path"))),false),
-            "listFiles" | "list_files" => return (format!("列出文件  {}",short(field(a,"path"))),false),
+            "search" => return (tool_label("搜索",&[field(a,"query"),field(a,"path")]),false,(Activity::Search,short(field(a,"query")))),
+            "listFiles" | "list_files" => return (tool_label("列出文件",&[field(a,"path")]),false,(Activity::List,short(field(a,"path")))),
             "unknown" => cmd = a.get("command").str().or_else(||a.get("cmd").str()).unwrap_or(cmd),
             _ => {}
         }
@@ -150,28 +206,21 @@ fn classify(item: &Json,exit:Option<i64>) -> (String,bool) {
         let exe = program.rsplit(['\\','/']).next().unwrap_or("").to_ascii_lowercase();
         let exe = exe.trim_end_matches(".exe");
         match exe {
-            "get-content" | "cat" | "gc" | "type" if reads.is_empty() => {
-                for s in rest {
-                    match s.to_ascii_lowercase().as_str() {
-                        "-literalpath"|"-path"|"-raw" => continue,
-                        _ if s.starts_with('-') => break,
-                        _ => reads.push(s.clone()),
-                    }
-                }
-            }
-            "get-childitem" | "ls" | "dir" => return (format!("列出文件  {}",short(&rest.join(" "))),false),
+            "get-content" | "cat" | "gc" | "type" if reads.is_empty() => reads=read_arguments(rest),
+            "get-childitem" | "ls" | "dir" => return (tool_label("列出文件",&[&rest.join(" ")]),false,(Activity::List,short(&rest.join(" ")))),
             "rg" | "grep" | "select-string" | "git" if exe!="git" || rest.first().is_some_and(|v| v=="grep") => {
-                return (format!("搜索  {}",short(&rest.join(" "))),false)
+                return (tool_label("搜索",&[&rest.join(" ")]),false,(Activity::Search,short(&rest.join(" "))))
             }
-            _ if !cmd.trim().contains(['\n','\r']) && is_test(exe,rest,exit) => return (short(cmd),true),
+            _ if !cmd.trim().contains(['\n','\r']) && is_test(exe,rest,exit) => return (short(cmd),true,(Activity::Test,String::new())),
             _ => {}
         }
     }
-    if reads.is_empty() { (format!("执行  {}",short(cmd)),false) }
+    if reads.is_empty() { (tool_label("执行",&[cmd]),false,(Activity::Command,String::new())) }
     else {
         reads.sort_unstable();
         reads.dedup();
-        (read_title(reads.len(),&reads[0]),false)
+        let file=short(reads[0].rsplit(['\\','/']).next().unwrap_or(&reads[0]));
+        (read_title(reads.len(),&reads[0]),false,(Activity::Read,file))
     }
 }
 
@@ -195,17 +244,17 @@ fn is_test(exe: &str, args: &[String],exit:Option<i64>) -> bool {
 
 fn read_title(count: usize, first: &str) -> String {
     let first=first.rsplit(['\\','/']).next().unwrap_or(first);
-    format!("读取 {count} 个文件  ·  {}{}",short(first),if count>1 { " 等" } else { "" })
+    format!("读取 {count} 个文件 · {}{}",short(first),if count>1 { " 等" } else { "" })
 }
 
-struct Change<'a> {
-    path: &'a str,
-    kind: &'a str,
-    moved: &'a str,
-    diff: &'a str,
+pub(crate) struct Change<'a> {
+    pub(crate) path: &'a str,
+    pub(crate) kind: &'a str,
+    pub(crate) moved: &'a str,
+    pub(crate) diff: &'a str,
 }
 
-fn changes(j: &Json) -> Vec<Change<'_>> {
+pub(crate) fn changes(j: &Json) -> Vec<Change<'_>> {
     let mut files = Vec::new();
     match j.get("changes") {
         Json::Arr(list) => for f in list {
@@ -222,7 +271,7 @@ fn changes(j: &Json) -> Vec<Change<'_>> {
 
 impl Change<'_> {
     // 新增、删除给的是整份文件。更新才是统一差异格式，旧行号和新行号分别推进。
-    fn lines(&self, mut visit: impl FnMut(Kind,Option<u32>,&str)) -> (usize,usize) {
+    pub(crate) fn lines(&self, mut visit: impl FnMut(Kind,Option<u32>,&str)) -> (usize,usize) {
         let (mut add,mut del) = (0,0);
         let (mut old,mut new) = (None,None);
         for (i,line) in self.diff.lines().enumerate() {
@@ -277,10 +326,45 @@ fn test_counts(log: &str) -> Option<String> {
             found = true;
         }
     }
-    found.then(||format!("通过 {passed}  失败 {failed}"))
+    found.then(||format!("通过 {passed} 失败 {failed}"))
 }
 
 impl Operation {
+    // 只使用工具的结构化读取路径或单条明确的读文件命令。输出里的路径举例不算加载。
+    pub(crate) fn read_summary(&self)->(Vec<String>,usize) {
+        if self.state!=State::Passed { return (vec![],self.aggregate_bytes) }
+        let decoded;
+        let j=match &self.body {
+            Body::Item(j)=>j,
+            Body::Packed(b)=>{
+                if self.activity.0!=Activity::Read { return (vec![],self.aggregate_bytes) }
+                let Some(record)=b.unpack().and_then(|s|Json::parse(&s)) else { return (vec![],self.aggregate_bytes) };
+                decoded=record;
+                decoded.get("params").get("item")
+            }
+        };
+        let size=self.aggregate_bytes.max(field(j,"stdout").len());
+        let mut paths:Vec<String>=actions(j).iter().filter(|v|field(v,"type")=="read")
+            .filter_map(|v|v.get("path").str().or_else(||v.get("name").str()).map(str::to_owned)).collect();
+        if self.activity.0==Activity::Read && let Some(path)=j.get("path").str().filter(|s|!s.is_empty()) {
+            paths.push(path.into());
+        }
+        if paths.is_empty() && matches!(self.activity.0,Activity::Read|Activity::Command) {
+            let cmd=match actions(j) {
+                [a] if field(a,"type")=="unknown"=>a.get("command").str().or_else(||a.get("cmd").str()).unwrap_or_else(||command(j)),
+                _=>command(j),
+            };
+            let args=words(cmd);
+            if let Some((exe,rest))=args.split_first() {
+                let exe=exe.rsplit(['\\','/']).next().unwrap_or("").to_ascii_lowercase();
+                if matches!(exe.trim_end_matches(".exe"),"cat"|"type"|"get-content"|"gc") {
+                    paths=read_arguments(rest);
+                }
+            }
+        }
+        (paths,size)
+    }
+
     pub fn local(id:&str,tool:&str,title:String,state:State,path:&str,output:&str)->Self {
         Self::with_patch(id,tool,title,state,path,output,"")
     }
@@ -319,27 +403,34 @@ impl Operation {
                 fields.insert("changes".into(),Json::Obj([(path.into(),item)].into()));
             }
         }
-        Self { id:id.to_owned(),agent,edits,title,state,test_failed:false,body:Body::Item(Arc::new(Json::Obj(fields))),stream:Default::default() }
+        let kind=Activity::of_tool(tool);
+        let target=match kind {
+            Activity::Read|Activity::Edit=>short(path.rsplit(['\\','/']).next().unwrap_or(path)),
+            Activity::Command|Activity::Test=>String::new(),
+            Activity::Tool=>short(tool),
+            _=>short(path),
+        };
+        Self { id:id.to_owned(),activity:(kind,target),agent,edits,title,state,test_failed:false,body:Body::Item(Json::Obj(fields)),aggregate_bytes:0,summary:None }
     }
 
     // 在通信线程压缩完成事件，展开或复制时才在读取线程解压。
     pub fn pack(&mut self, line: &str) {
         if let Ok(size)=u32::try_from(line.len()) && line.len()>=8192
-            && let Some(p)=super::pages::Page::compress(line,vec![size]) {
-            self.body=Body::Packed(Arc::new(p));
+            && let Some(p)=Block::compress(line,vec![size]) {
+            self.body=Body::Packed(p);
         }
     }
 
-    pub fn new(item: Arc<Json>, stream: Stream, complete: bool) -> Option<Self> {
-        let j = &*item;
+    pub fn new(item: Json, complete: bool) -> Option<Self> {
+        let j = &item;
         let id = field(j,"id").to_owned();
         let exit = j.get("exitCode").num().or_else(||j.get("exit_code").num()).map(|n|n as i64);
         let kind = field(j,"type");
         let cmd = matches!(kind,"commandExecution"|"CommandExecution");
         let mut edits=Edits::default();
         let agent=matches!(kind,"collabAgentToolCall"|"CollabAgentToolCall").then(||collab(j));
-        let (label,test) = match kind {
-            _ if agent.is_some()=>(format!("子代理 · {}",agent.as_ref().unwrap().role),false),
+        let (label,test,activity) = match kind {
+            _ if agent.is_some()=>(format!("子代理 · {}",agent.as_ref().unwrap().role),false,(Activity::Agent,agent.as_ref().unwrap().role.clone())),
             "commandExecution" | "CommandExecution" => classify(j,exit),
             "fileChange" | "FileChange" => {
                 let files = changes(j);
@@ -352,13 +443,13 @@ impl Operation {
                 edits.paths=files.iter().map(|f|f.path.to_owned()).collect();
                 edits.lines=Some((add,del));
                 let path = files.first().map_or("",|f| f.path.rsplit(['\\','/']).next().unwrap_or(""));
-                (format!("文件改动  {} 个  +{add}  −{del}  {}",files.len(),short(path)),false)
+                (tool_label(&format!("文件改动 {} 个 +{add} −{del}",files.len()),&[path]),false,(Activity::Edit,short(path)))
             }
             "mcpToolCall" | "McpToolCall" | "dynamicToolCall" | "DynamicToolCall" =>
-                (format!("工具  {}  {}",short(field(j,"server")),short(field(j,"tool"))),false),
+                (tool_label("工具",&[field(j,"server"),field(j,"tool")]),false,(Activity::Tool,short(field(j,"tool")))),
             "webSearch" | "Extension" if kind=="webSearch" || field(j,"kind")=="web_search" =>
-                (format!("网页搜索  {}",short(field(j,"query"))),false),
-            "imageView" | "ImageView" => (format!("查看图片  {}",short(field(j,"path"))),false),
+                (tool_label("网页搜索",&[field(j,"query")]),false,(Activity::Web,short(field(j,"query")))),
+            "imageView" | "ImageView" => (tool_label("查看图片",&[field(j,"path")]),false,(Activity::Read,short(field(j,"path").rsplit(['\\','/']).next().unwrap_or("")))),
             _ => return None,
         };
         if id.is_empty() { return None }
@@ -388,16 +479,37 @@ impl Operation {
             State::Stopped => "已停止",
             State::Unknown => "结果未知",
         };
-        let mut title = format!("{status}    {label}");
+        let mut title = format!("{status} · {label}");
         title+=&metrics(j);
-        if complete && (test || state==State::Failed) {
-            let live = stream.lock().ok();
-            let log = best_log(item.as_ref(),live.as_deref());
-            if test && let Some(summary) = test_counts(log) { title+=&format!("   ·   {summary}"); }
-            if state==State::Failed && let Some(at) = location(log).or_else(||location(field(j,"stderr"))) { title+=&format!("\n{at}"); }
-        }
-        Some(Self { id,agent,edits,title,state,test_failed,body:Body::Item(item),stream })
+        let summary=(complete && (test || state==State::Failed)).then(||Summary {
+            start:title.len(),test,stderr:location(field(j,"stderr")),
+        });
+        let aggregate_bytes=output(j).len();
+        Self::summarize(&mut title,state,summary.as_ref(),output(j));
+        Some(Self { id,activity,agent,edits,title,state,test_failed,body:Body::Item(item),aggregate_bytes,summary })
     }
+
+    fn summarize(title:&mut String,state:State,summary:Option<&Summary>,log:&str) {
+        let Some(meta)=summary else { return };
+        title.truncate(meta.start);
+        if meta.test && let Some(counts)=test_counts(log) { *title+=&format!(" · {counts}"); }
+        if state==State::Failed && let Some(at)=location(log).or_else(||meta.stderr.clone()) { *title+=&format!("\n{at}"); }
+    }
+
+    pub fn use_output(&mut self,log:&str)->bool {
+        if log.len()<=self.aggregate_bytes { return false }
+        Self::summarize(&mut self.title,self.state,self.summary.as_ref(),log);
+        true
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn tool_summaries_skip_absent_fields_and_preserve_content_spacing() {
+    let item=Json::parse(r#"{"type":"dynamicToolCall","id":"a","tool":"sample","status":"completed","durationMs":125}"#).unwrap();
+    assert_eq!(Operation::new(item,true).unwrap().title,"完成 · 工具 sample · 125 毫秒");
+    let item=Json::parse(r#"{"type":"commandExecution","id":"b","command":"echo  keep","status":"completed","exitCode":0,"durationMs":1234}"#).unwrap();
+    assert_eq!(Operation::new(item,true).unwrap().title,"完成 · 执行 echo  keep · 1.23 秒 · 退出码 0");
 }
 
 #[cfg(test)]
@@ -405,7 +517,7 @@ impl Operation {
 fn missing_status_does_not_hide_pending_or_failed_operations() {
     let check=|kind:&str,fields:&str,complete:bool|{
         let raw=format!(r#"{{"id":"t","type":"{kind}"{fields}}}"#);
-        Operation::new(Json::parse(&raw).unwrap().into(),Default::default(),complete).unwrap().state
+        Operation::new(Json::parse(&raw).unwrap(),complete).unwrap().state
     };
     assert_eq!(check("imageView","",false),State::Running);
     assert_eq!(check("webSearch",r#","exitCode":1"#,true),State::Failed);
@@ -420,7 +532,7 @@ fn missing_status_does_not_hide_pending_or_failed_operations() {
 fn git_guard_requires_failure_and_an_exact_line_or_exit_126() {
     let command=|fields:&str|{
         let raw=format!(r#"{{"id":"t","type":"commandExecution",{fields}}}"#);
-        Operation::new(Json::parse(&raw).unwrap().into(),Default::default(),true).unwrap().state
+        Operation::new(Json::parse(&raw).unwrap(),true).unwrap().state
     };
     let local=|log:&str|Operation::with_patch("t","Bash","检查".into(),State::Failed,"",log,"").state;
     assert_eq!(command(r#""status":"completed","exitCode":0,"aggregatedOutput":"eprintln!(\"Deckline 已拦截未授权的 Git 操作\");""#),State::Passed);
@@ -439,7 +551,7 @@ fn git_guard_requires_failure_and_an_exact_line_or_exit_126() {
 fn test_exit_requires_a_finished_test_and_no_tool_error() {
     let check=|cmd:&str,status:&str,fields:&str,complete:bool|{
         let raw=format!(r#"{{"id":"t","type":"commandExecution","command":"{cmd}","status":"{status}",{fields}}}"#);
-        Operation::new(Json::parse(&raw).unwrap().into(),Default::default(),complete).unwrap().test_failed
+        Operation::new(Json::parse(&raw).unwrap(),complete).unwrap().test_failed
     };
     let exit=r#""exitCode":1"#;
     for cmd in ["cargo test","pytest -q","python -m unittest","npm test","python -B test_add.py","python3 tests/add_test.py","python -B -m pytest"] {
@@ -460,104 +572,19 @@ fn test_exit_requires_a_finished_test_and_no_tool_error() {
     assert!(!Operation::local("t","Bash","测试失败".into(),State::Failed,"cargo test","exit code 1").test_failed);
 }
 
-fn metrics(j: &Json) -> String {
+pub(crate) fn metrics(j: &Json) -> String {
     let mut text=String::new();
     let duration=j.get("duration");
     let ms=j.get("durationMs").num().or_else(|| Some(duration.get("secs").num()?*1000.+duration.get("nanos").u64() as f64/1e6));
     if let Some(ms)=ms {
-        if ms<1000. { text+=&format!("  ·  {ms:.0} 毫秒"); }
-        else { text+=&format!("  ·  {:.2} 秒",ms/1000.); }
+        if ms<1000. { text+=&format!(" · {ms:.0} 毫秒"); }
+        else { text+=&format!(" · {:.2} 秒",ms/1000.); }
     }
-    if let Some(n)=j.get("exitCode").num().or_else(||j.get("exit_code").num()) { text+=&format!("  ·  退出码 {n}"); }
+    if let Some(n)=j.get("exitCode").num().or_else(||j.get("exit_code").num()) { text+=&format!(" · 退出码 {n}"); }
     text
 }
 
-fn best_log<'a>(item: &'a Json, stream: Option<&'a String>) -> &'a str {
+pub(crate) fn best_log<'a>(item: &'a Json, stream: Option<&'a str>) -> &'a str {
     let log=output(item);
-    stream.filter(|s|s.len()>log.len()).map_or(log,String::as_str)
-}
-
-// 只展开工具公开的参数和结构化输出，不复制整个协议事件。
-fn argument_text(v:&Json)->String {
-    use crate::json::quote;
-    match v {
-        Json::Null=>"null".into(),
-        Json::Bool(b)=>b.to_string(),
-        Json::Num(n)=>n.to_string(),
-        Json::Str(s)=>quote(s),
-        Json::Arr(a)=>format!("[{}]",a.iter().map(argument_text).collect::<Vec<_>>().join(", ")),
-        Json::Obj(map)=>{
-            let mut fields=map.iter().map(|(k,v)|format!("{}: {}",quote(k),argument_text(v))).collect::<Vec<_>>();
-            fields.sort_unstable();
-            format!("{{{}}}",fields.join(", "))
-        }
-    }
-}
-
-pub(super) fn details(item: &Json, stream: Option<&Stream>) -> Vec<Row> {
-    let mut h = History::default();
-    let cmd = command(item);
-    if let Some(task)=item.get("prompt").str().filter(|s|!s.is_empty()) {
-        h.line(Kind::Label,"委派任务");
-        for line in task.lines() { h.line(Kind::Text,line); }
-    }
-    if let Json::Obj(states)=states(item) {
-        for (id,state) in states {
-            h.line(Kind::Label,&format!("子代理 · {id} · {}",field(state,"status")));
-            for line in field(state,"message").lines() { h.line(Kind::Output,line); }
-        }
-    }
-    for (key,label) in [("query","搜索"),("path","文件"),("server","服务"),("tool","工具")] {
-        let value=field(item,key);
-        if !value.is_empty() { h.line(Kind::Label,label); h.line(Kind::Output,value); }
-    }
-    for (v,label) in [(item.get("arguments"),"工具参数"),(item.get("result").get("structuredContent"),"结构化输出")] {
-        if matches!(v,Json::Null) { continue }
-        h.line(Kind::Label,label);
-        let text=v.str().map(str::to_owned).unwrap_or_else(||argument_text(v));
-        for line in text.lines() { h.line(Kind::Code,line); }
-    }
-
-    if !cmd.is_empty() {
-        h.line(Kind::Label,&format!("执行命令{}",metrics(item)));
-        if let [exe,args @ ..,_] = item.get("command").arr() {
-            let parts=std::iter::once(exe).chain(args).filter_map(Json::str).collect::<Vec<_>>();
-            h.line(Kind::Output,&parts.join(" "));
-        }
-        for line in cmd.lines() { h.line(Kind::Code,line); }
-        let cwd = field(item,"cwd");
-        if !cwd.is_empty() { h.line(Kind::Label,cwd); }
-        for action in actions(item) {
-            let path = field(action,"path");
-            if !path.is_empty() { h.line(Kind::Output,path); }
-        }
-    }
-    for f in changes(item) {
-        let (a,d) = f.lines(|_,_,_|{});
-        let moved = if f.moved.is_empty() { String::new() } else { format!(" → {}",f.moved) };
-        let action=match f.kind {
-            "add" => "新增",
-            "delete" => "删除",
-            "update" if !f.moved.is_empty() => "移动",
-            "update" => "修改",
-            _ => "未知改动",
-        };
-        h.line(Kind::Label,&format!("{action}    {}{moved}    +{a}  −{d}",f.path));
-        if f.diff.is_empty() && matches!(f.kind,"add"|"delete") { h.line(Kind::Output,"〔空文件〕"); }
-        f.lines(|kind,number,line| {
-            let start = h.rows.len();
-            h.line(kind,line);
-            h.rows[start].number = number;
-        });
-    }
-    let live = stream.and_then(|s|s.lock().ok().map(|v|v.clone()));
-    let log = best_log(item,live.as_ref());
-    for text in [log,field(item,"stdout"),field(item,"stderr"),field(item.get("error"),"message"),
-        &content(item.get("result").get("content"),false),&content(item.get("contentItems"),false)] {
-        if text.is_empty() { continue }
-        h.push(Kind::Label,"原始输出");
-        for line in text.lines() { h.line(Kind::Output,line); }
-    }
-    if h.rows.is_empty() { h.line(Kind::Label,"没有文字输出"); }
-    h.rows
+    stream.filter(|s|s.len()>log.len()).unwrap_or(log)
 }

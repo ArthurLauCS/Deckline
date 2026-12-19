@@ -3,6 +3,8 @@ use super::*;
 
 pub(super) const WIDTH:f32=344.;
 const HEAD:f32=79.;
+const BAR:f32=42.;
+const QUOTA_TOP:f32=43.;
 fn row()->f32 { 79.+(SIZE.get().project-METRICS.project)*3. }
 
 struct Task {
@@ -83,9 +85,52 @@ pub(super) struct List {
     top:usize,
     shown:Vec<(f32,f32,Target)>,
     selected:PathBuf,
-    all:bool,
+    pub(super) all:bool,
     max:usize,
     remainder:i32,
+    /// 上次绘制时的实际逻辑宽度；尚未绘制时按默认宽度命中。
+    width:f32,
+    floating:bool,
+    head:Head,
+}
+
+/// 标题栏文字按当前字号与语言实测一次，换字号或语言才重测，绘制时不再创建排版。
+#[derive(Default,Clone,Copy,PartialEq,Debug)]
+struct Head { key:(u32,bool),title:f32,seg:[f32;2],stats:[f32;4],digit:f32 }
+
+fn measure(f:&Fonts,fmt:&windows::Win32::Graphics::DirectWrite::IDWriteTextFormat,text:&str)->f32 {
+    let mut m=windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+    unsafe {
+        let Ok(layout)=f.dw.CreateTextLayout(&text.encode_utf16().collect::<Vec<_>>(),fmt,4096.,64.) else { return 0. };
+        if layout.GetMetrics(&mut m).is_err() { return 0. }
+    }
+    m.widthIncludingTrailingWhitespace.ceil()
+}
+
+fn stat_labels()->[&'static str;4] {
+    use crate::language::tr;
+    [tr("待确认","Review"),tr("运行中","Active"),tr("未读","New"),tr("异常","Errors")]
+}
+
+fn segment_labels()->[&'static str;2] { [crate::language::tr("当前项目","Project"),crate::language::tr("全部","All")] }
+
+impl Head {
+    fn measure(f:&Fonts)->Self {
+        let key=(f.metrics.body.to_bits(),crate::language::is_en());
+        let labels=stat_labels();
+        let segs=segment_labels();
+        Self { key,title:measure(f,&f.project,crate::language::tr("任务进度","Tasks")),
+            seg:[0,1].map(|i|measure(f,&f.caption,segs[i])+20.),
+            stats:[0,1,2,3].map(|i|measure(f,&f.single_bold,labels[i])),digit:measure(f,&f.single_bold,"0") }
+    }
+}
+
+/// 铃铛四态：全部提醒、仅重要（金点）、静默（关铃字形）、静音（叠一道斜杠）。
+#[derive(PartialEq,Eq,Debug,Clone,Copy)]
+pub(super) struct BellLook { glyph:char,dim:bool,dot:bool,slash:bool }
+pub(super) fn bell_look(mode:Reminders,silent:bool)->BellLook {
+    let mute=mode==Reminders::Mute;
+    BellLook { glyph:if mute { '\u{e7ed}' } else { '\u{ea8f}' },dim:mute,dot:mode==Reminders::Important,slash:silent && !mute }
 }
 
 struct Panel {
@@ -98,6 +143,7 @@ struct Panel {
     scale:f32,
     list:List,
     dragging:Option<(POINT,POINT)>,
+    hover:Option<[f32;4]>,
 }
 
 thread_local! {
@@ -117,33 +163,34 @@ fn tasks(selected:&Path,all:bool)->Vec<Task> {
             for slot in 0..=a.sessions.others.len() {
                 let chat=a.slot(slot);
                 if chat.relay.background() || chat.relay.worker(chat.key) || chat.marks.archived { continue }
-                let mut emitted=false;
-                let mut push=|state| {
-                    emitted=true;
+                if let Some(item)=chat.relay.attention(chat.key).filter(|_|chat.local_request().is_none()) {
+                    let state=Change::Request(item.request,item.label);
+                    rows.push(Task {target:Target::display(a.hwnd,chat,state),desk,side:a.side,slot,state});
+                    continue
+                }
+                task_states(chat,|state,_|{
                     let request=if let Change::Request(k,_)=state { Some(k) } else { None };
                     rows.push(Task { target:Target::at(a.hwnd,chat,request),desk,side:a.side,slot,state });
-                };
-                task_states(chat,|state,_|push(if state==Change::Unread && chat.busy { Change::Running } else { state }));
-                if !emitted && let Some(state @ (Change::Failed|Change::Closed|Change::Interrupted|Change::Partial))=chat.outcome {
-                    rows.push(Task { target:Target::at(a.hwnd,chat,None),desk,side:a.side,slot,state });
-                }
+                });
             }
         }
     });
     rows.sort_by_key(|r|{
-        let rank=match r.state { Change::Request(..)|Change::RelayDecision=>0,Change::Running=>1,Change::Unread=>2,_=>3 };
+        let rank=r.state.priority();
         (rank,std::cmp::Reverse((r.target.turn,r.target.session)))
     });
     rows
 }
 
 // 状态按实际字宽靠右，项目名只使用剩余空间。
-fn stamp_layout(fonts:&Fonts,x:f32,text:&str)->Result<(f32,windows::Win32::Graphics::DirectWrite::IDWriteTextLayout)> {
+// 状态单行、超宽省略，至少给项目名留出 72 DIP。
+fn stamp_layout(fonts:&Fonts,x:f32,width:f32,text:&str)->Result<(f32,windows::Win32::Graphics::DirectWrite::IDWriteTextLayout)> {
     unsafe {
-        let layout=fonts.dw.CreateTextLayout(&text.encode_utf16().collect::<Vec<_>>(),&fonts.small,WIDTH-80.,24.)?;
+        let room=(width-24.-52.-29.-72.).max(36.);
+        let layout=fonts.dw.CreateTextLayout(&text.encode_utf16().collect::<Vec<_>>(),&fonts.single,room,24.)?;
         let mut metrics=Default::default();
         layout.GetMetrics(&mut metrics)?;
-        Ok((x+WIDTH-24.-metrics.width,layout))
+        Ok((x+width-24.-metrics.width,layout))
     }
 }
 
@@ -181,66 +228,85 @@ impl Ticker {
 }
 
 impl Task {
-    fn draw(&self,b:&Sidebar,p:&Paint,x:f32,y:f32,tickers:&mut HashMap<u64,Ticker>,height:f32) {
+    fn draw(&self,b:&Sidebar,p:&Paint,x:f32,y:f32,width:f32,tickers:&mut HashMap<u64,Ticker>,height:f32) {
         DESKS.with_borrow(|ds| {
             let desk=&ds[self.desk];
             let Ok(app)=desk.apps[self.side].try_borrow() else { return };
             let chat=app.slot(self.slot);
             let (state,color)=self.state.label();
-            let role=if self.side==0 { "左" } else { "右" };
+            let role=if self.side==0 { crate::language::tr("左","L") } else { crate::language::tr("右","R") };
             let fallback=projects::name(&desk.dir);
             let project=b.labels.get(&desk.dir).map_or(fallback.as_str(),|s|s.split(" · ").next().unwrap_or(s));
-            p.round(x+12.,y,WIDTH-24.,height-5.,6.,PAL.bg);
+            p.round(x+12.,y,width-24.,height-5.,6.,PAL.bg);
             p.round(x+12.,y+9.,3.,height-23.,1.5,color);
-            let marked=b.tree_index.get(&key(&desk.dir)).is_some_and(|&(i,_)|{
+            let (tone,icon)=b.tree_index.get(&key(&desk.dir)).map_or((PAL.muted,None),|&(i,_)|{
                 let id=&b.shelf.ids[i];
-                let tone=view::project_tone(id,b.shelf.colors.get(id));
-                b.shelf.icons.get(id).is_some_and(|name|view::icons::draw(p,name,tone,x+22.,y+16.,b.scale))
+                (view::project_tone(id,b.shelf.colors.get(id)),b.shelf.icons.get(id))
             });
-            let left=if marked { 52. } else { 24. };
+            // 没有自定义图标的项目补首字母徽章，所有标题左缘对齐。
+            if !icon.is_some_and(|name|view::icons::draw(p,name,tone,x+22.,y+16.,b.scale)) {
+                p.round(x+23.,y+5.,22.,22.,5.,blend(PAL.bg,tone,0.22));
+                p.paragraph(rect(x+23.,y+5.,22.,22.),&initial(project),&p.fonts.caption,tone);
+            }
+            let left=52.;
             let running=self.state==Change::Running;
             let stamp=if running {
                 let seconds=chat.started.map_or(0,|t|t.elapsed().as_secs());
-                let label=if chat.stopping { "停止中" } else { state };
+                let label=if chat.stopping { crate::language::tr("停止中","Stopping") } else { state };
                 format!("{label} {}:{:02}",seconds/60,seconds%60)
             } else { state.into() };
-            if let Ok((sx,layout))=stamp_layout(p.fonts,x,&stamp) {
-                p.layout(sx,y+6.,&layout,color);
+            if let Ok((sx,layout))=stamp_layout(p.fonts,x,width,&stamp) {
+                p.layout(sx,y+4.,&layout,color);
                 if running { b.spinner(p,sx-13.,y+16.); }
                 let gap=if running { 29. } else { 8. };
-                p.label(x+left,y+5.,sx-gap-x-left,project,&p.fonts.project,PAL.text);
+                p.label(x+left,y+5.,(sx-gap-x-left).max(0.),project,&p.fonts.project,PAL.text);
             }
             let extra=row()-79.;
-            p.label(x+24.,y+47.+extra,132.,&format!("{role} · {} #{}",chat.agent(),chat.number),&p.fonts.small,chat.provider().tone());
-            if self.state==Change::Unread { b.marquee(p,x+12.,y,WIDTH-24.,height-5.); }
+            p.line(x+24.,y+45.+extra,130.,&format!("{role} · {} #{}",chat.agent(),chat.number),&p.fonts.single,chat.provider().tone());
+            if self.state==Change::Unread { b.marquee(p,x+12.,y,width-24.,height-5.); }
             let detail=if let Some(id)=self.target.request {
                 chat.tasks.items().find(|r|r.0==id).map_or("",|r|r.2)
             } else if self.state==Change::Unread { &chat.subject } else { &chat.status };
             let summary=if running && !chat.stopping && let Some((n,total,current))=chat.tasks.progress() {
-                p.fill(x+160.,y+56.,WIDTH-184.,3.,PAL.line);
-                p.fill(x+160.,y+56.,(WIDTH-184.)*n as f32/total as f32,3.,PAL.pos);
-                format!("{n} / {total}    {}",if current.is_empty() { detail } else { current })
+                let bar=(width-184.).max(0.);
+                p.fill(x+160.,y+56.,bar,3.,super::usage::track());
+                p.fill(x+160.,y+56.,bar*n as f32/total as f32,3.,PAL.pos);
+                format!("{n} / {total} · {}",if current.is_empty() { detail } else { current })
             } else if self.state==Change::RelayDecision { chat.relay.status().unwrap_or_default() }
             else { detail.chars().take(96).collect() };
             if self.state==Change::Running && b.animation.is_some() {
-                b.runner(p,x+24.,y+68.+extra,WIDTH-48.);
+                b.runner(p,x+24.,y+68.+extra,width-48.);
                 let text=summary.replace(['\r','\n']," ");
                 if tickers.get(&chat.key).is_none_or(|v|v.text!=text) && let Ok(ticker)=Ticker::new(p,&text) {
                     tickers.insert(chat.key,ticker);
                 }
                 if let Some(ticker)=tickers.get(&chat.key).filter(|v|v.text==text) {
-                    ticker.draw(p,x+24.,y+26.+extra*0.5,WIDTH-44.);
+                    ticker.draw(p,x+24.,y+26.+extra*0.5,width-44.);
                     return
                 }
             }
-            p.paragraph(rect(x+24.,y+26.+extra*0.5,WIDTH-44.,22.),&summary,&p.fonts.single,PAL.muted);
+            p.paragraph(rect(x+24.,y+26.+extra*0.5,width-44.,22.),&summary,&p.fonts.single,PAL.muted);
         });
     }
 }
 
+fn initial(name:&str)->String {
+    name.chars().find(|c|c.is_alphanumeric()).map_or('#',|c|c.to_uppercase().next().unwrap_or(c)).to_string()
+}
+
 impl List {
+    fn span(&self)->f32 { if self.width>0. { self.width } else { WIDTH } }
+    fn hide(&self)->Option<[f32;4]> { self.floating.then(||[self.span()-50.,7.,42.,28.]) }
+    fn bell_rect(&self)->[f32;4] { [self.span()-if self.floating { 96. } else { 50. },7.,42.,28.] }
+    // 切换按钮贴着铃铛靠右，标题只用左侧剩余宽度，大字号和英文都不会互相盖住。
+    fn segments(&self)->[[f32;4];2] {
+        let [a,b]=if self.head.key.0==0 { [74.,49.] } else { self.head.seg };
+        let end=self.bell_rect()[0]-6.;
+        [[end-b-a,7.,a,28.],[end-b,7.,b,28.]]
+    }
+    fn refresh_rect(&self)->[f32;4] { [self.span()-113.,self.usage_top+4.,97.,25.] }
     pub(super) fn refresh_at(&self,x:f32,y:f32)->bool {
-        self.usage_top>0. && (231. ..328.).contains(&x) && (self.usage_top+4. ..self.usage_top+29.).contains(&y)
+        self.usage_top>0. && tabs::inside(self.refresh_rect(),x,y)
     }
     pub(super) fn scroll(&mut self,delta:i32) -> bool {
         self.remainder+=delta;
@@ -253,58 +319,67 @@ impl List {
 
     pub(super) fn control(&self,x:f32,y:f32,left:f32)->Option<[f32;4]> {
         let x=x-left;
-        if bell(x,y) { return Some([left+BELL[0],BELL[1],BELL[2],BELL[3]]) }
-        if self.refresh_at(x,y) { return Some([left+231.,self.usage_top+4.,97.,25.]) }
-        if (110. ..233.).contains(&x) && (6. ..36.).contains(&y) { return Some([left+110.,6.,123.,30.]) }
-        self.shown.iter().find(|(a,b,_)|(*a..*b).contains(&y)).map(|(a,b,_)|[left+12.,*a,WIDTH-24.,b-a])
+        let shift=|[a,b,c,d]:[f32;4]|[a+left,b,c,d];
+        if let Some(r)=self.hide().filter(|&r|tabs::inside(r,x,y)) { return Some(shift(r)) }
+        if tabs::inside(self.bell_rect(),x,y) { return Some(shift(self.bell_rect())) }
+        if self.refresh_at(x,y) { return Some(shift(self.refresh_rect())) }
+        if let Some(r)=self.segments().into_iter().find(|&r|tabs::inside(r,x,y)) { return Some(shift(r)) }
+        if !(12. ..self.span()-12.).contains(&x) { return None }
+        self.shown.iter().find(|(a,b,_)|(*a..*b).contains(&y)).map(|(a,b,_)|[left+12.,*a,self.span()-24.,b-a])
     }
 
     pub(super) fn target(&self,x:f32,y:f32) -> Option<Target> {
-        if !(12. ..WIDTH-12.).contains(&x) { return None }
+        if !(12. ..self.span()-12.).contains(&x) { return None }
         self.shown.iter().find(|(a,b,_)|(*a..*b).contains(&y)).map(|t|t.2)
     }
 
     pub(super) fn toggle_at(&mut self,x:f32,y:f32)->bool {
-        if (110. ..233.).contains(&x) && (6. ..36.).contains(&y) {
-            self.all=x>=184.;
-            self.top=0;
-            return true
-        }
-        false
+        let Some(i)=self.segments().into_iter().position(|r|tabs::inside(r,x,y)) else { return false };
+        self.all=i==1;
+        self.top=0;
+        true
     }
 
-    fn draw(&mut self,b:&Sidebar,p:&Paint,x:f32,h:f32,docked:bool) {
+    fn draw(&mut self,b:&Sidebar,p:&Paint,x:f32,w:f32,h:f32,docked:bool) {
         let f=p.fonts;
+        self.width=w;
+        self.floating=!docked;
+        if self.head.key!=(f.metrics.body.to_bits(),crate::language::is_en()) { self.head=Head::measure(f); }
         if self.selected!=b.selected { self.selected=b.selected.clone(); self.top=0; }
         let tasks=tasks(&b.selected,self.all);
-        p.fill(x,0.,WIDTH,h,if docked { PAL.line } else { PAL.track });
-        p.round(x+1.,1.,WIDTH-2.,h-2.,if docked { 0. } else { 8. },PAL.panel);
-        p.fill(x+2.,2.,WIDTH-4.,40.,PAL.surface);
-        if !docked {
-            for i in 0..3 { p.fill(x+12.,15.+i as f32*5.,11.,1.,PAL.muted); }
-            p.label(x+294.,11.,43.,"收起",&f.bold,PAL.text);
-        }
-        p.label(x+32.,10.,112.,"任务进度",&f.project,PAL.text);
-        for (i,(dx,width,label)) in [(110.,74.,"当前项目"),(184.,49.,"全部")].into_iter().enumerate() {
+        frame(p,x,w,h,docked);
+        let segs=self.segments();
+        p.label(x+16.,9.,(segs[0][0]-24.).max(0.),crate::language::tr("任务进度","Tasks"),&f.project,PAL.text);
+        let labels=segment_labels();
+        for (i,[dx,sy,width,sh]) in segs.into_iter().enumerate() {
             let active=(i==1)==self.all;
-            if active { p.round(x+dx,7.,width,28.,5.,PAL.hover); }
-            p.paragraph(rect(x+dx,7.,width,28.),label,&f.caption,if active { PAL.text } else { PAL.muted });
+            if active { p.round(x+dx,sy,width,sh,5.,PAL.hover); }
+            p.paragraph(rect(x+dx,sy,width,sh),labels[i],&f.caption,if active { PAL.text } else { PAL.muted });
         }
-        let [l,y,w,bh]=BELL;
-        p.round(x+l,y,w,bh,5.,PAL.panel);
-        p.paragraph(rect(x+l,y,w,bh),if b.shelf.reminders==Reminders::Mute { "\u{e7ed}" } else { "\u{ea8f}" },&f.icons,PAL.text);
+        let bell=self.bell_rect();
+        if docked { DOCK_BELL.set(bell); }
+        draw_bell(p,[x+bell[0],bell[1],bell[2],bell[3]],bell_look(b.shelf.reminders,b.shelf.silent));
+        if let Some([l,y,bw,bh])=self.hide() { p.paragraph(rect(x+l,y,bw,bh),crate::language::tr("收起","Hide"),&f.caption,PAL.text); }
         let running=tasks.iter().filter(|t|t.state==Change::Running).count();
         let pending=tasks.iter().filter(|r|matches!(r.state,Change::Request(..)|Change::RelayDecision)).count();
         let unread=tasks.iter().filter(|r|r.state==Change::Unread).count();
         let failed=tasks.len()-pending-running-unread;
-        let step=if failed>0 { 81. } else { 110. };
-        for (i,(n,label,color)) in [(pending,"待确认",PAL.gold),(running,"运行中",PAL.link),(unread,"未读",PAL.pos),(failed,"异常",PAL.neg)].into_iter().enumerate() {
-            if i==3 && n==0 { continue }
-            p.label(x+17.+i as f32*step,49.,step,&format!("{label}  {n}"),&f.bold,if n==0 { PAL.muted } else { color });
+        let labels=stat_labels();
+        let items=[(pending,PAL.gold),(running,PAL.link),(unread,PAL.pos),(failed,PAL.neg)].into_iter().enumerate()
+            .filter(|&(i,(n,_))|i<3 || n>0).collect::<Vec<_>>();
+        let step=(w-16.)/items.len() as f32;
+        for (k,(i,(n,tone))) in items.into_iter().enumerate() {
+            let tone=if n==0 { PAL.muted } else { tone };
+            let (number,cell)=(n.to_string(),x+8.+k as f32*step);
+            // 数字始终完整，标签按剩余宽度省略。
+            let digits=self.head.digit*number.len() as f32+2.;
+            let label=self.head.stats[i].min((step-digits-9.).max(0.));
+            p.line(cell+2.,47.,label+1.,labels[i],&f.single_bold,tone);
+            p.line(cell+2.+label+5.,47.,digits,&number,&f.single_bold,tone);
         }
         let usage=b.usage.height(h);
-        self.usage_top=if usage>0. { h-28.-usage } else { 0. };
-        let room=h-HEAD-28.-usage;
+        self.usage_top=if usage>0. { h-8.-usage } else { 0. };
+        let room=h-HEAD-8.-usage;
         let height=row();
         let cap=(room/height).floor().max(1.) as usize;
         self.max=tasks.len().saturating_sub(cap);
@@ -313,20 +388,43 @@ impl List {
         let mut y=HEAD;
         for t in tasks.iter().skip(self.top).take(cap) {
             self.shown.push((y,y+height-5.,t.target));
-            t.draw(b,p,x,y,&mut self.tickers,height);
+            t.draw(b,p,x,y,w,&mut self.tickers,height);
             y+=height;
         }
         self.tickers.retain(|key,_|self.shown.iter().any(|t|t.2.session==*key));
         if tasks.is_empty() {
-            p.label(x+18.,HEAD+13.,WIDTH-32.,"暂时没有进行中的任务",&f.body,PAL.text);
+            p.label(x+18.,HEAD+13.,w-32.,crate::language::tr("暂时没有进行中的任务","No active tasks"),&f.body,PAL.text);
         }
-        b.usage.draw(p,x,self.usage_top,usage);
-        if self.max>0 { view::scrollbar(p,x+WIDTH,HEAD,row(),self.top,cap,tasks.len()); }
+        b.usage.draw(p,x,w,self.usage_top,usage);
+        if self.max>0 { view::scrollbar(p,x+w,HEAD,row(),self.top,cap,tasks.len()); }
+    }
+}
+
+// 停靠版和浮动版共用同一条 42 DIP 标题栏；浮动版顶栏随窗口圆角收边，不露直角。
+fn frame(p:&Paint,x:f32,w:f32,h:f32,docked:bool) {
+    let r=if docked { 0. } else { 8. };
+    p.fill(x,0.,w,h,if docked { PAL.line } else { PAL.track });
+    p.round(x+1.,1.,w-2.,h-2.,r,PAL.panel);
+    p.round(x+1.,1.,w-2.,BAR,(r-1.).max(0.),PAL.surface);
+    p.fill(x+1.,BAR*0.5,w-2.,BAR*0.5+1.,PAL.surface);
+    p.fill(x+1.,BAR+1.,w-2.,1.,PAL.line);
+}
+
+fn draw_bell(p:&Paint,[l,y,w,h]:[f32;4],look:BellLook) {
+    p.paragraph(rect(l,y,w,h),&look.glyph.to_string(),&p.fonts.icons,if look.dim { PAL.muted } else { PAL.text });
+    if look.dot { p.round(l+w*0.5+4.,y+5.,6.,6.,3.,PAL.gold); }
+    if look.slash {
+        unsafe {
+            p.gfx.brush.SetColor(&color(PAL.neg));
+            p.gfx.dc.DrawLine(windows_numerics::Vector2 { X:l+w*0.5-9.,Y:y+h-7. },windows_numerics::Vector2 { X:l+w*0.5+9.,Y:y+7. },&p.gfx.brush,1.6,None);
+        }
     }
 }
 
 pub(super) fn dock(b:&Sidebar,p:&Paint,x:f32,h:f32,mut list:List) -> List {
-    list.draw(b,p,x,h,true);
+    let w=b.size.0 as f32/b.scale-x;
+    let w=if w>=120. { w } else { WIDTH };
+    list.draw(b,p,x,w,h,true);
     list
 }
 
@@ -336,14 +434,15 @@ pub(super) fn sound() {
     invalidate();
 }
 
-const BELL:[f32;4]=[237.,7.,42.,28.];
-pub(super) fn bell(x:f32,y:f32)->bool { tabs::inside(BELL,x,y) }
+thread_local! { static DOCK_BELL:std::cell::Cell<[f32;4]>=const { std::cell::Cell::new([WIDTH-50.,7.,42.,28.]) }; }
+/// 停靠进度的铃铛位置随实际宽度，侧栏按上次绘制的位置命中。
+pub(super) fn bell(x:f32,y:f32)->bool { tabs::inside(DOCK_BELL.get(),x,y) }
 
 pub(super) fn reminder(mode:Reminders) {
     access(|b| {
         b.shelf.reminders=mode;
         b.feed.notices.clear();
-        b.notice=match b.shelf.reminders { Reminders::Mute=>"已静默",Reminders::Important=>"仅重要提醒",Reminders::All=>"全部提醒" }.into();
+        b.notice=match b.shelf.reminders { Reminders::Mute=>crate::language::tr("已静默","Muted"),Reminders::Important=>crate::language::tr("仅重要提醒","Important only"),Reminders::All=>crate::language::tr("全部提醒","All alerts") }.into();
         b.alert=None;
         b.save_later();
     });
@@ -403,7 +502,8 @@ pub(super) fn show_panel(quota:bool)->Result<()> {
             Ok(surface)=>surface,
             Err(e)=>{ let _=DestroyWindow(hwnd); return Err(e) }
         };
-        FLOATING.with_borrow_mut(|slot|*slot=Some(Panel { quota,hwnd,gfx,fonts,surface,size:(1,1),scale:1.,list:List::default(),dragging:None }));
+        let all=access(|b|b.monitor.all).unwrap_or(false);
+        FLOATING.with_borrow_mut(|slot|*slot=Some(Panel { quota,hwnd,gfx,fonts,surface,size:(1,1),scale:1.,list:List { all,..Default::default() },dragging:None,hover:None }));
         place(hwnd,None);
     }
     Ok(())
@@ -425,13 +525,18 @@ fn place(hwnd:HWND,at:Option<POINT>) {
         let mut r=RECT::default();
         if GetClientRect(parent,&mut r).is_err() || r.right<=0 || r.bottom<=0 { return }
         let scale=GetDpiForWindow(parent) as f32/96.;
-        let room=access(|b|if b.expanded() && !b.detached() { b.project_width()-8. } else { WIDTH }).unwrap_or(WIDTH);
-        let w=((room.min(WIDTH)*scale).round() as i32).min(r.right);
-        let fit=w as f32/WIDTH;
+        let w=((WIDTH*scale).round() as i32).min(r.right);
         let quota=panel(|p|p.quota).unwrap_or_default();
         let top=chrome::height(parent).min(r.bottom-1);
-        let h=((if quota { 318. } else { 693. }*fit).round() as i32).min(r.bottom-top);
-        round_window(hwnd,w,h,fit);
+        let tall=if quota { QUOTA_TOP+access(|b|b.usage.full_height()).unwrap_or(264.)+8. } else { 693. };
+        let h=((tall*scale).round() as i32).min(r.bottom-top);
+        // 子窗口不受 DWM 圆角属性影响，直接按区域收角，内容另画抗锯齿描边。
+        {
+            use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn,SetWindowRgn,DeleteObject};
+            let d=(16.*scale) as i32;
+            let region=CreateRoundRectRgn(0,0,w+1,h+1,d,d);
+            if !region.is_invalid() && SetWindowRgn(hwnd,Some(region),true)==0 { let _=DeleteObject(region.into()); }
+        }
         let margin=(4.*scale) as i32;
         let pos=at.unwrap_or(POINT { x:margin,y:r.bottom-h-(56.*scale) as i32 });
         let _=SetWindowPos(hwnd,Some(HWND_TOP),pos.x.clamp(0,r.right-w),pos.y.clamp(top,r.bottom-h),w,h,SWP_NOACTIVATE|SWP_SHOWWINDOW);
@@ -448,23 +553,36 @@ impl Panel {
             self.gfx.resize(&self.surface.swap,size.0,size.1)?;
             self.size=size;
         }
-        self.scale=size.0 as f32/WIDTH;
+        // 只按系统缩放换算，内容按窗口实际宽度排版，不再整体缩小。
+        self.scale=(unsafe { GetDpiForWindow(self.hwnd) } as f32/96.).max(0.5);
         let dpi=self.scale*96.;
         self.gfx.bind(&self.surface.swap,dpi)?;
         let dc=&self.gfx.dc;
         unsafe { dc.BeginDraw(); dc.Clear(Some(&color(PAL.panel))); }
         let p=Paint { gfx:&self.gfx,fonts:&self.fonts,press:None };
+        let (w,h)=(size.0 as f32/self.scale,size.1 as f32/self.scale);
         access(|b|{
             if self.quota {
-                p.fill(0.,0.,WIDTH,42.,PAL.surface);
-                p.label(16.,10.,222.,"AI 额度",&p.fonts.project,PAL.text);
-                p.label(294.,11.,43.,"收起",&p.fonts.bold,PAL.text);
-                self.list.usage_top=43.;
-                b.usage.draw(&p,0.,43.,264.);
-            } else { self.list.draw(b,&p,0.,size.1 as f32/self.scale,false); }
+                frame(&p,0.,w,h,false);
+                self.list.width=w;
+                self.list.floating=true;
+                p.label(16.,9.,(w-74.).max(0.),crate::language::tr("AI 额度","AI quota"),&p.fonts.project,PAL.text);
+                if let Some([l,y,bw,bh])=self.list.hide() { p.paragraph(rect(l,y,bw,bh),crate::language::tr("收起","Hide"),&p.fonts.caption,PAL.text); }
+                self.list.usage_top=QUOTA_TOP;
+                let full=b.usage.full_height();
+                b.usage.draw(&p,0.,w,QUOTA_TOP,if h-QUOTA_TOP>=full { full } else { full.min(super::usage::COMPACT) });
+            } else { self.list.draw(b,&p,0.,w,h,false); }
         });
+        if let Some([x,y,hw,hh])=self.hover { p.veil(x,y,hw,hh,5.,PAL.text,if PAL.light { 0.06 } else { 0.08 }); }
         unsafe { dc.EndDraw(None,None)?; }
         self.gfx.present(&self.surface.swap)
+    }
+
+    fn hovered(&self,x:f32,y:f32)->Option<[f32;4]> {
+        if self.quota {
+            return self.list.hide().filter(|&r|tabs::inside(r,x,y)).or_else(||self.list.refresh_at(x,y).then(||self.list.refresh_rect()))
+        }
+        self.list.control(x,y,0.)
     }
 }
 
@@ -483,10 +601,15 @@ extern "system" fn proc_monitor(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM) -> LRESUL
             WM_LBUTTONDOWN=>{
                 let Some(scale)=panel(|p|p.scale) else { return LRESULT(0) };
                 let (x,y)=(point.x as f32/scale,point.y as f32/scale);
-                if panel(|p|!p.quota && p.list.toggle_at(x,y))==Some(true) { invalidate(); }
-                else if y<42. {
-                    if (284. ..WIDTH-3.).contains(&x) && (6. ..36.).contains(&y) { close(); }
-                    else if bell(x,y) && panel(|p|!p.quota)==Some(true) { let _=menu::bell(); }
+                if panel(|p|!p.quota && p.list.toggle_at(x,y))==Some(true) {
+                    if let Some(all)=panel(|p|p.list.all) {
+                        access(|b|{ b.monitor.all=all; b.shelf.reserved.insert("monitor_all".into(),all.to_string()); b.save_later(); });
+                    }
+                    invalidate();
+                }
+                else if y<BAR {
+                    if panel(|p|p.list.hide().is_some_and(|r|tabs::inside(r,x,y)))==Some(true) { close(); }
+                    else if panel(|p|!p.quota && tabs::inside(p.list.bell_rect(),x,y))==Some(true) { let _=menu::bell(); }
                     else {
                         let _=ClientToScreen(hwnd,&mut point);
                         panel(|p|p.dragging=Some((point,position(hwnd))));
@@ -503,8 +626,17 @@ extern "system" fn proc_monitor(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM) -> LRESUL
                 if let Some((start,origin))=panel(|p|p.dragging).flatten() {
                     let _=ClientToScreen(hwnd,&mut point);
                     place(hwnd,Some(POINT { x:origin.x+point.x-start.x,y:origin.y+point.y-start.y }));
-                }
+                } else if panel(|p|{
+                    let next=p.hovered(point.x as f32/p.scale,point.y as f32/p.scale);
+                    if next.is_some() && p.hover.is_none() {
+                        use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent,TRACKMOUSEEVENT,TME_LEAVE};
+                        let mut track=TRACKMOUSEEVENT { cbSize:std::mem::size_of::<TRACKMOUSEEVENT>() as u32,dwFlags:TME_LEAVE,hwndTrack:hwnd,..Default::default() };
+                        let _=TrackMouseEvent(&mut track);
+                    }
+                    std::mem::replace(&mut p.hover,next)!=next
+                })==Some(true) { invalidate(); }
             }
+            0x02a3=>if panel(|p|p.hover.take().is_some())==Some(true) { invalidate(); },
             WM_LBUTTONUP=>{ if GetCapture()==hwnd { let _=ReleaseCapture(); } }
             WM_CAPTURECHANGED=>{ panel(|p|p.dragging=None); }
             _=>return DefWindowProcW(hwnd,msg,wp,lp),
@@ -553,14 +685,60 @@ fn main_tasks_skip_dispatch_history_and_background_workers() {
 fn status_right_edge_is_stable_at_both_sizes() {
     for large in [false,true] {
         let fonts=Fonts::from_metrics(Metrics::for_size(large)).unwrap();
-        for text in ["运行中 1:09","停止中 1234:56","新回复","本轮失败","待确认"] {
-            let (left,layout)=stamp_layout(&fonts,37.,text).unwrap();
-            let mut metrics=Default::default();
-            unsafe { layout.GetMetrics(&mut metrics).unwrap(); }
-            assert!((left+metrics.width-(37.+WIDTH-24.)).abs()<0.01);
-            assert_eq!(metrics.lineCount,1);
+        for width in [WIDTH,300.,460.] {
+            for text in ["运行中 1:09","停止中 1234:56","新回复","本轮失败","Running 12:34","Awaiting reply"] {
+                let (left,layout)=stamp_layout(&fonts,37.,width,text).unwrap();
+                let mut metrics=Default::default();
+                unsafe { layout.GetMetrics(&mut metrics).unwrap(); }
+                assert!((left+metrics.width-(37.+width-24.)).abs()<0.01);
+                assert_eq!(metrics.lineCount,1);
+                // 转圈和间隙之后，项目名至少还剩 72 DIP。
+                assert!(left-29.-(37.+52.)>=72.-0.5,"{text} {width} {large}");
+            }
         }
     }
+}
+
+#[test]
+fn header_and_stats_fit_large_english_and_chinese_at_real_widths() {
+    for en in [false,true] {
+        crate::language::set(en);
+        for large in [false,true] {
+            let fonts=Fonts::from_metrics(Metrics::for_size(large)).unwrap();
+            for (width,floating) in [(WIDTH,false),(WIDTH,true),(300.,true),(480.,false)] {
+                let list=List { width,floating,head:Head::measure(&fonts),..Default::default() };
+                let [current,all]=list.segments();
+                let bell=list.bell_rect();
+                // 切换按钮、铃铛、收起互不重叠，也都在窗口内。
+                assert!(current[0]+current[2]<=all[0]+0.01 && all[0]+all[2]<bell[0]);
+                if let Some(hide)=list.hide() { assert!(bell[0]+bell[2]<=hide[0] && hide[0]+hide[2]<=width); }
+                assert!(bell[0]+bell[2]<=width);
+                // 标题宽度不足时省略，不会压到切换按钮。
+                assert!(current[0]-24.>=0.,"{en} {large} {width}");
+                for (i,&w) in list.head.seg.iter().enumerate() { assert!(w>=list.head.seg[i]-0.01 && w>20.); }
+                // 四项统计（含异常）数字始终完整：每格的数字宽度放得下。
+                let step=(width-16.)/4.;
+                assert!(list.head.digit*3.+2.+9.<step);
+                let fits=list.head.stats.iter().all(|&w|w+list.head.digit*2.+2.+9.<=step);
+                if width>=WIDTH { assert!(fits,"{en} {large} {width} {:?}",list.head); }
+            }
+        }
+    }
+    crate::language::set(false);
+}
+
+#[test]
+fn bell_shows_four_distinct_states() {
+    let looks=[bell_look(Reminders::All,false),bell_look(Reminders::Important,false),bell_look(Reminders::Mute,false),bell_look(Reminders::All,true)];
+    for (i,a) in looks.iter().enumerate() { for b in &looks[i+1..] { assert_ne!(a,b); } }
+    assert!(looks[1].dot && looks[2].dim && looks[3].slash && !looks[0].dot);
+}
+
+#[test]
+fn initials_fill_missing_project_icons() {
+    assert_eq!(initial("deckline"),"D");
+    assert_eq!(initial("_工作台"),"工");
+    assert_eq!(initial(""),"#");
 }
 
 #[test]
@@ -571,9 +749,11 @@ fn current_filter_and_all_keep_unread_until_opened() {
     let root=current().unwrap().dir.clone();
     left.inspect(|a|a.chat.unread=true);
     let mut list=List::default();
-    assert!(list.toggle_at(200.,20.) && list.all);
+    let [current,all]=list.segments();
+    assert!(list.toggle_at(all[0]+4.,20.) && list.all);
     assert_eq!(tasks(&root.join("src"),list.all).len(),1);
-    assert!(list.toggle_at(130.,20.) && !list.all);
+    assert!(list.toggle_at(current[0]+4.,20.) && !list.all);
+    assert!(!list.toggle_at(20.,20.));
     assert!(tasks(&root.join("src"),list.all).is_empty());
     let rows=tasks(&root,false);
     assert_eq!(rows[0].state,Change::Unread);

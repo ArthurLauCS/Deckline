@@ -16,6 +16,10 @@ pub(crate) struct Link {
 }
 
 impl Link {
+    pub(crate) fn local(path:String)->Self {
+        Self { label:path.clone(),target:Target::File { path,at:None },start:0,end:0 }
+    }
+
     pub fn address(&self)->String {
         match &self.target {
             Target::Web(url)=>url.clone(),
@@ -62,9 +66,10 @@ impl Format {
             "png"|"jpg"|"jpeg"|"webp"|"gif"|"bmp"|"tif"|"tiff"|"ico"|"avif"|"heic"|"svg"|
             "mp4"|"webm"|"mov"|"mkv"|"avi"|"m4v"|"wmv"|"mp3"|"wav"|"flac"|"aac"|"ogg"|"m4a"|"wma"=>Self::Media,
             "pdf"|"doc"|"docx"|"xls"|"xlsx"|"ppt"|"pptx"|"odt"|"ods"|"odp"|"rtf"|"csv"|"tsv"|"epub"=>Self::Document,
-            "md"|"markdown"|"txt"|"log"|"toml"|"json"|"yml"|"yaml"|"ini"|"xml"|"css"=>Self::Text,
+            "md"|"markdown"|"txt"|"log"=>Self::Text,
+            "toml"|"json"|"yml"|"yaml"|"ini"|"xml"|"css"|
             "rs"|"ts"|"tsx"|"jsx"|"lua"|"luau"|"cpp"|"c"|"h"|"cs"|"go"|"lock"|"java"|"swift"|"kt"=>Self::Source,
-            "exe"|"lnk"|"bat"|"ps1"|"cmd"|"reg"|"url"|"js"|"py"|"sh"|"com"|"msi"|"vbs"|"hta"|"scr"=>Self::Restricted,
+            "exe"|"lnk"|"bat"|"ps1"|"cmd"|"reg"|"url"|"js"|"py"|"sh"|"com"|"msi"|"vbs"|"hta"|"scr"|"cpl"|"msc"|"pif"|"wsf"|"wsh"|"jse"|"vbe"|"msp"|"msix"|"appref-ms"|"sct"|"psm1"|"psd1"=>Self::Restricted,
             _=>Self::Unknown,
         }
     }
@@ -107,6 +112,14 @@ fn markdown(s:&str)->Option<(&str,&str,usize)> {
         }
     }
     None
+}
+
+/// 至少四级的路径要隐藏的前缀长度（UTF-16）：保留末两级与行号，如 `window/tabs.rs:128`。只差一个盘符或一级目录的不改写。
+pub(super) fn short_prefix(label:&str)->Option<usize> {
+    let cut=label.trim_end_matches(|c:char|c.is_ascii_digit() || c==':').rfind(['/','\\'])?;
+    let cut=label[..cut].rfind(['/','\\'])?;
+    label[..cut].rfind(['/','\\']).filter(|&n|n>0)?;
+    Some(label[..=cut].encode_utf16().count())
 }
 
 pub(super) fn parse(text:&str,wide:&mut [u16],format:bool)->Vec<Link> {
@@ -161,6 +174,12 @@ pub(super) fn parse(text:&str,wide:&mut [u16],format:bool)->Vec<Link> {
             } else if let Some(i)=word.find(['(','[','=',',']) { take=i+1; }
         }
         if let Some((label,offset,target,end))=found {
+            if format && offset<=1 && matches!(target,Target::File {..}) && let Some(hide)=short_prefix(label) {
+                // 规则 4：正文里的裸路径与反引号路径只显示末两级加行号，前缀换成零宽字符，UTF-16 长度与源偏移不变；
+                // 复制、搜索、悬停与打开仍用完整原文。
+                let from=pos+offset;
+                wide[from..from+hide].fill(0x2060);
+            }
             links.push(Link { label:label.into(),target,start:(pos+offset) as u32,end:(pos+end) as u32 });
         }
         pos+=s[..take].encode_utf16().count();
@@ -171,18 +190,18 @@ pub(super) fn parse(text:&str,wide:&mut [u16],format:bool)->Vec<Link> {
 
 impl Reader {
     pub fn link_at(&self,x:f32,y:f32)->Option<&Link> {
-        if self.overlay_open() || !(HEADER..HEADER+self.height).contains(&y) { return None }
+        if self.overlay_open() || !(self.header..self.header+self.height).contains(&y) { return None }
         let (i,dy)=self.index_at(y)?;
         let line=self.cache.get(&i)?;
-        let x=x-self.nav-20.;
-        if !(0. ..self.width).contains(&x) || dy>=line.height { return None }
-        let w=self.width/line.cells.len() as f32;
-        let n=(x/w) as usize;
+        let (sx,sw)=self.span(i);
+        let x=x-sx-self.indent(i);
+        if !(0. ..sw).contains(&x) || dy>=line.height { return None }
+        let n=line.cells.partition_point(|cell|cell.left<=x).saturating_sub(1);
         let cell=line.cells.get(n)?;
         if cell.links.is_empty() { return None }
         let mut hit=DWRITE_HIT_TEST_METRICS::default();
         let (mut tail,mut inside)=(BOOL::default(),BOOL::default());
-        unsafe { cell.layout.HitTestPoint(x-n as f32*w-12.-line.gutter,dy-line.pad,&mut tail,&mut inside,&mut hit).ok()?; }
+        unsafe { cell.layout.HitTestPoint(x+line.pan.get()-cell.left-12.-line.gutter,dy-line.pad,&mut tail,&mut inside,&mut hit).ok()?; }
         cell.links.iter().find(|link|inside.as_bool() && hit.width>0. && (link.start..link.end).contains(&hit.textPosition))
     }
 }
@@ -190,6 +209,31 @@ impl Reader {
 impl Link {
     pub(super) fn range(&self)->DWRITE_TEXT_RANGE {
         DWRITE_TEXT_RANGE { startPosition:self.start,length:self.end-self.start }
+    }
+}
+
+#[test]
+fn long_paths_show_the_last_two_levels_but_keep_the_source() {
+    assert_eq!(short_prefix("src/bin/window/tabs.rs:128"),Some("src/bin/".len()));
+    assert_eq!(short_prefix("C:\\Work\\Deckline\\window\\tabs.rs"),Some("C:\\Work\\Deckline\\".len()));
+    assert_eq!(short_prefix("window/tabs.rs:128"),None);
+    assert_eq!(short_prefix("C:\\中文 路径\\文件.md"),None);
+    assert_eq!(short_prefix("bin/window/tabs.rs"),None);
+    assert_eq!(short_prefix("tabs.rs"),None);
+    for (text,shown) in [("见 src/bin/deckline-workbench/window/tabs.rs:128 处","见 window/tabs.rs:128 处"),
+        ("见 `C:/Work/很长的目录/window/tabs.rs` 处","见 `window/tabs.rs` 处"),
+        ("见 window/tabs.rs:12 处","见 window/tabs.rs:12 处")] {
+        let mut wide=text.encode_utf16().collect::<Vec<_>>();
+        let links=parse(text,&mut wide,true);
+        assert_eq!(wide.len(),text.encode_utf16().count());
+        assert_eq!(String::from_utf16(&wide).unwrap().replace('\u{2060}',""),shown);
+        // 点击与悬停打开完整路径，显示文字（复制用）仍是原文。
+        let Target::File { path,.. }=&links[0].target else { panic!() };
+        assert!(path.ends_with("window\\tabs.rs") && text.contains(&links[0].label));
+        // 代码块等非正文不改写。
+        let mut raw=text.encode_utf16().collect::<Vec<_>>();
+        parse(text,&mut raw,false);
+        assert_eq!(String::from_utf16(&raw).unwrap(),text);
     }
 }
 

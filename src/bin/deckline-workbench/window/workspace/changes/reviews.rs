@@ -12,7 +12,7 @@ pub(super) struct Page {
     pub flat:bool,
     pub unified:bool,
     pub first:usize,
-    pub patch:String,
+    pub patch:Arc<str>,
 }
 
 #[derive(Clone)]
@@ -39,12 +39,13 @@ impl Note {
             anchor:selected().map(|l|(l.old.unwrap_or(0),l.new.unwrap_or(0))).collect(),
             code:selected().map(|l|l.text.as_str()).collect::<Vec<_>>().join("\r\n") }
     }
+    pub(super) fn body_line(&self)->&str { self.body.lines().next().unwrap_or("") }
     pub(super) fn render(&self)->std::result::Result<String,&'static str> {
-        if self.body.trim().is_empty() { return Err("先写一句评论") }
-        if self.anchor.is_empty() { return Err("请先选择代码行") }
-        if self.anchor.len()>100 || self.code.len().saturating_sub(2*self.anchor.len().saturating_sub(1))>16_384 { return Err("请分段评论") }
+        if self.body.trim().is_empty() { return Err(crate::language::tr("先写一句评论","Write a comment first")) }
+        if self.anchor.is_empty() { return Err(crate::language::tr("请先选择代码行","Select code first")) }
+        if self.anchor.len()>100 || self.code.len().saturating_sub(2*self.anchor.len().saturating_sub(1))>16_384 { return Err(crate::language::tr("请分段评论","Comment on smaller sections")) }
         let note=format!("{} · {} {}\r\n```diff\r\n{}\r\n```\r\n{}",self.file.path,self.file.kind,self.range,self.code,self.body.trim());
-        if note.contains('\0') || note.contains(attachments::PREFIX) { return Err("选区含特殊字符") }
+        if note.contains('\0') || note.contains(attachments::PREFIX) { return Err(crate::language::tr("选区含特殊字符","Selection contains special characters")) }
         Ok(note)
     }
 
@@ -73,6 +74,7 @@ impl Note {
     }
     fn load(v:&Json)->Option<Self> {
         let [f,l,r,c,a,b,e]=v.arr() else { return None };
+        if !a.arr().iter().any(|v|matches!(v.arr(),[x,y] if x.u64()>0 || y.u64()>0)) { return None }
         Some(Self { file:file(f)?,lane:match l.u64() {1=>Lane::Old,2=>Lane::New,_=>Lane::Both},range:r.str()?.into(),code:c.str()?.into(),
             anchor:a.arr().iter().filter_map(|v|match v.arr() { [x,y]=>Some((x.u64() as u32,y.u64() as u32)),_=>None }).collect(),
             body:b.str()?.into(),editing:e.bool() })
@@ -90,21 +92,30 @@ impl Reviews {
             _=>!p.notes.is_empty(),
         })
     }
+    /// 测试用：加一条未提交的批注。
+    #[cfg(test)]
+    pub(in crate::window) fn sample_note(&self) {
+        let v=Json::parse(r#"[["a.rs","本轮"],0,"L1","x",[[1,1]],"改这里",false]"#).unwrap();
+        self.0.borrow_mut()[0].notes.push(Note::load(&v).unwrap());
+    }
     pub(in crate::window) fn has_turn(&self)->bool { !self.0.borrow()[1].patch.is_empty() }
-    pub(in crate::window) fn turn(&self)->Option<String> {
+    pub(in crate::window) fn turn(&self)->Option<Arc<str>> {
         self.sync();
         let pages=self.0.borrow();
         (!pages[1].notes.is_empty()).then(||pages[1].patch.clone()).filter(|s|!s.is_empty())
     }
-    pub(in crate::window) fn snapshot(&self)->String {
+    pub(in crate::window) fn snapshot(&self,remaining:&mut usize)->std::io::Result<String> {
         self.sync();
+        let bytes=self.0.borrow().iter().map(|p|p.patch.len()).sum::<usize>();
+        *remaining=remaining.checked_sub(bytes).ok_or_else(||std::io::Error::new(std::io::ErrorKind::FileTooLarge,
+            crate::language::tr("未完成审阅的补丁合计超过 12 MiB，请先处理部分评论再保存","Pending review patches exceed 12 MiB. Resolve some comments before saving.")))?;
         let pages=self.0.borrow().iter().map(|p|{
             let notes=p.notes.iter().map(Note::json).collect::<Vec<_>>().join(",");
             let pos=p.positions.iter().map(|(f,y,x)|format!("[{},{y},{x}]",file_json(f))).collect::<Vec<_>>().join(",");
             let closed=p.closed.iter().map(|s|quote(s)).collect::<Vec<_>>().join(",");
             format!(r#"{{"notes":[{notes}],"pos":[{pos}],"closed":[{closed}],"flat":{},"unified":{},"first":{},"patch":{}}}"#,p.flat,p.unified,p.first,quote(&p.patch))
         }).collect::<Vec<_>>().join(",");
-        format!("[{pages}]")
+        Ok(format!("[{pages}]"))
     }
     pub(in crate::window) fn load(v:&Json)->Self {
         let result=Self::default();
@@ -122,13 +133,25 @@ impl Reviews {
     }
 }
 
+#[test]
+fn review_budget_is_shared_across_sessions_and_never_truncates() {
+    let reviews=Reviews::default();
+    let patch:Arc<str>="改".into();
+    reviews.0.borrow_mut()[1].patch=patch.clone();
+    let mut budget=5;
+    assert!(reviews.snapshot(&mut budget).unwrap().contains("改"));
+    assert_eq!(budget,2);
+    assert_eq!(reviews.snapshot(&mut budget).unwrap_err().kind(),std::io::ErrorKind::FileTooLarge);
+    assert!(Arc::ptr_eq(&patch,&reviews.page(true).patch));
+}
+
 impl Panel {
     pub(super) fn checkpoint(&self) {
         let mut notes=self.notes.clone();
         if let Some(n)=self.current_note() {
             if let Some(i)=self.editing { notes[i]=n; } else { notes.push(n); }
         }
-        let patch=if notes.is_empty() { String::new() } else { self.patch.clone() };
+        let patch=if notes.is_empty() { Arc::default() } else { self.patch.clone() };
         let mut positions=self.positions.clone();
         if let Some(f)=self.files.get(self.index) && !self.lines.is_empty() {
             positions.retain(|(file,..)|file!=f);
@@ -147,7 +170,8 @@ impl Panel {
             return Some(Note { body,editing:true,..self.notes[i].clone() })
         }
         let file=self.files.get(self.index)?.clone();
-        Some(Note::new(file,self.selected(),self.lane,body))
+        let note=Note::new(file,self.selected(),self.lane,body);
+        (!note.anchor.is_empty()).then_some(note)
     }
 
     pub(super) fn park_edit(&mut self) {
@@ -171,7 +195,7 @@ impl Panel {
             if jump { self.top=self.visual(a); }
             self.hint=n.range.clone();
         } else if !n.anchor.is_empty() {
-            self.hint="原行已变".into();
+            self.hint=crate::language::tr("原行已变","Original lines changed").into();
         }
     }
 
@@ -184,7 +208,7 @@ impl Panel {
         let Some(f)=self.files.get(self.index) else { return };
         if let Some((_,y,x))=self.positions.iter().find(|(file,..)|file==f) {
             self.top=self.visual(*y);
-            self.column=(*x).min(self.longest.saturating_sub(4));
+            self.column=(*x).min(self.max_column());
         }
         if let Some(i)=self.jump.take().filter(|&i|self.notes.get(i).is_some_and(|n|n.file==*f)) {
             self.revisit(i,true);
@@ -213,31 +237,5 @@ impl Panel {
             }
         }
         false
-    }
-
-    pub(super) fn comments(&mut self,index:usize)->bool {
-        use crate::language::tr;
-        let Some(file)=self.files.get(index).cloned() else { return false };
-        unsafe {
-            let Ok(menu)=CreatePopupMenu() else { return false };
-            self.park_edit();
-            self.refresh_markers();
-            let mut pt=POINT::default();
-            let _=GetCursorPos(&mut pt);
-            for (i,n) in self.notes.iter().enumerate().filter(|(_,n)|n.file==file) {
-                let body=n.body.lines().next().unwrap_or("").chars().take(45).collect::<String>();
-                let label=format!("{}   {body}",n.range).replace('&',"&&");
-                let Ok(sub)=CreatePopupMenu() else { continue };
-                for (j,verb) in [tr("修改","Edit"),tr("加入草稿","Add to draft"),tr("删除","Delete")].iter().enumerate() {
-                    let _=AppendMenuW(sub,MF_STRING,i*3+j+1,&windows::core::HSTRING::from(*verb));
-                }
-                if AppendMenuW(menu,MF_POPUP,sub.0 as usize,&windows::core::HSTRING::from(label)).is_err() { let _=DestroyMenu(sub); }
-            }
-            let id=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY,pt.x,pt.y,Some(0),self.hwnd,None).0;
-            let _=DestroyMenu(menu);
-            if id<=0 { self.resume_file(); return false }
-            let choice=id as usize-1;
-            self.comment_action(index,choice/3,choice%3)
-        }
     }
 }

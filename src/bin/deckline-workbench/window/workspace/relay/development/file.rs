@@ -73,6 +73,10 @@ impl Target {
         Ok(file)
     }
 
+    pub(super) fn same(&self,path:&Path,text:&str)->bool { self.canonical==path && self.before==text }
+    pub(super) fn checkpoint(&self)->String {
+        format!("[{},{},{}]",quote(self.path.to_str().unwrap_or_default()),quote(self.canonical.to_str().unwrap_or_default()),quote(&self.before))
+    }
     pub fn verify(&self)->Check<()> { self.unchanged().map(drop) }
 
     pub fn parse(&self,reply:&str,token:&str)->Check<Edit> {

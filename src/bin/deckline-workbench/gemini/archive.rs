@@ -10,6 +10,7 @@ pub(super) struct Archive {
     notes:BTreeMap<usize,String>,
     details:BTreeMap<(usize,usize),String>,
     detail_bytes:usize,
+    omitted:std::collections::BTreeSet<usize>,
 }
 
 impl Archive {
@@ -27,35 +28,39 @@ impl Archive {
         let images=std::mem::take(&mut self.staged);
         if images.is_empty() { return }
         let size=images.iter().map(|s|s.len()).sum::<usize>();
-        if size>LOCAL_LIMIT { return }
+        if size>LOCAL_LIMIT { self.omitted.insert(i); return }
         let mut bytes=size+self.images.values().flatten().map(|s|s.len()).sum::<usize>();
         while bytes>LOCAL_LIMIT {
-            let Some((_,removed))=self.images.pop_first() else { break };
+            let Some((old,removed))=self.images.pop_first() else { break };
+            self.omitted.insert(old);
             bytes-=removed.iter().map(|s|s.len()).sum::<usize>();
         }
         self.images.insert(i,images);
     }
 
-    pub(super) fn save(&self,budget:&mut usize)->String {
+    pub(super) fn save(&self,budget:&mut [usize;2])->String {
+        let mut omitted=self.omitted.clone();
         let notes=self.notes.iter().map(|(i,s)|format!("[{i},{}]",quote(s))).collect::<Vec<_>>().join(",");
         let mut pics=vec![];
         for (i,images) in self.images.iter().rev() {
             let size=images.iter().map(|s|s.len()).sum::<usize>();
-            if size>*budget { continue }
-            *budget-=size;
+            if size>budget[0] { omitted.insert(*i); continue }
+            budget[0]-=size;
             let data=images.iter().map(|s|quote(s)).collect::<Vec<_>>().join(",");
             pics.push(format!("[{i},[{data}]]"));
         }
         let mut details=Vec::new();
         for ((i,n),text) in self.details.iter().rev() {
-            if text.len()>*budget { continue }
-            *budget-=text.len();
+            if text.len()>budget[1] { continue }
+            budget[1]-=text.len();
             details.push(format!("[{i},{n},{}]",quote(text)));
         }
-        format!(r#","notes":[{notes}],"pictures":[{}],"details":[{}]"#,pics.join(","),details.join(","))
+        let skipped=omitted.iter().map(usize::to_string).collect::<Vec<_>>().join(",");
+        format!(r#","notes":[{notes}],"pictures":[{}],"details":[{}],"omitted":[{skipped}]"#,pics.join(","),details.join(","))
     }
 
     pub(super) fn load(&mut self,j:&Json,len:usize) {
+        self.omitted.extend(j.get("omitted").arr().iter().map(|i|i.u64() as usize).filter(|&i|i<len));
         for row in j.get("details").arr() {
             if let [i,n,Json::Str(data)]=row.arr() {
                 self.detail((i.u64() as usize,n.u64() as usize),data.clone());
@@ -76,6 +81,16 @@ impl Archive {
     }
 }
 
+/// #8：工作台写进存档的固定说明按当前界面语言显示（存档里保留原文，切换语言后仍能对上）。
+pub fn display_note(note:&str)->String {
+    if !crate::language::is_en() { return note.into() }
+    match note {
+        "已导入历史问答，后续消息将新建本机会话。"=>"Imported earlier Q&A. The next message starts a new local session.".into(),
+        "上次退出时尚未收到最终结果，未自动重发。"=>"No final result arrived before the last exit. Nothing was resent.".into(),
+        _=>note.into(),
+    }
+}
+
 impl Session {
     pub fn stamp(&mut self,note:&str) {
         if let Some(i)=self.turns.len().checked_sub(1) {
@@ -83,10 +98,41 @@ impl Session {
         }
     }
 
-    pub(super) fn replay(&self,h:&mut History,i:usize,q:&str,a:&str,tools:&[Tool]) {
-        if self.receipts.get(&i).and_then(|r|r.show(q,h)).is_none() {
-            h.begin_with_images(q,"Gemini",self.archive.images.get(&i).cloned().unwrap_or_default());
-        }
+    /// 已写下的轮次标记改成真实结果时同步改存档，重开后显示一致。
+    pub fn restamp(&mut self,old:&str,new:&str) {
+        for note in self.archive.notes.values_mut().filter(|n|*n==old) { *note=new.into(); }
+    }
+
+    #[cfg(test)]
+    pub fn notes(&self)->Vec<String> { self.archive.notes.values().cloned().collect() }
+    /// 测试用：再加一轮并写下它的标记。
+    #[cfg(test)]
+    pub fn stamp_another(&mut self,note:&str) {
+        self.append("问".into(),"答".into(),vec![]);
+        self.stamp(note);
+    }
+    #[cfg(test)]
+    pub fn stamped(note:&str)->Self {
+        let mut s=Self::direct();
+        s.append("问".into(),"答".into(),vec![]);
+        s.stamp(note);
+        s
+    }
+
+    /// 按改写规则改存档里的轮次标记。会话休眠或已关闭、正文没有载入时也能让存档与真实结果一致。
+    /// 07：只有恰好一条命中时才改；同一会话反复参与相同步号、有多条候选时无法确定是哪一轮，不改另一轮。
+    pub fn retouch(&mut self,change:impl Fn(&str)->Option<String>)->bool {
+        let hits=self.archive.notes.iter().filter_map(|(k,n)|change(n).map(|t|(*k,t))).collect::<Vec<_>>();
+        let [(key,text)]=hits.as_slice() else { return false };
+        if let Some(note)=self.archive.notes.get_mut(key) { *note=text.clone(); }
+        true
+    }
+
+    pub(super) fn replay_turn(&self,emit:&mut impl FnMut(Record),i:usize,q:&str,a:&str,tools:&[Tool]) {
+        emit(self.receipts.get(&i).and_then(|r|r.record(q)).unwrap_or_else(||Record::Gemini {
+            question:q.into(),
+            images:self.archive.images.get(&i).into_iter().flatten().map(|s|s.to_string()).collect(),
+        }));
         let mut pos=0;
         for (n,tool) in tools.iter().enumerate() {
             let mut tool=tool.clone();
@@ -94,14 +140,15 @@ impl Session {
                 tool.detail=crate::protected::read(data).unwrap_or_else(||r#"["","本轮操作详情无法解密",""]"#.into());
             }
             if let Some(end)=tool.at && let Some(chunk)=a.get(pos..end) {
-                if !chunk.is_empty() { h.append(chunk); }
+                if !chunk.is_empty() { emit(Record::Text(chunk.into())); }
                 pos=end;
             }
-            h.operation(tool.operation(&self.link.tree));
+            emit(Record::Tool(tool.operation(&self.link.tree)));
         }
-        h.append(&a[pos..]);
-        h.finish(false);
-        if let Some(note)=self.archive.notes.get(&i) { h.line(Kind::Label,note); }
+        emit(Record::Text(a[pos..].into()));
+        emit(Record::End);
+        if self.archive.omitted.contains(&i) { emit(Record::Note(crate::language::tr("图片超过 2 MB 或本地保存预算，只保留了名称","Image exceeded the 2 MB or workspace budget. Name retained.").into())); }
+        if let Some(note)=self.archive.notes.get(&i) { emit(Record::Note(display_note(note))); }
     }
 }
 
@@ -117,7 +164,7 @@ fn archived_tool_keeps_its_position_and_local_identity() {
     s.archive.detail((0,0),crate::protected::seal(r#"["code.txt","已恢复原始输出",""]"#).unwrap());
     s.stamp("完成  09:12:10");
     let copy=Session::load(&Json::parse(&s.snapshot()).unwrap()).unwrap();
-    let h=copy.history(Path::new("."));
+    let h=crate::history::History::gemini(&copy,Path::new("."));
     let index=|text:&str|h.rows.iter().position(|r|r.text.contains(text)).unwrap();
     assert!(index("先检查")<index("读取文件") && index("读取文件")<index("读取完毕"));
     assert!(index("读取完毕")<index("09:12:10"));

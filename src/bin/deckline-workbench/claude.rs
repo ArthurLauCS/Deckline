@@ -1,23 +1,26 @@
 //! 每条 Claude 会话只在用户提交时启动。临时会话纯文字，项目会话可按原编号恢复。
-use crate::codex::{Access,Reply,Request};
+use crate::events::{Publisher,Subscription};
+use crate::codex::{Access,Reply,Request,RequestKey};
 mod approval;
 mod checks;
 use checks::Checks;
 pub mod usage;
 use crate::codex::usage::{Model,Settings};
-use crate::{claude_exe,codex::Event,json::{Json,quote},history::operation::{Operation,State}};
+use crate::{claude_exe,codex::Event,json::{Json,quote},operation::{Operation,State}};
 pub mod project;
 use project::Project;
 use std::sync::Arc;
 use std::{
-    io::{BufRead,BufReader,Write},os::windows::process::CommandExt,
+    io::Write,os::windows::process::CommandExt,
     process::{Command,Stdio},sync::mpsc::{self,Sender,Receiver,TryRecvError},
     thread,time::{Duration,Instant},
 };
 
 enum Input {
-    Send(String,String), Reply(Arc<Request>,Reply), Checked(Arc<Request>,Result<(),&'static str>),
-    Stop, Close, Line(String), Lost,
+    Send(String,String), Reply(RequestKey,Reply), Checked(RequestKey,Result<(),&'static str>),
+    /// 规则 13：运行中追加（不中断）。轮次编号原样回报给界面核对。
+    Steer(u64,String),
+    Stop, Close, Line(Result<String,&'static str>), Lost,
 }
 
 struct Worker {
@@ -33,13 +36,13 @@ thread_local! {
 
 #[derive(Default)]
 pub struct Session {
-    pub dispatch:Option<crate::dispatch::Endpoint>,
+    dispatch:Option<crate::dispatch::Endpoint>,
     worker:Option<Worker>,
-    notify:Option<Arc<dyn Fn(usize)+Send+Sync>>,
-    pub generation:usize,
+    // 前端镜像只记录连接是否存活，实际工作线程属于 Host。
+    pub hosted:bool,
+    subscription:Subscription,
     pub project:Option<Project>,
     sleeping:Option<thread::JoinHandle<()>>,
-    pub exit_pending:bool,
     pub model:String,
     pub settings:Settings,
 }
@@ -63,9 +66,16 @@ fn user_defaults(j:&Json)->Settings {
 }
 
 fn defaults()->Settings {
-    std::env::var_os("USERPROFILE").map(std::path::PathBuf::from).filter(|p|p.is_absolute())
-        .and_then(|home|std::fs::read_to_string(home.join(".claude/settings.json")).ok())
+    std::env::var_os("CLAUDE_CONFIG_DIR").map(std::path::PathBuf::from).filter(|p|p.is_absolute())
+        .or_else(||std::env::var_os("USERPROFILE").map(|p|std::path::PathBuf::from(p).join(".claude")))
+        .and_then(|dir|std::fs::read_to_string(dir.join("settings.json")).ok())
         .and_then(|s|Json::parse(s.trim_start_matches('\u{feff}'))).map(|j|user_defaults(&j)).unwrap_or_default()
+}
+
+/// 测试用：首轮按会话设置启动 Claude 时实际带上的参数。
+#[cfg(test)]
+pub fn launch_args(settings:&Settings)->Vec<String> {
+    command("claude.exe".into(),None,&Checks::default(),settings).map(|c|c.get_args().map(|a|a.to_string_lossy().into_owned()).collect()).unwrap_or_default()
 }
 
 pub fn models()->Vec<Model> {
@@ -74,12 +84,20 @@ pub fn models()->Vec<Model> {
 }
 
 impl Session {
-    pub fn new(notify:impl Fn(usize)+Send+Sync+'static)->Self {
+    pub fn new(subscription:Subscription)->Self {
         let mut session=Self::default();
-        session.notify=Some(Arc::new(notify));
+        if !cfg!(test) { session.settings=defaults(); }
+        session.subscription=subscription;
         session
     }
-    pub fn started(&self)->bool { self.worker.is_some() }
+    pub fn current(&self,generation:usize)->bool { self.started() && self.subscription.current(generation) }
+
+    pub fn dispatch_endpoint(&mut self)->Option<&crate::dispatch::Endpoint> {
+        if self.dispatch.is_none() && !self.started() { self.dispatch=crate::dispatch::Endpoint::new(); }
+        self.dispatch.as_ref()
+    }
+
+    pub fn started(&self)->bool { self.hosted || self.worker.is_some() }
 
     #[cfg(test)]
     pub fn send(&mut self,text:String)->Result<(),String> { self.submit_with_settings(text.clone(),&text,None) }
@@ -104,23 +122,18 @@ impl Session {
         }
         if self.worker.is_none() {
             let (tx,rx)=mpsc::channel();
-            let (out,events)=mpsc::channel();
+            let (out,events)=self.subscription.channel();
             let pipe=tx.clone();
-            let notify=self.notify.clone();
-            self.generation=self.generation.wrapping_add(1);
-            let generation=self.generation;
             let project=self.project.clone();
             let dispatch=self.dispatch.clone();
             let settings=self.settings.clone();
             let closing=self.sleeping.take().or_else(||project.as_ref().and_then(|p|CLOSING.with_borrow_mut(|m|m.remove(&p.id))));
-            self.exit_pending=false;
             let thread=thread::Builder::new().spawn(move || {
                 if let Some(old)=closing { let _=old.join(); }
                 let result=claude_exe::find().ok_or("未找到 Claude Code，请先安装并登录")
                     .and_then(|exe|run(exe,pipe,rx,&out,project.as_ref(),&settings,dispatch.as_ref()));
                 if let Err(e)=result {
                     let _=out.send(Event::Closed(e.into()));
-                    if let Some(notify)=notify { notify(generation); }
                 }
             }).map_err(|_|"无法启动 Claude 工作线程")?;
             self.worker=Some(Worker { tx,events,thread:Some(thread) });
@@ -139,7 +152,7 @@ impl Session {
     }
 
     pub fn begin_shutdown(&mut self) {
-        self.exit_pending=false;
+        self.hosted=false;
         if let Some(w)=self.worker.take() {
             let _=w.tx.send(Input::Close);
             self.sleeping=w.thread;
@@ -150,7 +163,13 @@ impl Session {
         if let Some(w)=&self.worker { let _=w.tx.send(Input::Stop); }
     }
 
-    pub fn reply(&self,request:Arc<Request>,reply:Reply)->bool {
+    /// 规则 13：本机 Claude Code 的 stream-json 在运行中接收新的用户消息不会中断当前回合：
+    /// 工具调用之间并入本回合，纯文字生成中则排在本回合之后接着处理。接收回执按 `Steered(turn,..)` 报回。
+    pub fn steer(&self,turn:u64,text:String)->bool {
+        self.worker.as_ref().is_some_and(|w|w.tx.send(Input::Steer(turn,text)).is_ok())
+    }
+
+    pub fn reply(&self,request:RequestKey,reply:Reply)->bool {
         self.worker.as_ref().is_some_and(|w|w.tx.send(Input::Reply(request,reply)).is_ok())
     }
 
@@ -167,6 +186,18 @@ impl Session {
             while !handle.is_finished() && Instant::now()<limit { thread::sleep(Duration::from_millis(5)); }
             if handle.is_finished() { let _=handle.join(); }
         }
+    }
+
+    /// 测试用：带一个替身工作线程的会话，记录收到的运行中追加（轮次、原文），不启动 Claude。
+    #[cfg(test)]
+    pub fn local_steer()->(Self,impl Fn()->Option<(u64,String)>) {
+        let (tx,rx)=mpsc::channel();
+        let (_out,events)=Subscription::default().channel();
+        let mut session=Self::default();
+        session.worker=Some(Worker { tx,events,thread:None });
+        (session,move ||loop {
+            match rx.try_recv().ok()? { Input::Steer(turn,text)=>return Some((turn,text)),_=>continue }
+        })
     }
 
     #[cfg(test)]
@@ -189,23 +220,38 @@ impl Drop for Session {
     }
 }
 
-fn command(exe:std::path::PathBuf,project:Option<&Project>,checks:&Checks,settings:&Settings)->Result<Command,&'static str> {
+fn command(exe:std::path::PathBuf,project:Option<(&Project,&std::path::Path)>,checks:&Checks,settings:&Settings)->Result<Command,&'static str> {
     let mut cmd=Command::new(exe);
     cmd.creation_flags(0x08000000);
-    cmd.args(["-p","--strict-mcp-config","--disable-slash-commands","--setting-sources","","--input-format","stream-json","--output-format","stream-json","--include-partial-messages","--verbose"]);
+    cmd.args(["-p","--strict-mcp-config","--disable-slash-commands","--setting-sources","","--input-format","stream-json","--output-format","stream-json","--include-partial-messages","--verbose","--replay-user-messages"]);
     if !settings.model.is_empty() { cmd.args(["--model",&settings.model]); }
     if !settings.effort.is_empty() { cmd.args(["--effort",&settings.effort]); }
-    if let Some(p)=project { p.configure(&mut cmd,checks)?; }
+    if let Some((p,hook))=project { p.configure(&mut cmd,checks,hook)?; }
     else {
         cmd.current_dir(std::env::temp_dir()).args(["--safe-mode","--tools","","--no-session-persistence",
-            "--system-prompt","你是 Deckline 里的 Claude 临时对话助手。只根据本次对话中用户提供的内容作答，默认使用简体中文。你没有文件、命令或其他工具权限。不要声称已检查本地项目。"]);
+            "--system-prompt",&format!("你是 Deckline 里的 Claude 临时对话助手。只根据本次对话中用户提供的内容作答，默认使用简体中文。你没有文件、命令或其他工具权限。不要声称已检查本地项目。{}",crate::protocol::STYLE_GUIDE)]);
     }
-    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     Ok(cmd)
 }
 
 fn message(text:&str)->String {
     format!(r#"{{"type":"user","message":{{"role":"user","content":{}}}}}"#,quote(text))
+}
+
+/// 运行中追加的消息带上编号，Claude 处理到它时按 `--replay-user-messages` 原样回显，据此确认已接收。
+fn steer_message(text:&str,uuid:&str)->String {
+    format!(r#"{{"type":"user","uuid":{},"message":{{"role":"user","content":{}}}}}"#,quote(uuid),quote(text))
+}
+
+fn steer_uuid()->String {
+    use std::hash::{BuildHasher,Hasher};
+    let mut h=std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
+    let a=h.finish();
+    h.write_u64(a);
+    let b=h.finish();
+    format!("{:08x}-{:04x}-4{:03x}-8{:03x}-{:012x}",a>>32,(a>>16)&0xffff,a&0xfff,(b>>48)&0xfff,b&0xffff_ffff_ffff)
 }
 
 struct Call {
@@ -233,6 +279,8 @@ struct Turn {
     streamed:String,
     last_input:Option<(String,u64)>,
     interrupted:Option<Instant>,
+    /// 已写入、尚未被 Claude 处理的运行中追加：(编号, 界面轮次, 原文)。
+    steers:Vec<(String,u64,String)>,
 }
 
 // 只过滤 Claude 在回复开头附带的状态。分片尚不能区分标签和正文时先暂存。
@@ -253,7 +301,7 @@ impl Turn {
         data
     }
 
-    fn tool(&mut self,j:&Json,out:&Sender<Event>)->Result<(),&'static str> {
+    fn tool(&mut self,j:&Json,out:&Publisher)->Result<(),&'static str> {
         let kind=j.get("type").str().unwrap_or("");
         if !matches!(kind,"tool_use"|"tool_result") { return Ok(()) }
         if self.project.is_none() { return Err("临时会话不允许工具操作") }
@@ -304,7 +352,7 @@ impl Turn {
                 return Err("Claude 返回了未经确认的操作结果，已断开，请核对项目")
             }
             if let Some(a)=self.pending.iter().position(|a|a.item==id) {
-                let _=out.send(Event::Resolved(self.pending.remove(a).request));
+                let _=out.send(Event::Resolved(self.pending.remove(a).request.key()));
             }
             let content=j.get("content");
             let mut detail=reason.map(|reason|format!("{reason}\n")).unwrap_or_default();
@@ -325,7 +373,14 @@ impl Turn {
         Ok(())
     }
 
-    fn line(&mut self,j:&Json,out:&Sender<Event>)->Result<(),&'static str> {
+    fn save_partial(&self,usage:Option<usage::Tokens>) {
+        if let Some(p)=&self.project && self.busy && !self.question.is_empty() {
+            let answer=format!("{}\n\n{}",self.visible_stream(),crate::language::tr("本轮未完成，未自动重发","Interrupted. Not resent."));
+            let _=p.save(&self.question,&answer,&self.actions,usage);
+        }
+    }
+
+    fn line(&mut self,j:&Json,out:&Publisher)->Result<(),&'static str> {
         let emit=|event|{ let _=out.send(event); };
         if let Some(p)=&self.project && j.get("session_id").str().is_some_and(|id|id!=p.id) {
             return Err("Claude 返回的会话编号不一致，已断开")
@@ -346,10 +401,16 @@ impl Turn {
                         Some(name)=>seen.insert(name) && (required.contains(&name) || optional.contains(&name)),
                         None=>false,
                     });
-                    j.get("session_id").str()==Some(&p.id) && all_allowed && agents<=usize::from(p.access!=Access::Read) &&
-                        required.iter().all(|name|seen.contains(name))
-                } else { tools.is_empty() };
-                if !valid || !j.get("mcp_servers").arr().is_empty() {
+                    if j.get("session_id").str()!=Some(&p.id) { return Err("Claude 返回的会话编号不符") }
+                    if !all_allowed { return Err("Claude 启用了重复或未授权的工具") }
+                    if agents>usize::from(p.access!=Access::Read) { return Err("Claude 子代理权限与会话不符") }
+                    for (name,reason) in [("Read","Claude 缺少 Read"),("Glob","Claude 缺少 Glob"),("Grep","Claude 缺少 Grep"),("Write","Claude 缺少 Write"),("Edit","Claude 缺少 Edit"),("Bash","Claude 缺少 Bash")] {
+                        if required.contains(&name) && !seen.contains(name) { return Err(reason) }
+                    }
+                    true
+                } else { tool_free_init(j) };
+                if !j.get("mcp_servers").arr().is_empty() { return Err("Claude 启用了未授权的 MCP 服务") }
+                if !valid {
                     return Err("Claude 的工具范围与会话设置不符，已断开")
                 }
                 if let Some(model)=j.get("model").str() { emit(Event::Rerouted(model.into())); }
@@ -367,6 +428,17 @@ impl Turn {
                     return Err("Claude 钩子未通过，请检查项目和工作台路径")
                 }
             }
+            // 规则 13：回显的用户消息。只认自己写入的运行中追加，回显即说明 Claude 已开始处理它。
+            "user" if j.get("isReplay").bool()=>{
+                if let Some(uuid)=j.get("uuid").str() && let Some(i)=self.steers.iter().position(|s|s.0==uuid) {
+                    let (_,token,text)=self.steers.remove(i);
+                    if self.busy && self.interrupted.is_none() {
+                        if self.question.is_empty() { self.question=text; }
+                        else { self.question.push_str(&format!("\n\n〔运行中追加〕\n{text}")); }
+                        emit(Event::Steered(token,true));
+                    }
+                }
+            }
             "assistant"|"user" if self.busy && self.interrupted.is_none()=>{
                 let items=j.get("message").get("content").arr();
                 // 完整权限不会经过审批快照，只采用同次返回、路径相符的工具差异。
@@ -378,7 +450,7 @@ impl Turn {
                             && let Some(p)=&self.project {
                             call.patch=approval::patch(&p.dir,input,Some(old));
                         } else if result.get("type").str()==Some("create") && let Some(new)=result.get("content").str() {
-                            call.patch=crate::history::file_patch(&call.path,None,new);
+                            call.patch=crate::patch::file_patch(&call.path,None,new);
                         }
                     }
                 }
@@ -407,6 +479,24 @@ impl Turn {
                     if !rest.is_empty() { emit(Event::Text(rest.into())); }
                 }
             }
+            // 规则 13：纯文字生成中追加的消息排在本回合之后。这一段先如实收尾并保存，回合保持运行，等追加的部分回复完再结束。
+            "result" if self.busy && self.interrupted.is_none() && !self.steers.is_empty() && !j.get("is_error").bool()
+                && j.get("subtype").str()==Some("success") && self.tools.is_empty()
+                && j.get("stop_reason").str().is_none_or(|s|s=="end_turn" || s=="stop_sequence")=>{
+                let usage=usage::Tokens::parse(j);
+                if let Some(u)=usage { emit(Event::ClaudeUsage(u)); }
+                if let Some(full)=j.get("result").str().map(visible_reply).filter(|s|!s.trim().is_empty()) {
+                    if !self.running { emit(Event::Running); self.running=true; }
+                    let rest=crate::codex::final_chunk(self.visible_stream(),full);
+                    if !rest.is_empty() { emit(Event::Text(rest)); }
+                    if let Some(p)=&self.project && !self.question.is_empty() { let _=p.save(&self.question,full,&self.actions,usage); }
+                }
+                self.question.clear();
+                self.actions.clear();
+                self.detail_bytes=0;
+                self.streamed.clear();
+                self.last_input=None;
+            }
             "result" if self.busy=>{
                 if let Ok(mut map)=windows().lock() && let Json::Obj(models)=j.get("modelUsage") {
                     for (model,u) in models { let size=u.get("contextWindow").u64(); if size>0 { map.insert(model.clone(),size); } }
@@ -418,11 +508,19 @@ impl Turn {
                 }
                 // 停止和失败的轮次同样消耗了 Token，先上报再结束，界面才能计入。
                 if let Some(u)=usage { emit(Event::ClaudeUsage(u)); }
+                let partial=self.interrupted.is_some() || j.get("is_error").bool() || j.get("subtype").str()!=Some("success")
+                    || j.get("stop_reason").str().is_some_and(|s|s!="end_turn" && s!="stop_sequence") || !self.tools.is_empty()
+                    || j.get("result").str().is_none_or(|s|visible_reply(s).trim().is_empty());
+                if partial { self.save_partial(usage); }
                 if self.interrupted.is_some() { emit(Event::Stopped); }
                 else if j.get("is_error").bool() || j.get("subtype").str()!=Some("success") {
                     let why=j.get("result").str().unwrap_or("").to_ascii_lowercase();
                     let error=if why.contains("login") || why.contains("auth") || why.contains("401") { "请先在本机登录 Claude Code" }
-                        else if why.contains("limit") || why.contains("429") { "Claude 用量受限，请稍后再试" }
+                        else if why.contains("context window") || why.contains("prompt is too long") { "Claude 上下文过长，请缩短输入或新建会话" }
+                        else if why.contains("max turns") || j.get("subtype").str()==Some("error_max_turns") { "Claude 已达到本轮执行次数上限" }
+                        else if ["429","quota","rate limit","rate_limit","usage limit","hit your limit","session limit","weekly limit","too many requests"].iter().any(|s|why.contains(s)) {
+                            "Claude 用量受限，请稍后再试"
+                        }
                         else { "Claude 没能完成这轮，请检查网络和登录状态" };
                     emit(Event::Failed(error.into()));
                 } else if j.get("stop_reason").str().is_some_and(|s|s!="end_turn" && s!="stop_sequence") {
@@ -441,7 +539,10 @@ impl Turn {
                         emit(Event::Done);
                     }
                 } else { emit(Event::Failed("Claude 未返回文字".into())); }
+                let orphan=!self.steers.is_empty();
                 *self=Self::default();
+                // 停止或失败时仍有排着的追加：Claude 之后会接着处理它，关闭本次连接，不让它在界面之外继续运行。
+                if orphan { return Err("运行中追加的消息未被处理，已关闭本次 Claude 连接，请核对记录后再发") }
             }
             _=>{}
         }
@@ -449,16 +550,22 @@ impl Turn {
     }
 }
 
-fn run(exe:std::path::PathBuf,tx:Sender<Input>,rx:Receiver<Input>,out:&Sender<Event>,project:Option<&Project>,settings:&Settings,dispatch:Option<&crate::dispatch::Endpoint>)->Result<(),&'static str> {
+fn run(exe:std::path::PathBuf,tx:Sender<Input>,rx:Receiver<Input>,out:&Publisher,project:Option<&Project>,settings:&Settings,dispatch:Option<&crate::dispatch::Endpoint>)->Result<(),&'static str> {
     let checks=if project.is_some_and(|p|p.access==Access::Review) { Checks::load() } else { Checks::default() };
-    let mut cmd=command(exe,project,&checks,settings)?;
+    let hook;
+    let launch=if let Some(p)=project {
+        hook=if cfg!(test) { std::env::var_os("DECKLINE_CLAUDE_TEST_BIN").map(std::path::PathBuf::from) }
+            else { std::env::current_exe().ok() }.ok_or("未找到工作台的钩子入口")?;
+        Some((p,hook.as_path()))
+    } else { None };
+    let mut cmd=command(exe,launch,&checks,settings)?;
     crate::dispatch::Endpoint::configure(&mut cmd,dispatch);
-    let mut child=cmd.spawn().map_err(|_|"无法启动 Claude Code，请检查本机安装")?;
+    let (mut child,mut job)=crate::process::launch(&mut cmd,"Claude").map_err(|_|"无法启动 Claude Code，请检查本机安装")?;
     let stdout=child.stdout.take().unwrap();
     let mut stdin=child.stdin.take().unwrap();
     let send=tx.clone();
     let reader=thread::spawn(move ||{
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        for line in crate::process::lines(stdout) {
             if send.send(Input::Line(line)).is_err() { return }
         }
         let _=send.send(Input::Lost);
@@ -480,28 +587,124 @@ fn run(exe:std::path::PathBuf,tx:Sender<Input>,rx:Receiver<Input>,out:&Sender<Ev
     // 先结束自己启动的进程，释放两条可能正阻塞读写的管道。
     let _=child.kill();
     let _=child.wait();
+    job.finish(result.is_err());
     let _=writer.join();
     let _=reader.join();
     result
 }
 
-fn pump(rx:Receiver<Input>,write:&Sender<String>,out:&Sender<Event>,project:Option<&Project>,checks:Arc<Checks>,callback:Sender<Input>)->Result<(),&'static str> {
+/// 规则 17：临时零工具会话（顺便问 BTW、临时对话）在写入第一问之前，先用两条不调用模型的控制请求核对
+/// 本进程真的没有任何工具和外部 MCP 服务；任何一项不能确认就不发出问题，直接断开。
+/// 本机 Claude Code 2.1.347 实测：`--tools ""` 时 `get_context_usage` 没有 `system_tools` 分类、`mcpTools` 为空，
+/// `toolSearch.reason` 为 `no_tools_in_request`；`mcp_status` 的 `mcpServers` 为空。
+/// 启动回执 `system/init`（带 `tools` 与 `mcp_servers`）只在收到第一条用户消息时才发。为在写入真正问题之前拿到这两项，
+/// 先发一条本地斜杠命令 `/context` 作探针：`--disable-slash-commands` 下 CLI 直接以 `<synthetic>` 回复「不可用」，
+/// 不调用模型、费用为 0（实测），但会先发出 `system/init`。两项必须是明确存在的空数组，缺失或类型不对都按不能确认处理。
+const GATE_MCP:&str=r#"{"type":"control_request","request_id":"deckline-gate-mcp","request":{"subtype":"mcp_status"}}"#;
+const GATE_TOOLS:&str=r#"{"type":"control_request","request_id":"deckline-gate-tools","request":{"subtype":"get_context_usage"}}"#;
+const GATE_PROBE:&str=r#"{"type":"user","message":{"role":"user","content":"/context"}}"#;
+const GATE_REFUSED:&str="未能确认 Claude 临时通道没有工具和 MCP 服务，问题未发出";
+
+#[derive(Default)]
+struct Gate { pending:Option<(String,String)>, mcp:Option<bool>, tools:Option<bool>, init:Option<bool>, probed:bool, passed:bool, deadline:Option<Instant> }
+
+impl Gate {
+    /// 每次新开进程都从头核对：上一条通道的结论不能沿用。
+    fn begin(&mut self,text:String,summary:String) {
+        *self=Self { pending:Some((text,summary)),deadline:Some(Instant::now()+Duration::from_secs(20)),..Self::default() };
+    }
+    /// 核对一行输出。Some(true) 表示四项证据（MCP 状态、上下文用量、启动回执的两项空列表、探针已结束）全部到齐且通过；
+    /// Some(false) 表示任一项不通过或来了不该有的输出；None 表示还在等。
+    fn check(&mut self,j:&Json)->Option<bool> {
+        match j.get("type").str() {
+            Some("control_response")=>{
+                let response=j.get("response");
+                let ok=response.get("subtype").str()==Some("success");
+                let body=response.get("response");
+                match response.get("request_id").str() {
+                    Some("deckline-gate-mcp")=>self.mcp=Some(ok && tool_free_mcp(body)),
+                    Some("deckline-gate-tools")=>self.tools=Some(ok && tool_free_context(body)),
+                    _=>{}
+                }
+            }
+            Some("system") if j.get("subtype").str()==Some("init")=>self.init=Some(tool_free_init(j)),
+            // 探针只允许 CLI 本地合成的回复；出现真实模型输出就是探针被送进了模型，按不能确认处理。
+            Some("assistant") if j.get("message").get("model").str()!=Some("<synthetic>")=>return Some(false),
+            Some("result")=>{
+                if self.init.is_none() { return Some(false) }
+                self.probed=true;
+            }
+            // 核对完成前不接受任何控制请求（工具、审批等）。
+            Some("control_request")=>return Some(false),
+            _=>{}
+        }
+        if [self.mcp,self.tools,self.init].contains(&Some(false)) { return Some(false) }
+        let verdict=self.mcp? && self.tools? && self.init? && self.probed;
+        if !verdict { return None }
+        self.passed=true;
+        Some(true)
+    }
+}
+
+/// 启动回执：`tools` 与 `mcp_servers` 都必须是明确存在的空数组。缺失、为 null 或类型不对都不当作空。
+fn tool_free_init(j:&Json)->bool {
+    matches!(j.get("tools"),Json::Arr(v) if v.is_empty()) && matches!(j.get("mcp_servers"),Json::Arr(v) if v.is_empty())
+}
+
+/// `mcp_status` 回执：必须明确给出空的服务列表。
+fn tool_free_mcp(body:&Json)->bool { matches!(body.get("mcpServers"),Json::Arr(v) if v.is_empty()) }
+
+/// `get_context_usage` 回执：没有系统工具与 MCP 工具，也没有子代理。缺字段一律按不能确认处理。
+fn tool_free_context(body:&Json)->bool {
+    let Json::Arr(categories)=body.get("categories") else { return false };
+    // 每个分类都要有文字编号；工具类分类出现时计数必须明确为 0，缺计数不当作 0。
+    let no_tools=categories.iter().all(|c|match c.get("id").str() {
+        Some("system_tools"|"mcp_tools"|"custom_agents"|"skills")=>c.get("tokens").num()==Some(0.0),
+        Some(_)=>true,
+        None=>false,
+    });
+    no_tools && matches!(body.get("mcpTools"),Json::Arr(v) if v.is_empty())
+        && body.get("toolSearch").get("reason").str()==Some("no_tools_in_request")
+        && matches!(body.get("agents"),Json::Arr(v) if v.is_empty())
+}
+
+fn pump(rx:Receiver<Input>,write:&Sender<String>,out:&Publisher,project:Option<&Project>,checks:Arc<Checks>,callback:Sender<Input>)->Result<(),&'static str> {
     let mut turn=Turn::default();
+    let mut gate=Gate::default();
     let lost="Claude 已断开，请检查登录状态后重新打开会话";
-    loop {
-        let input=if let Some(deadline)=turn.interrupted {
+    let result=(||loop {
+        let input=if let Some(deadline)=gate.deadline {
+            rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).map_err(|_|GATE_REFUSED)?
+        } else if let Some(deadline)=turn.interrupted {
             if Instant::now()>=deadline { return Err("停止超时，已关闭本次 Claude 连接") }
             rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).map_err(|_|"停止超时，已关闭本次 Claude 连接")?
+        } else if turn.busy && turn.pending.is_empty() {
+            rx.recv_timeout(Duration::from_secs(900)).map_err(|_|"Claude 长时间无响应，已断开，请检查网络")?
         } else { rx.recv().map_err(|_|lost)? };
         match input {
             Input::Close=>return Ok(()),
             Input::Lost=>return Err(lost),
             Input::Send(text,summary)=>{
-                if turn.busy { return Err("上一轮仍在运行，Claude 连接已关闭") }
+                if turn.busy || gate.pending.is_some() { return Err("上一轮仍在运行，Claude 连接已关闭") }
+                if project.is_none() && !gate.passed {
+                    // 临时零工具会话：先确认无工具与无 MCP，问题暂存在本线程，确认通过才写入。
+                    gate.begin(text,summary);
+                    write.send(GATE_MCP.into()).map_err(|_|lost)?;
+                    write.send(GATE_TOOLS.into()).map_err(|_|lost)?;
+                    write.send(GATE_PROBE.into()).map_err(|_|lost)?;
+                    continue
+                }
                 turn.project=project.cloned();
                 turn.question=summary;
                 turn.busy=true;
                 write.send(message(&text)).map_err(|_|lost)?;
+            }
+            Input::Steer(token,text)=>{
+                if turn.busy && turn.interrupted.is_none() {
+                    let uuid=steer_uuid();
+                    write.send(steer_message(&text,&uuid)).map_err(|_|lost)?;
+                    turn.steers.push((uuid,token,text));
+                } else { let _=out.send(Event::Steered(token,false)); }
             }
             Input::Stop if turn.busy && turn.interrupted.is_none()=>{
                 turn.interrupted=Some(Instant::now()+Duration::from_secs(4));
@@ -522,8 +725,26 @@ fn pump(rx:Receiver<Input>,write:&Sender<String>,out:&Sender<Event>,project:Opti
             }
             Input::Checked(request,result)=>turn.checked(&request,result,write,out)?,
             Input::Line(line)=>{
+                let line=line?;
                 if let Some(j)=Json::parse(&line) {
                     match j.get("type").str() {
+                        // 核对完成前的输出（控制回执、探针的启动回执与合成回复）只用于核对，不转给界面。
+                        _ if gate.pending.is_some()=>{
+                            match gate.check(&j) {
+                                Some(true)=>{
+                                    let (text,summary)=gate.pending.take().unwrap();
+                                    gate.deadline=None;
+                                    // 告诉界面本通道已确认零工具、零 MCP，抽屉此后才显示「已确认」。
+                                    let _=out.send(Event::Inspected);
+                                    turn.project=None;
+                                    turn.question=summary;
+                                    turn.busy=true;
+                                    write.send(message(&text)).map_err(|_|lost)?;
+                                }
+                                Some(false)=>return Err(GATE_REFUSED),
+                                None=>{}
+                            }
+                        }
                         Some("control_request")=>turn.ask(&j,write,out)?,
                         Some("control_cancel_request")=>{
                             if let Some(tag)=j.get("request_id").str() { turn.cancel(Some(tag),out); }
@@ -533,7 +754,9 @@ fn pump(rx:Receiver<Input>,write:&Sender<String>,out:&Sender<Event>,project:Opti
                 }
             }
         }
-    }
+    })();
+    turn.save_partial(None);
+    result
 }
 
 #[cfg(test)]

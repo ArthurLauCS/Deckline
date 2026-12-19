@@ -1,6 +1,6 @@
 //! 逐次确认只答复当前这一个工具调用。审批期间不持有界面锁，不写入长期权限。
 use super::*;
-use crate::history::{History,Kind};
+use crate::protocol::{Preview,Line as Kind};
 use std::{fs,path::Path};
 #[cfg(test)]
 mod tests;
@@ -8,7 +8,7 @@ mod tests;
 pub(super) struct Approval {
     pub tag:String,
     pub item:String,
-    pub request:Arc<Request>,
+    pub request:Request,
     input:Json,
     tool:String,
     before:Option<String>,
@@ -82,33 +82,33 @@ pub(super) fn patch(dir:&Path,input:&Json,before:Option<&str>)->Option<String> {
                 old.replacen(&find,&replace,n)
             }
         };
-    crate::history::file_patch(&name,before.map(|_|old.as_str()),&new)
+    crate::patch::file_patch(&name,before.map(|_|old.as_str()),&new)
 }
 
-fn lines(h:&mut History,kind:Kind,text:&str) {
+fn lines(h:&mut Preview,kind:Kind,text:&str) {
     if text.is_empty() { h.line(kind,"〔空〕"); return }
     for s in text.split('\n') { h.line(kind,s.trim_end_matches('\r')); }
 }
 
-fn preview(p:&Project,tool:&str,input:&Json,before:Option<&str>)->History {
-    let mut h=History::default();
+fn preview(p:&Project,tool:&str,input:&Json,before:Option<&str>)->Preview {
+    let mut h=Preview::default();
     let field=|k:&str|input.get(k).str().unwrap_or("");
     if matches!(tool,"Agent"|"Task") {
-        h.line(Kind::Heading,"Claude   /   调用子代理");
+        h.line(Kind::Heading,"Claude / 调用子代理");
         for k in ["subagent_type","name","model","description","prompt"] {
             if !field(k).is_empty() { h.line(Kind::Label,k); lines(&mut h,Kind::Text,field(k)); }
         }
     } else if tool=="Bash" {
-        h.line(Kind::Heading,"Claude   /   运行命令");
+        h.line(Kind::Heading,"Claude / 运行命令");
         h.line(Kind::Text,"以本机权限运行，可能修改项目外文件或访问网络。请核对完整命令。");
-        h.line(Kind::Label,&format!("启动目录    {}",p.dir.display()));
-        if let Some(ms)=input.get("timeout").num() { h.line(Kind::Label,&format!("超时    {ms} 毫秒")); }
+        h.line(Kind::Label,&format!("启动目录 {}",p.dir.display()));
+        if let Some(ms)=input.get("timeout").num() { h.line(Kind::Label,&format!("超时 {ms} 毫秒")); }
         lines(&mut h,Kind::Code,field("command"));
     } else {
         let edit=tool=="Edit";
         let label=if edit && !field("old_string").is_empty() { if input.get("replace_all").bool() { "替换全部匹配内容" } else { "替换一处内容" } }
             else if before.is_some() { "覆盖整个文件" } else { "新建文件" };
-        h.line(Kind::Heading,&format!("Claude   /   {label}"));
+        h.line(Kind::Heading,&format!("Claude / {label}"));
         h.line(Kind::Code,field("file_path"));
         if edit && !field("old_string").is_empty() {
             h.line(Kind::Label,"替换前");
@@ -147,7 +147,7 @@ fn allow(tag:&str,input:&Json)->String {
 }
 
 impl Turn {
-    pub(super) fn ask(&mut self,j:&Json,write:&Sender<String>,out:&Sender<Event>)->Result<(),&'static str> {
+    pub(super) fn ask(&mut self,j:&Json,write:&Sender<String>,out:&Publisher)->Result<(),&'static str> {
         let tag=j.get("request_id").str().filter(|s|!s.is_empty()).ok_or("Claude 审批缺少编号")?;
         if self.interrupted.is_some() {
             return write.send(deny(tag,"本轮已停止")).map_err(|_|"无法取消审批")
@@ -167,7 +167,10 @@ impl Turn {
         let before=matched.then(||snapshot_if_allowed(p,tool,input).ok()).flatten();
         let Some(before)=before else {
             op.approved=Some(false);
-            let why=if matched { "请核对项目路径、文本文件大小和命令参数" } else { "审批内容与原操作不一致" };
+            let why=if !matched { "审批内容与原操作不一致" }
+                else if tool=="Bash" { "命令或参数超出可审批范围" }
+                else if !supported(&p.dir,tool,input) { "工具或目标路径不在允许的项目范围内" }
+                else { "无法读取原文件，请检查文件大小、编码和读取权限" };
             op.reason=Some(why);
             write.send(deny(tag,why)).map_err(|_|"发送拒绝失败")?;
             let _=out.send(Event::Activity(why.into()));
@@ -177,29 +180,29 @@ impl Turn {
         let history=preview(p,tool,input,before.as_deref());
         let request=Request::local_approval(tag,item,matches!(tool,"Edit"|"Write"));
         self.pending.push(Approval { tag:tag.into(),item:item.into(),request:request.clone(),tool:tool.into(),input:input.clone(),before,checking:false });
-        out.send(Event::Request(request,Box::new(history))).map_err(|_|"审批窗口已关闭")
+        out.send(Event::Request(request,history)).map_err(|_|"审批窗口已关闭")
     }
 
-    pub(super) fn command_to_check(&mut self,request:&Arc<Request>)->Option<String> {
-        let a=self.pending.iter_mut().find(|a|Arc::ptr_eq(&a.request,request) && a.tool=="Bash" && !a.checking)?;
+    pub(super) fn command_to_check(&mut self,request:&RequestKey)->Option<String> {
+        let a=self.pending.iter_mut().find(|a|a.request.matches(request) && a.tool=="Bash" && !a.checking)?;
         let cmd=a.input.get("command").str()?.to_owned();
         a.checking=true;
         Some(cmd)
     }
 
-    pub(super) fn checked(&mut self,request:&Arc<Request>,result:Result<(),&'static str>,write:&Sender<String>,out:&Sender<Event>)->Result<(),&'static str> {
-        let Some(i)=self.pending.iter().position(|a|Arc::ptr_eq(&a.request,request) && a.checking) else { return Ok(()) };
+    pub(super) fn checked(&mut self,request:&RequestKey,result:Result<(),&'static str>,write:&Sender<String>,out:&Publisher)->Result<(),&'static str> {
+        let Some(i)=self.pending.iter().position(|a|a.request.matches(request) && a.checking) else { return Ok(()) };
         self.decide(i,true,result.err(),write,out)
     }
 
-    pub(super) fn answer(&mut self,request:&Arc<Request>,reply:Reply,write:&Sender<String>,out:&Sender<Event>)->Result<(),&'static str> {
-        let Some(i)=self.pending.iter().position(|a|Arc::ptr_eq(&a.request,request)) else { return Ok(()) };
+    pub(super) fn answer(&mut self,request:&RequestKey,reply:Reply,write:&Sender<String>,out:&Publisher)->Result<(),&'static str> {
+        let Some(i)=self.pending.iter().position(|a|a.request.matches(request) && !a.checking) else { return Ok(()) };
         let accept=matches!(reply,Reply::Accept);
         if accept && self.pending[i].tool=="Bash" { return Ok(()) }
         self.decide(i,accept,None,write,out)
     }
 
-    fn decide(&mut self,i:usize,accept:bool,guard:Option<&'static str>,write:&Sender<String>,out:&Sender<Event>)->Result<(),&'static str> {
+    fn decide(&mut self,i:usize,accept:bool,guard:Option<&'static str>,write:&Sender<String>,out:&Publisher)->Result<(),&'static str> {
         let a=self.pending.remove(i);
         let accept=accept && self.interrupted.is_none();
         let unchanged=accept && self.project.as_ref().is_some_and(|p|snapshot_if_allowed(p,&a.tool,&a.input).is_ok_and(|now|now==a.before));
@@ -214,16 +217,16 @@ impl Turn {
             op.patch=patch(&p.dir,&a.input,a.before.as_deref());
         }
         write.send(message).map_err(|_|"未能提交本次审批")?;
-        let _=out.send(Event::Resolved(a.request));
+        let _=out.send(Event::Resolved(a.request.key()));
         if let Some(s)=op.reason { let _=out.send(Event::Activity(s.into())); }
         Ok(())
     }
 
-    pub(super) fn cancel(&mut self,tag:Option<&str>,out:&Sender<Event>) {
+    pub(super) fn cancel(&mut self,tag:Option<&str>,out:&Publisher) {
         self.pending.retain(|a|{
             if tag.is_some_and(|s|s!=a.tag) { return true }
             if let Some(op)=self.tools.get_mut(&a.item) { op.approved=Some(false); }
-            let _=out.send(Event::Resolved(a.request.clone()));
+            let _=out.send(Event::Resolved(a.request.key()));
             false
         });
     }

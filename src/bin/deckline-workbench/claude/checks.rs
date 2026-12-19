@@ -70,14 +70,24 @@ impl Checks {
 
     pub(super) fn guard(&self,dir:&Path,command:&str)->Result<(),&'static str> {
         let Some(script)=&self.guard else { return Ok(()) };
-        let unavailable="本机派单守卫未能完成检查";
-        let exe=interpreter("node.exe").ok_or(unavailable)?;
-        let mut child=Command::new(exe).arg(script).current_dir(script.parent().ok_or(unavailable)?)
-            .creation_flags(0x08000000).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())
-            .spawn().map_err(|_|unavailable)?;
-        let mut pipe=child.stdin.take().unwrap();
         let payload=format!(r#"{{"hook_event_name":"PreToolUse","tool_name":"Bash","cwd":{},"tool_input":{{"command":{}}}}}"#,
             quote(&dir.to_string_lossy()),quote(command));
+        Self::run_guard(script,payload,"本机守卫拒绝了命令，请检查 Git 文案和操作授权")
+    }
+
+    // 仅复用已启用的派单守卫旁的 H12 脚本。完整权限不执行派单授权判断或写后检查。
+    pub(super) fn message(&self,event:String)->Result<(),&'static str> {
+        let Some(script)=&self.guard else { return Ok(()) };
+        Self::run_guard(&script.with_file_name("git-message-guard.js"),event,"H12 禁止署名、AI 声明、提及或指定评审人，请核对 Git 文案")
+    }
+
+    fn run_guard(script:&Path,payload:String,denied:&'static str)->Result<(),&'static str> {
+        let unavailable="本机命令检查未完成，已阻止执行";
+        let exe=interpreter("node.exe").ok_or(unavailable)?;
+        let mut child=Command::new(exe).arg(script).current_dir(script.parent().ok_or(unavailable)?)
+            .env_remove("NODE_OPTIONS").creation_flags(0x08000000).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())
+            .spawn().map_err(|_|unavailable)?;
+        let mut pipe=child.stdin.take().unwrap();
         let writer=thread::spawn(move ||pipe.write_all(payload.as_bytes()));
         let limit=Instant::now()+Duration::from_secs(5);
         let status=loop {
@@ -91,7 +101,7 @@ impl Checks {
         let _=writer.join();
         match status {
             Some(0)=>Ok(()),
-            Some(2)=>Err("派单守卫拒绝了未授权的 Git 或远端操作"),
+            Some(2)=>Err(denied),
             _=>Err(unavailable),
         }
     }

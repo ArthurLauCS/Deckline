@@ -10,6 +10,17 @@ pub(super) struct Round {
     question:String,
 }
 
+impl Round {
+    pub(super) fn park(&self)->String {
+        let encode=|s:Option<Step>|s.map_or(0,recovery::number);
+        format!("[{},{},{},{}]",encode(self.resume),encode(self.owner_asked),encode(self.user_asked),quote(&self.question))
+    }
+    pub(super) fn resume(v:&Json)->Option<Self> {
+        let [resume,owner,user,q]=v.arr() else { return None };
+        Some(Self { resume:recovery::step(resume.u64()),owner_asked:recovery::step(owner.u64()),user_asked:recovery::step(user.u64()),question:q.str()?.into() })
+    }
+}
+
 const OWNER:&str="ASK_OWNER";
 const USER:&str="ASK_USER";
 const ANSWER:&str="ANSWER";
@@ -60,7 +71,7 @@ impl Job {
         self.questions.user_asked=Some(resume);
         self.questions.question=question;
         self.state=State::Waiting(next_key());
-        *self.log.last_mut().unwrap()=format!("{}   {} · 等你回答",self.step.title(),self.current().agent);
+        *self.log.last_mut().unwrap()=format!("{} · {} · 等你回答",self.step.title(),self.current().agent);
         Some(true)
     }
 
@@ -89,7 +100,7 @@ impl Job {
                 self.questions.owner_asked=Some(self.step);
                 self.questions.question=body.into();
                 self.answers.push((format!("{agent} · {}提问",self.step.title()),body.into()));
-                *self.log.last_mut().unwrap()=format!("{}   {agent} · 请发起人答疑",self.step.title());
+                *self.log.last_mut().unwrap()=format!("{} · {agent} · 请发起人答疑",self.step.title());
                 self.step=Step::Clarify;
                 self.state=State::Ready;
                 Some(true)
@@ -98,7 +109,7 @@ impl Job {
             ANSWER if self.step==Step::Clarify=>{
                 let agent=self.current().agent;
                 self.answers.push((format!("{agent} · 发起人答疑"),body.into()));
-                *self.log.last_mut().unwrap()=format!("答疑   {agent} · 已答复，返回原步骤");
+                *self.log.last_mut().unwrap()=format!("答疑 · {agent} · 已答复，返回原步骤");
                 self.resume();
                 Some(true)
             }
@@ -115,14 +126,16 @@ impl Job {
 
     pub(super) fn pending_text(&self)->(String,String) {
         let recipient=self.people[self.resumable().role()];
-        (format!("任务 {} · {}\n{} 提问，答复后由 {} 继续{}",self.id,self.subject(),self.current().seat(),recipient.seat(),self.resumable().title()),
+        (if crate::language::is_en() {
+            format!("Task {} · {}\n{} asked. {} continues after your answer: {}",self.id,self.subject(),self.current().display_seat(),recipient.display_seat(),self.resumable().display_title())
+        } else { format!("任务 {} · {}\n{} 提问，答复后由 {} 继续{}",self.id,self.subject(),self.current().seat(),recipient.seat(),self.resumable().title()) },
             self.questions.question.clone())
     }
 
     fn decide(&mut self,addr:Address,key:u64,value:&str)->Check<()> {
-        if self.state!=State::Waiting(key) || addr!=self.current() { return Err("问题已变化，回答未提交") }
-        if value.trim().is_empty() { return Err("请填写回答") }
-        if value.chars().count()>2000 || value.contains('\0') { return Err("请把回答控制在 2000 字以内") }
+        if self.state!=State::Waiting(key) || addr!=self.current() { return Err(crate::language::tr("问题已变化，回答未提交","Question changed. Answer not submitted.")) }
+        if value.trim().is_empty() { return Err(crate::language::tr("请填写回答","Enter an answer")) }
+        if value.chars().count()>2000 || value.contains('\0') { return Err(crate::language::tr("请把回答控制在 2000 字以内","Keep the answer under 2000 characters")) }
         let answer=format!("问题：{}\n用户回答：{}",self.questions.question,value.trim());
         self.answers.push(("用户补充 · 不改变操作权限".into(),answer));
         let resume=self.resumable();
@@ -132,9 +145,9 @@ impl Job {
         self.step=old;
         if too_long(addr,&text) {
             self.answers.pop();
-            return Err("合并后内容过长，请缩短回答或取消本次接力")
+            return Err(crate::language::tr("合并后内容过长，请缩短回答或取消本次接力","Combined text is too long. Shorten the answer or cancel the relay."))
         }
-        *self.log.last_mut().unwrap()=format!("{}   {} · 用户已回答",self.step.title(),self.current().agent);
+        *self.log.last_mut().unwrap()=format!("{} · {} · 用户已回答",self.step.title(),self.current().agent);
         self.confirming=Some(Confirmation { write:restore::next_write(),step:self.step,draft:value.into() });
         self.step=resume;
         self.state=State::Ready;
@@ -164,19 +177,19 @@ pub(super) fn confirmed(job:&Shared)->Check<bool> {
         let key=next_key();
         j.state=State::Waiting(key);
         let (title,question)=j.pending_text();
-        *j.log.last_mut().unwrap()=format!("{}   {} · 未保存，等你回答",j.step.title(),addr.agent);
+        *j.log.last_mut().unwrap()=format!("{} · {} · 未保存，等你回答",j.step.title(),addr.agent);
         (addr,key,title,question,saved.draft)
     };
-    let reason="确认状态未保存，回答未发送，请检查其他窗口或磁盘";
+    let reason=crate::language::tr("确认状态未保存，回答未发送，请检查其他窗口或磁盘","State not saved, answer not sent. Check other windows or the disk.");
     with_app(addr.pane,|a|{
-        let n=addr.locate(a).ok_or("原提问会话已变化，未发送")?;
+        let n=addr.locate(a).ok_or(crate::language::tr("原提问会话已变化，未发送","The asking chat changed. Not sent."))?;
         let c=a.slot_mut(n);
-        c.tasks.ask_relay(key,format!("未发出 · {title}"),question.clone());
+        c.tasks.ask_relay(key,format!("{} · {title}",crate::language::tr("未发出","Not sent")),question.clone());
         c.tasks.restore_relay_draft(&draft);
         c.status=reason.into();
-        record(addr.pane,c,Change::Request(key,"接力等回答"),&question);
+        record(addr.pane,c,Change::Request(key,chat::waiting(false)),&question);
         Ok(())
-    }).ok_or("原提问会话已关闭，未发送")??;
+    }).ok_or(crate::language::tr("原提问会话已关闭，未发送","The asking chat was closed. Not sent."))??;
     sidebar::error(reason);
     repaint(job);
     Ok(false)
@@ -185,9 +198,9 @@ pub(super) fn confirmed(job:&Shared)->Check<bool> {
 impl App {
     pub(in crate::window) fn decide_relay(&mut self,key:u64,answer:Option<&str>)->Check<()> {
         let addr=Address::at(self,&self.chat);
-        let job=self.chat.relay.job.clone().ok_or("接力已结束")?;
+        let job=self.chat.relay.job.clone().ok_or(crate::language::tr("接力已结束","Relay has ended"))?;
         if self.chat.tasks.current_key()!=Some(key) || job.borrow().state!=State::Waiting(key) || job.borrow().current()!=addr || self.chat.tasks.relay_edit() {
-            return Err("问题已变化，请重新查看")
+            return Err(crate::language::tr("问题已变化，请重新查看","Question changed. Review it again."))
         }
         if let Some(value)=answer {
             arm(job.borrow().people[0].pane)?;
@@ -205,7 +218,7 @@ pub(super) fn clear(a:&mut App,addr:Address) {
     let active=a.slot(n).active;
     let c=a.slot_mut(n);
     c.tasks.finish();
-    c.status=if c.relay.live() { "回答已确认，等待继续接力" } else { "接力已取消" }.into();
+    c.status=if c.relay.live() { crate::language::tr("回答已确认，等待继续接力","Answer confirmed. Waiting for the relay.") } else { crate::language::tr("接力已取消","Relay cancelled") }.into();
     record(addr.pane,c,Change::Resolved,&c.status);
     if active {
         a.answer.clear();
@@ -216,11 +229,11 @@ pub(super) fn clear(a:&mut App,addr:Address) {
 pub(super) fn cancel(job:&Shared)->Check<()> {
     let (state,addr)={ let j=job.borrow(); (j.state,j.current()) };
     if state==State::Partial { sidebar::seen(job.borrow().people[0].key); }
-    if state==State::Writing { return Err("正在写入已确认的修改，可先暂停后续步骤") }
+    if state==State::Writing { return Err(crate::language::tr("正在写入已确认的修改，可先暂停后续步骤","Writing the confirmed edit. Pause later steps first.")) }
     if let State::Waiting(key)=state {
         with_app(addr.pane,|a|{
-            let n=addr.locate(a).ok_or("提问会话已变化")?;
-            if !a.slot(n).tasks.items().any(|(k,_,_)|k==key) { return Err("问题已变化，请重新查看") }
+            let n=addr.locate(a).ok_or(crate::language::tr("提问会话已变化","The asking chat changed"))?;
+            if !a.slot(n).tasks.items().any(|(k,_,_)|k==key) { return Err(crate::language::tr("问题已变化，请重新查看","Question changed. Review it again.")) }
             job.borrow_mut().end("已取消后续步骤，未提交本次请求");
             clear(a,addr);
             Ok(())

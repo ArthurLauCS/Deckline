@@ -173,3 +173,21 @@ fn rejection_and_stale_control_leave_the_file_untouched_and_cannot_restore_as_pe
     assert_eq!(f.read(),"blue");
     assert!(job.borrow().state==State::Ended);
 }
+
+/// 规则 7：单文件研发协作只在汇总步骤加精简排版引导；执行的 EDIT 格式与复核的 PASS/RECHECK 格式不加，用户原文不动，重开仍能还原。
+#[test]
+fn single_file_summary_alone_carries_the_layout_guide() {
+    let f=Fixture::new("第一行\n蓝色\n末行");
+    let mut j=f.job();
+    let guide=crate::protocol::STYLE_GUIDE;
+    assert!(!j.message(false).contains(guide),"执行步骤保持固定格式");
+    submit(&mut j,"EDIT E6CF3001-2\n<<<\n蓝色\n===\n绿色\n>>>");
+    approved(&mut j);
+    assert!(!j.message(false).contains(guide),"复核步骤保持固定格式");
+    submit(&mut j,"PASS\n已核对");
+    assert_eq!(j.step,Step::Report);
+    let sent=j.message(false);
+    assert!(sent.contains(guide) && sent.contains("修改颜色"),"{sent}");
+    assert!(!j.message(true).contains(guide),"界面显示的原文不加");
+    assert_eq!(crate::relay_text::from_history(&sent),Some(j.message(true)));
+}

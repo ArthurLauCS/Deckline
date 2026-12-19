@@ -1,3 +1,7 @@
+#[path="../language.rs"]
+mod language;
+// 发布和读取待办只由工作台调用。
+#[allow(dead_code)]
 mod command;
 // 独立守卫只需要原生控件配色，不链接工作台的绘图设备。
 #[allow(dead_code)]
@@ -6,18 +10,26 @@ mod style {
 }
 use std::{env,process::{Command,exit}};
 
+// 规则 27：完整权限的 Codex 进程不装这个入口，所以入口里的高危命令一律确认，不认线程编号或标记文件。
 fn main() {
-    let exe=env::current_exe().unwrap();
-    let tool=exe.file_stem().unwrap().to_string_lossy().to_ascii_lowercase();
+    let Ok(exe)=env::current_exe() else { exit(126) };
+    let Some(name)=exe.file_stem() else { exit(126) };
+    let tool=name.to_string_lossy().to_ascii_lowercase();
     let args=env::args_os().skip(1).collect::<Vec<_>>();
     let words=args.iter().map(|s|s.to_string_lossy().into_owned()).collect::<Vec<_>>();
     let Some(real)=env::var_os(format!("DECKLINE_REAL_{}",tool.to_ascii_uppercase())) else { exit(126) };
     if std::path::Path::new(&real)==exe { exit(126) }
     let mut cmd=Command::new(real);
     cmd.args(args);
-    if command::dangerous(&tool,&words) && !command::confirm(&format!("{cmd:?}"),&env::current_dir().unwrap()) {
-        eprintln!("Deckline 已拦截未授权的 Git 操作");
-        exit(126);
+    let display=std::iter::once(&tool).chain(words.iter()).map(|s|{
+        if s.is_empty() || s.contains(char::is_whitespace) || s.contains('"') { format!("\"{}\"",s.replace('"',"\\\"")) } else { s.clone() }
+    }).collect::<Vec<_>>().join(" ");
+    if command::dangerous(&tool,&words) {
+        let result=env::current_dir().map_or(command::Decision::WindowFailed,|dir|command::confirm(&display,&dir));
+        if result!=command::Decision::Approved {
+            eprintln!("{}",result.reason());
+            exit(126);
+        }
     }
     let result=cmd.status().ok().and_then(|s|s.code()).unwrap_or(126);
     exit(result);

@@ -15,7 +15,8 @@ fn preset_and_tab_menu_use_existing_slots_without_connecting() {
     let menu=|vk|assert!(sidebar::menu::input(&MSG { message:WM_KEYDOWN,wParam:WPARAM(vk),..Default::default() }));
     let x=left.inspect(|a|a.header_layout(a.size.0 as f32/a.scale).add);
     left.click(x as i32+12,18);
-    for key in [40,40,13,40,13] { menu(key); }
+    // 鼠标打开的菜单不预选，首个方向键只亮出第 0 行。
+    for key in [40,40,40,13,40,13] { menu(key); }
     left.draw();
     left.inspect(|a|{
         assert_eq!(a.chat.agent(),"Gemini");
@@ -130,7 +131,8 @@ fn choose_permission(pane:Pane,x:i32) {
     });
     pane.click(left,top);
     pane.draw();
-    for vk in std::iter::repeat_n(40,(x/110) as usize).chain([13]) {
+    let downs=(x/110) as usize;
+    for vk in std::iter::repeat_n(40,if downs>0 { downs+1 } else { 0 }).chain([13]) {
         assert!(sidebar::menu::input(&MSG { message:WM_KEYDOWN,wParam:WPARAM(vk),..Default::default() }));
     }
     pane.draw();
@@ -141,10 +143,12 @@ fn add_from_tabs(pane:Pane,agent:&str,mode:usize) {
     let x=pane.inspect(|a|a.header_layout(a.size.0 as f32/a.scale).add);
     pane.click(x as i32+12,18);
     let index=["Claude","Codex","Gemini"].iter().position(|&name|name==agent).unwrap();
-    for row in [index,mode] {
-        for vk in std::iter::repeat_n(40,row).chain([13]) {
-            assert!(sidebar::menu::input(&MSG { message:WM_KEYDOWN,wParam:WPARAM(vk),..Default::default() }));
-        }
+    // 鼠标打开的菜单不预选，首层第一次方向键只亮出当前行；用回车进入的子菜单已是键盘状态。
+    let mut keys=Vec::new();
+    for row in [index,mode] { keys.extend(std::iter::repeat_n(40,row).chain([13])); }
+    if index>0 { keys.insert(0,40); }
+    for vk in keys {
+        assert!(sidebar::menu::input(&MSG { message:WM_KEYDOWN,wParam:WPARAM(vk),..Default::default() }));
     }
     pane.draw();
 }
@@ -401,9 +405,9 @@ fn handoff_does_not_overwrite_send_or_follow_another_project() {
         a.draft.replace("不要交接这段未发送的内容");
     });
     let copy=||{
-        let x=left.inspect(|a|a.header_layout(a.size.0 as f32/a.scale).tools as i32+78);
-        left.click(x,53);
-        left.click(x-70,HEADER as i32+59);
+        left.header_click(tabs::Hit::More);
+        let (x,y)=left.inspect(|a|(a.size.0 as f32/a.scale-92.,a.header_height()+59.));
+        left.click(x as i32,y as i32);
         unsafe {
             let mut msg=MSG::default();
             assert!(PeekMessageW(&mut msg,Some(left.hwnd),COPY_DRAFT,COPY_DRAFT,PM_REMOVE).as_bool());
@@ -445,8 +449,21 @@ fn handoff_does_not_overwrite_send_or_follow_another_project() {
 fn idle_exit_affects_only_the_matching_session() {
     let (_window,[left,_])=pair();
     open_claude(left);
-    let key=left.inspect(|a|{ let key=a.chat.key; a.cycle(false); key });
-    unsafe { SendMessageW(left.hwnd,CLAUDE_EXIT,Some(WPARAM(key as usize)),None); }
+    left.inspect(|a|{
+        let session=a.chat.claude.as_mut().unwrap();
+        session.inject(vec![crate::codex::Event::Closed("旧进程".into())]);
+        session.inject(vec![crate::codex::Event::Closed("退出".into())]);
+        a.cycle(false);
+        assert!(!a.chat.polling() && !a.slot(1).polling());
+    });
+    for expected in [false,true] {
+        unsafe {
+            let mut msg=MSG::default();
+            assert!(PeekMessageW(&mut msg,Some(left.hwnd),BACKEND_READY,BACKEND_READY,PM_REMOVE).as_bool());
+            DispatchMessageW(&msg);
+        }
+        left.inspect(|a|assert_eq!(a.slot(1).disconnected,expected));
+    }
     left.inspect(|a|{
         assert!(!a.chat.disconnected);
         assert!(a.slot(1).disconnected);

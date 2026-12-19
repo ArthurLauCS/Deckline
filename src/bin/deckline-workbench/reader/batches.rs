@@ -8,50 +8,86 @@ pub(super) struct Batch {
     pub end:usize,
     pub open:bool,
     pub warning:bool,
+    counts:Counts,
+}
+
+#[derive(Default)]
+struct Counts {
+    running:std::collections::BTreeSet<usize>,
+    paths:HashSet<String>,
+    add:usize,del:usize,incomplete:bool,
+    failed:usize,denied:usize,stopped:usize,unknown:usize,
+}
+
+impl Counts {
+    // 活动行只会从运行中更新到运行中或最终结果，终态回执不会再覆盖。
+    fn record(&mut self,history:&History,i:usize) {
+        match history.rows[i].state {
+            State::Running=>{ self.running.insert(i); }
+            State::Failed=>self.failed+=1,
+            State::Declined=>self.denied+=1,
+            State::Stopped=>self.stopped+=1,
+            State::Unknown=>self.unknown+=1,
+            State::Passed=>{
+                let edits=&history.tools[&i];
+                self.paths.extend(edits.paths.iter().cloned());
+                if let Some((a,d))=edits.lines { self.add+=a; self.del+=d; }
+                else if !edits.paths.is_empty() { self.incomplete=true; }
+            }
+        }
+    }
 }
 
 impl Batch {
     fn new(history:&History,start:usize,end:usize,open:bool)->Self {
-        let mut paths=HashSet::new();
-        let (mut add,mut del,mut known)=(0,0,true);
-        let (mut failed,mut denied,mut stopped,mut unknown,mut running)=(0,0,0,0,0);
-        let mut last="";
-        for i in start..end {
-            let row=&history.rows[i];
-            match row.state {
-                State::Running=>{ running+=1; last=row.text.lines().next().unwrap_or("").trim_start_matches("运行中").trim(); }
-                State::Failed=>failed+=1,
-                State::Declined=>denied+=1,
-                State::Stopped=>stopped+=1,
-                State::Unknown=>unknown+=1,
-                State::Passed=>{
-                    let edits=&history.tools[&i];
-                    paths.extend(edits.paths.iter());
-                    if let Some((a,d))=edits.lines { add+=a; del+=d; }
-                    else if !edits.paths.is_empty() { known=false; }
-                }
-            }
-        }
+        let mut counts=Counts::default();
+        for i in start..end { counts.record(history,i); }
+        Self::summarize(history,start,end,open,counts)
+    }
+
+    fn summarize(history:&History,start:usize,end:usize,open:bool,counts:Counts)->Self {
+        let Counts {failed,denied,stopped,unknown,add,del,..}=counts;
+        let paths=&counts.paths;
+        let known=!counts.incomplete;
+        let running=counts.running.len();
+        let last=counts.running.last().and_then(|&i|history.rows[i].text.lines().next()).unwrap_or("").trim_start_matches("运行中").trim();
         let count=end-start;
         let warning=failed+denied>0;
         let state=if running>0 { State::Running } else if failed>0 { State::Failed } else if denied>0 { State::Declined }
             else if stopped>0 { State::Stopped } else if unknown>0 { State::Unknown } else { State::Passed };
-        let mut text=if running>0 { format!("已完成 {} 步",count-running) } else { format!("已执行 {count} 步") };
-        for (n,s) in [(failed,"失败"),(denied,"被拒"),(stopped,"停止"),(unknown,"结果未知")] {
-            if n>0 { text+=&format!(" · {n} 次{s}"); }
+        use crate::language::tr;
+        let mut text=if crate::language::is_en() { format!("{} steps {}",count-running,if running>0 { "completed" } else { "run" }) }
+            else if running>0 { format!("已完成 {} 步",count-running) } else { format!("已执行 {count} 步") };
+        for (n,s) in [(failed,tr("失败","failed")),(denied,tr("被拒","denied")),(stopped,tr("停止","stopped")),(unknown,tr("结果未知","unknown"))] {
+            if n>0 { text+=&format!(" · {n} {}{s}",tr("次","")); }
         }
-        if running>0 { text+=&format!(" · 正在{last}"); }
+        if running>0 { text+=&format!(" · {}{last}",tr("正在","Running ")); }
         else if !paths.is_empty() {
-            text+=&format!(" · 改 {} 个文件",paths.len());
+            text+=&format!(" · {}{} {}",tr("改 ",""),paths.len(),tr("个文件","files changed"));
             if known { text+=&format!(" (+{add} -{del})"); }
         }
         let label=Row { kind:Kind::Label,state,number:None,continued:false,details:None,text };
-        Self {label,end,open,warning}
+        Self {label,end,open,warning,counts}
     }
 }
 
 impl Reader {
     pub(super) fn group_tools(&mut self,from:usize) {
+        if let Some((&head,b))=self.batches.range_mut(..=from).next_back()
+            && !self.history.agent_rows.contains_key(&from) && !self.history.agent_controls.contains(&from) {
+            let append=from==b.end && from+1==self.history.rows.len() && self.order.last()==Some(&(from,0));
+            if append || (from<b.end && b.counts.running.remove(&from)) {
+                if append {
+                    b.end+=1;
+                    if !b.open { self.order.pop(); }
+                }
+                let mut counts=std::mem::take(&mut b.counts);
+                counts.record(&self.history,from);
+                *b=Batch::summarize(&self.history,head,b.end,b.open,counts);
+                self.invalidate(self.order.partition_point(|&(n,_)|n<head));
+                return
+            }
+        }
         let mut start=from;
         if let Some((&head,b))=self.batches.range(..=from).next_back() && b.end>=from { start=head; }
         let mut end=from+1;
@@ -117,7 +153,7 @@ mod tests {
     #[test]
     fn asynchronous_workers_keep_the_original_row_until_result_or_turn_end() {
         let mut r=Reader::new(History::default());
-        let codex=|item:&str|Operation::new(crate::json::Json::parse(item).unwrap().into(),Default::default(),true).unwrap();
+        let codex=|item:&str|Operation::new(crate::json::Json::parse(item).unwrap(),true).unwrap();
         r.operation(tool(1,State::Passed),true);
         r.operation(codex(r#"{"id":"spawn","type":"collabAgentToolCall","tool":"spawnAgent","agent_role":"核对员","prompt":"查引用","receiver_thread_ids":["child"],"status":"completed"}"#),true);
         r.operation(tool(2,State::Passed),true);
@@ -140,6 +176,37 @@ mod tests {
             } else { r.finish(false); }
             assert!(r.history.agents.is_empty());
         }
+    }
+
+    #[test]
+    fn reversed_results_and_stop_match_a_restored_batch() {
+        let mut r=Reader::new(History::default());
+        for n in 0..100 { r.operation(tool(n,State::Running),true); }
+        for n in (1..100).rev() {
+            r.operation(tool(n,if n%2==0 {State::Declined} else {State::Failed}),true);
+        }
+        assert!(r.row(0).text.contains("第0次检查"));
+        r.finish(true);
+        let label=r.row(0).text.clone();
+        assert!(label.contains("50 次失败") && label.contains("49 次被拒") && label.contains("1 次停止"));
+        let restored=Reader::new(r.history);
+        assert_eq!(restored.row(0).text,label);
+    }
+
+    #[test]
+    fn five_thousand_tool_updates() {
+        let mut r=Reader::new(History::default());
+        let clock=std::time::Instant::now();
+        for n in 0..5000 {
+            r.operation(tool(n,State::Running),true);
+            r.operation(tool(n,if n%100==0 { State::Failed } else { State::Passed }),true);
+        }
+        eprintln!("5000 calls / 10000 events: {:?}",clock.elapsed());
+        assert_eq!(r.order,[(0,BATCH)]);
+        assert_eq!(r.row(0).text,"已执行 5000 步 · 50 次失败");
+        assert_eq!(r.history.outputs.len(),5000);
+        let rebuilt=Reader::new(r.history);
+        assert_eq!(rebuilt.row(0).text,"已执行 5000 步 · 50 次失败");
     }
 
     #[test]
@@ -177,7 +244,7 @@ mod tests {
     fn mcp_search_opens_one_step_and_locates_nested_arguments() {
         let mut r=Reader::new(History::default());
         let raw=r#"{"type":"mcpToolCall","id":"call","status":"completed","tool":"inspect","arguments":{"items":["目标文件"]},"result":{"structuredContent":{"ok":true}}}"#;
-        r.operation(Operation::new(crate::json::Json::parse(raw).unwrap().into(),Default::default(),true).unwrap(),true);
+        r.operation(Operation::new(crate::json::Json::parse(raw).unwrap(),true).unwrap(),true);
         assert_eq!(r.order,[(0,BATCH)]);
         r.start_search("目标文件".into());
         while r.searching() { r.search_slice(); }

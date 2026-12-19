@@ -1,7 +1,7 @@
 //! 每轮一个本机客户端。只按已保存的项目与会话编号恢复，不查“最近会话”。
 use super::*;
 use crate::codex::{Reply as Decision,Request,usage::Usage,rpc_tag};
-use std::{io::{BufRead,BufReader,Write},process::{Child,ChildStdin}};
+use std::{io::Write,process::Child};
 mod events;
 #[cfg(test)]
 mod tests;
@@ -29,10 +29,11 @@ fn failure(error:&Json,fallback:&'static str)->&'static str {
     else if has(&["connection refused","connection reset","network is unreachable","no such host","i/o timeout","network timeout"]) { OFFLINE }
     else { fallback }
 }
-type Click=(Arc<Request>,Decision);
+type Click=(crate::codex::RequestKey,Decision);
 
 #[derive(Default)]
 pub(super) struct Native {
+    pub(super) btw:bool,
     pub(super) access:Access,
     pub(super) scope:String,
     pub(super) inflight:String,
@@ -48,7 +49,7 @@ impl Native {
         format!(r#","partial":{},"operations":[{calls}]"#,quote(&self.answer))
     }
 
-    pub(super) fn reply(&self,r:Arc<Request>,choice:Decision)->bool {
+    pub(super) fn reply(&self,r:crate::codex::RequestKey,choice:Decision)->bool {
         self.decisions.as_ref().is_some_and(|tx|tx.send((r,choice)).is_ok())
     }
     pub(super) fn shutdown(&mut self,limit:Instant) {
@@ -76,9 +77,14 @@ impl Session {
         if !valid_model(&settings.model) { return Err(MODEL_ERROR) }
         if !settings.effort.is_empty() && !valid_level(&settings.effort) { return Err(EFFORT) }
         let native=&mut self.native;
+        if let Some(previous)=native.thread.take() {
+            if self.rx.is_some() { native.thread=Some(previous); return Err("上一轮 Gemini 尚未结束") }
+            let _=previous.join();
+        }
         if !native.inflight.is_empty() { return Err("上一轮 Gemini 尚未结束") }
         if matches!(native.access,Access::Read|Access::Review) && native.scope.is_empty() { native.scope=gate::scope()?; }
         let (access,scope)=(native.access,native.scope.clone());
+        let btw=native.btw;
         let (tx,rx)=mpsc::channel();
         let (decisions,clicks)=mpsc::channel();
         self.cancelled=Arc::new(AtomicBool::new(false));
@@ -86,8 +92,9 @@ impl Session {
         let dir=dir.to_owned();
         self.archive.staged=images.clone();
         let dispatch=self.dispatch.clone();
+        let scope=if access==Access::Full { std::mem::take(&mut self.guard_id) } else { scope };
         native.thread=Some(thread::Builder::new().name("gemini-acp".into()).spawn(move ||{
-            let result=turn.run(&dir,&settings,text,images,access,&scope,dispatch.as_ref());
+            let result=turn.run(&dir,&settings,text,images,access,&scope,dispatch.as_ref(),btw);
             let end=match result {
                 Ok(true)=>Event::Done,Ok(false)=>Event::Stopped,
                 Err(_) if !turn.submitted && turn.cancelled()=>Event::Stopped,
@@ -110,7 +117,7 @@ pub(crate) fn executable()->Option<PathBuf> {
 
 fn command()->Checked<Command> {
     let mut cmd=Command::new(executable().ok_or(MISSING)?);
-    cmd.creation_flags(0x08000000).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    cmd.creation_flags(0x08000000).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     Ok(cmd)
 }
 
@@ -148,7 +155,7 @@ pub(crate) fn models(refresh:bool)->Checked<Vec<Model>> {
 
 fn query_models()->Checked<Vec<Model>> {
     const ERROR:&str="未能读取模型，请确认 agy 已登录后重试";
-    let mut child=command()?.arg("models").spawn().map_err(|_|MISSING)?;
+    let (mut child,mut job)=crate::process::launch(command()?.arg("models"),"Gemini").map_err(|_|MISSING)?;
     let mut out=child.stdout.take().ok_or(ERROR)?;
     let reader=thread::spawn(move ||{
         let mut s=String::new();
@@ -158,34 +165,32 @@ fn query_models()->Checked<Vec<Model>> {
     let start=Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(status)) if status.success()=>return reader.join().ok().flatten().filter(|v|!v.is_empty()).ok_or(ERROR),
+            Ok(Some(status)) if status.success()=>{ job.finish(false); return reader.join().ok().flatten().filter(|v|!v.is_empty()).ok_or(ERROR) }
             Ok(None) if start.elapsed()<Duration::from_secs(25)=>thread::sleep(Duration::from_millis(80)),
-            _=>{ let _=child.kill(); let _=child.wait(); return Err(ERROR) }
+            _=>{ let _=child.kill(); let _=child.wait(); job.finish(true); return Err(ERROR) }
         }
     }
 }
 
-struct Pipe { child:Child, input:ChildStdin, lines:Receiver<Json>,gate:Option<gate::Gate> }
+struct Pipe { child:Child, job:crate::process::Job, input:crate::process::Input, lines:Receiver<Checked<Json>>,gate:Option<gate::Gate> }
 impl Drop for Pipe {
     fn drop(&mut self) { let _=self.child.kill(); let _=self.child.wait(); }
 }
 impl Pipe {
-    fn open(dir:&Path,access:Access,scope:&str,dispatch:Option<&crate::dispatch::Endpoint>)->Checked<Self> {
+    fn open(dir:&Path,access:Access,scope:&str,dispatch:Option<&crate::dispatch::Endpoint>,btw:bool)->Checked<Self> {
         let mut cmd=command()?;
         crate::dispatch::Endpoint::configure(&mut cmd,dispatch);
         cmd.args(["acp","--stdio","--disable-telemetry"]);
-        let gate=gate::Gate::attach(&mut cmd,access,scope)?;
-        let mut child=cmd.current_dir(dir)
-            .stdin(Stdio::piped()).spawn().map_err(|_|MISSING)?;
+        let gate=gate::Gate::attach(&mut cmd,access,scope,btw)?;
+        let (mut child,job)=crate::process::launch(cmd.current_dir(dir).stdin(Stdio::piped()),"Gemini").map_err(|_|MISSING)?;
         let (tx,lines)=mpsc::sync_channel(64);
-        let mut reader=BufReader::new(child.stdout.take().unwrap());
-        let pipe=Self { input:child.stdin.take().unwrap(),child,lines,gate };
-        thread::Builder::new().spawn(move ||loop {
-            let mut line=String::new();
-            if reader.by_ref().take(16*1024*1024).read_line(&mut line).is_err() || !line.ends_with('\n') { break }
-            if line.trim().is_empty() { continue }
-            let Some(v)=Json::parse(&line) else { break };
-            if tx.send(v).is_err() { break }
+        let stdout=child.stdout.take().unwrap();
+        let pipe=Self { input:crate::process::Input::new(child.stdin.take().unwrap()),child,job,lines,gate };
+        thread::Builder::new().spawn(move ||{
+            for line in crate::process::lines(stdout) {
+                let line=match line { Ok(line)=>line,Err(e)=>{ let _=tx.send(Err(e)); break } };
+                if let Some(v)=Json::parse(&line) && tx.send(Ok(v)).is_err() { break }
+            }
         }).map_err(|_|LOST)?;
         Ok(pipe)
     }
@@ -213,6 +218,10 @@ impl Turn {
         let mut stopping=None;
         let mut repeated=false;
         loop {
+            if pipe.gate.as_ref().is_some_and(|g|g.blocked()) {
+                self.emit(Event::Denied("BTW".into()))?;
+                return Err("顺便问已拦截工具调用")
+            }
             if self.cancelled() && stopping.is_none() {
                 if !self.submitted { return Err(STOP) }
                 stopping=Some(Instant::now());
@@ -228,11 +237,19 @@ impl Turn {
             }
             self.decide(|s|pipe.send(s))?;
             let v=match pipe.lines.recv_timeout(Duration::from_millis(50)) {
-                Ok(v)=>v,Err(mpsc::RecvTimeoutError::Timeout)=>continue,Err(_)=>return Err(LOST),
+                Ok(v)=>v?,Err(mpsc::RecvTimeoutError::Timeout)=>continue,Err(_)=>return Err(LOST),
             };
             if let Some(m)=v.get("method").str() {
                 let p=v.get("params");
                 let ours=self.submitted && field(p,"sessionId")==self.link.id;
+                if pipe.gate.as_ref().is_some_and(|g|g.btw) && (m=="session/request_permission" ||
+                    matches!(field(p.get("update"),"sessionUpdate"),"tool_call"|"tool_call_update")) {
+                    if let Some(tag)=rpc_tag(v.get("id")) {
+                        pipe.send(&format!(r#""id":{tag},"result":{{"outcome":{{"outcome":"cancelled"}}}}"#))?;
+                    }
+                    self.emit(Event::Denied("BTW".into()))?;
+                    return Err("顺便问已拦截工具调用")
+                }
                 if ours && let Some(gate)=&mut pipe.gate && (m=="session/request_permission" ||
                     matches!(field(p.get("update"),"sessionUpdate"),"tool_call"|"tool_call_update"|"agent_message_chunk")) {
                     gate.verify()?;
@@ -255,9 +272,16 @@ impl Turn {
         }
     }
 
-    fn run(&mut self,dir:&Path,choice:&Settings,text:String,images:Vec<Arc<str>>,access:Access,scope:&str,dispatch:Option<&crate::dispatch::Endpoint>)->Checked<bool> {
+    fn run(&mut self,dir:&Path,choice:&Settings,text:String,images:Vec<Arc<str>>,access:Access,scope:&str,dispatch:Option<&crate::dispatch::Endpoint>,btw:bool)->Checked<bool> {
         self.emit(Event::Activity("正在连接本机 Gemini…".into()))?;
-        self.exchange(Pipe::open(dir,access,scope,dispatch)?,dir,choice,text,images)
+        self.exchange(Pipe::open(dir,access,scope,dispatch,btw)?,dir,choice,text,images)
+    }
+
+    fn exchange(&mut self,mut pipe:Pipe,dir:&Path,choice:&Settings,text:String,images:Vec<Arc<str>>)->Checked<bool> {
+        let result=self.exchange_inner(&mut pipe,dir,choice,text,images);
+        pipe.job.finish(result.is_err());
+        drop(pipe);
+        result
     }
 
     fn configure(&mut self,pipe:&mut Pipe,dir:&Path,choice:&Settings,with_images:bool)->Checked<String> {
@@ -280,16 +304,18 @@ impl Turn {
         let options=[("mode","default",MODE),("model",&*choice.model,MODEL_ERROR),("thought_level",&*choice.effort,EFFORT)];
         for (i,(k,value,err)) in options.into_iter().enumerate() {
             if value.is_empty() || option(&config,k)==value { continue }
-            config=self.call(pipe,3+i as u64,"session/set_config_option",
+            let update=self.call(pipe,3+i as u64,"session/set_config_option",
                 &format!(r#"{session},"configId":"{k}","value":{}"#,quote(value)),err)?;
+            if option(&update,k)!=value { return Err(err) }
+            merge_options(&mut config,&update);
         }
         let actual=confirmed(&config,choice)?;
         self.tx.send(Update::Configured(self.link.clone(),actual)).map_err(|_|LOST)?;
         Ok(session)
     }
 
-    fn exchange(&mut self,mut pipe:Pipe,dir:&Path,choice:&Settings,text:String,images:Vec<Arc<str>>)->Checked<bool> {
-        let session=self.configure(&mut pipe,dir,choice,!images.is_empty())?;
+    fn exchange_inner(&mut self,pipe:&mut Pipe,dir:&Path,choice:&Settings,text:String,images:Vec<Arc<str>>)->Checked<bool> {
+        let session=self.configure(pipe,dir,choice,!images.is_empty())?;
         let mut prompt=format!(r#"{session},"prompt":["#);
         if !text.is_empty() { prompt+=&format!(r#"{{"type":"text","text":{}}}"#,quote(&text)); }
         for url in images {
@@ -303,13 +329,23 @@ impl Turn {
         }
         prompt.push(']');
         if self.cancelled() { return Ok(false) }
-        let result=self.call(&mut pipe,6,"session/prompt",&prompt,"Gemini 未完成本轮，请检查模型和额度，未自动重发")?;
+        let result=self.call(pipe,6,"session/prompt",&prompt,"Gemini 未完成本轮，请检查模型和额度，未自动重发")?;
         let _=pipe.send(&format!(r#""id":7,"method":"session/close","params":{{{session}}}"#));
         let outcome=result.get("result");
         if field(outcome,"stopReason")=="end_turn" && let Some(gate)=&mut pipe.gate { gate.verify()?; }
         self.finish(outcome)
     }
 }
+fn merge_options(config:&mut Json,update:&Json) {
+    let Json::Obj(root)=config else { return };
+    let Some(Json::Obj(result))=root.get_mut("result") else { return };
+    let Json::Arr(all)=result.entry("configOptions".into()).or_insert_with(||Json::Arr(vec![])) else { return };
+    for opt in update.get("result").get("configOptions").arr() {
+        all.retain(|o|field(o,"id")!=field(opt,"id"));
+        all.push(opt.clone());
+    }
+}
+
 fn confirmed(config:&Json,choice:&Settings)->Checked<Settings> {
     if option(config,"mode")!="default" { return Err(MODE) }
     if option(config,"model")!=choice.model { return Err(MODEL_ERROR) }

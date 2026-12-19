@@ -10,7 +10,8 @@ pub(super) struct Notices {
     start:Option<Instant>,
     last_sound:Option<Instant>,
 }
-fn urgent(c:Change)->bool { matches!(c,Change::Request(..)|Change::RelayDecision|Change::Failed|Change::Closed|Change::Partial) }
+// 后台接力超时与审批、失败同属需要人看的事件，进入桌面延迟提醒口径。
+fn urgent(c:Change)->bool { matches!(c,Change::Request(..)|Change::RelayDecision|Change::Failed|Change::Closed|Change::Partial|Change::Delayed) }
 impl Notices {
     pub(super) fn clear(&mut self) { self.pending.clear(); self.start=None; }
     pub(super) fn seen(&mut self,key:u64) { self.pending.retain(|(t,_)|t.session!=key || t.request.is_some()); }
@@ -29,6 +30,16 @@ impl Notices {
         if ring { self.last_sound=Some(now); }
         Some((events,ring))
     }
+}
+
+/// 测试用：当前等待合并发出的桌面通知。
+#[cfg(test)]
+pub(in crate::window) fn queued()->Vec<Change> { access(|b|b.feed.notices.pending.iter().map(|v|v.1).collect()).unwrap_or_default() }
+/// 测试用：到期发出前仍通过有效性核对的桌面通知，以及单条发出时的状态字。
+#[cfg(test)]
+pub(in crate::window) fn deliverable()->Vec<(Change,String)> {
+    let pending=access(|b|b.feed.notices.pending.clone()).unwrap_or_default();
+    pending.into_iter().filter(|&(t,c)|valid(t,c)).map(|(t,c)|(c,headline(&[(t,c)]))).collect()
 }
 
 pub(super) fn record(b:&mut Sidebar,c:&chat::Chat,t:Target,kind:Change) {
@@ -55,6 +66,7 @@ fn valid(t:Target,kind:Change)->bool {
                 pending
             }
             Change::Closed=>c.disconnected || c.outcome==Some(kind),
+            Change::Delayed=>c.relay.overdue(c.key,c.turn),
             _=>c.outcome==Some(kind),
         }
     }).unwrap_or(false)
@@ -63,6 +75,10 @@ fn valid(t:Target,kind:Change)->bool {
 const W:f32=332.;
 const H:f32=80.;
 const DISMISS:[f32;4]=[W-40.,8.,30.,30.];
+const BAR_INSET:f32=12.;
+
+/// 通知左侧色条：失败红、待确认金（各主题一致）、完成绿。
+fn notice_tone(failed:bool,urgent:bool)->u32 { if failed { PAL.neg } else if urgent { PAL.gold } else { PAL.pos } }
 struct Card {
     hwnd:HWND,target:Option<Target>,gfx:Rc<Gfx>,fonts:Rc<Fonts>,surface:Surface,scale:f32,
     title:String,summary:String,tone:u32,hover:Option<bool>,fade:Option<Instant>,
@@ -71,14 +87,19 @@ impl Card {
     fn draw(&self)->Result<()> {
         self.gfx.bind(&self.surface.swap,self.scale*96.)?;
         let dc=&self.gfx.dc;
-        unsafe { dc.BeginDraw(); dc.Clear(Some(&color(PAL.line))); }
+        // 浅色主题外框用 edge，深色沿用细线，卡片不会融进桌面背景。
+        unsafe { dc.BeginDraw(); dc.Clear(Some(&color(if PAL.light { PAL.edge } else { PAL.line }))); }
         let p=Paint { gfx:&self.gfx,fonts:&self.fonts,press:None };
         p.fill(1.,1.,W-2.,H-2.,if self.hover.is_some() { PAL.hover } else { PAL.popup });
-        p.fill(0.,0.,3.,H,self.tone);
-        p.label(19.,14.,W-66.,&self.title,&p.fonts.project,PAL.text);
+        // 色条上下内收，避开系统圆角的斜切。
+        p.round(1.,BAR_INSET,3.,H-2.*BAR_INSET,1.5,self.tone);
+        let [(nx,nw),(sx,sw)]=title_layout(&self.title,p.fonts.metrics.project);
+        let (name,suffix)=split_title(&self.title);
+        p.label(19.+nx,14.,nw,name,&p.fonts.project,PAL.text);
+        if !suffix.is_empty() { p.label(19.+sx,14.,sw,suffix,&p.fonts.project,PAL.text); }
         p.paragraph(rect(19.,41.,W-42.,24.),&self.summary,&p.fonts.single,PAL.muted);
         let [x,y,w,h]=DISMISS;
-        if self.hover==Some(true) { p.round(x,y,w,h,5.,PAL.edge); }
+        if self.hover==Some(true) { p.round(x,y,w,h,5.,PAL.menu_hover); }
         p.paragraph(rect(x,y,w,h),"×",&p.fonts.action,PAL.text);
         unsafe { dc.EndDraw(None,None)?; }
         self.gfx.present(&self.surface.swap)
@@ -88,7 +109,7 @@ thread_local! { static POPUP:RefCell<Option<Card>>=const {RefCell::new(None)}; }
 pub(super) fn restyle(fonts:&Rc<Fonts>,old:Theme) {
     POPUP.with_borrow_mut(|slot|if let Some(c)=slot {
         c.fonts=fonts.clone();
-        c.tone=if c.tone==old.palette().neg { PAL.neg } else if c.tone==old.palette().accent { PAL.accent } else { PAL.pos };
+        c.tone=notice_tone(c.tone==old.palette().neg,c.tone==old.palette().gold);
         unsafe { let _=InvalidateRect(Some(c.hwnd),None,false); }
     });
 }
@@ -104,10 +125,10 @@ pub(super) fn flush(hwnd:HWND) {
         result
     }).flatten() else { return };
     if cfg!(test) { return }
-    let (t,c)=events[0];
+    let (t,_)=events[0];
     let one=events.len()==1;
-    let label=if one { match c {Change::Request(..)|Change::RelayDecision=>"待确认",Change::Done=>"已完成",Change::Closed=>"连接断开",_=>"任务失败"}.into() }
-        else { format!("{} 条更新",events.len()) };
+    use crate::language::tr;
+    let label=headline(&events);
     if ring {
         use windows::Win32::Media::Audio::*;
         unsafe { let _=PlaySoundW(w!("Notification.Default"),None,SND_ALIAS|SND_ASYNC|SND_NODEFAULT|SND_SYSTEM); }
@@ -116,12 +137,42 @@ pub(super) fn flush(hwnd:HWND) {
         owner(t.pane).and_then(|(d,_)|{
             let name=access(|b|b.task_title(&d.dir).to_owned())?;
             with_app(t.pane,|a|std::iter::once(&a.chat).chain(&a.sessions.others).find(|c|c.key==t.session)
-                .map(|c|format!("{name}   ·   {} #{}",c.agent(),c.number))).flatten()
+                .map(|c|format!("{name} · {} #{}",c.agent(),c.number))).flatten()
         }).unwrap_or_else(||"Deckline".into())
-    } else { "Deckline   ·   工作台".into() };
-    let tone=if events.iter().any(|(_,s)|matches!(s,Change::Failed|Change::Partial|Change::Closed)) { PAL.neg }
-        else if events.iter().any(|(_,s)|urgent(*s)) { PAL.accent } else { PAL.pos };
-    let _=show(one.then_some(t),&title,&format!("{label}    ·    点击查看{}",if one { "会话" } else { "待处理" }),tone);
+    } else { tr("Deckline · 工作台","Deckline · Workbench").into() };
+    let tone=notice_tone(events.iter().any(|(_,s)|matches!(s,Change::Failed|Change::Partial|Change::Closed)),events.iter().any(|(_,s)|urgent(*s)));
+    let _=show(one.then_some(t),&title,&format!("{label} · {}",if one { tr("点击查看会话","Open chat") } else { tr("点击查看待处理","Open inbox") }),tone);
+}
+
+/// 桌面提醒的状态字：单条按事件写明，超时只是仍在等待回复，不能写成任务失败。
+fn headline(events:&[(Target,Change)])->String {
+    use crate::language::tr;
+    let [(_,c)]=events else { return format!("{} {}",events.len(),tr("条更新","updates")) };
+    match c {
+        Change::Request(..)|Change::RelayDecision=>tr("待确认","Review needed"),
+        Change::Done=>tr("已完成","Done"),
+        Change::Closed=>tr("连接断开","Disconnected"),
+        Change::Delayed=>tr("仍在等待回复","Still waiting for a reply"),
+        _=>tr("任务失败","Task failed"),
+    }.into()
+}
+
+/// 标题里「项目 · Claude #21」的助手与编号后缀，长项目名先省略项目名，后缀保持完整。
+fn split_title(title:&str)->(&str,&str) {
+    match title.rfind(" · ") {
+        Some(at) if title[at+3..].contains(" #")=>(&title[..at],&title[at..]),
+        _=>(title,""),
+    }
+}
+
+/// 标题两段的 (起点, 宽度)，相对左边距。全等宽字体按字宽估算。
+fn title_layout(title:&str,size:f32)->[(f32,f32);2] {
+    let room=W-66.;
+    let (name,suffix)=split_title(title);
+    if suffix.is_empty() { return [(0.,room),(room,0.)] }
+    let tail=(crate::style::mono_width(suffix,size)+2.).ceil().min(room-40.);
+    let head=(crate::style::mono_width(name,size)+2.).round().min(room-tail);
+    [(0.,head),(head,tail)]
 }
 
 fn show(target:Option<Target>,title:&str,summary:&str,tone:u32)->Result<()> {
@@ -132,7 +183,10 @@ fn show(target:Option<Target>,title:&str,summary:&str,tone:u32)->Result<()> {
         let wc=WNDCLASSW { lpfnWndProc:Some(proc),hInstance:GetModuleHandleW(None)?.into(),hCursor:LoadCursorW(None,IDC_HAND)?,
             lpszClassName:w!("DecklineNotice"),..Default::default() };
         RegisterClassW(&wc);
-        let monitor=MonitorFromPoint(POINT::default(),MONITOR_DEFAULTTOPRIMARY);
+        // 跟随主窗所在屏；主窗最小化（位于 -32000）或已失效时回到主显示器，不落到最近的副屏边角。
+        let host=screens::host(0);
+        let monitor=if IsWindow(Some(host)).as_bool() && !IsIconic(host).as_bool() { MonitorFromWindow(host,MONITOR_DEFAULTTONEAREST) }
+            else { MonitorFromPoint(POINT::default(),MONITOR_DEFAULTTOPRIMARY) };
         let mut mon=MONITORINFO { cbSize:std::mem::size_of::<MONITORINFO>() as u32,..Default::default() };
         GetMonitorInfoW(monitor,&mut mon).ok()?;
         let (mut dpi,mut dy)=(96,96);
@@ -303,4 +357,30 @@ fn merge_recheck_and_global_sound_cooldown() {
     q.push(t,b,Change::RelayDecision);
     q.seen(a.session);
     assert!(q.take(t+MERGE,false,|_,_|false).is_none());
+}
+
+#[test]
+fn notice_bar_is_gold_for_reviews_in_every_theme_and_close_hover_reads() {
+    for theme in [Theme::Warm,Theme::Ink,Theme::Paper] {
+        PAL.set(theme);
+        assert_eq!(notice_tone(false,true),PAL.gold);
+        assert_eq!(notice_tone(true,true),PAL.neg);
+        assert_eq!(notice_tone(false,false),PAL.pos);
+        assert!(BAR_INSET>=8. && H-2.*BAR_INSET>=40.);
+    }
+    PAL.set(Theme::Warm);
+}
+
+#[test]
+fn long_project_names_shrink_before_the_agent_and_number() {
+    let long=format!("{} · Claude #21","very-long-project-name-for-the-desktop-notice");
+    for size in [crate::style::METRICS.project,crate::style::Metrics::for_size(true).project] {
+        let [(nx,nw),(sx,sw)]=title_layout(&long,size);
+        assert_eq!(split_title(&long).1," · Claude #21");
+        assert!(sw>=crate::style::mono_width(" · Claude #21",size),"{size}");
+        assert!(nx+nw<=sx+0.01 && sx+sw<=W-66.+0.01 && nw>=40.,"{size}");
+        let short=title_layout("demo · Claude #2",size);
+        assert!(short[0].1<=crate::style::mono_width("demo",size)+2.5);
+    }
+    assert_eq!(split_title("Deckline · 工作台"),("Deckline · 工作台",""));
 }

@@ -62,6 +62,8 @@ pub(super) fn display(next:usize,read:[bool;2]) -> Result<()> {
             with_app(before[side].hwnd,|a|a.reader.release_images());
             unsafe { let _=ShowWindow(before[side].hwnd,SW_HIDE); }
             with_app(before[side].hwnd,|a| {
+                // 阶段 1 规则 7：切走项目即显式离开，看到过第一条未读的随之读掉，没看到的保留到回来。
+                chat::leave_unread(&mut a.chat);
                 a.chat.pause_queue();
                 if a.gfx.resize(&a.surface.swap,1,1).is_ok() { a.size=(1,1); a.buffer_width=1; }
                 a.selecting=false;
@@ -71,10 +73,9 @@ pub(super) fn display(next:usize,read:[bool;2]) -> Result<()> {
         }
         let hwnd=after[side].hwnd;
         with_app(hwnd,|a| {
-            if read[side] && a.chat.unread && a.shows_reply() && reading(hwnd,&a.chat) {
-                a.chat.unread=false;
-                sidebar::seen(a.chat.key);
-            }
+            // 阶段 1 规则 7：切回项目时与切回页签同一判断：离开前停在末尾的定位到第一条未读，不直接跳底吞掉未读；
+            // 只定位不清未读，滚到底看完或再次离开时才算已读。
+            if read[side] && reading(hwnd,&a.chat) { a.revisit(); a.acknowledge(); }
             if changed { a.motion.change_page(hwnd); }
         });
         unsafe { let _=InvalidateRect(Some(hwnd),None,false); }
@@ -118,7 +119,7 @@ pub(in crate::window) fn has_back()->bool {
 
 pub(in crate::window) fn controls(p:&Paint,a:&App,l:&tabs::Layout) {
     if sidebar::drop_side()==Some(a.side) {
-        p.label(16.,44.,l.tools-24.,"松开切换工作树",&p.fonts.bold,PAL.link);
+        p.label(l.permission,l.area(tabs::Hit::Permission)[1]+4.,l.tools-l.permission-4.,crate::language::tr("松开切换工作树","Drop to switch worktree"),&p.fonts.bold,PAL.link);
         return
     }
     if !l.search && l.back {
@@ -139,10 +140,20 @@ pub(in crate::window) fn click(hwnd:HWND,lp:LPARAM) -> bool {
         (hit,a.header_layout(w).area(hit)[0])
     };
     match hit {
+        Tab(_)|Prev|Next=>{
+            let target={
+                let a=desk.apps[side].borrow();
+                let Some((i,state))=a.indicated_tab(a.size.0 as f32/a.scale,hit) else { return false };
+                sidebar::Target::display(hwnd,a.slot(i),state)
+            };
+            let result=if let Some(key)=target.request { sidebar::visit_request(target.pane,target.session,target.turn,key) }
+                else { sidebar::visit_step(target.pane,target.session,target.turn) };
+            if let Err(e)=result { feedback(hwnd,e); }
+        }
         Changes=>{
             let turn={
                 let a=desk.apps[side].borrow();
-                !a.chat.busy && a.chat.has_diff() && (!a.git || a.chat.patch.len()!=a.chat.patch_seen)
+                a.prefers_turn()
             };
             if turn {
                 let key=desk.apps[side].borrow().chat.key;

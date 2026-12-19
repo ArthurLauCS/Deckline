@@ -14,6 +14,10 @@ pub struct Msg {
 #[repr(C)]
 pub struct Flash { pub size:u32,pub hwnd:Handle,pub flags:u32,pub count:u32,pub timeout:u32 }
 pub type Rect=[i32;4];
+#[repr(C)]
+pub struct Track { pub size:u32,pub flags:u32,pub hwnd:Handle,pub hover:u32 }
+#[repr(C)]
+pub struct MonitorInfo { pub size:u32,pub monitor:Rect,pub work:Rect,pub flags:u32 }
 
 #[link(name="kernel32")]
 unsafe extern "system" {
@@ -47,7 +51,12 @@ unsafe extern "system" {
     pub fn GetMessageTime()->i32;
     pub fn SystemParametersInfoW(action:u32,param:u32,out:&mut Rect,flags:u32)->i32;
     pub fn ShowScrollBar(hwnd:Handle,bar:i32,show:i32)->i32;
-    pub fn GetDpiForSystem()->u32;
+    pub fn SetThreadDpiAwarenessContext(context:Handle)->Handle;
+    pub fn IsWindow(hwnd:Handle)->i32;
+    pub fn MonitorFromWindow(hwnd:Handle,flags:u32)->Handle;
+    pub fn GetMonitorInfoW(monitor:Handle,info:&mut MonitorInfo)->i32;
+    pub fn GetDpiForWindow(hwnd:Handle)->u32;
+    pub fn TrackMouseEvent(track:&mut Track)->i32;
 }
 #[link(name="gdi32")]
 unsafe extern "system" {
@@ -58,6 +67,13 @@ unsafe extern "system" {
     pub fn SetTextColor(dc:Handle,color:u32)->u32;
     pub fn SetBkColor(dc:Handle,color:u32)->u32;
     pub fn SetBkMode(dc:Handle,mode:i32)->i32;
+    pub fn CreateCompatibleDC(dc:Handle)->Handle;
+    pub fn CreateCompatibleBitmap(dc:Handle,w:i32,h:i32)->Handle;
+    pub fn BitBlt(dst:Handle,x:i32,y:i32,w:i32,h:i32,src:Handle,sx:i32,sy:i32,rop:u32)->i32;
+    pub fn DeleteDC(dc:Handle)->i32;
+    pub fn CreatePen(style:i32,width:i32,color:u32)->Handle;
+    pub fn RoundRect(dc:Handle,l:i32,t:i32,r:i32,b:i32,w:i32,h:i32)->i32;
+    pub fn GetTextFaceW(dc:Handle,n:i32,name:*mut u16)->i32;
 }
 #[link(name="uxtheme")]
 unsafe extern "system" {

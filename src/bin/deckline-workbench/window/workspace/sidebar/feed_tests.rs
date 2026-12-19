@@ -3,6 +3,26 @@ use super::super::tests::TestWindow;
 use crate::codex::sample_request;
 
 #[test]
+fn completed_dispatch_rejection_is_logged_once_and_keeps_retry() {
+    let (_window,[_,pane])=setup();
+    let (client,events,first)=crate::codex::Client::local_queue();
+    pane.inspect(|a|{
+        a.chat.client=Some(client);
+        a.draft.replace("开工");
+        a.submit(a.hwnd);
+        assert!(first().is_some());
+        for event in [crate::codex::Event::Running,crate::codex::Event::Text("DECKLINE_DISPATCH old one Codex\n检查目录".into()),crate::codex::Event::Done] {
+            events.send(event).unwrap();
+        }
+        a.poll(a.hwnd);
+        a.poll(a.hwnd);
+        assert!(a.chat.relay.can_resend());
+        assert_eq!(a.info,crate::dispatch::Failure::Expired.message());
+        assert_eq!(access(|b|b.feed.log.iter().filter(|row|row.target.session==a.chat.key && row.kind==Change::Failed && row.detail==a.info).count()),Some(1));
+    });
+}
+
+#[test]
 fn quota_opens_from_wide_and_collapsed_sidebar_without_navigation() {
     let (_window,pair)=setup();
     for small in [false,true] {
@@ -44,7 +64,7 @@ fn overview_task_titles_follow_project_alias_and_worktree() {
         b.shelf.aliases.insert(key(&first),"工作台".into());
         b.shelf.icons.insert(key(&first),"cards".into());
         b.shelf.colors.insert(key(&first),0);
-        b.update(vec![Project { title:"Dev".into(),trees:vec![
+        b.update(vec![Project { prunable:0,title:"Dev".into(),trees:vec![
             Tree { primary:None,dir:first,branch:"main".into(),main:true },
             Tree { primary:None,dir:root.clone(),branch:"feature/sidebar".into(),main:false },
             Tree { primary:None,dir:other,branch:"feature/reader".into(),main:false }
@@ -83,6 +103,12 @@ fn important_only_keeps_unread_and_does_not_replace_pending_approval_with_a_repl
     assert!(access(|b|b.shelf.reminders==Reminders::All).unwrap());
 }
 
+fn deliver_wake(a:&mut App) {
+    let mut msg=MSG::default();
+    unsafe { assert!(PeekMessageW(&mut msg,Some(a.hwnd),BACKEND_READY,BACKEND_READY,PM_REMOVE).as_bool()); }
+    a.event(a.hwnd,msg.message,msg.wParam,msg.lParam);
+}
+
 #[test]
 fn idle_project_exit_keeps_unread_and_does_not_raise_a_second_alert() {
     use crate::codex::Event;
@@ -94,11 +120,12 @@ fn idle_project_exit_keeps_unread_and_does_not_raise_a_second_alert() {
         a.chat.last_reply=Some(String::new());
         a.chat.claude.as_mut().unwrap().inject(vec![Event::Running,Event::Text("第一条".into()),Event::Done]);
         a.chat.busy=true;
-        let key=a.chat.key;
         a.select_slot(0);
         a.poll(a.hwnd);
         let before=access(|b|b.feed.history().len()).unwrap();
-        a.event(a.hwnd,CLAUDE_EXIT,WPARAM(key as usize),LPARAM(0));
+        a.sessions.others[0].claude.as_mut().unwrap().inject(vec![Event::Closed("退出".into())]);
+        assert!(!a.slot(1).polling());
+        deliver_wake(a);
         assert!(a.slot(1).asleep() && !a.slot(1).disconnected && a.slot(1).unread);
         assert_eq!(before,access(|b|b.feed.history().len()).unwrap());
         a.select_slot(1);
@@ -123,6 +150,7 @@ fn project_disconnect_during_approval_never_replays_or_deletes_a_draft() {
         assert_eq!(activity(a),[1,0,0]);
         a.poll(a.hwnd);
         assert_eq!(activity(a),[0,0,0]);
+        assert_eq!(a.chat.display(true),Change::Closed);
         assert!(a.chat.asleep() && !a.chat.disconnected && !a.chat.tasks.available());
         assert_eq!(a.draft.text(),"待发送草稿");
     });
@@ -157,7 +185,7 @@ fn project_open_sleep_resume_and_real_background_reply_have_distinct_states() {
         a.chat.menu=true;
         a.pick_session(a.hwnd,276.,HEADER+26.,760.);
         assert!(a.chat.asleep() && !a.chat.menu);
-        a.event(a.hwnd,CLAUDE_EXIT,WPARAM(a.chat.key as usize),LPARAM(0));
+        a.event(a.hwnd,BACKEND_READY,WPARAM(a.chat.key as usize),LPARAM(1));
         assert!(!a.chat.disconnected && !a.chat.unread);
         a.select_slot(0);
         a.select_slot(1);
@@ -177,7 +205,7 @@ fn queued_exit_after_a_reply_is_seen_and_temporary_text_stays_private() {
         a.chat.claude.as_mut().unwrap().inject(vec![
             Event::Running,Event::Text("临时回复".into()),Event::Done,Event::Closed("已退出".into())
         ]);
-        a.event(a.hwnd,CLAUDE_EXIT,WPARAM(a.chat.key as usize),LPARAM(0));
+        deliver_wake(a);
         a.poll(a.hwnd);
         assert!(!a.chat.polling() && a.chat.disconnected);
         assert!(!a.chat.subject.contains("临时回复"));
@@ -230,7 +258,7 @@ fn setup() -> (TestWindow,[Pane;2]) {
     (window,panes)
 }
 
-fn question(a:&mut App,name:&str) -> std::sync::Arc<crate::codex::Request> {
+fn question(a:&mut App,name:&str) -> crate::codex::Request {
     let (q,h)=sample_request("item/tool/requestUserInput",&format!(r#"{{"turnId":"t","itemId":"q","questions":[{{"id":"q","header":"确认","question":"{name}","isOther":true}}]}}"#));
     a.chat.busy=true;
     a.chat.tasks.push(q.clone(),h);
@@ -246,7 +274,8 @@ fn click_row(index:usize) {
 }
 
 #[test]
-fn chats_hide_placeholders_and_drafts_but_keep_all_open_worktrees() {
+fn chats_list_only_real_conversations_and_follow_the_worktree_scope() {
+    // 阶段 1 规则 1–2：默认只列当前工作树里已发生实际对话的主会话；草稿和空白页签不列；可切到本项目全部工作树与全部项目。
     let (_window,[left,right])=setup();
     let root=current().unwrap().dir.clone();
     let other=root.join("src");
@@ -258,39 +287,65 @@ fn chats_hide_placeholders_and_drafts_but_keep_all_open_worktrees() {
         a.draft.replace("本地预览也不能显示");
     });
     right.inspect(|a|{
+        // 规则 2：有对话的临时会话只在打开期间留在标签栏，不进长期的主会话列表。
         assert!(a.new_claude());
         a.reader.begin("临时问题","Claude");
         a.chat.subject="临时答复".into();
     });
+    assert_eq!(access(|b|b.chats().len()).unwrap(),0,"只有草稿的页签与临时会话都不列");
+    right.inspect(|a|{
+        assert!(a.create_project(Permission::Full));
+        a.reader.begin("项目问题","Claude");
+    });
+    assert_eq!(access(|b|b.chats().len()).unwrap(),1);
     run_action(Action::Open(other.clone()));
     let pane=current().unwrap().panes[0];
     pane.inspect(|a|a.chat.unread=true);
     access(|b|{
         assert!(b.tab()==Tab::Chats);
-        assert_eq!(b.chats().len(),3);
-        b.draw().unwrap();
-        assert!(b.click(b.list_left()+b.feed_width()-50.,b.tree_y()-18.).is_none());
+        assert_eq!(b.feed.scope,feed::Scope::Tree);
         let rows=b.chats();
-        assert_eq!(rows.len(),5);
+        assert_eq!(rows.len(),1,"默认只看当前工作树");
         assert_eq!(rows[0].kind,Change::Unread);
-        assert_eq!(rows[1].detail,"待发送草稿");
-        assert_eq!(rows[2].detail,"Claude 临时会话");
+        b.draw().unwrap();
+        // #15：宽窄栏顶部都有范围按钮，直接点一下依次切换；窄栏只把归档收进「⋯」筛选菜单。
+        let bar=b.chat_bar();
+        let &(l,w,_)=bar.buttons.iter().find(|v|matches!(v.2,library::ChatButton::Scope|library::ChatButton::ScopeShort)).expect("顶部一键切换范围");
+        assert!(b.click(l+w/2.,b.tree_y()-18.).is_none());
+        if let Some(&(l,w,_))=bar.buttons.iter().find(|v|v.2==library::ChatButton::Filters) {
+            assert!(matches!(b.click(l+w/2.,b.tree_y()-18.),Some(Action::ChatFilters)));
+        }
+        assert_eq!(b.feed.scope,feed::Scope::Project);
+        // 还不知道两个目录属于同一项目时，本项目范围只含当前工作树。
+        assert_eq!(b.chats().len(),1);
+        b.toggle_chat_filter(library::ChatButton::Scope);
+        assert_eq!(b.feed.scope,feed::Scope::All);
+        let rows=b.chats();
+        assert_eq!(rows.len(),2);
+        assert_eq!(rows[0].kind,Change::Unread);
+        assert_eq!(rows[1].detail,"项目问题");
+        assert!(rows.iter().all(|r|r.detail!="待发送草稿"));
         b.draw().unwrap();
         assert!(b.click(b.list_left()+b.feed_width()-75.,b.tree_y()+48.).is_none());
         b.draw().unwrap();
         assert!(b.feed.peek.is_some());
         b.feed.peek=None;
-        b.feed.all_projects=false;
-        b.update(vec![Project { title:"同一项目".into(),trees:vec![Tree::folder(root),Tree::folder(other)] }]);
-        assert_eq!(b.chats().len(),5);
+        b.set_scope(feed::Scope::Project);
+        b.update(vec![Project { prunable:0,title:"同一项目".into(),trees:vec![Tree::folder(root),Tree::folder(other)] }]);
+        assert_eq!(b.chats().len(),2,"同一项目的两个工作树");
+        b.set_scope(feed::Scope::Tree);
+        assert_eq!(b.chats().len(),1);
     }).unwrap();
     pane.inspect(|a|assert!(a.chat.unread));
+    access(|b|b.set_scope(feed::Scope::All));
     click_row(1);
-    left.inspect(|a|{
-        assert!(a.chat.active);
-        assert_eq!(a.draft.text(),"不要显示的未发草稿");
+    right.inspect(|a|{
+        assert!(a.chat.active && !a.chat.temporary && a.chat.project().is_some());
         assert!(!a.chat.busy);
+        // 临时会话仍在标签栏里，没有被丢掉。
+        assert!((0..=a.sessions.others.len()).any(|i|a.slot(i).temporary));
     });
+    left.inspect(|a|assert_eq!(a.slot(0).draft,"不要显示的未发草稿"));
 }
 
 #[test]
@@ -367,6 +422,7 @@ fn rename_pin_search_and_archive_use_session_identity_and_preserve_requests() {
     let (_window,[left,right])=setup();
     run_action(Action::Page(Tab::Chats));
     let target=right.inspect(|a|{
+        a.reader.begin("已经发过的问题","Codex");
         a.draft.replace("不能搜到的内容");
         Target::at(a.hwnd,&a.chat,None)
     });
@@ -403,6 +459,37 @@ fn rename_pin_search_and_archive_use_session_identity_and_preserve_requests() {
 }
 
 #[test]
+fn display_priority_preserves_underlying_state_and_request_identity() {
+    let (_window,[left,_])=setup();
+    left.inspect(|a|{
+        assert_eq!(a.chat.display(false).priority(),5);
+        assert_eq!(a.chat.display(true).priority(),4);
+        a.chat.busy=true;
+        assert_eq!(a.chat.display(true),Change::Running);
+        a.chat.unread=true;
+        assert_eq!(a.chat.display(true),Change::Unread);
+        a.chat.outcome=Some(Change::Interrupted);
+        assert_eq!(a.chat.display(true),Change::Interrupted);
+        let request=question(a,"选择");
+        let id=a.chat.local_request().unwrap().0;
+        assert_eq!(a.chat.display(true),Change::Request(id,"等你回答"));
+        a.chat.git_wait=Some((next_key(),1,"git".into()));
+        let git=a.chat.git_request().unwrap().0;
+        assert_eq!(a.chat.display(true),Change::Request(git,"等你确认 Git 操作"));
+        assert!(a.chat.display(true).hint().contains("Alt+↓"));
+        assert_eq!(activity(a),[2,0,0]);
+        a.chat.git_wait=None;
+        a.chat.tasks.resolve(&request.key());
+        assert_eq!(a.chat.display(true),Change::Interrupted);
+        a.chat.outcome=None;
+        assert_eq!(a.chat.display(true),Change::Unread);
+        a.chat.tasks.record(crate::history::operation::State::Declined);
+        assert_eq!(a.chat.display(true),Change::Denied);
+        assert!(a.chat.busy && a.chat.unread);
+    });
+}
+
+#[test]
 fn chats_group_requests_per_session_and_route_to_first_pending_item() {
     let (_window,[left,_])=setup();
     let first=left.inspect(|a|{
@@ -416,7 +503,8 @@ fn chats_group_requests_per_session_and_route_to_first_pending_item() {
     run_action(Action::Page(Tab::Chats));
     access(|b|{
         let rows=b.chats();
-        assert_eq!(rows.len(),2);
+        // 阶段 1 规则 2：只有草稿、还没发过消息的页签不进会话列表。
+        assert_eq!(rows.len(),1);
         assert_eq!(rows[0].target.request,Some(first));
         assert_eq!(b.items(false).len(),2);
     }).unwrap();
@@ -512,7 +600,7 @@ fn switching_either_side_keeps_both_drafts_and_returns_as_a_pair() {
         }
         let w=pair[1-side].inspect(|a|(a.size.0 as f32/a.scale) as i32);
         assert!(w>100);
-        pair[1-side].click(18,54);
+        pair[1-side].header_click(tabs::Hit::Back);
         assert_eq!(panes::visible().unwrap().map(|p|p.hwnd),[left.hwnd,right.hwnd]);
         assert_eq!(left.inspect(|a|a.draft.text()),"左边原项目");
         right.inspect(|a|{
@@ -658,6 +746,24 @@ fn permission_choice_and_clear_are_shared_by_all_providers_and_leave_history_int
 }
 
 #[test]
+fn deep_background_unread_stays_marked_without_a_running_frame_clock() {
+    let (_window,[left,_])=setup();
+    motion::enable(true);
+    left.inspect(|a|a.chat.unread=true);
+    access(|b|{
+        b.alert=None;
+        assert!(b.wants_animation(true));
+        assert!(!b.wants_animation(false),"后台仅剩未读时应保留静态描边");
+    }).unwrap();
+    left.inspect(|a|{
+        assert!(a.chat.unread);
+        a.chat.unread=false;
+        a.chat.busy=true;
+    });
+    access(|b|assert!(b.wants_animation(false),"后台仍在运行时继续刷新进度")).unwrap();
+}
+
+#[test]
 fn motion_runs_only_for_active_tasks_and_the_usage_area_does_not_open_a_chat() {
     let (_window,[left,right])=setup();
     motion::enable(true);
@@ -759,7 +865,7 @@ fn previewing_a_request_keeps_both_editors_and_an_expired_target_is_safe() {
     assert_eq!(panes::view(),mixed);
     assert_ne!(left.hwnd,pair[0].hwnd);
     assert!(!right.inspect(|a|a.chat.tasks.answering()));
-    right.inspect(|a|assert!(a.chat.tasks.resolve(&request)));
+    right.inspect(|a|assert!(a.chat.tasks.resolve(&request.key())));
     let stale=access(|b|{
         b.draw().unwrap();
         b.click(b.list_left()+b.list_width()-125.,b.tree_y()-16.).unwrap()
@@ -785,7 +891,7 @@ fn overview_lists_worktrees_first_and_opens_both_panes() {
     unsafe { SetWindowPos(parent,None,0,0,(1640.*scale) as i32,(920.*scale) as i32,SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOMOVE).unwrap(); }
     screens::resize().unwrap();
     let action=access(|b|{
-        b.update(vec![Project { title:"开发".into(),trees:vec![Tree::folder(root.clone()),Tree::folder(dir.clone())] }]);
+        b.update(vec![Project { prunable:0,title:"开发".into(),trees:vec![Tree::folder(root.clone()),Tree::folder(dir.clone())] }]);
         b.draw().unwrap();
         assert_eq!(b.tree_y(),b.tab_y()+TABS+34.);
         let x=b.list_left()+40.;
@@ -807,7 +913,7 @@ fn withdrawn_request_and_reused_slot_cannot_redirect_a_click() {
     run_action(Action::Page(Tab::Inbox));
     access(|b|b.draw().unwrap());
     with_app(panes[0].hwnd,|a| {
-        assert!(a.chat.tasks.resolve(&q));
+        assert!(a.chat.tasks.resolve(&q.key()));
         let (request,h)=sample_request("item/commandExecution/requestApproval",r#"{"turnId":"t","itemId":"c","command":"cargo test","cwd":"C:/example","reason":"运行测试"}"#);
         a.chat.tasks.push(request,h);
         a.draft.replace("原草稿");
@@ -829,6 +935,73 @@ fn withdrawn_request_and_reused_slot_cannot_redirect_a_click() {
     click_row(0);
     assert!(access(|b|b.notice.contains("已关闭")).unwrap());
     assert_eq!(with_app(panes[0].hwnd,|a|a.draft.text()).unwrap(),"已经换了会话");
+}
+
+#[test]
+fn pages_keep_filters_and_single_request_opens_its_owner() {
+    let (_window,[left,right])=setup();
+    let dir=current().unwrap().dir.clone();
+    let root=access(|b|key(b.project(&dir).unwrap().0.root())).unwrap();
+    let edit=access(|b|b.search.hwnd).unwrap();
+    unsafe { SetWindowTextW(edit,w!("Workbench")).unwrap(); }
+    run_action(Action::Page(Tab::Chats));
+    access(|b|{
+        b.feed.search="codex".into();
+        b.feed.scope=feed::Scope::All;
+        b.feed.archived=true;
+        b.feed.top=13;
+    });
+    run_action(Action::Page(Tab::Log));
+    access(|b|b.feed.top=7);
+    run_action(Action::Filter(root.clone(),0));
+    run_action(Action::Page(Tab::Trees));
+    assert_eq!(access(|b|b.search.text()).unwrap(),"Workbench");
+    run_action(Action::Page(Tab::Chats));
+    access(|b|{
+        assert_eq!(b.feed.top,13);
+        assert!(b.feed.scope==feed::Scope::All && b.feed.archived);
+        assert_eq!(b.chat_input.text(),"codex");
+    }).unwrap();
+    run_action(Action::Page(Tab::Log));
+    assert_eq!(access(|b|b.feed.top),Some(7));
+    run_action(Action::Page(Tab::Inbox));
+    assert_eq!(access(|b|b.feed.filter.clone()).unwrap(),Some((root.clone(),0)));
+    right.inspect(|a|{question(a,"one");});
+    let action=access(|b|{
+        b.collapsed=false;
+        b.overlay=b.narrow;
+        let (x,step)=b.columns();
+        let row=b.hit_selected().unwrap();
+        b.click(x+step/2.,TOP+(row-b.top) as f32*b.row_height()+10.).unwrap()
+    }).unwrap();
+    assert!(matches!(action,Action::Visit(t) if t.pane==right.hwnd && t.request.is_some()));
+    run_action(action);
+    right.inspect(|a|assert!(a.chat.tasks.open()));
+    left.inspect(|a|{question(a,"two");});
+    assert!(matches!(access(|b|b.project_action(root,0)),Some(Action::Filter(_,0))));
+}
+
+#[test]
+fn permission_only_changes_invalidate_search_and_diagnostics_use_fixed_labels() {
+    let (_window,[left,_])=setup();
+    let target=left.inspect(|a|{
+        a.chat.access=Permission::Read;
+        a.chat.marks.name="constant".into();
+        a.reader.begin("已经发过的问题","Codex");
+        a.chat.key
+    });
+    let hits=||access(|b|{
+        b.feed.search=Permission::Read.label().to_lowercase();
+        b.chats().iter().any(|r|r.target.session==target)
+    }).unwrap();
+    assert!(hits());
+    left.inspect(|a|a.chat.access=Permission::Full);
+    assert!(!hits());
+    let summary=diagnostic_summary(1.5,true,[true,false,true],Some(Change::Session("C:/private/token=secret")));
+    assert!(summary.contains("150%") && summary.contains("Host") && summary.contains("Gemini"));
+    assert!(summary.contains(&format!("v{}",crate::wire::VERSION)));
+    assert!(summary.contains(crate::language::tr("活跃会话","Active sessions")));
+    assert!(!summary.contains("secret") && !summary.contains("private"));
 }
 
 #[test]
@@ -885,7 +1058,7 @@ fn live_inbox() {
         unsafe { SendMessageW(hwnd,WM_TIMER,Some(WPARAM(chat::POLL)),None); }
         if !replied && access(|b|!b.items(false).is_empty()).unwrap() {
             let rows=access(|b|b.items(false)).unwrap();
-            assert!(matches!(rows[0].kind,Change::Request(_,"等待回答"|"有问题待答")));
+            assert!(matches!(rows[0].kind,Change::Request(_,"等你回答")));
             click_row(0);
             with_app(hwnd,|a| {
                 a.draw(hwnd).unwrap();
@@ -938,11 +1111,11 @@ fn restored_collaboration_filters_by_task_and_keeps_the_original_worker() {
         let found=b.chats();
         assert_eq!(found.len(),2);
         assert_eq!(found[0].target,owner);
-        b.feed.collaboration=true;
-        let peer=b.chats();
-        assert_eq!(peer.len(),1);
-        assert_eq!(peer[0].target,found[1].target);
-        peer[0].target
+        // 阶段 1 规则 3：协作会话只挂在所属主会话下，不单独成行。
+        assert!(found[1].detail.starts_with("↳"));
+        b.feed.search.clear();
+        assert!(b.chats().iter().all(|r|r.target!=found[1].target));
+        found[1].target
     }).unwrap();
     run_action(Action::Visit(target));
     right.inspect(|a|{

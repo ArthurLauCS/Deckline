@@ -1,4 +1,5 @@
 use super::*;
+use super::picker::right_buttons;
 use crate::codex::usage::Usage;
 use crate::json::Json;
 
@@ -12,6 +13,27 @@ fn sample() -> Meter {
     m.last.tokens=Some(Usage { context:Some(173456),window:Some(828400),input:Some(1200421),cached:Some(1024321),output:Some(3762),reasoning:Some(450),total:Some(1204183) });
     m.limits=Limits::parse(&Json::parse(r#"{"rateLimits":{"primary":{"usedPercent":25,"windowDurationMins":10080,"resetsAt":1797652921}}}"#).unwrap()).unwrap();
     m
+}
+
+#[test]
+#[ignore="语言设置在进程内共享，单独运行以免影响并行的中文断言"]
+fn english_meter_switches_back_and_preserves_usage() {
+    let mut meter=sample();
+    crate::language::set(true);
+    assert_eq!(meter.time(),"1m 14s");
+    assert_eq!(period(Some(180)),"3h");
+    for agent in 0..3 {
+        if agent==1 { meter.gemini=Some((2,3)); }
+        if agent==2 { meter.gemini=None; meter.claude=Some(Default::default()); }
+        let rows=meter.overview();
+        assert!(!rows.is_empty());
+        for (title,value,_,_) in rows {
+            assert!(!title.chars().chain(value.chars()).any(|c|('一'..='龥').contains(&c)),"{title} {value}");
+        }
+    }
+    crate::language::set(false);
+    assert_eq!(meter.time(),"1分14秒");
+    assert_eq!(period(Some(180)),"3 小时");
 }
 
 #[test]
@@ -89,6 +111,64 @@ fn slider_updates_only_the_clicked_model_and_can_be_undone() {
     }
     drop(app);
     unsafe { DestroyWindow(hwnd).unwrap(); }
+}
+
+#[test]
+fn narrow_sync_hits_both_edges_and_center_without_cancelling_a_choice() {
+    let hwnd=create().unwrap();
+    let mut app=App::new(hwnd).unwrap();
+    app.switch(true);
+    let (client,_events,_queue)=Client::local_queue();
+    app.chat.client=Some(client);
+    app.chat.meter=sample();
+    app.chat.meter.tab=Tab::Models;
+    for w in [276.,356.] {
+        for undo in [false,true] {
+            let choice=undo.then(||Settings { model:"gpt-6.3-astra".into(),effort:"medium".into() });
+            app.chat.meter.next=choice.clone();
+            crate::style::SIZE.set(Metrics::for_size(true));
+            crate::language::set(true);
+            let [(sync,_),_,_]=right_buttons(w,undo);
+            for x in [sync.start+1.,(sync.start+sync.end)/2.,sync.end-1.] {
+                app.chat.meter.loading=false;
+                app.pick_meter(hwnd,x,HEADER+19.,w,750.);
+                assert!(app.chat.meter.loading,"{w} {undo} {x}");
+                assert_eq!(app.chat.meter.next,choice);
+            }
+            app.pick_meter(hwnd,tabs(w)[2].0.start+1.,HEADER+19.,w,750.);
+            assert!(app.chat.meter.next.is_none());
+            crate::language::set(false);
+            crate::style::SIZE.set(METRICS);
+        }
+    }
+    drop(app);
+    unsafe { DestroyWindow(hwnd).unwrap(); }
+}
+
+#[test]
+fn narrow_panels_keep_undo_and_refresh_apart_and_loading_whole() {
+    for large in [false,true] {
+        crate::style::SIZE.set(crate::style::Metrics::for_size(large));
+        for en in [false,true] {
+            crate::language::set(en);
+            for w in [276.,356.,440.,500.,744.] {
+                for undo in [false,true] {
+                    let [_,usage,(reset,_)]=tabs(w);
+                    let [(refresh,sync),(back,_),(_,loading)]=right_buttons(w,undo);
+                    let left=if undo { reset.end } else { usage.0.end };
+                    assert!(refresh.start>=left && refresh.end<=back.start && back.end<=w,"{w} {undo} {refresh:?} {back:?} {left}");
+                    // 标签要么完整放下，要么收成图标，不会出现 Loadi… 之类的半截字。
+                    let room=refresh.end-refresh.start;
+                    for label in [sync,loading] { assert!(mono_width(label,crate::style::SIZE.get().action)<=room-4.,"{w} {label} {room}"); }
+                    for (r,label) in tabs(w) { assert!(mono_width(label,crate::style::SIZE.get().action)<=r.end-r.start-4.,"{w} {label}"); }
+                }
+                // 300、380 宽子栏在没有待撤销选择时，刷新按钮显示完整文字。
+                assert_eq!(right_buttons(w,false)[2].1,crate::language::tr("读取中","Loading"),"{w}");
+            }
+        }
+    }
+    crate::language::set(false);
+    crate::style::SIZE.set(crate::style::METRICS);
 }
 
 #[test]
@@ -284,4 +364,261 @@ fn reset_time_is_local_and_missing_period_is_not_labeled_five_hours() {
     assert_eq!(period(Some(300)),"5 小时");
     assert_eq!(period(None),"额度");
     assert_eq!(count(None),"—");
+}
+
+#[test]
+fn new_chats_show_the_model_and_effort_the_first_turn_will_use() {
+    // 阶段 1 规则 8：三家新建会话在首条消息前就显示真实模型与具体推理档位，显示与首轮实发一致；
+    // 读不到准确默认值时明确写出待选，不显示「默认」「账号默认模型」等泛称。
+    use crate::language::tr;
+    for en in [false,true] {
+        crate::language::set(en);
+        let hwnd=create().unwrap();
+        let mut app=App::new(hwnd).unwrap();
+        app.switch(true);
+        // Codex：本机配置还没读到（清掉测试夹具里的本机默认值）。
+        app.full_thread();
+        app.chat.meter.defaults=Settings::default();
+        assert!(app.first_turn());
+        assert_eq!(app.model_caption(),tr("请选择模型与推理档位 ▾","Pick model & effort ▾"));
+        assert!(app.first_settings().is_err());
+        app.chat.meter.loading=true;
+        assert_eq!(app.model_caption(),tr("正在读取模型… ▾","Loading model… ▾"));
+        assert!(app.first_settings().is_err(),"读取中不能发送");
+        // 读到本机配置：档位未写时按模型列表换成该模型的默认档位。
+        let mut sample=sample();
+        sample.last.settings=Settings::default();
+        sample.defaults=Settings { model:"gpt-6.2-sol".into(),effort:String::new() };
+        sample.loading=false;
+        app.chat.meter=sample;
+        assert_eq!(app.model_caption(),format!("gpt-6.2-sol · {} ▾",tr("中","Medium")));
+        assert_eq!(app.first_settings().unwrap(),Settings { model:"gpt-6.2-sol".into(),effort:"medium".into() });
+        app.chat.meter.defaults.effort="xhigh".into();
+        assert_eq!(app.model_caption(),format!("gpt-6.2-sol · {} ▾",tr("超高","Extra high")));
+        // 发送前改档：显示所选，且所选就是首轮随消息带上的设置。
+        app.chat.meter.next=Some(Settings { model:"gpt-6.1-terra".into(),effort:"low".into() });
+        assert_eq!(app.model_caption(),format!("gpt-6.1-terra · {} ▾",tr("低","Low")));
+        assert_eq!(app.first_settings().unwrap(),app.chat.meter.next.clone().unwrap());
+        // Claude：首轮按本机 Claude 设置启动，显示同一份。
+        assert!(app.create_slot());
+        app.init_claude(None,History::claude());
+        let settings=Settings { model:"opus".into(),effort:"xhigh".into() };
+        app.chat.claude.as_mut().unwrap().settings=settings.clone();
+        assert_eq!(app.model_caption(),format!("opus · {} ▾",tr("超高","Extra high")));
+        assert_eq!(app.first_settings().unwrap(),settings);
+        let args=crate::claude::launch_args(&app.chat.claude.as_ref().unwrap().settings);
+        assert!(args.windows(4).any(|v|v==["--model","opus","--effort","xhigh"]),"{args:?}");
+        // 本机设置没写模型或档位、或只写了「default」这类泛称：明确待选，不拿「账号默认模型」「默认」冒充。
+        for model in ["","default","Default"] {
+            app.chat.claude.as_mut().unwrap().settings=Settings { model:model.into(),effort:"high".into() };
+            assert_eq!(app.model_caption(),tr("请选择模型与推理档位 ▾","Pick model & effort ▾"),"{model}");
+            assert!(app.first_settings().is_err(),"{model}");
+        }
+        app.chat.claude.as_mut().unwrap().settings=Settings { model:"opus".into(),effort:String::new() };
+        assert_eq!(app.model_caption(),format!("opus · {} ▾",tr("请选推理档位","pick effort")));
+        assert!(!app.model_caption().contains(tr("默认","Default")));
+        // Gemini：模型为工作台建会话时设定的值。模型目录还没读到时待选，不发送。
+        assert!(app.new_gemini());
+        let model=app.chat.gemini.as_ref().unwrap().settings().model;
+        assert!(!model.is_empty());
+        app.chat.meter.models.clear();
+        assert_eq!(app.model_caption(),format!("{model} · {} ▾",tr("请选推理档位","pick effort")));
+        assert!(app.first_settings().is_err());
+        // 新口径：有具体档位列表的模型，读到默认档时显示并带上具体档位；没有默认档时要选定具体档位，不拿空的「默认」发送。
+        app.chat.meter.models=vec![Model { text_only:true,name:"Gemini".into(),id:model.clone(),efforts:vec![String::new(),"low".into(),"high".into()],default:"high".into() }];
+        assert_eq!(app.model_caption(),format!("{model} · {} ▾",tr("高","High")));
+        assert_eq!(app.first_settings().unwrap(),Settings { model:model.clone(),effort:"high".into() });
+        app.chat.meter.models[0].default.clear();
+        assert!(app.first_settings().is_err_and(|e|e.contains(tr("具体推理档位","effort levels"))));
+        assert_eq!(app.model_caption(),format!("{model} · {} ▾",tr("请选推理档位","pick effort")));
+        // 新口径：本身没有档位列表的模型直接按「标准/默认」放行，底栏与面板统一写「标准/默认」。
+        app.chat.meter.models[0].efforts=vec![String::new()];
+        assert_eq!(app.first_settings().unwrap(),Settings { model:model.clone(),effort:String::new() });
+        assert_eq!(app.model_caption(),format!("{model} · {} ▾",tr("标准/默认","Standard/default")));
+        // 发出第一条后不再是首屏，照旧按会话的设置显示。
+        app.reader.begin("问题","Gemini");
+        assert!(!app.first_turn());
+        drop(app);
+        unsafe { DestroyWindow(hwnd).unwrap(); }
+    }
+    crate::language::set(false);
+}
+
+#[test]
+fn first_turn_panel_hides_the_empty_level_for_models_with_levels() {
+    // 阶段 1 规则 8：首轮面板里有具体档位的 Gemini 模型不给空的「默认」档，滑条只有具体档位；
+    // 没有档位列表的模型仍是唯一的「标准/默认」。之后各轮照旧可选空档（沿用本机会话设置）。
+    let mut m=Meter::default();
+    let levels=Model { text_only:true,name:"G".into(),id:"g".into(),efforts:vec![String::new(),"low".into(),"high".into()],default:String::new() };
+    let plain=Model { text_only:true,name:"P".into(),id:"p".into(),efforts:vec![String::new()],default:String::new() };
+    m.first=true;
+    assert_eq!(m.levels(&levels),["low","high"]);
+    assert_eq!(m.levels(&plain),[""]);
+    m.first=false;
+    assert_eq!(m.levels(&levels),["","low","high"]);
+    // 面板拖到最左只能选到具体档位。
+    m.first=true;
+    m.models=vec![levels];
+    m.tab=Tab::Effort(0);
+    assert!(m.drag(0.,744.));
+    assert_eq!(m.next,Some(Settings { model:"g".into(),effort:"low".into() }));
+    // 打开面板时按是否首轮设定。
+    let hwnd=create().unwrap();
+    let mut app=App::new(hwnd).unwrap();
+    app.switch(true);
+    assert!(app.new_gemini());
+    app.open_meter(hwnd,Tab::Models,false);
+    assert!(app.chat.meter.first);
+    app.chat.meter.close();
+    app.reader.begin("问题","Gemini");
+    app.open_meter(hwnd,Tab::Models,false);
+    assert!(!app.chat.meter.first);
+    drop(app);
+    unsafe { DestroyWindow(hwnd).unwrap(); }
+}
+
+#[test]
+fn first_send_waits_for_a_confirmed_model_and_carries_exactly_what_is_shown() {
+    // 阶段 1 规则 8：首发确认没有任何跳过开关。读不到准确默认值时不静默发送，打开模型面板请用户选定，草稿原样保留；
+    // 确认后首轮显式带上显示的同一份，并与手选一样进入核对。
+    let hwnd=create().unwrap();
+    let mut app=App::new(hwnd).unwrap();
+    app.switch(true);
+    let (client,sent)=Client::local_settings();
+    app.chat.client=Some(client);
+    app.chat.meter.defaults=Settings::default();
+    app.draft.replace("第一条");
+    app.submit(hwnd);
+    assert!(!app.chat.busy && sent().is_none(),"没确认模型不发送");
+    assert_eq!(app.draft.text(),"第一条");
+    assert!(app.chat.meter.open(),"直接打开模型面板供选择");
+    assert!(app.chat.meter.first,"面板按首轮打开");
+    assert!(app.info.contains("未能确认默认模型"),"{}",app.info);
+    app.chat.meter.close();
+    // 用户在面板里选定模型与档位：底栏显示所选，首发带上同一份。
+    let chosen=Settings { model:"gpt-6.1-terra".into(),effort:"low".into() };
+    app.chat.meter.next=Some(chosen.clone());
+    assert!(app.model_caption().starts_with("gpt-6.1-terra · 低"));
+    app.submit(hwnd);
+    assert!(app.chat.busy);
+    assert_eq!(sent(),Some(Some(chosen)));
+    // 第二个新会话：本机配置读到了具体值，不用再选，首发显式带上显示的值（不是空的「沿用服务默认」），且进入核对。
+    app.chat.busy=false;
+    assert!(app.create_slot());
+    let (client,sent)=Client::local_settings();
+    app.chat.client=Some(client);
+    app.chat.meter.defaults=Settings { model:"gpt-6.2-sol".into(),effort:"high".into() };
+    assert!(app.model_caption().starts_with("gpt-6.2-sol · 高"));
+    app.draft.replace("第二个会话的第一条");
+    app.submit(hwnd);
+    let shown=Settings { model:"gpt-6.2-sol".into(),effort:"high".into() };
+    assert_eq!(sent(),Some(Some(shown.clone())));
+    assert!(app.chat.meter.confirm(Settings { model:"gpt-6.2-sol".into(),effort:"low".into() }),"服务端回报与首发显示不一致时提醒");
+    // Claude 首发：本机设置只写了泛称 default 时同样拦下，草稿保留。
+    assert!(app.create_slot());
+    app.init_claude(None,History::claude());
+    app.chat.claude.as_mut().unwrap().settings=Settings { model:"default".into(),effort:"high".into() };
+    app.draft.replace("Claude 第一条");
+    app.submit(hwnd);
+    assert!(!app.chat.busy && app.draft.text()=="Claude 第一条" && app.chat.meter.open());
+    drop(app);
+    unsafe { DestroyWindow(hwnd).unwrap(); }
+}
+
+#[test]
+fn gemini_usage_page_and_model_switch_follow_the_first_turn_rules() {
+    // 阶段 1 第四轮 #7：用量页与底栏、面板同一口径。有具体档位的模型首轮还没选时写「请选档位」，不把空档显示成「标准/默认」；
+    // 本身没有档位列表的模型才是「标准/默认」。
+    let levels=|id:&str|Model { text_only:true,name:id.to_uppercase(),id:id.into(),efforts:vec![String::new(),"low".into(),"high".into()],default:String::new() };
+    let plain=Model { text_only:true,name:"P".into(),id:"p".into(),efforts:vec![String::new()],default:String::new() };
+    let mut m=Meter::default();
+    m.first=true;
+    m.gemini=Some(Default::default());
+    m.models=vec![levels("g"),levels("h"),plain.clone()];
+    let shown=|m:&Meter|m.overview().into_iter().find(|r|r.0=="推理档位").map(|r|r.1).unwrap();
+    m.defaults=Settings { model:"g".into(),effort:String::new() };
+    assert_eq!(shown(&m),"请选档位");
+    m.defaults=Settings { model:"p".into(),effort:String::new() };
+    assert_eq!(shown(&m),effort(""),"无档位列表的模型才是标准/默认");
+    m.next=Some(Settings { model:"g".into(),effort:"low".into() });
+    assert_eq!(shown(&m),effort("low"),"首轮显示将要实发的档位");
+    // 换模型：首轮点一个没有默认档的模型，不替用户沿用上一个模型的档位；之后各轮照旧沿用。
+    let hwnd=create().unwrap();
+    let mut app=App::new(hwnd).unwrap();
+    app.switch(true);
+    assert!(app.new_gemini());
+    app.chat.meter.models=vec![levels("g"),levels("h"),plain];
+    app.open_meter(hwnd,Tab::Models,false);
+    assert!(app.chat.meter.first && app.chat.meter.catalog.is_none());
+    app.chat.meter.next=Some(Settings { model:"g".into(),effort:"low".into() });
+    app.pick_meter(hwnd,30.,TOP+ROW+5.,744.,900.);
+    assert_eq!(app.chat.meter.next,Some(Settings { model:"h".into(),effort:String::new() }),"首轮不代选档位");
+    assert!(app.first_settings().is_err(),"底栏与首发同样要求选定档位");
+    app.chat.meter.first=false;
+    app.chat.meter.next=Some(Settings { model:"g".into(),effort:"low".into() });
+    app.pick_meter(hwnd,30.,TOP+ROW+5.,744.,900.);
+    assert_eq!(app.chat.meter.next,Some(Settings { model:"h".into(),effort:"low".into() }),"之后各轮沿用已选的具体档位");
+    drop(app);
+    unsafe { DestroyWindow(hwnd).unwrap(); }
+}
+
+#[test]
+fn claude_model_panel_starts_on_the_model_shown_in_the_bottom_bar() {
+    // 阶段 1 第四轮 #7：Claude 新建页还没有服务回报时，打开模型面板按会话里将要实发的设置定位当前项，与底栏同步。
+    let hwnd=create().unwrap();
+    let mut app=App::new(hwnd).unwrap();
+    app.switch(true);
+    assert!(app.create_project(Permission::Full));
+    app.chat.claude.as_mut().unwrap().settings=Settings { model:"claude-shown".into(),effort:"high".into() };
+    app.chat.meter.defaults=Settings { model:"stale".into(),effort:"low".into() };
+    let caption=app.model_caption();
+    assert!(caption.starts_with("claude-shown"),"{caption}");
+    app.open_meter(hwnd,Tab::Models,false);
+    assert_eq!(app.chat.meter.current().model,"claude-shown","面板当前项与底栏一致");
+    drop(app);
+    unsafe { DestroyWindow(hwnd).unwrap(); }
+}
+
+#[test]
+fn claude_panel_lists_the_exact_local_model_and_usage_pages_match_the_bottom_bar() {
+    // 阶段 1 第五轮 #7：本机 Claude 设置写的是完整型号时，面板补上这一行并选中；Claude、Codex 用量页与底栏同一口径。
+    let hwnd=create().unwrap();
+    let mut app=App::new(hwnd).unwrap();
+    app.switch(true);
+    assert!(app.create_project(Permission::Full));
+    let exact="claude-opus-4-1-20250805";
+    app.chat.claude.as_mut().unwrap().settings=Settings { model:exact.into(),effort:"high".into() };
+    assert!(app.model_caption().starts_with(exact));
+    app.open_meter(hwnd,Tab::Models,false);
+    {
+        let m=&app.chat.meter;
+        assert!(m.models.iter().any(|x|x.id==exact),"面板列出底栏显示的完整型号");
+        assert_eq!(m.effective(m.next.as_ref().unwrap_or_else(||m.current())).model,exact,"该行为当前选中项");
+        let rows=m.overview();
+        assert!(rows.iter().any(|r|r.1==exact),"Claude 用量页写明首发型号");
+        assert!(rows.iter().any(|r|r.1==effort("high")),"Claude 用量页写明首发档位");
+    }
+    app.chat.meter.close();
+    drop(app);
+    unsafe { DestroyWindow(hwnd).unwrap(); }
+    // Codex：首轮显示将要实发的配置，空档按模型目录补成具体档位；手选值就是首发值，不另列「下轮」。
+    let hwnd=create().unwrap();
+    let mut app=App::new(hwnd).unwrap();
+    app.switch(true);
+    assert!(app.chat.claude.is_none() && app.chat.gemini.is_none() && app.first_turn());
+    let m=&mut app.chat.meter;
+    m.loading=false;
+    m.defaults=Settings { model:"gpt-x".into(),effort:String::new() };
+    m.models=vec![Model { id:"gpt-x".into(),name:"gpt-x".into(),default:"medium".into(),text_only:true,efforts:vec!["low".into(),"medium".into()] }];
+    m.first=true;
+    let caption=app.model_caption();
+    let rows=app.chat.meter.overview();
+    assert!(caption.contains(effort("medium")),"{caption}");
+    assert!(rows.iter().any(|r|r.1=="gpt-x") && rows.iter().any(|r|r.1==effort("medium")),"空档按模型目录补齐，与底栏一致");
+    app.chat.meter.next=Some(Settings { model:"gpt-x".into(),effort:"low".into() });
+    let rows=app.chat.meter.overview();
+    assert!(rows.iter().any(|r|r.1==effort("low")),"手选值即首发值");
+    assert!(!rows.iter().any(|r|r.0==crate::language::tr("下轮","Next turn") || r.0.contains("下轮")),"首轮不另列「下轮」");
+    drop(app);
+    unsafe { DestroyWindow(hwnd).unwrap(); }
 }
