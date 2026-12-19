@@ -42,6 +42,8 @@ def rust_packages():
 
 def main():
     entries = rust_packages()
+    font_license = ROOT / "src/bin/deckline-workbench/fonts/OFL-MapleMono.txt"
+    entries.append(("Maple Mono NF CN", "(Regular and Bold)", "https://github.com/subframe7536/maple-font", "OFL-1.1", [font_license]))
     texts: dict[str, int] = {}
     blocks = []
     for name, version, repo, license, files in entries:
@@ -55,7 +57,7 @@ def main():
             lines.append(f"{f.name}: License text {n}")
         blocks.append("\n".join(lines))
     head = ("Deckline - Third-party notices\n\n"
-            "These notices cover the Rust dependencies built into Deckline (including build dependencies). "
+            "These notices cover the Rust dependencies built into Deckline (including build dependencies) and the bundled fonts. "
             "They do not license Deckline itself. Identical license texts are included once and referenced below.")
     bar = "=" * 72
     bodies = [f"{bar}\nLicense text {n}\n{bar}\n\n{text}" for text, n in texts.items()]
