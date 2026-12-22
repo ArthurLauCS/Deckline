@@ -1,7 +1,7 @@
 """由 assets/icon.svg（40px 及以上）和 assets/icon-small.svg（16～32px）生成 assets/app.ico 和 assets/app.res。
 
 用无头 Chrome 按每个尺寸单独栅格化（小图标不是大图缩小，线条才清楚），Pillow 裁切，rc.exe 编资源。
-app.res 由 build.rs 链接进 deckline.exe 和 deckline-cli.exe，编译时不需要 Windows SDK。
+app.res 由 build.rs 链接进 deckline.exe 和 deckline-workbench.exe，编译时不需要 Windows SDK。
 改了 SVG 后运行：python scripts/icon.py
 """
 import glob
@@ -19,17 +19,24 @@ CHROME = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
 SIZES = [16, 20, 24, 32, 40, 48, 64, 256]
 
 
-def render() -> dict[int, Image.Image]:
+def render(variant="normal") -> dict[int, Image.Image]:
     # 所有尺寸横排在一页里截一次图，再按位置裁出来
     x, cells = 0, []
     for s in SIZES:
-        svg = (ASSETS / ("icon-small.svg" if s <= 32 else "icon.svg")).as_uri()
-        cells.append(f'<img src="{svg}" style="position:absolute;left:{x}px;top:0;width:{s}px;height:{s}px">')
+        svg = (ASSETS / ("icon-small.svg" if s <= 32 else "icon.svg")).read_text(encoding="utf-8")
+        if variant == "alert":
+            svg = svg.replace("#139FC4", "#ED3445")
+        elif variant == "badge":
+            svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">'
+                   '<circle cx="8" cy="8" r="7.5" fill="#DC243D" stroke="white"/>'
+                   '<path d="M7 3h2v6H7zm0 7h2v2H7z" fill="white"/></svg>')
+        cells.append(f'<div style="position:absolute;left:{x}px;top:0;width:{s}px;height:{s}px">{svg}</div>')
         x += s + 8
     with tempfile.TemporaryDirectory() as tmp:
         page, shot = Path(tmp) / "sheet.html", Path(tmp) / "sheet.png"
         page.write_text("<body style='margin:0'>" + "".join(cells) + "</body>", encoding="utf-8")
         subprocess.run([CHROME, "--headless=new", "--hide-scrollbars", "--force-device-scale-factor=1",
+                        f"--user-data-dir={tmp}/profile",
                         "--default-background-color=00000000", f"--window-size={x},{max(SIZES)}",
                         f"--screenshot={shot}", page.as_uri()], check=True, capture_output=True)
         sheet = Image.open(shot).convert("RGBA")
@@ -71,9 +78,13 @@ def main():
     prev.save(ROOT / "target" / "icon-preview.png")
     # 资源号 1：资源管理器取 exe 里编号最小的图标组
     rc = sorted(glob.glob(r"C:\Program Files (x86)\Windows Kits\10\bin\*\x64\rc.exe"))[-1]
-    (ASSETS / "app.rc").write_text('1 ICON "app.ico"\n', encoding="ascii")
-    subprocess.run([rc, "/nologo", "/fo", "app.res", "app.rc"], cwd=ASSETS, check=True)
-    (ASSETS / "app.rc").unlink()
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        write_ico(render("alert"), folder / "alert.ico")
+        write_ico(render("badge"), folder / "badge.ico")
+        (folder / "app.ico").write_bytes((ASSETS / "app.ico").read_bytes())
+        (folder / "app.rc").write_text('1 ICON "app.ico"\n2 ICON "alert.ico"\n3 ICON "badge.ico"\n', encoding="ascii")
+        subprocess.run([rc, "/nologo", "/fo", str(ASSETS / "app.res"), "app.rc"], cwd=folder, check=True)
 
 
 if __name__ == "__main__":
