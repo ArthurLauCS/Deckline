@@ -176,6 +176,8 @@ impl Client {
     pub fn send(&self,text:Prompt,temporary:bool,access:Access,settings:Option<Settings>) -> bool {
         self.post(Input::Prompt(text,temporary,access,settings))
     }
+    /// 发送前告诉服务这条会话要隐藏哪些技能。名单没变时什么都不做。
+    pub fn hide_skills(&self,skills:String)->bool { self.post(Input::Skills(skills)) }
     pub fn inspect(&self) -> bool { self.post(Input::Inspect) }
     pub fn steer(&self,token:TurnId,prompt:Prompt)->bool { self.post(Input::Steer(token,prompt)) }
     pub fn reply(&self,request:RequestKey,reply:Reply) -> bool { self.post(Input::Reply(request,reply)) }

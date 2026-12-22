@@ -13,9 +13,16 @@ pub mod caps {
     pub const QUIET:u64=2;
     /// 规则 28：Start 携带稳定工作区身份，接回时按身份核对。
     pub const SPACE:u64=4;
-    pub const ALL:u64=ACCESS|QUIET|SPACE;
+    /// 按会话区分单人和团队。缺这一位的后台会把派单约定塞进每条消息。
+    pub const PROFILE:u64=32;
+    pub const ALL:u64=ACCESS|QUIET|SPACE|PROFILE;
     /// 规则 13：可选能力。Claude 运行中追加（不中断）。缺这一位时工作台对 Claude 改用「中断并改发」，不算旧后台。
     pub const STEER:u64=8;
+
+    // 原有客户端只按位核对低位。保留低 16 位给能力标记，高 48 位只在标记存在时作为构建编号。
+    pub const BUILD:u64=16;
+    pub const BUILD_SHIFT:u32=16;
+    pub fn current_build()->u64 { env!("DECKLINE_BUILD_MS").parse().unwrap() }
 }
 
 pub struct Hello { pub protocol_version:u32,pub host_instance_id:String,pub pid:u32 }
@@ -27,6 +34,8 @@ pub struct Start {
     pub dispatch:bool,pub previous:String,
     /// 规则 28：稳定工作区身份（key 规范化，通用对话为虚拟路径）。追加在帧尾，旧工作台不带时为空。
     pub space:String,
+    /// 单人或团队的工作方式。追加在帧尾，旧工作台不带时按单人处理。
+    pub profile:crate::profile::Profile,
 }
 pub enum Action {
     Attach { previous:String,frame:u64,cursors:Vec<Cursor> },Window(u64),Start(Start),Stop,Close,ShutdownAll,
@@ -148,18 +157,19 @@ macro_rules! tagged {
 fields!(Hello,protocol_version,host_instance_id,pid);
 fields!(Cursor,session_id,turn_id,last_seq,pane);
 fields!(Command,instance,req_id,session_id,turn_id,action);
-// space 追加在末尾：旧工作台发来的 Start 没有这一段时读为空，不拒收整帧。
+// space 和 profile 依次追加在末尾：旧工作台发来的 Start 没有这一段时读为空，不拒收整帧。
 impl Wire for Start {
     fn put(&self,b:&mut Vec<u8>) {
         self.agent.put(b); self.dir.put(b); self.id.put(b); self.resume.put(b); self.temporary.put(b); self.access.put(b); self.settings.put(b);
         self.archive.put(b); self.title.put(b); self.pane.put(b); self.prompt.put(b); self.summary.put(b); self.dispatch.put(b); self.previous.put(b);
-        self.space.put(b);
+        self.space.put(b); self.profile.put(b);
     }
     fn get(b:&mut &[u8])->Option<Self> {
         let (agent,dir,id,resume,temporary,access,settings)=(Wire::get(b)?,Wire::get(b)?,Wire::get(b)?,Wire::get(b)?,Wire::get(b)?,Wire::get(b)?,Wire::get(b)?);
         let (archive,title,pane,prompt,summary,dispatch,previous)=(Wire::get(b)?,Wire::get(b)?,Wire::get(b)?,Wire::get(b)?,Wire::get(b)?,Wire::get(b)?,Wire::get(b)?);
         let space=if b.is_empty() { String::new() } else { Wire::get(b)? };
-        Some(Self { agent,dir,id,resume,temporary,access,settings,archive,title,pane,prompt,summary,dispatch,previous,space })
+        let profile=if b.is_empty() { Default::default() } else { Wire::get(b)? };
+        Some(Self { agent,dir,id,resume,temporary,access,settings,archive,title,pane,prompt,summary,dispatch,previous,space,profile })
     }
 }
 fields!(Packet,instance,session_id,turn_id,seq,data);
@@ -243,11 +253,16 @@ fn tool_frames_carry_the_real_activity_and_old_frames_still_decode() {
 #[test]
 fn start_frames_carry_the_workspace_identity_and_old_frames_still_decode() {
     let start=Start { agent:"Gemini".into(),dir:"C:/repo".into(),id:"g1".into(),resume:false,temporary:false,access:Access::Review,settings:None,
-        archive:String::new(),title:"t".into(),pane:3,prompt:Prompt::from("hi"),summary:"hi".into(),dispatch:true,previous:String::new(),space:"c:\\repo\\<general>".into() };
+        archive:String::new(),title:"t".into(),pane:3,prompt:Prompt::from("hi"),summary:"hi".into(),dispatch:true,previous:String::new(),space:"c:\\repo\\<general>".into(),
+        profile:crate::profile::Profile { team:false,hide:vec!["collab".into()],guide:String::new() } };
     let frame=Action::Start(start).encode();
     let Some(Action::Start(got))=Action::decode(&frame) else { panic!() };
     assert_eq!((got.space.as_str(),got.id.as_str()),("c:\\repo\\<general>","g1"));
-    let old=&frame[..frame.len()-4-got.space.len()];
+    assert_eq!(got.profile.hide,["collab"]);
+    let earlier=&frame[..frame.len()-got.profile.encode().len()];
+    let Some(Action::Start(got))=Action::decode(earlier) else { panic!("旧帧应能读入") };
+    assert!(got.profile==Default::default() && !got.space.is_empty());
+    let old=&earlier[..earlier.len()-4-got.space.len()];
     let Some(Action::Start(got))=Action::decode(old) else { panic!("旧帧应能读入") };
     assert!(got.space.is_empty());
     assert!(Action::decode(&frame[..frame.len()-1]).is_none());

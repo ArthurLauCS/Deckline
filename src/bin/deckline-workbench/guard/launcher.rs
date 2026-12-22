@@ -27,10 +27,16 @@ fn main() {
     if command::dangerous(&tool,&words) {
         let result=env::current_dir().map_or(command::Decision::WindowFailed,|dir|command::confirm(&display,&dir));
         if result!=command::Decision::Approved {
-            eprintln!("{}",result.reason());
+            eprintln!("{} {}",result.reason(),language::tr("本次 Git 操作未执行。","Git was not started."));
             exit(126);
         }
     }
-    let result=cmd.status().ok().and_then(|s|s.code()).unwrap_or(126);
+    let result=match cmd.spawn() {
+        Ok(mut child)=>match child.wait().ok().and_then(|s|s.code()) {
+            Some(code)=>code,
+            None=>{ eprintln!("Deckline Git 已启动，结果未知。请先核对实际状态，不要直接重试。"); 125 }
+        },
+        Err(_)=>{ eprintln!("Deckline Git 启动失败，未执行。请检查本机命令路径。"); 126 }
+    };
     exit(result);
 }

@@ -1,115 +1,54 @@
 use super::*;
 
+// 项目会话除了编号、权限、署名和要隐藏的技能，不改 Claude 的任何东西：技能、指令、插件、MCP、钩子、记忆和提示词都是原生的。
 #[test]
-fn project_disables_default_attribution() {
+fn project_sessions_keep_every_native_feature() {
     let mut p=Project::new(&std::env::temp_dir()).unwrap();
     for access in [Access::Read,Access::Review,Access::Full] {
         p.access=access;
         for resume in [false,true] {
             p.resume=resume;
-            let hook=std::path::Path::new("C:/Deckline/deckline-host.exe");
-            let cmd=command("claude.exe".into(),Some((&p,hook)),&Checks::default(),&Settings::default()).unwrap();
+            p.profile=crate::profile::Profile::new((!resume).then_some(crate::profile::Flow::Auto),vec!["collab".into()]);
+            let cmd=command("claude.exe".into(),Some(&p),&Settings::default()).unwrap();
             let args=cmd.get_args().map(|s|s.to_str().unwrap()).collect::<Vec<_>>();
-            assert!(args.windows(2).any(|a|a==["--setting-sources",""]));
-            assert!(args.contains(&"--strict-mcp-config"));
+            for flag in ["--setting-sources","--strict-mcp-config","--disable-slash-commands","--system-prompt","--append-system-prompt","--safe-mode"] { assert!(!args.contains(&flag),"{flag}"); }
             assert!(args.windows(2).any(|a|a[0]==(if resume { "--resume" } else { "--session-id" }) && a[1]==p.id));
-            assert_eq!(args.contains(&"--restricted"),access!=Access::Full);
+            assert_eq!((args.contains(&"--restricted"),args.contains(&"--tools")),(access==Access::Read,access==Access::Read));
             let mode=match access { Access::Read=>"dontAsk",Access::Review=>"default",Access::Full=>"bypassPermissions" };
             assert!(args.windows(2).any(|a|a==["--permission-mode",mode]));
-            assert_eq!(args.iter().filter(|a|**a=="--settings").count(),1);
+            assert_eq!(args.contains(&"--permission-prompt-tool"),access!=Access::Read,"能提问和确认");
             let settings=Json::parse(args.windows(2).find(|a|a[0]=="--settings").unwrap()[1]).unwrap();
             let attr=settings.get("attribution");
-            assert_eq!(attr.get("commit").str(),Some(""));
-            assert_eq!(attr.get("pr").str(),Some(""));
-            assert_eq!(attr.get("sessionUrl"),&Json::Bool(false));
-            assert!(!settings.get("hooks").get("PreToolUse").arr().is_empty());
-            assert!(args.windows(2).any(|a|a[0]=="--system-prompt" && a[1].contains("禁止联合署名")));
+            assert_eq!((attr.get("commit").str(),attr.get("pr").str(),attr.get("sessionUrl")),(Some(""),Some(""),&Json::Bool(false)));
+            assert!(matches!(settings.get("hooks"),Json::Null) && matches!(settings.get("autoMemoryEnabled"),Json::Null));
+            assert_eq!(settings.get("permissions").get("ask").arr().len(),if access==Access::Review { 5 } else { 0 });
+            assert_eq!(settings.get("skillOverrides").get("collab").str(),resume.then_some("off"),"团队会话看得到团队技能");
         }
     }
 }
 
 #[test]
-#[ignore="需要本机 H12 检查和 DECKLINE_CLAUDE_TEST_BIN。只回放事件，不执行命令"]
-fn project_checks_git_messages_independently_of_approval() {
-    let dir=std::env::temp_dir();
-    let p=Project::new(&dir).unwrap();
-    let checks=Checks::load();
-    let host=std::env::var_os("DECKLINE_CLAUDE_TEST_BIN").unwrap();
-    let data=dir.join(&p.id);
-    for (cmd,ok) in [
-        (r#"git commit -m "修复 Claude Code 路径""#,true),
-        (r#"git commit -m "修正" -m "Co-Authored-By: Claude""#,false),
-        (r#"git merge topic -m "由 Gemini 生成""#,false),
-        (r#"gh pr create --title "修正" --body "Generated with Claude Code""#,false),
-        (r#"glab mr create --title "AI 协助" --description "修正""#,false),
-    ] {
-        // 逐次确认在同意后执行原有派单守卫。完整权限走真实 Host 的 PreToolUse 入口。
-        assert_eq!(checks.guard(&dir,cmd).is_ok(),ok,"{cmd}");
-        let event=format!(r#"{{"hook_event_name":"PreToolUse","session_id":{},"permission_mode":"bypassPermissions","tool_name":"Bash","cwd":{},"tool_input":{{"command":{}}}}}"#,
-            quote(&p.id),quote(&dir.to_string_lossy()),quote(cmd));
-        let mut child=Command::new(&host).arg("--claude-hook").current_dir(&dir).env("DECKLINE_DATA_DIR",&data)
-            .env("DECKLINE_CLAUDE_DIR",&dir).env("DECKLINE_CLAUDE_MODE","full").env("DECKLINE_CLAUDE_ID",&p.id)
-            .stdin(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-        child.stdin.take().unwrap().write_all(event.as_bytes()).unwrap();
-        let out=child.wait_with_output().unwrap();
-        assert_eq!(out.status.code(),Some(if ok { 0 } else { 2 }),"{cmd}");
-        if !ok { assert!(String::from_utf8_lossy(&out.stderr).contains("H12")); }
-    }
-    let logs=data.join("Deckline/Workbench/Claude");
-    std::fs::remove_file(logs.join(format!("{}.hooks",p.id))).unwrap();
-    for folder in logs.ancestors().take(4) { std::fs::remove_dir(folder).unwrap(); }
-}
-
-#[test]
-fn full_access_rejects_a_mismatched_session_receipt() {
+fn a_mismatched_session_or_missing_full_access_is_refused() {
     let mut p=Project::new(&std::env::temp_dir()).unwrap();
     p.access=Access::Full;
     let mut turn=Turn { project:Some(p.clone()),busy:true,..Default::default() };
     let (tx,_rx)=Subscription::default().channel();
-    for mode in ["default","dontAsk","bypassPermissions"] {
-        let j=Json::parse(&format!(r#"{{"type":"system","subtype":"init","session_id":"{}","permissionMode":"{mode}","tools":["Read","Glob","Grep","Write","Edit","Bash","WebFetch","WebSearch"]}}"#,p.id)).unwrap();
-        assert_eq!(turn.line(&j,&tx).is_ok(),mode=="bypassPermissions");
-    }
-    // Claude Code 2.1.347 may omit optional web tools (WebFetch / WebSearch) in Full mode
-    for tools in [
-        r#"["Task","Bash","Edit","Glob","Grep","Read","WebSearch","Write"]"#,
-        r#"["Agent","Bash","Edit","Glob","Grep","Read","Write"]"#,
-    ] {
-        let j=Json::parse(&format!(r#"{{"type":"system","subtype":"init","session_id":"{}","permissionMode":"bypassPermissions","tools":{tools}}}"#,p.id)).unwrap();
-        assert!(turn.line(&j,&tx).is_ok(),"{tools}");
-    }
-    // Still rejects unauthorized or duplicate tools, and Review mode still rejects WebSearch
-    for bad in [
-        r#"["Task","Bash","Edit","Glob","Grep","Read","Write","Unexpected"]"#,
-        r#"["Task","Agent","Bash","Edit","Glob","Grep","Read","Write"]"#,
-        r#"["Read","Read","Glob","Grep","Write","Edit","Bash"]"#,
-    ] {
-        let j=Json::parse(&format!(r#"{{"type":"system","subtype":"init","session_id":"{}","permissionMode":"bypassPermissions","tools":{bad}}}"#,p.id)).unwrap();
-        assert!(turn.line(&j,&tx).is_err(),"{bad}");
-    }
-    turn.project.as_mut().unwrap().access=Access::Review;
-    let j=Json::parse(&format!(r#"{{"type":"system","subtype":"init","session_id":"{}","tools":["Read","Glob","Grep","Write","Edit","Bash","WebSearch"]}}"#,p.id)).unwrap();
-    assert!(turn.line(&j,&tx).is_err());
+    let mut init=|id:&str,mode:&str|turn.line(&Json::parse(&format!(r#"{{"type":"system","subtype":"init","session_id":"{id}","permissionMode":"{mode}",
+        "tools":["Task","Bash","mcp__x__y"],"mcp_servers":[{{"name":"x"}}]}}"#)).unwrap(),&tx).is_ok();
+    for mode in ["default","dontAsk","bypassPermissions"] { assert_eq!(init(&p.id,mode),mode=="bypassPermissions"); }
+    assert!(!init("other","bypassPermissions"));
 }
 
 #[test]
 fn cli_model_and_effort_leave_permissions_and_persistence_alone() {
     for model in models() {
         let choice=Settings { model:model.id.clone(),effort:model.efforts.last().unwrap().clone() };
-        let command=command("claude.exe".into(),None,&Checks::default(),&choice).unwrap();
+        let command=command("claude.exe".into(),None,&choice).unwrap();
         let args=command.get_args().map(|x|x.to_str().unwrap()).collect::<Vec<_>>();
         assert!(args.windows(4).any(|v|v==["--model",&choice.model,"--effort","max"]));
-        assert!(args.windows(3).any(|v|v==["--safe-mode","--tools",""]));
+        assert!(args.contains(&"--safe-mode") && args.windows(2).any(|v|v==["--tools",""]));
         assert!(args.contains(&"--no-session-persistence"));
-        // 规则 7：排版引导在系统提示层，不进用户消息。
-        assert!(args.windows(2).any(|v|v[0]=="--system-prompt" && v[1].ends_with(crate::protocol::STYLE_GUIDE)));
     }
-    // 项目会话三种权限的系统提示末尾同样带排版引导，权限说明本身不变。
-    for access in [Access::Read,Access::Review,Access::Full] {
-        let prompt=super::project::system_prompt(access);
-        assert!(prompt.starts_with("你是 Deckline 里的项目") && prompt.ends_with(crate::protocol::STYLE_GUIDE),"{access:?} {prompt}");
-    }
-    assert!(super::project::system_prompt(Access::Review).contains("每次 Edit、Write、Bash 和 Agent 都要单独征得用户确认"));
     let mut session=Session::default();
     assert!(session.submit_with_settings("测试".into(),"测试",Some(Settings {model:"--model".into(),effort:"high".into()})).is_err());
     assert!(!session.started());
@@ -189,6 +128,13 @@ fn live_claude_approval() {
 }
 
 impl Session {
+    pub(crate) fn local_messages(&mut self)->(Publisher,impl Fn()->Option<String>+use<>) {
+        let (tx,inputs)=mpsc::channel();
+        let (pipe,events)=self.subscription.channel();
+        self.worker=Some(Worker { tx,events,thread:None });
+        (pipe,move ||inputs.try_iter().find_map(|i|if let Input::Send(text,_)=i { Some(text) } else { None }))
+    }
+
     pub(crate) fn inject(&mut self,events:Vec<Event>) {
         let (tx,_)=mpsc::channel();
         let (pipe,rx)=self.subscription.channel();
@@ -198,25 +144,36 @@ impl Session {
 }
 
 #[test]
-fn hooks_and_session_start_are_not_replies() {
-    let p=Project::new(&std::env::temp_dir()).unwrap();
+fn native_hooks_never_end_a_turn_and_their_reason_stays_readable() {
+    let mut p=Project::new(&std::env::temp_dir()).unwrap();
+    p.access=Access::Full;
     let (out,rx)=Subscription::default().channel();
-    let mut turn=Turn { busy:true,project:Some(p.clone()),..Default::default() };
-    let init=|id:&str|Json::parse(&format!(r#"{{"type":"system","subtype":"init","session_id":"{id}","tools":["Read","Glob","Grep"]}}"#)).unwrap();
-    assert!(turn.line(&init("wrong"),&out).is_err());
-    turn.line(&init(&p.id),&out).unwrap();
-    for name in ["SessionStart","Stop","SessionEnd","Notification","PermissionRequest"] {
-        let line=format!(r#"{{"type":"system","subtype":"hook_response","hook_event":"{name}","outcome":"success"}}"#);
-        turn.line(&Json::parse(&line).unwrap(),&out).unwrap();
-    }
-    assert!(rx.try_recv().is_err() && turn.busy);
-    let failed=Json::parse(r#"{"type":"system","subtype":"hook_response","outcome":"error","hook_event":"PreToolUse"}"#).unwrap();
-    assert!(turn.line(&failed,&out).is_err());
-    assert!(rx.try_recv().is_err());
+    let mut turn=Turn { busy:true,project:Some(p),..Default::default() };
+    for raw in [
+        r#"{"type":"system","subtype":"hook_response","hook_event":"SessionStart","outcome":"success"}"#,
+        r#"{"type":"system","subtype":"hook_response","hook_event":"PostToolUse","outcome":"error","exit_code":1,"stderr":"脚本报错"}"#,
+        r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a","name":"Bash","input":{"command":"make deploy"}}]}}"#,
+        r#"{"type":"system","subtype":"hook_response","outcome":"blocked","hook_event":"PreToolUse","exit_code":2,"stderr":"不允许"}"#,
+        r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a","is_error":true,"content":"PreToolUse:Bash hook error: 不允许直接部署"}]}}"#,
+    ] { turn.line(&Json::parse(raw).unwrap(),&out).unwrap(); }
+    assert!(turn.busy && turn.tools.is_empty());
+    assert!(turn.actions.last().unwrap().contains("不允许直接部署"));
+    let ops=rx.try_iter().filter_map(|e|if let Event::Tool(op)=e { Some(op.state) } else { None }).collect::<Vec<_>>();
+    assert_eq!(ops,[State::Running,State::Failed]);
 }
 
 #[test]
-#[ignore="真实 Claude，仅读取专用样本，核对钩子、会话休眠与恢复"]
+fn every_native_tool_gets_a_readable_title() {
+    for (tool,input,title) in [
+        ("Read",r#"{"file_path":"C:/a/b.rs"}"#,"读取文件 · b.rs"),("Skill",r#"{"skill":"doctor"}"#,"使用技能 · doctor"),
+        ("PowerShell",r#"{"command":"Get-Date"}"#,"运行命令 · Get-Date"),("mcp__studio__run_code",r#"{"path":"game"}"#,"studio · run_code · game"),
+        ("EnterPlanMode","{}","先做计划"),("Whatever","{}","Whatever"),("Whatever",r#"{"description":"做点事"}"#,"Whatever · 做点事"),
+        ("AskUserQuestion",r#"{"questions":[{"question":"用哪个？"}]}"#,"提问 · 用哪个？"),
+    ] { assert_eq!(describe(tool,&Json::parse(input).unwrap()).0,title); }
+}
+
+#[test]
+#[ignore="真实 Claude，仅读取专用样本，核对会话休眠与恢复"]
 fn live_claude_project() {
     let dir=std::path::PathBuf::from(std::env::var_os("DECKLINE_CLAUDE_FIXTURE").unwrap());
     assert!(std::fs::read_to_string(dir.join("proof.txt")).unwrap().contains("CEDAR-473"));
@@ -248,15 +205,6 @@ fn live_claude_project() {
         assert!(session.asleep() && session.next().is_err());
     }
     session.shutdown();
-    let hooks=std::fs::read_to_string(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
-        .join("Deckline/Workbench/Claude").join(format!("{}.hooks",project.id))).unwrap();
-    println!("{hooks}");
-    for event in ["SessionStart","UserPromptSubmit","Stop","SessionEnd"] {
-        assert_eq!(hooks.lines().filter(|s|s.trim()==event).count(),2,"{event}");
-    }
-    for name in ["Read","Glob","Grep"] {
-        assert!(hooks.contains(&format!("PreToolUse {name}")) && !hooks.contains("PostToolUse"));
-    }
     assert!(tools.len()>=3);
 }
 
@@ -423,10 +371,8 @@ fn native_agent_receipts_and_results_keep_the_requested_scope() {
         let mut t=Turn { project:Some(p.clone()),busy:true,..Default::default() };
         let init=format!(r#"{{"type":"system","subtype":"init","session_id":"{}","permissionMode":"bypassPermissions","tools":["Read","Glob","Grep","Write","Edit","Bash","WebFetch","WebSearch","{name}"]}}"#,p.id);
         t.line(&Json::parse(&init).unwrap(),&tx).unwrap();
-        assert!(t.line(&Json::parse(&init.replace(name,"Unexpected")).unwrap(),&tx).is_err());
         let tool=format!(r#"{{"type":"tool_use","name":"{name}","id":"child","input":{{"subagent_type":"explore","description":"查找调用方","prompt":"检查引用"}}}}"#);
         let tool=Json::parse(&tool).unwrap();
-        assert!(approval::supported(&p.dir,name,tool.get("input")));
         t.tool(&tool,&tx).unwrap();
         t.tool(&Json::parse(r#"{"type":"tool_result","tool_use_id":"child","content":[{"text":"找到三处"}]}"#).unwrap(),&tx).unwrap();
         let ops=rx.try_iter().filter_map(|e|if let Event::Tool(op)=e { Some(op) } else { None }).collect::<Vec<_>>();
@@ -436,8 +382,6 @@ fn native_agent_receipts_and_results_keep_the_requested_scope() {
         let details=h.outputs[&0].load().unwrap();
         for expected in ["检查引用","找到三处"] { assert!(details.iter().any(|r|r.text==expected)); }
         assert!(h.agents.is_empty());
-        t.project.as_mut().unwrap().access=Access::Read;
-        assert!(t.tool(&tool,&tx).is_err());
     }
 }
 
@@ -461,6 +405,21 @@ fn context_is_reported_while_running_and_usage_survives_failure() {
 }
 
 #[test]
+fn catalog_uses_actual_opus_versions_and_separate_levels() {
+    let j=Json::parse(r#"{"model":"opus","modelSettings":{"claude-opus-5-5":{"effortLevel":"xhigh"}}}"#).unwrap();
+    let data=r#"{"models":[{"value":"opus","resolvedModel":"claude-opus-5-6","displayName":"Opus 5.6","supportedEffortLevels":["low","xhigh","max"]},{"value":"claude-opus-5-5","displayName":"Opus 5.5","supportedEffortLevels":["low","xhigh"]},{"value":"claude-opus-4-6","supportedEffortLevels":["high","max"]},{"value":"--bad","supportedEffortLevels":["high"]},{"value":"haiku","supportsEffort":false}]}"#;
+    let models=catalog(&Json::parse(data).unwrap(),&j);
+    assert_eq!(models.len(),4);
+    assert_eq!(models[0].name,"Opus 5.6");
+    assert_eq!(models[0].default,"");
+    assert_eq!(models[1].default,"xhigh");
+    assert_eq!(models[2].efforts,["high","max"]);
+    assert_eq!(models[3].efforts,[""]);
+    assert!(known_model(&models[1].id));
+    assert!(!known_model("--bad"));
+}
+
+#[test]
 fn user_defaults_only_take_safe_model_and_known_effort() {
     let pick=|s:&str|user_defaults(&Json::parse(s).unwrap());
     assert_eq!(pick(r#"{"model":"opus","effortLevel":"xhigh"}"#),Settings { model:"opus".into(),effort:"xhigh".into() });
@@ -474,7 +433,7 @@ fn user_defaults_only_take_safe_model_and_known_effort() {
 // 开启 --replay-user-messages 后按编号回显，据此确认接收；两种情况都在同一个界面回合里收尾。
 #[test]
 fn running_steers_are_confirmed_by_their_echo_and_never_end_the_turn_early() {
-    let command=command("claude.exe".into(),None,&Checks::default(),&Settings::default()).unwrap();
+    let command=command("claude.exe".into(),None,&Settings::default()).unwrap();
     assert!(command.get_args().any(|x|x=="--replay-user-messages"));
     let line=steer_message("补一句","u-1");
     assert_eq!(Json::parse(&line).unwrap().get("uuid").str(),Some("u-1"));
@@ -510,10 +469,10 @@ fn running_steers_are_confirmed_by_their_echo_and_never_end_the_turn_early() {
 // 规则 15：顺便问用的 Claude 临时通道零工具、不持久化、没有派单管道；启动回执里出现任何工具或 MCP 都断开。
 #[test]
 fn btw_temporary_channel_is_tool_free_and_has_no_dispatch_pipe() {
-    let mut cmd=command("claude.exe".into(),None,&Checks::default(),&Settings::default()).unwrap();
+    let mut cmd=command("claude.exe".into(),None,&Settings::default()).unwrap();
     crate::dispatch::Endpoint::configure(&mut cmd,None);
     let args=cmd.get_args().map(|x|x.to_str().unwrap()).collect::<Vec<_>>();
-    assert!(args.windows(3).any(|v|v==["--safe-mode","--tools",""]));
+    assert!(args.contains(&"--safe-mode") && args.windows(2).any(|v|v==["--tools",""]));
     assert!(args.contains(&"--no-session-persistence") && args.contains(&"--strict-mcp-config"));
     assert!(cmd.get_envs().all(|(k,v)|!k.to_str().unwrap().starts_with("DECKLINE_") || v.is_none()),"没有派单管道");
     assert!(Session::new(Default::default()).dispatch.is_none());
@@ -541,15 +500,15 @@ fn temporary_channel_confirms_no_tools_and_no_mcp_before_the_first_question() {
         let (tx,rx)=mpsc::channel();
         let (write,written)=mpsc::channel::<String>();
         let (out,events)=Subscription::default().channel();
-        let callback=tx.clone();
-        let worker=thread::spawn(move ||pump(rx,&write,&out,None,Arc::new(Checks::default()),callback));
+        // 非法回执会立即关闭通道。先排好同一组输入，再按顺序回放，避免测试线程向已关闭的通道继续写入。
         tx.send(Input::Send("问题正文".into(),"问题".into())).unwrap();
-        let first=[0;3].map(|_|written.recv_timeout(Duration::from_secs(2)).unwrap());
-        assert!(first[..2].iter().all(|l|l.contains("control_request")) && first[2]==GATE_PROBE && first.iter().all(|l|!l.contains("问题正文")),"先核对，问题暂不写入");
         for l in lines { tx.send(Input::Line(Ok((*l).into()))).unwrap(); }
-        let sent=written.recv_timeout(Duration::from_millis(300)).ok();
-        let _=tx.send(Input::Close);
-        let result=worker.join().unwrap();
+        tx.send(Input::Close).unwrap();
+        let result={ drop(tx); pump(rx,&write,&out,None) };
+        let first=[0;3].map(|_|written.try_recv().unwrap());
+        assert_eq!(first,[GATE_MCP,GATE_TOOLS,GATE_PROBE],"只能先发出两个控制请求和本地探针");
+        let sent=written.try_recv().ok();
+        assert!(written.try_recv().is_err(),"最多发出一次正文");
         let events=events.try_iter().collect::<Vec<_>>();
         // 核对期间探针的合成回复与结果不转给界面；只有通过时才报「已确认」。
         assert!(events.iter().all(|e|matches!(e,Event::Inspected)),"核对期间没有其他事件");
@@ -558,8 +517,10 @@ fn temporary_channel_confirms_no_tools_and_no_mcp_before_the_first_question() {
     };
     let (sent,ok)=run(&[free_mcp,free_ctx,init_free,synthetic,result]);
     assert!(sent.is_some_and(|l|l.contains("问题正文")) && ok.is_ok(),"四项都确认后才发出");
-    let (sent,_)=run(&[free_mcp,free_ctx,init_free]);
-    assert!(sent.is_none(),"探针尚未结束：继续等，不发");
+    for partial in [&[][..],&[free_mcp,free_ctx,init_free][..],&[free_mcp,init_free,result][..],&[free_ctx,init_free,result][..]] {
+        let (sent,ok)=run(partial);
+        assert!(sent.is_none() && ok.is_ok(),"核对未完成，等到关闭也不能发");
+    }
     let (sent,ok)=run(&[free_mcp,tool_ctx,init_free,result]);
     assert!(sent.is_none() && ok==Err(GATE_REFUSED),"有系统工具：不发出并断开");
     let (sent,ok)=run(&[busy_mcp,free_ctx,init_free,result]);

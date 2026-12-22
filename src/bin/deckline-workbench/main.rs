@@ -119,7 +119,7 @@ fn reopen_after_frame_destroyed_waits_for_non_inheritable_lock() {
 
 fn main() {
     // 旧钩子仍可能指向工作台。继承原标准流，执行逻辑和退出码都由同目录的 Host 提供。
-    if std::env::args_os().nth(1).is_some_and(|a|a=="--dispatch" || a=="--gemini-hook" || a=="--claude-hook") {
+    if std::env::args_os().nth(1).is_some_and(|a|a=="--dispatch" || a=="--gemini-hook") {
         use std::os::windows::process::CommandExt;
         let status=std::env::current_exe().and_then(|exe|std::process::Command::new(exe.with_file_name("deckline-host.exe"))
             .args(std::env::args_os().skip(1)).creation_flags(0x08000000).status());
@@ -129,6 +129,7 @@ fn main() {
     if let Some(root)=std::env::var_os("DECKLINE_DATA_DIR").map(std::path::PathBuf::from).filter(|p|p.is_absolute()) {
         unsafe { std::env::set_var("LOCALAPPDATA",root); }
     }
+    fault::install("workbench");
     let _instance=match instance() {
         Ok(Some(lock))=>lock,
         Ok(None)=>return,

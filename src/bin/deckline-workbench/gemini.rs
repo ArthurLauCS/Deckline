@@ -6,6 +6,8 @@ mod archive;
 #[cfg(test)]
 pub use archive::display_note;
 pub(crate) mod gate;
+#[allow(unused_imports)]
+pub use archive::{hold,fill};
 pub use gate::Access;
 pub(crate) mod acp;
 use crate::codex::usage::{Model,Settings};
@@ -42,6 +44,7 @@ enum Update {
 
 #[derive(Default)]
 pub struct Session {
+    pub profile:crate::profile::Profile,
     dispatch:Option<crate::dispatch::Endpoint>,
     native:acp::Native,
     guard_id:String,
@@ -104,6 +107,13 @@ impl Session {
     /// 各轮问答原文（没有服务编号的本地问答按它算固定的本地编号）。
     pub fn texts(&self)->impl Iterator<Item=(&str,&str)> { self.turns.iter().map(|(q,a,_)|(q.as_str(),a.as_str())) }
     pub fn usage(&self)->(usize,usize) { (self.turns.len(),self.turns.iter().map(|(_,_,calls)|calls.len()).sum()) }
+
+    /// 在 CLI 里新建的会话接到这条聊天上。
+    pub(crate) fn adopt(&mut self,id:&str,dir:&Path) { if self.link.id.is_empty() { self.link=Link { id:id.into(),tree:crate::projects::key(dir) }; } }
+
+    pub(crate) fn import_cli(&mut self,turns:Vec<(String,String)>) {
+        for (question,answer) in turns { self.append(question,answer,Vec::new()); }
+    }
 
     fn append(&mut self,q:String,a:String,tools:Vec<Tool>) {
         if !self.encoded.is_empty() { self.encoded.push(','); }
@@ -252,7 +262,8 @@ impl Session {
 impl Drop for Session { fn drop(&mut self) { self.stop(); } }
 
 fn valid_model(id:&str)->bool {
-    id.starts_with("gemini-") && !id.contains("orchestrator") && id.bytes().all(|b|b.is_ascii_alphanumeric() || matches!(b,b'-'|b'.'|b'_'))
+    (id.starts_with("gemini-") || id.starts_with("claude-")) && id.len()<=128 &&
+        id.bytes().all(|b|b.is_ascii_alphanumeric() || matches!(b,b'-'|b'.'|b'_'))
 }
 
 fn valid_level(value:&str)->bool { !value.is_empty() && value.bytes().all(|b|b.is_ascii_alphanumeric() || b==b'-') }

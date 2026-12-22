@@ -80,25 +80,6 @@ fn stale_or_repeated_choices_cannot_grant_permission() {
 }
 
 #[test]
-fn stop_or_withdrawal_discards_late_success_from_guard() {
-    for cancel in [None,Some("ticket")] {
-        let (write,lines)=mpsc::channel();
-        let (out,_events)=Subscription::default().channel();
-        let (tool,ask)=call("Bash",r#"{"command":"pwd"}"#);
-        let mut turn=review();
-        turn.tool(&tool,&out).unwrap();
-        turn.ask(&ask,&write,&out).unwrap();
-        let r=turn.pending[0].request.clone();
-        assert_eq!(turn.command_to_check(&r.key()).as_deref(),Some("pwd"));
-        assert!(turn.command_to_check(&r.key()).is_none());
-        turn.answer(&r.key(),Reply::Accept,&write,&out).unwrap();
-        turn.cancel(cancel,&out);
-        turn.checked(&r.key(),Ok(()),&write,&out).unwrap();
-        assert!(lines.try_recv().is_err());
-    }
-}
-
-#[test]
 fn late_prompt_after_stop_gets_a_denial_without_disconnect() {
     let (write,lines)=mpsc::channel();
     let (out,events)=Subscription::default().channel();
@@ -111,46 +92,57 @@ fn late_prompt_after_stop_gets_a_denial_without_disconnect() {
 }
 
 #[test]
-fn different_commands_or_unpreviewed_options_cannot_be_approved() {
-    let (write,lines)=mpsc::channel();
-    let (out,_events)=Subscription::default().channel();
-    for input in [r#"{"command":"echo other"}"#,r#"{"command":"pwd","run_in_background":true}"#,r#"{"command":"pwd","extra":1}"#] {
+fn stop_or_withdrawal_drops_the_prompt() {
+    for cancel in [None,Some("ticket")] {
+        let (write,lines)=mpsc::channel();
+        let (out,_events)=Subscription::default().channel();
+        let (tool,ask)=call("Bash",r#"{"command":"pwd"}"#);
         let mut turn=review();
-        let (tool,_)=call("Bash",r#"{"command":"pwd"}"#);
-        let (_,ask)=call("Bash",input);
         turn.tool(&tool,&out).unwrap();
         turn.ask(&ask,&write,&out).unwrap();
-        assert!(turn.pending.is_empty());
-        assert!(lines.try_recv().unwrap().contains("\"deny\""));
+        let key=turn.pending[0].request.key();
+        turn.cancel(cancel,&out);
+        turn.answer(&key,Reply::Accept,&write,&out).unwrap();
+        assert!(lines.try_recv().is_err());
     }
 }
 
+// 任何工具都能确认，参数原样交回；子代理的操作没有先报出来也一样。
 #[test]
-fn changed_file_invalidates_the_original_click_and_keeps_reply_clean() {
+fn unknown_tools_can_be_approved_with_their_exact_input() {
     let (write,lines)=mpsc::channel();
     let (out,events)=Subscription::default().channel();
     let mut turn=review();
-    let p=turn.project.as_ref().unwrap();
-    let path=p.dir.join(format!("deckline-{}.txt",p.id));
-    fs::File::create_new(&path).unwrap().write_all(b"before").unwrap();
-    let input=format!(r#"{{"file_path":{},"old_string":"before","new_string":"after"}}"#,quote(path.to_str().unwrap()));
-    let (tool,ask)=call("Edit",&input);
-    turn.tool(&tool,&out).unwrap();
+    let input=r#"{"path":"game","options":{"deep":true,"ids":[1,2.5]},"none":null}"#;
+    let (_,ask)=call("mcp__studio__run",input);
     turn.ask(&ask,&write,&out).unwrap();
-    let request=turn.pending[0].request.clone();
-    fs::write(&path,"someone else").unwrap();
+    let Ok(Event::Request(request,h))=events.try_recv() else { panic!() };
+    assert!(h.0.iter().any(|p|matches!(p,crate::protocol::Part::Line(_,s) if s=="game")));
     turn.answer(&request.key(),Reply::Accept,&write,&out).unwrap();
-    let text=fs::read_to_string(&path).unwrap();
-    fs::remove_file(path).unwrap();
-    assert_eq!(text,"someone else");
-    assert!(lines.try_recv().unwrap().contains("\"deny\""));
-    assert!(!events.try_iter().any(|e|matches!(e,Event::Text(_))));
+    let reply=Json::parse(&lines.try_recv().unwrap()).unwrap();
+    let body=reply.get("response").get("response");
+    assert_eq!(body.get("behavior").str(),Some("allow"));
+    assert_eq!(body.get("updatedInput"),&Json::parse(input).unwrap());
+    // 不认识的请求如实回绝，不断开会话。
+    turn.ask(&Json::parse(r#"{"type":"control_request","request_id":"r","request":{"subtype":"elicitation"}}"#).unwrap(),&write,&out).unwrap();
+    assert!(lines.try_recv().unwrap().contains(r#""subtype":"error""#));
 }
 
 #[test]
-fn explicit_null_does_not_turn_an_allow_into_a_denial() {
-    let input=Json::parse(r#"{"command":"pwd","timeout":null}"#).unwrap();
-    if supported(Path::new("."),"Bash",&input) {
-        assert!(allow("a",&input).contains("\"allow\""));
-    }
+fn questions_from_claude_use_the_answer_panel() {
+    let (write,lines)=mpsc::channel();
+    let (out,events)=Subscription::default().channel();
+    let mut turn=review();
+    turn.project.as_mut().unwrap().access=Access::Full;
+    let (tool,ask)=call("AskUserQuestion",r#"{"questions":[{"question":"用哪个库？","header":"库","multiSelect":false,"options":[{"label":"甲","description":"快"},{"label":"乙","description":"小"}]}]}"#);
+    turn.tool(&tool,&out).unwrap();
+    turn.ask(&ask,&write,&out).unwrap();
+    let request=events.try_iter().find_map(|e|if let Event::Request(r,_)=e { Some(r) } else { None }).unwrap();
+    let RequestKind::Ask { questions,blocking:true }=&request.kind else { panic!() };
+    assert!(questions[0].title=="库" && questions[0].options[1]==("乙".into(),"小".into()) && questions[0].custom);
+    turn.answer(&request.key(),Reply::Answer(vec!["乙".into()]),&write,&out).unwrap();
+    let reply=Json::parse(&lines.try_recv().unwrap()).unwrap();
+    let input=reply.get("response").get("response").get("updatedInput");
+    assert_eq!(input.get("answers").get("用哪个库？").str(),Some("乙"));
+    assert_eq!(input.get("questions").arr().len(),1);
 }

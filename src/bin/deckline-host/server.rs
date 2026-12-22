@@ -2,6 +2,10 @@
 use crate::{codex::{self,Access,Event},claude,dispatch,gemini,guard,journal::{Frame,Journal,packet},json::Json,language::tr,transport::Pipe,wire::*};
 use std::{collections::HashMap,sync::{Arc,mpsc,atomic::Ordering},time::{Instant,Duration},thread,path::Path};
 
+pub(crate) fn host_caps()->u64 {
+    caps::ALL|caps::STEER|caps::BUILD|(caps::current_build()<<caps::BUILD_SHIFT)
+}
+
 type Out=mpsc::SyncSender<Frame>;
 enum Input { Online(Out,u32),Command(Command),Offline,Models(u64,Event) }
 
@@ -38,6 +42,7 @@ impl Model {
 
 #[derive(Default)]
 struct Lane {
+    approvals:HashMap<u64,guard::Scope>,
     proof:Option<crate::receipt::Proof>,service:String,agent:String,
     receipts:HashMap<u64,Journal>,turns:std::collections::HashSet<u64>,
     log:Journal,model:Option<Model>,guard:Option<guard::Session>,dispatch:Option<dispatch::Turn>,
@@ -47,6 +52,8 @@ struct Lane {
     pane:u64,title:String,dir:std::path::PathBuf,pid:u32,reading:bool,inspecting:bool,
     /// 规则 28：发起这一轮的稳定工作区身份。旧工作台不带时为空，只按实际目录核对。
     space:String,
+    /// 最近一次完整交给队长的分工说明和此后的轮数。每十轮重新给一次，压缩上下文后也不会丢。
+    guide:(String,usize),
 }
 impl Lane {
     fn busy(&self)->bool {
@@ -120,8 +127,13 @@ impl Host {
     fn start(&mut self,id:u64,turn:u64,mut s:Start)->Result<(),String> {
         // 规则 27：本机 Codex 规则放行的常规命令照常发送，界面另行提示；高危 Git 仍由受守卫进程逐条确认。
         self.open_turn(id,turn);
+        if self.lanes.get(&id).is_some_and(|l|l.model.is_some() && !l.dir.as_os_str().is_empty()
+            && crate::projects::key(&l.dir)!=crate::projects::key(&s.dir)) {
+            return Err(tr("会话工作目录已变化，未发送，请重新打开目标工作树","Session directory changed. Open the target worktree again.").into())
+        }
         if s.agent=="Codex" { self.connect(id,&s.dir); }
         let lane=self.lanes.get_mut(&id).unwrap();
+        lane.approvals.clear();
         lane.started=Some(Instant::now());
         lane.steering=None;
         lane.dir=s.dir.clone();
@@ -138,12 +150,13 @@ impl Host {
         let mut guard_id=s.id.clone();
         match s.agent.as_str() {
             "Claude"=>{
-                let same=matches!(&lane.model,Some(Model::Claude(c)) if c.project.as_ref().map_or(s.temporary,|p|p.id==s.id && p.access==s.access));
+                let same=matches!(&lane.model,Some(Model::Claude(c)) if c.project.as_ref().map_or(s.temporary,|p|p.id==s.id && p.dir==s.dir && p.access==s.access && p.profile.hide==s.profile.hide));
                 if !same {
                     let mut session=claude::Session::new(Default::default());
                     if !s.temporary {
                         let mut p=claude::project::Project::reopen(&s.dir,&s.id,s.access).ok_or(tr("无法接回 Claude 项目会话","Cannot reopen the Claude project session"))?;
                         p.resume=s.resume;
+                        p.profile=s.profile.clone();
                         session.project=Some(p);
                     }
                     lane.model=Some(Model::Claude(session));
@@ -153,10 +166,15 @@ impl Host {
                 let mut g=Json::parse(&s.archive).and_then(|v|gemini::Session::load(&v)).ok_or(tr("无法读取 Gemini 会话记录","Cannot load the Gemini session"))?;
                 // 规则 28：启动帧给出的编号与存档里的 Gemini 编号必须一致（新会话两者都为空），不一致就不接手，防止接错会话。
                 // 带工作区身份的新启动记录必须双向一致：启动编号为空而内层已有编号，同样拒收，不当通配。
+                let access=match g.access() { gemini::Access::Read=>Access::Read,gemini::Access::Review=>Access::Review,gemini::Access::Full=>Access::Full };
+                if access!=s.access {
+                    return Err(tr("Gemini 权限与存档不一致，未发送","Gemini access does not match its archive. Not sent.").into())
+                }
                 if !gemini_ids_agree(&s.id,g.id(),!lane.space.is_empty()) {
                     return Err(tr("Gemini 会话编号与存档不一致，未发送","The Gemini session id does not match its archive. Not sent.").into())
                 }
                 guard_id=g.prepare_guard().into();
+                g.profile=s.profile.clone();
                 // 规则 28：运行中就用 Gemini 自己的服务编号，接回时与后台保存的成员编号一致；新会话为空，按通配处理。
                 lane.service=g.id().to_owned();
                 lane.model=Some(Model::Gemini(g));
@@ -167,11 +185,16 @@ impl Host {
             },
             _=>return Err(tr("无法识别模型服务","Unknown model provider").into()),
         }
-        if s.dispatch && !s.temporary {
+        // 客户端自带的指令原样送出，后面不能跟任何说明。
+        if s.dispatch && s.profile.team && !s.temporary && !crate::profile::native_command(&s.prompt.text) {
+            let same=lane.guide.0==s.profile.guide;
+            let guide=if same && !lane.guide.1.is_multiple_of(10) { "沿用这条会话已给出的团队约定和流程。" } else { &s.profile.guide };
+            lane.guide.1=if same { lane.guide.1+1 } else { 1 };
             let endpoint=if s.access==Access::Read { None } else { match &mut lane.model {
                 Some(Model::Claude(c))=>c.dispatch_endpoint(),Some(Model::Gemini(g))=>g.dispatch_endpoint(),_=>None
             }};
-            lane.dispatch=dispatch::Turn::begin(&mut s.prompt.text,&s.dir,endpoint);
+            lane.dispatch=dispatch::Turn::begin(&mut s.prompt.text,&s.dir,endpoint,guide);
+            lane.guide.0=std::mem::take(&mut s.profile.guide);
             if lane.dispatch.as_ref().is_some_and(|t|t.continuation) && !s.previous.is_empty() {
                 s.prompt.text.push_str(&format!("\n上次任务号 {}，同任务续问时可用 follow。",s.previous));
             }
@@ -183,7 +206,7 @@ impl Host {
         match lane.model.as_mut() {
             Some(Model::Claude(c))=>c.submit_with_settings(s.prompt.text,&s.summary,s.settings)?,
             Some(Model::Gemini(g))=>g.submit_message(&s.dir,s.prompt.text,&s.summary,s.settings,s.prompt.images).map_err(String::from)?,
-            Some(Model::Codex(c)) if c.send(s.prompt,s.temporary,s.access,s.settings)=>{},
+            Some(Model::Codex(c)) if c.hide_skills(s.profile.codex_skills()) && c.send(s.prompt,s.temporary,s.access,s.settings)=>{},
             _=>return Err(tr("后台连接已断开","Backend disconnected").into()),
         }
         self.emit(id,Data::Begin(s.summary,images));
@@ -222,7 +245,7 @@ impl Host {
             }
         }
         // 先报能力位再报接回结果：工作台据此识别新旧后台，旧后台不发这一帧。
-        self.notify(0,0,Data::Caps(caps::ALL|caps::STEER));
+        self.notify(0,0,Data::Caps(host_caps()));
         self.notify(0,0,Data::Attached(format!("[{}]",jobs.join(","))));
         for cursor in cursors {
             let Cursor {session_id:id,turn_id:turn,last_seq,pane}=cursor;
@@ -299,12 +322,16 @@ impl Host {
                     Action::Stop if l.log.running && !l.log.stopping=>{ l.stop(); self.emit(id,Data::Stopping); }
                     Action::Decide(key,reply)=>{
                         if !l.log.decide(&key,&reply) { return }
+                        let scope=l.approvals.remove(&key.id);
+                        let changed=matches!(reply,codex::Reply::Accept) && scope.as_ref()!=Some(&guard::Scope::capture(&l.dir));
+                        let reply=if changed { codex::Reply::Decline } else { reply };
                         let sent=match &l.model {
                             Some(Model::Claude(c))=>c.reply(key.clone(),reply),Some(Model::Gemini(c))=>c.reply(key.clone(),reply),
                             Some(Model::Codex(c))=>c.reply(key.clone(),reply),None=>false,
                         };
-                        if sent { self.emit(id,Data::Event(Event::Resolved(key))); }
-                        else { l.stop(); self.emit(id,Data::Stopping); }
+                        if !sent { l.stop(); self.emit(id,Data::Stopping); return }
+                        if changed { self.emit(id,Data::Event(Event::Activity("未执行。仓库、分支或远端配置已变化，请重新核对目标".into()))); }
+                        self.emit(id,Data::Event(Event::Resolved(key)));
                     }
                     // 规则 13：Claude 在运行中追加不中断，回执由 Claude 回显后报回，与 Codex 共用同一套确认。
                     Action::Steer(p) if l.log.running && l.steering.is_none() && matches!(l.model,Some(Model::Claude(_)))=>{
@@ -348,10 +375,12 @@ impl Host {
             // 模型自带的耗时优先，其他模型以后台实际收到终态的时间为准。
             Event::Duration(_)=>l.started=None,
             Event::Ready{id:key,..} if l.guard.is_none()=>if let Some(g)=l.publish(self.frame,"Codex",key) { self.emit(id,g); },
+            Event::Resolved(k)=>{ l.approvals.remove(&k.id); }
             Event::Steered(turn,ok) if *turn==l.log.turn=>{
                 if let Some(prompt)=l.steering.take() && *ok { self.emit(id,Data::Steering(prompt.text,prompt.images)); }
             }
             Event::Request(r,_)=>{
+                if matches!(r.kind,codex::RequestKind::Approval { .. }) { l.approvals.insert(r.id,guard::Scope::capture(&l.dir)); }
                 let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
                 self.emit(id,Data::Deadline(r.id,now+3600));
             }
@@ -480,7 +509,7 @@ mod tests {
         let cursor=|session_id,turn_id|Cursor {session_id,turn_id,last_seq:0,pane:0};
         h.attach("live".into(),1,vec![cursor(8,20),cursor(4,7)]);
         // 新后台在接回结果之前报能力位。
-        assert!(matches!(Packet::decode(&rx.try_recv().unwrap()).unwrap().data,Data::Caps(c) if c==caps::ALL|caps::STEER));
+        assert!(matches!(Packet::decode(&rx.try_recv().unwrap()).unwrap().data,Data::Caps(c) if c==host_caps()));
         let first=Packet::decode(&rx.try_recv().unwrap()).unwrap();
         assert!(matches!(first.data,Data::Attached(s) if s==format!("[{valid}]")));
         assert!(matches!(Packet::decode(&rx.try_recv().unwrap()).unwrap().data,Data::Missing));
@@ -576,7 +605,7 @@ mod tests {
     fn a_refused_start_reports_failure_on_its_own_turn() {
         let start=|archive:&str,id:&str|Start { agent:"Gemini".into(),dir:std::env::temp_dir(),id:id.into(),resume:false,temporary:false,access:Access::Read,
             settings:None,archive:archive.into(),title:String::new(),pane:0,prompt:codex::Prompt { text:"q".into(),images:Vec::new() },summary:"q".into(),
-            dispatch:false,previous:String::new(),space:String::new() };
+            dispatch:false,previous:String::new(),space:String::new(),profile:Default::default() };
         let mut h=host();
         let (out,rx)=mpsc::sync_channel(16);
         h.out=Some(out);
@@ -600,6 +629,11 @@ mod tests {
         let r=failed(&rx);
         assert!(r.contains("不一致") || r.contains("does not match"),"{r}");
         assert!(h.lanes[&4].receipts.contains_key(&3));
+        let bad=gemini::Session::with_access(gemini::Access::Full).save_with_budget(&mut [1024*1024;2]);
+        let mut state=host();
+        let mut req=start(&bad,"");
+        req.dir=std::env::temp_dir().join("deckline-permission-missing-test-only");
+        assert!(state.start(4,5,req).is_err_and(|s|s.contains("权限") || s.contains("access")));
     }
     // 规则 28：带工作区身份的新启动记录，启动编号与内层存档编号必须双向一致；单边为空不当通配。
     #[test]
@@ -620,7 +654,7 @@ mod tests {
         h.out=Some(out);
         let start=Start { agent:"Gemini".into(),dir:std::env::temp_dir(),id:String::new(),resume:false,temporary:false,access:Access::Read,
             settings:None,archive,title:String::new(),pane:0,prompt:codex::Prompt { text:"q".into(),images:Vec::new() },summary:"q".into(),
-            dispatch:false,previous:String::new(),space:r"c:\project\<general>".into() };
+            dispatch:false,previous:String::new(),space:r"c:\project\<general>".into(),profile:Default::default() };
         h.command(command(1,Action::Start(start)));
         let refused=rx.try_iter().map(|b|Packet::decode(&b).unwrap()).any(|p|matches!(p.data,Data::Event(Event::Failed(r)) if r.contains("不一致") || r.contains("does not match")));
         assert!(refused);

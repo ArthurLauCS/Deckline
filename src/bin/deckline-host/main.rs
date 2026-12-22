@@ -17,11 +17,10 @@ fn main() {
             if !dispatch::submit() { std::process::exit(2); }
             println!("{}",language::tr("工作台已收件。请结束本轮，结果由工作台送回。","Accepted. End this turn and wait for the result."));
         }
-        Some("--claude-hook")=>if !claude::project::hook() { std::process::exit(2); }
         Some("--gemini-hook")=>{
             let mut args=std::env::args().skip(2);
             gemini::gate::hook(&args.next().unwrap_or_default(),&args.next().unwrap_or_default());
         }
-        _=>server::run(),
+        _=>{ fault::install("host"); server::run(); }
     }
 }

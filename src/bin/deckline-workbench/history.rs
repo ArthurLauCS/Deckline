@@ -1494,7 +1494,7 @@ mod tests {
     #[test]
     fn reopened_codex_history_hides_workbench_rules_and_keeps_user_text() {
         let mut prompt="请 Claude 复核 main.rs".to_owned();
-        crate::dispatch::Turn::begin(&mut prompt,Path::new("."),None).unwrap();
+        crate::dispatch::Turn::begin(&mut prompt,Path::new("."),None,"").unwrap();
         let downstream=format!("检查接口\n\n〔来自 右栏 Gemini #3 的回复〕\n第一步完成{}",crate::relay_text::chain_first("Codex",7));
         let lines=[prompt,downstream,"用户自己写〔工作台 · 单跳派单〕也照常显示".into()].iter()
             .map(|t|format!("{{\"role\":\"user\",\"content\":{}}}",crate::json::quote(t))).collect::<Vec<_>>().join("\n");

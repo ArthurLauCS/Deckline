@@ -22,7 +22,7 @@ fn live_cold_configuration() {
         let (tx,rx)=mpsc::channel();
         let mut turn=Turn { tx,clicks:mpsc::channel().1,title:None,submitted:false,link:Default::default(),cancel:Default::default(),state:Default::default() };
         let choice=Session::direct().settings();
-        let mut pipe=Pipe::open(&dir.0,Access::Read,&gate::scope().unwrap(),None,false).unwrap();
+        let mut pipe=Pipe::open(&dir.0,Access::Read,&gate::scope().unwrap(),&Default::default(),None,false).unwrap();
         let session=turn.configure(&mut pipe,&dir.0,&choice,false).unwrap();
         assert!(!turn.submitted);
         let Update::Configured(link,actual)=rx.try_recv().unwrap() else { panic!("未收到配置回执") };
@@ -249,7 +249,7 @@ fn live_interrupted_permission() {
     let path=dir.join("sample.txt");
     std::fs::write(&path,"BLUE-986").unwrap();
     let scope=gate::scope().unwrap();
-    let pipe=Pipe::open(&dir,Access::Review,&scope,None,false).unwrap();
+    let pipe=Pipe::open(&dir,Access::Review,&scope,&Default::default(),None,false).unwrap();
     let handle=pipe.child.as_handle().try_clone_to_owned().unwrap();
     let mut s=Session::with_access(Access::Review);
     s.native.scope=scope;
@@ -318,7 +318,11 @@ fn live_interrupted_permission() {
 #[test]
 fn models_are_grouped_by_real_effort_and_agent() {
     let m=catalog("gemini-4-a-high\tA (High)\ngemini-4-a-low\tA (Low)\nclaude-b-low\tB\ngemini-pro-orchestrator\tC\ngemini-4-a-low\tA (Low)");
-    assert_eq!(m.len(),1);
+    assert_eq!(m.len(),3);
+    assert_eq!(m[1].id,"claude-b");
+    assert_eq!(m[1].efforts,["","low"]);
+    assert_eq!(m[2].id,"gemini-pro-orchestrator");
+    assert_eq!(m[2].efforts,[""]);
     assert_eq!(m[0].id,"gemini-4-a");
     assert_eq!(m[0].efforts,["","low","high"]);
     assert!(!m[0].text_only);

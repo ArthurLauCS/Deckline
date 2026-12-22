@@ -6,9 +6,6 @@ use crate::{protocol::Record,projects::key};
 use windows::Win32::System::Com::CoCreateGuid;
 use std::os::windows::fs::OpenOptionsExt;
 
-const EVENTS:[&str;10]=["SessionStart","UserPromptSubmit","PreToolUse","PostToolUse","PostToolUseFailure","Stop","StopFailure","SessionEnd","PermissionRequest","Notification"];
-const LOG_ONLY:[&str;2]=["PostToolUse","PostToolUseFailure"];
-
 #[derive(Clone,Debug)]
 pub struct Project {
     pub dir:PathBuf,
@@ -17,6 +14,7 @@ pub struct Project {
     pub updated:u64,
     pub resume:bool,
     pub access:Access,
+    pub profile:crate::profile::Profile,
     folder:PathBuf,
 }
 
@@ -40,7 +38,7 @@ impl Project {
     pub fn new(dir:&Path)->Option<Self> {
         let id=format!("{:?}",unsafe { CoCreateGuid() }.ok()?).to_ascii_lowercase();
         if !valid_id(&id) { return None }
-        Some(Self { dir:dir.into(),id,title:String::new(),updated:0,resume:false,access:Access::Read,folder:folder()? })
+        Some(Self { dir:dir.into(),id,title:String::new(),updated:0,resume:false,access:Access::Read,profile:Default::default(),folder:folder()? })
     }
     pub fn saved(&self)->bool {
         let Ok(file)=fs::File::open(self.file()) else { return false };
@@ -70,7 +68,7 @@ impl Project {
 
     pub fn reopen(dir:&Path,id:&str,access:Access)->Option<Self> {
         if !valid_id(id) { return None }
-        Some(Self { dir:dir.into(),id:id.into(),title:String::new(),updated:0,resume:true,access,folder:folder()? })
+        Some(Self { dir:dir.into(),id:id.into(),title:String::new(),updated:0,resume:true,access,profile:Default::default(),folder:folder()? })
     }
 
     pub fn save(&self,question:&str,answer:&str,actions:&[String],usage:Option<usage::Tokens>)->io::Result<()> {
@@ -123,7 +121,7 @@ impl Project {
             let Some(j)=Json::parse(&head) else { continue };
             if j.get("source").str()!=Some("deckline") || j.get("id").str()!=Some(id) || j.get("cwd").str()!=Some(&root) { continue }
             let title=j.get("title").str().unwrap_or("项目对话").to_owned();
-            list.push(Self { dir:dir.into(),id:id.into(),title,updated,resume:true,access:Access::Read,folder:base.into() });
+            list.push(Self { dir:dir.into(),id:id.into(),title,updated,resume:true,access:Access::Read,profile:Default::default(),folder:base.into() });
         }
         list.sort_by_key(|p|std::cmp::Reverse(p.updated));
         list
@@ -173,145 +171,39 @@ impl Project {
         Ok(())
     }
 
-    pub(super) fn configure(&self,cmd:&mut Command,checks:&Checks,exe:&Path)->Result<(),&'static str> {
+    /// 在终端里接着这条会话。
+    pub(crate) fn interactive(&self)->Result<Command,&'static str> {
+        let mut cmd=Command::new(claude_exe::find().ok_or("未找到 Claude Code")?);
+        crate::guard::plain(&mut cmd).map_err(|_|"无法隔离 Claude 命令入口")?;
+        self.configure(&mut cmd,true)?;
+        Ok(cmd)
+    }
+
+    /// 只指定会话编号、权限和要隐藏的技能。提示词、技能、指令、插件、MCP、钩子和记忆都用 Claude 自己的。
+    pub(super) fn configure(&self,cmd:&mut Command,interactive:bool)->Result<(),&'static str> {
         if !self.dir.is_dir() { return Err("项目目录已移动，请重新打开项目") }
-        let path=exe.to_str().filter(|s|!s.contains(['"','`','$','%','!'])).ok_or("工作台路径不支持钩子启动")?.replace('\\',"/");
-        let command=quote(&format!("\"{path}\" --claude-hook"));
-        let mut hooks=Vec::new();
-        for event in EVENTS {
-            let extra=if self.access==Access::Review && event=="PostToolUse" { checks.after_write()? } else { String::new() };
-            // 工具完成后的记录每次都要启动一次工作台，只记日志不拦截，省掉以免拖慢多工具的轮次。
-            if LOG_ONLY.contains(&event) {
-                if let Some(extra)=extra.strip_prefix(',') { hooks.push(format!(r#""{event}":[{extra}]"#)); }
-                continue
-            }
-            let timeout=if event=="PreToolUse" && self.access==Access::Full { 150 } else { 8 };
-            hooks.push(format!(r#""{event}":[{{"hooks":[{{"type":"command","command":{command},"timeout":{timeout}}}]}}{extra}]"#));
+        let mut settings=r#"{"attribution":{"commit":"","pr":"","sessionUrl":false}"#.to_owned();
+        if self.access==Access::Review { settings+=r#","permissions":{"ask":["Edit","Write","NotebookEdit","Bash","PowerShell"]}"#; }
+        if !self.profile.hide.is_empty() { settings+=&format!(r#","skillOverrides":{{{}}}"#,self.profile.claude_overrides()); }
+        settings.push('}');
+        match self.access {
+            Access::Full=>cmd.args(["--permission-mode","bypassPermissions"]),
+            Access::Review=>cmd.args(["--permission-mode","default"]),
+            Access::Read=>cmd.args(["--restricted","--tools","Read,Glob,Grep","--permission-mode","dontAsk","--permission-prompts","none"]),
+        };
+        if !interactive {
+            if self.access!=Access::Read { cmd.args(["--permission-prompts","host","--permission-prompt-tool","stdio"]); }
+            // 聊天按轮次收尾，后台任务稍后的输出没有归属的轮次，统一放到前台做完。终端里不受影响。
+            cmd.env("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS","1");
         }
-        let ask=if self.access==Access::Review { r#","permissions":{"ask":["Edit","Write","Bash","Agent"]}"# } else { "" };
-        let settings=format!(r#"{{"hooks":{{{}}},"attribution":{{"commit":"","pr":"","sessionUrl":false}},"autoMemoryEnabled":false{ask}}}"#,hooks.join(","));
-        if self.access!=Access::Full { cmd.arg("--restricted"); }
-        if self.access==Access::Full {
-            cmd.env("DECKLINE_CLAUDE_MODE","full").env("DECKLINE_GIT_AGENT","Claude").env_remove("CODEX_THREAD_ID").args(["--tools","Read,Glob,Grep,Edit,Write,Bash,WebFetch,WebSearch,Agent",
-                "--permission-mode","bypassPermissions","--permission-prompts","none"]);
-        } else if self.access==Access::Review {
-            cmd.env("DECKLINE_CLAUDE_MODE","review").args(["--tools","Read,Glob,Grep,Edit,Write,Bash,Agent",
-                "--permission-mode","default","--permission-prompts","host","--permission-prompt-tool","stdio"]);
-        } else {
-            cmd.env("DECKLINE_CLAUDE_MODE","read").args(["--tools","Read,Glob,Grep","--permission-mode","dontAsk","--permission-prompts","none"]);
-        }
-        let prompt=system_prompt(self.access);
-        cmd.current_dir(&self.dir).env("DECKLINE_CLAUDE_ID",&self.id).env("DECKLINE_CLAUDE_DIR",&self.dir)
-            .args(["--include-hook-events","--settings",&settings,if self.resume { "--resume" } else { "--session-id" },&self.id,
-                "--system-prompt",&prompt]);
+        cmd.current_dir(&self.dir).args(["--settings",&settings,if self.resume { "--resume" } else { "--session-id" },&self.id]);
         Ok(())
     }
-}
-
-/// 各权限的系统提示。规则 7：末尾接上简洁排版引导，权限说明本身不变。
-pub(super) fn system_prompt(access:Access)->String {
-    let base=match access {
-        Access::Full=>"你是 Deckline 里的项目助手。用简体中文回答。仅此会话可直接执行命令、联网和修改项目内外的文件。只执行用户要求的操作。",
-        Access::Review=>"你是 Deckline 里的项目助手。用简体中文回答。文件操作请用绝对路径。每次 Edit、Write、Bash 和 Agent 都要单独征得用户确认。命令在项目根目录执行，不要切换目录或启动后台任务。被拒绝后停止该项操作，不要换工具重试。",
-        Access::Read=>"你是 Deckline 里的项目只读助手。用简体中文回答。可以在当前工作目录内读文件、找文件和搜索文字。不能执行命令和修改文件。操作失败请如实说明。",
-    };
-    format!("{base}独立、协作及续聊遵守 H12，忽略默认署名提醒。提交沿用仓库格式，合并、MR/PR 标题、正文及推送选项只写改动。禁止联合署名（Co-Authored-By）、AI 协助或发起声明（Generated with Claude Code）、@他人、点名或指派评审人。发送前核对文案。{}",crate::protocol::STYLE_GUIDE)
-}
-
-pub(super) fn in_project(dir:&Path,tool:&str,input:&Json)->bool {
-    let path=match tool {
-        "Read"=>match input.get("file_path").str() { Some(p)=>p,None=>return false },
-        "Glob"|"Grep"=>input.get("path").str().unwrap_or("."),
-        _=>return false,
-    };
-    if tool=="Glob" {
-        let pattern=Path::new(input.get("pattern").str().unwrap_or(""));
-        if pattern.has_root() || pattern.components().any(|c|matches!(c,std::path::Component::ParentDir|std::path::Component::Prefix(_))) { return false }
-    }
-    let Ok(root)=dir.canonicalize() else { return false };
-    let target=dir.join(path);
-    // 允许项目内不存在的文件，由 Claude 正常报告读取失败。
-    let resolved=match target.canonicalize() {
-        Ok(p)=>p,
-        Err(e) if e.kind()==io::ErrorKind::NotFound=>{
-            let Some(parent)=target.parent().and_then(|p|p.canonicalize().ok()) else { return false };
-            parent
-        }
-        Err(_)=>return false,
-    };
-    resolved.starts_with(root)
-}
-
-// 这里只判操作权限。逐次确认在用户同意后检查命令，完整权限在工具执行前单独检查文案。
-fn gate(full:bool,ask:bool,allowed:bool,tool:&str,input:&Json,dir:&Path)->bool {
-    if full { allowed } else if ask { super::approval::supported(dir,tool,input) } else { in_project(dir,tool,input) }
-}
-
-pub fn hook()->bool {
-    let Ok(id)=std::env::var("DECKLINE_CLAUDE_ID") else { return false };
-    if !valid_id(&id) { return false }
-    let mut line=String::new();
-    if io::Read::read_to_string(&mut io::stdin(),&mut line).is_err() { return false }
-    let Some(j)=Json::parse(&line) else { return false };
-    if j.get("session_id").str()!=Some(&id) { return false }
-    let Some(event)=j.get("hook_event_name").str() else { return false };
-    if !EVENTS.contains(&event) { return false }
-    let tool=j.get("tool_name").str().unwrap_or("");
-    let mode=std::env::var("DECKLINE_CLAUDE_MODE");
-    let full=mode.as_deref()==Ok("full") && j.get("permission_mode").str()==Some("bypassPermissions");
-    let review=mode.as_deref()==Ok("review");
-    let ask=review && matches!(tool,"Agent"|"Task"|"Edit"|"Write"|"Bash");
-    let allowed=ask || full && matches!(tool,"Agent"|"Task"|"Edit"|"Write"|"Bash"|"WebFetch"|"WebSearch") || matches!(tool,"Read"|"Grep"|"Glob");
-    let mut permit=event!="PreToolUse" || std::env::var_os("DECKLINE_CLAUDE_DIR").is_some_and(|dir|gate(full,ask,allowed,tool,j.get("tool_input"),Path::new(&dir)));
-    if permit && event=="PreToolUse" && full && tool=="Bash" && let Err(reason)=Checks::load().message(line) {
-        eprintln!("{reason}");
-        permit=false;
-    }
-    let Some(base)=folder() else { return false };
-    let line=format!("{event} {}{}\n",if allowed { tool } else { "" },if permit { "" } else { " blocked" });
-    if fs::create_dir_all(&base).and_then(|_|OpenOptions::new().create(true).append(true).open(base.join(format!("{id}.hooks"))))
-        .and_then(|mut f|{
-            if f.metadata()?.len()>=256*1024 { f.set_len(0)?; }
-            f.write_all(line.as_bytes())
-        }).is_err() { return false }
-    if !permit { return false }
-    if event=="PreToolUse" && ask {
-        return io::stdout().write_all(br#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"Deckline"}}"#).is_ok()
-    }
-    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn project_only_accepts_local_read_operations() {
-        let root=std::env::current_dir().unwrap().join("src");
-        let allowed=|tool,s|in_project(&root,tool,&Json::parse(s).unwrap());
-        assert!(allowed("Read",r#"{"file_path":"model.rs"}"#));
-        assert!(allowed("Read",r#"{"file_path":"not-a-file.txt"}"#));
-        assert!(allowed("Grep",r#"{"pattern":"abc"}"#));
-        assert!(allowed("Glob",r#"{"pattern":"**/*.rs"}"#));
-        assert!(!allowed("Read",r#"{"file_path":"../Cargo.toml"}"#));
-        assert!(!allowed("Glob",r#"{"pattern":"../*.toml"}"#));
-        assert!(!allowed("Grep",r#"{"path":".."}"#));
-        assert!(!allowed("Bash","{}") && !allowed("Write","{}"));
-    }
-
-    // 规则 27：完整权限直接放行 Git 写命令，不再进入工作台 Git 确认；审批模式交给原生询问；只读不运行命令。
-    #[test]
-    fn full_access_skips_git_approval_and_review_still_asks() {
-        let dir=std::env::current_dir().unwrap();
-        for line in ["git push --force","git commit -am x","gh pr create","glab mr create","git reset --hard"] {
-            let input=Json::parse(&format!(r#"{{"command":{}}}"#,quote(line))).unwrap();
-            assert!(gate(true,false,true,"Bash",&input,&dir),"{line}");
-            assert!(gate(false,true,true,"Bash",&input,&dir),"{line}");
-            assert!(!gate(false,false,false,"Bash",&input,&dir),"{line}");
-        }
-        let hidden=Json::parse(r#"{"command":"git push","run_in_background":true}"#).unwrap();
-        assert!(!gate(false,true,true,"Bash",&hidden,&dir));
-    }
 
     #[test]
     fn project_journal_ignores_other_worktrees_and_recovers_complete_turns() {

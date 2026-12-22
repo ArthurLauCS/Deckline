@@ -1119,7 +1119,7 @@ fn dispatch_binary_starts_immediately_and_returns_only_after_the_owner_turn() {
         a.submit(a.hwnd);
         assert!(first().is_some());
         let mut text="请另外两位核对".into();
-        let order=Turn::begin(&mut text,&a.directory,Some(&endpoint)).unwrap();
+        let order=Turn::begin(&mut text,&a.directory,Some(&endpoint),"").unwrap();
         a.bind_dispatch(Some(order),0);
         (text.split_once("DECKLINE_DISPATCH ").unwrap().1.split_whitespace().next().unwrap().to_string(),a.directory.clone())
     });

@@ -3,12 +3,34 @@ use super::*;
 use std::collections::BTreeMap;
 const LOCAL_LIMIT:usize=2*1024*1024;
 
+thread_local! {
+    /// 自动保存时操作详情只记个位置，由写文件的线程再填进去。这些密文有十几兆，在界面线程上反复搬动会让输入卡一下。
+    static HELD:std::cell::RefCell<Option<Vec<Arc<str>>>>=const { std::cell::RefCell::new(None) };
+}
+
+/// 做一次快照，返回留了空位的文字和要填进去的详情。
+pub fn hold<T>(snapshot:impl FnOnce()->T)->(T,Vec<Arc<str>>) {
+    HELD.set(Some(Vec::new()));
+    let text=snapshot();
+    (text,HELD.take().unwrap_or_default())
+}
+
+/// 把详情填回空位。
+pub fn fill(text:&str,held:&[Arc<str>])->String {
+    let mut out=String::with_capacity(text.len()+held.iter().map(|s|s.len()).sum::<usize>());
+    // 空位写作「分隔符 编号 分隔符」。正文里的控制字符都已转义，不会和内容相混。
+    for (i,part) in text.split('\u{1}').enumerate() {
+        out.push_str(if i%2==0 { part } else { part.parse::<usize>().ok().and_then(|n|held.get(n)).map_or("",|s|s) });
+    }
+    out
+}
+
 #[derive(Default)]
 pub(super) struct Archive {
     pub(super) staged:Vec<Arc<str>>,
     images:BTreeMap<usize,Vec<Arc<str>>>,
     notes:BTreeMap<usize,String>,
-    details:BTreeMap<(usize,usize),String>,
+    details:BTreeMap<(usize,usize),Arc<str>>,
     detail_bytes:usize,
     omitted:std::collections::BTreeSet<usize>,
 }
@@ -18,7 +40,7 @@ impl Archive {
     pub(super) fn detail(&mut self,key:(usize,usize),text:String) {
         if text.is_empty() || text.len()>LOCAL_LIMIT { return }
         self.detail_bytes+=text.len();
-        if let Some(old)=self.details.insert(key,text) { self.detail_bytes-=old.len(); }
+        if let Some(old)=self.details.insert(key,text.into()) { self.detail_bytes-=old.len(); }
         while self.detail_bytes>LOCAL_LIMIT {
             if let Some((_,removed))=self.details.pop_first() { self.detail_bytes-=removed.len(); }
         }
@@ -53,7 +75,8 @@ impl Archive {
         for ((i,n),text) in self.details.iter().rev() {
             if text.len()>budget[1] { continue }
             budget[1]-=text.len();
-            details.push(format!("[{i},{n},{}]",quote(text)));
+            let slot=HELD.with_borrow_mut(|h|h.as_mut().map(|h|{ h.push(text.clone()); h.len()-1 }));
+            details.push(slot.map_or_else(||format!("[{i},{n},{}]",quote(text)),|k|format!("[{i},{n},\"\u{1}{k}\u{1}\"]")));
         }
         let skipped=omitted.iter().map(usize::to_string).collect::<Vec<_>>().join(",");
         format!(r#","notes":[{notes}],"pictures":[{}],"details":[{}],"omitted":[{skipped}]"#,pics.join(","),details.join(","))
@@ -96,11 +119,6 @@ impl Session {
         if let Some(i)=self.turns.len().checked_sub(1) {
             self.archive.notes.insert(i,note.into());
         }
-    }
-
-    /// 已写下的轮次标记改成真实结果时同步改存档，重开后显示一致。
-    pub fn restamp(&mut self,old:&str,new:&str) {
-        for note in self.archive.notes.values_mut().filter(|n|*n==old) { *note=new.into(); }
     }
 
     #[cfg(test)]
@@ -150,6 +168,18 @@ impl Session {
         if self.archive.omitted.contains(&i) { emit(Record::Note(crate::language::tr("图片超过 2 MB 或本地保存预算，只保留了名称","Image exceeded the 2 MB or workspace budget. Name retained.").into())); }
         if let Some(note)=self.archive.notes.get(&i) { emit(Record::Note(display_note(note))); }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn held_details_are_filled_back_even_when_a_chat_is_skipped() {
+    let chat=|body:&str|{ let mut s=Session::direct(); s.append("问\u{1}".into(),"答".into(),vec![]); s.archive.detail((0,0),body.into()); s };
+    let (a,b,c)=(chat("aa"),chat("bb"),chat("cc"));
+    let plain=format!("{}{}",a.snapshot(),c.snapshot());
+    let (text,held)=hold(||{ let first=a.snapshot(); b.snapshot(); first+&c.snapshot() });
+    assert!(held.len()==3 && !text.contains("aa"));
+    assert_eq!(fill(&text,&held),plain);
+    assert_eq!(a.snapshot(),fill(&a.snapshot(),&[]));
 }
 
 #[cfg(test)]

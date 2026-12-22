@@ -1,7 +1,8 @@
 //! 每条直连会话有自己的附加目录，续聊使用同一位置。规则只随本轮客户端加载，
 //! 不修改用户项目和全局权限。依赖 Antigravity 的工具钩子，不提供操作系统隔离。
 use super::*;
-use std::{fs::{self,File,OpenOptions},io::{self,Write},os::windows::fs::{MetadataExt,OpenOptionsExt}};
+mod long_prompt;
+use std::{fs::{self,File,OpenOptions},io::{self,Write},os::windows::fs::{MetadataExt,OpenOptionsExt},time::SystemTime};
 use windows::Win32::System::Com::CoCreateGuid;
 
 #[derive(Debug,Clone,Copy,Default,PartialEq,Eq)]
@@ -35,7 +36,9 @@ impl Access {
 
 const UNAVAILABLE:&str="无法装载本轮 Gemini 权限规则，未发送。请检查工作台路径或关闭重复打开的会话";
 pub(super) const MISSING:&str="Gemini 未确认加载本轮权限规则，已中断连接。请核对项目，未自动重发";
-const DENY:&str=r#"{"decision":"deny","reason":"Deckline blocked this operation. Do not retry or use alternative tools."}"#;
+const DENY:&str=r#"{"decision":"deny","reason":"Deckline：未执行。工具、参数或会话身份不符合当前权限，请核对后再操作。"}"#;
+const READ_ONLY:&str=r#"{"decision":"deny","reason":"Deckline：未执行。当前会话只读，不能运行命令或修改文件。"}"#;
+const OUTSIDE:&str=r#"{"decision":"deny","reason":"Deckline：未执行。当前工具只能读取项目内文件，请核对路径和链接目标。"}"#;
 const ASK:&str=r#"{"decision":"force_ask","reason":"Confirm this single change or command in Deckline."}"#;
 const PASS:&str=r#"{"decision":"allow"}"#;
 
@@ -54,13 +57,26 @@ fn decision(access:Access,j:&Json)->String {
     let tool=j.get("toolCall");
     // 规则 27：完整权限不再弹 Git 确认，命令与其他工具一样交回客户端，审批模式仍逐条询问。
     if access==Access::Full { return PASS.into() }
-    rule(access,field(tool,"name"),tool.get("args"),Path::new(field(j,"cwd"))).into()
+    let name=field(tool,"name");
+    let result=rule(access,name,tool.get("args"),Path::new(field(j,"cwd")));
+    if result!=DENY { return result.into() }
+    if access==Access::Read && mutating(name) { return READ_ONLY.into() }
+    if matches!(name,"read_file"|"view_file"|"glob"|"list_directory"|"search_file_content"|"find_by_name"|"grep_search"|"list_dir") { return OUTSIDE.into() }
+    DENY.into()
 }
 
 fn rule(access:Access,name:&str,args:&Json,dir:&Path)->&'static str {
     if !dir.is_absolute() || !matches!(args,Json::Obj(_)) { return DENY }
     match name {
         "read_file"|"list_dir"|"view_file"|"find_by_name"|"grep_search"|"list_directory"|"search_file_content"|"glob"=>{
+            if matches!(name,"glob"|"find_by_name") {
+                for key in ["pattern","Pattern","glob","Glob"] {
+                    if let Some(value)=args.get(key).str() {
+                        let path=Path::new(value);
+                        if path.has_root() || path.components().any(|c|matches!(c,std::path::Component::ParentDir|std::path::Component::Prefix(_))) { return DENY }
+                    }
+                }
+            }
             let mut found=false;
             for key in ["Path","SearchPath","AbsolutePath","TargetFile","path","dir_path","file_path"] {
                 if matches!(args.get(key),Json::Null) { continue }
@@ -87,8 +103,17 @@ pub(crate) fn hook(mode:&str,id:&str) {
     let policy=match mode { "btw"|"read"=>Access::Read,"review"=>Access::Review,"full"=>Access::Full,_=>{ println!("{DENY}"); return } };
     let mut line=String::new();
     let input=io::stdin().take(16*1024*1024).read_to_string(&mut line).ok().and_then(|_|Json::parse(&line));
+    if let Some(j)=&input {
+        let mut out=io::stdout().lock();
+        if let Some(result)=long_prompt::route(&root.join(".agents"),mode,j,&mut out) {
+            if !result.is_empty() { let _=writeln!(out,"{result}"); }
+            return
+        }
+    }
     let response=match input {
+        Some(j) if field(&j,"hookEventName")=="Stop"=>{ report(&j,"idle"); "{}" }
         Some(j) if field(&j,"hookEventName")=="PreInvocation"=>{
+            report(&j,"busy");
             let ready=OpenOptions::new().write(true).create_new(true).open("ready")
                 .and_then(|mut f|f.write_all(mode.as_bytes()));
             if ready.is_ok() || fs::read_to_string("ready").is_ok_and(|s|s==mode) { "{}" } else { DENY }
@@ -98,10 +123,30 @@ pub(crate) fn hook(mode:&str,id:&str) {
             let _=OpenOptions::new().write(true).create_new(true).open("blocked");
             DENY
         }
-        Some(j)=>{ println!("{}",decision(policy,&j)); return }
+        Some(j)=>{
+            let mut result=decision(policy,&j);
+            if policy!=Access::Full && result!=DENY && env::var_os("DECKLINE_GEMINI_DIR").is_some_and(|dir|
+                crate::projects::key(Path::new(&dir))!=crate::projects::key(Path::new(field(&j,"cwd")))) {
+                result=OUTSIDE.into();
+            }
+            println!("{result}");
+            return
+        }
         None=>DENY,
     };
     println!("{response}");
+}
+
+/// CLI 最近一次报出的会话编号、是不是还在回答、报告的时刻（毫秒）和这一轮的提问。
+pub(crate) type Seat=(String,bool,u64,String);
+
+/// 记下主会话的编号和忙闲，子代理的不算。工作台按这份记录跟着 CLI 走。
+fn report(j:&Json,state:&str) {
+    let (id,root)=(field(j,"conversationId"),field(j,"rootConversationId"));
+    if valid(id) && (root.is_empty() || root==id) && field(j,"parentConversationId").is_empty() {
+        let now=SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0,|d|d.as_millis());
+        let _=fs::write("seat",format!("{id} {state} {now} {}",field(j,"lastUserInput").chars().take(200).collect::<String>()));
+    }
 }
 
 pub(crate) fn scope()->Checked<String> {
@@ -109,13 +154,14 @@ pub(crate) fn scope()->Checked<String> {
     valid(&id).then_some(id).ok_or(UNAVAILABLE)
 }
 
-pub(super) struct Gate {
+pub(crate) struct Gate {
     folder:PathBuf,
     pub(super) policy:Access,
     pub(super) btw:bool,
     lease:Option<File>,
     rules:Option<File>,
     confirmed:bool,
+    delivery:Option<long_prompt::Holding>,
 }
 
 impl Gate {
@@ -123,15 +169,20 @@ impl Gate {
         !self.btw && rule(self.policy,field(call,"name"),call.get("rawInput"),Path::new(tree))!=DENY
     }
 
-    pub(super) fn attach(cmd:&mut Command,policy:Access,id:&str,btw:bool)->Checked<Option<Self>> {
+    pub(crate) fn attach(cmd:&mut Command,policy:Access,id:&str,btw:bool)->Checked<Option<Self>> { Self::open(cmd,policy,id,btw,false) }
+
+    /// 终端里用的同一套权限，另外让钩子报出现在是哪条会话、答完没有。
+    pub(crate) fn watch(cmd:&mut Command,policy:Access,id:&str)->Checked<Option<Self>> { Self::open(cmd,policy,id,false,true) }
+
+    fn open(cmd:&mut Command,policy:Access,id:&str,btw:bool,watched:bool)->Checked<Option<Self>> {
         let full_id;
         let id=if policy==Access::Full && id.is_empty() { full_id=scope()?; full_id.as_str() } else { id };
         let exe=if cfg!(test) { env::var_os("DECKLINE_GEMINI_TEST_BIN").map(PathBuf::from) }
             else { env::current_exe().ok() }.filter(|p|p.is_absolute() && p.is_file()).ok_or(UNAVAILABLE)?;
-        Self::install(cmd,policy,id,&exe,btw).map(Some)
+        Self::install(cmd,policy,id,&exe,btw,watched).map(Some)
     }
 
-    fn install(cmd:&mut Command,policy:Access,id:&str,exe:&Path,btw:bool)->Checked<Self> {
+    fn install(cmd:&mut Command,policy:Access,id:&str,exe:&Path,btw:bool,watched:bool)->Checked<Self> {
         if btw && policy!=Access::Read { return Err(UNAVAILABLE) }
         if policy==Access::Full {
             cmd.arg("--dangerously-skip-permissions").env("DECKLINE_GIT_AGENT","Gemini").env("DECKLINE_GIT_SESSION",id).env_remove("CODEX_THREAD_ID");
@@ -141,7 +192,8 @@ impl Gate {
         let invoke=quote(&format!("\"{path}\" --gemini-hook {} {id}",if btw { "btw" } else { policy.tag() }));
         let timeout=if policy==Access::Full { 150 } else { 8 };
         let handler=format!(r#"{{"type":"command","command":{invoke},"timeout":{timeout}}}"#);
-        let hooks=format!(r#"{{"deckline-{id}":{{"PreInvocation":[{handler}],"PreToolUse":[{{"matcher":"*","hooks":[{handler}]}}]}}}}"#);
+        let hooks=format!(r#"{{"deckline-{id}":{{"PreInvocation":[{handler}],"PreToolUse":[{{"matcher":"*","hooks":[{handler}]}}]{}}}}}"#,
+            if watched { format!(r#","Stop":[{handler}]"#) } else { String::new() });
         let folder=root.join(".agents");
         let base=root.parent().ok_or(UNAVAILABLE)?;
         for dir in [base,&root,&folder] {
@@ -151,7 +203,7 @@ impl Gate {
         }
         let lease=OpenOptions::new().read(true).write(true).create(true).truncate(false).share_mode(0)
             .open(root.join("active")).map_err(|_|UNAVAILABLE)?;
-        let mut gate=Self { folder,policy,btw,lease:Some(lease),rules:None,confirmed:false };
+        let mut gate=Self { folder,policy,btw,lease:Some(lease),rules:None,confirmed:false,delivery:None };
         // 上轮异常退出可能留下规则。只替换本会话写过的文件，不截断原文件或追随链接。
         let path=gate.folder.join("hooks.json");
         if path.try_exists().map_err(|_|UNAVAILABLE)? {
@@ -166,13 +218,36 @@ impl Gate {
         Ok(gate)
     }
 
+    /// 测试里替 CLI 写一份报告。
+    #[cfg(test)]
+    pub(crate) fn told(folder:PathBuf,text:&str)->Self {
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("seat"),text).unwrap();
+        Self { folder,policy:Access::Full,btw:false,lease:None,rules:None,confirmed:false,delivery:None }
+    }
+
+    pub(crate) fn seat(&self)->Option<Seat> {
+        let text=fs::read_to_string(self.folder.join("seat")).ok()?;
+        let [id,state,at,question]=text.splitn(4,' ').collect::<Vec<_>>()[..] else { return None };
+        valid(id).then_some((id.into(),state=="busy",at.parse().ok()?,question.into()))
+    }
+
     pub(super) fn blocked(&self)->bool { self.btw && self.folder.join("blocked").exists() }
+
+    pub(super) fn prepare_long(&mut self,sid:&str,text:&str)->Checked<&'static str> {
+        if self.delivery.is_some() || self.confirmed { return Err(UNAVAILABLE) }
+        let mode=if self.btw { "btw" } else { self.policy.tag() };
+        self.delivery=Some(long_prompt::hold(&self.folder,mode,sid,text)?);
+        Ok(long_prompt::HEADER)
+    }
 
     pub(super) fn verify(&mut self)->Checked<()> {
         if !self.confirmed {
-            let ready=fs::read_to_string(self.folder.join("ready")).map_err(|_|MISSING)?;
-            let expected=if self.btw { "btw" } else { self.policy.tag() };
-            if ready!=expected { return Err(MISSING) }
+            let (expected,err)=match self.delivery.as_ref() {
+                Some(x)=>(x.receipt.as_str(),long_prompt::UNCONFIRMED),
+                None=>(if self.btw { "btw" } else { self.policy.tag() },MISSING),
+            };
+            if !fs::read_to_string(self.folder.join("ready")).is_ok_and(|s|s==expected) { return Err(err) }
             self.confirmed=true;
         }
         Ok(())
@@ -181,10 +256,12 @@ impl Gate {
 
 impl Drop for Gate {
     fn drop(&mut self) {
+        drop(self.delivery.take());
         if let Some(rules)=self.rules.take() {
             drop(rules);
             let _=fs::remove_file(self.folder.join("hooks.json"));
             let _=fs::remove_file(self.folder.join("ready"));
+            let _=fs::remove_file(self.folder.join("seat"));
             if self.btw { let _=fs::remove_file(self.folder.join("blocked")); }
         }
         let _=fs::remove_dir(&self.folder);
@@ -205,14 +282,14 @@ mod tests {
         let mut cmd=Command::new("agy.exe");
         let exe=env::current_exe().unwrap();
         let id=scope().unwrap();
-        let mut guard=Gate::install(&mut cmd,Access::Read,&id,&exe,true).unwrap();
+        let mut guard=Gate::install(&mut cmd,Access::Read,&id,&exe,true,false).unwrap();
         assert!(fs::read_to_string(guard.folder.join("hooks.json")).unwrap().contains("--gemini-hook btw "));
         fs::write(guard.folder.join("ready"),"read").unwrap();
         assert!(guard.verify().is_err());
         fs::write(guard.folder.join("ready"),"btw").unwrap();
         guard.verify().unwrap();
         assert!(!guard.permits(&Json::parse(r#"{"name":"list_directory","rawInput":{}}"#).unwrap(),exe.parent().unwrap().to_str().unwrap()));
-        assert!(Gate::install(&mut cmd,Access::Full,&id,&exe,true).is_err());
+        assert!(Gate::install(&mut cmd,Access::Full,&id,&exe,true,false).is_err());
     }
 
     #[test]
@@ -220,10 +297,20 @@ mod tests {
         {
             let policy=Access::Full;
             let mut cmd=Command::new("agy.exe");
-            let guard=Gate::install(&mut cmd,policy,&scope().unwrap(),&env::current_exe().unwrap(),false).unwrap();
+            let guard=Gate::install(&mut cmd,policy,&scope().unwrap(),&env::current_exe().unwrap(),false,false).unwrap();
             assert!(fs::read_to_string(guard.folder.join("hooks.json")).unwrap().contains(r#""timeout":150"#));
             assert_eq!(cmd.get_args().any(|arg|arg=="--dangerously-skip-permissions"),policy==Access::Full);
         }
+    }
+
+    #[test]
+    fn readonly_diagnostics_are_specific_and_path_globs_cannot_escape() {
+        let cwd=env::current_dir().unwrap();
+        let args=Json::parse(r#"{"pattern":"../*.txt"}"#).unwrap();
+        assert_eq!(rule(Access::Read,"glob",&args,&cwd),DENY);
+        let cmd=Json::parse(r#"{"hookEventName":"PreToolUse","cwd":"C:/Repo","toolCall":{"name":"run_command","args":{"CommandLine":"pwd"}}}"#).unwrap();
+        let reply=decision(Access::Read,&cmd);
+        assert!(reply.contains("只读") && reply.contains("未执行"));
     }
 
     #[test]
@@ -255,7 +342,7 @@ mod tests {
                 let call=|access|decision(access,&Json::parse(&format!(r#"{{"hookEventName":"PreToolUse","cwd":{},"toolCall":{{"name":"{name}","args":{{"CommandLine":{},"Cwd":{}}}}}}}"#,quote(&dir),quote(line),quote(&dir))).unwrap());
                 assert_eq!(call(Access::Full),PASS,"{line}");
                 assert_eq!(call(Access::Review),ASK,"{line}");
-                assert_eq!(call(Access::Read),DENY,"{line}");
+                assert_eq!(call(Access::Read),READ_ONLY,"{line}");
             }
         }
     }
@@ -265,7 +352,7 @@ mod tests {
         let id=scope().unwrap();
         let root=folder(&id).unwrap();
         let exe=env::current_exe().unwrap();
-        let open=|access|Gate::install(&mut Command::new(&exe),access,&id,&exe,false);
+        let open=|access|Gate::install(&mut Command::new(&exe),access,&id,&exe,false,false);
         assert!(folder("../bad").is_err());
         let mut g=open(Access::Read).unwrap();
         assert!(open(Access::Review).is_err());

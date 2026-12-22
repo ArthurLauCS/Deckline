@@ -57,7 +57,7 @@ impl App {
         let first=self.first_turn().then(||self.first_settings().ok()).flatten();
         let c=&self.chat;
         let start=Start {
-            agent:c.agent().into(),dir:self.directory.clone(),id:workspace::relay::start_id(c),space:crate::projects::key(&self.space),
+            agent:c.agent().into(),dir:self.directory.clone(),id:workspace::relay::start_id(c),space:crate::projects::key(&self.space),profile:crate::profile::Profile { team:true,..Default::default() },
             resume:c.project().is_some_and(|p|p.resume),temporary:c.temporary,access:c.access,
             settings:first.clone().or_else(||c.meter.next.clone()).or_else(||c.claude.as_ref().map(|s|s.settings.clone()).filter(|s|!s.model.is_empty())),
             archive:c.gemini.as_ref().map_or_else(String::new,|g|g.save_with_budget(&mut [12*1024*1024;2])),

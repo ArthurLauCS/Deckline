@@ -41,6 +41,3 @@ pub enum Record {
     Note(String),
     End,
 }
-
-/// 规则 7：系统提示层的简洁排版引导。Codex 走 developerInstructions，Claude 接在系统提示末尾，不进用户消息，用户原文不变。
-pub const STYLE_GUIDE:&str="回答排版：先写结论，再列依据和待确认事项；少复述用户原文和上文；能用列表或表格就不用长段落。";

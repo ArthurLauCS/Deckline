@@ -131,6 +131,9 @@ fn output(item: &Json) -> &str {
 }
 
 fn guard_denial(line:&str)->bool {
+    use crate::guard::Decision;
+    let message=line.trim_end_matches(" 本次 Git 操作未执行。").trim_end_matches(" Git was not started.");
+    if [Decision::Denied,Decision::TimedOut,Decision::Changed,Decision::WindowFailed].iter().any(|d|d.reason()==message) { return true }
     matches!(line,"Deckline 已拦截未授权的 Git 操作"|"Deckline: this Git operation was not approved"|"Deckline blocked this operation")
 }
 
@@ -415,6 +418,7 @@ impl Operation {
 
     // 在通信线程压缩完成事件，展开或复制时才在读取线程解压。
     pub fn pack(&mut self, line: &str) {
+        if self.state==State::Declined { return }
         if let Ok(size)=u32::try_from(line.len()) && line.len()>=8192
             && let Some(p)=Block::compress(line,vec![size]) {
             self.body=Body::Packed(p);
@@ -458,8 +462,10 @@ impl Operation {
         let nonzero=exit.is_some_and(|n|n!=0);
         let test_failed=complete && test && !tool_error && matches!(status,"completed"|"failed") && nonzero;
         let state = match status {
-            _ if cmd && (nonzero || status=="failed") && (exit==Some(126) ||
-                field(j,"stderr").lines().chain(output(j).lines()).map(str::trim).any(guard_denial)) => State::Declined,
+
+            _ if cmd && (nonzero || status=="failed") &&
+                field(j,"stderr").lines().chain(output(j).lines()).map(str::trim).any(guard_denial) => State::Declined,
+            _ if cmd && exit==Some(125) && field(j,"stderr").lines().chain(output(j).lines()).any(|s|s.starts_with("Deckline Git 已启动，结果未知"))=>State::Unknown,
             "declined" => State::Declined,
             "interrupted" | "cancelled" => State::Stopped,
             "failed" => State::Failed,
@@ -479,7 +485,10 @@ impl Operation {
             State::Stopped => "已停止",
             State::Unknown => "结果未知",
         };
-        let mut title = format!("{status} · {label}");
+        let mut title = if state==State::Declined && cmd {
+            field(j,"stderr").lines().chain(output(j).lines()).map(str::trim).find(|s|guard_denial(s))
+                .unwrap_or("本次操作已拒绝，未执行").to_string()
+        } else { format!("{status} · {label}") };
         title+=&metrics(j);
         let summary=(complete && (test || state==State::Failed)).then(||Summary {
             start:title.len(),test,stderr:location(field(j,"stderr")),
@@ -529,14 +538,15 @@ fn missing_status_does_not_hide_pending_or_failed_operations() {
 
 #[cfg(test)]
 #[test]
-fn git_guard_requires_failure_and_an_exact_line_or_exit_126() {
+fn git_guard_requires_an_explicit_denial_not_exit_126_alone() {
     let command=|fields:&str|{
         let raw=format!(r#"{{"id":"t","type":"commandExecution",{fields}}}"#);
         Operation::new(Json::parse(&raw).unwrap(),true).unwrap().state
     };
     let local=|log:&str|Operation::with_patch("t","Bash","检查".into(),State::Failed,"",log,"").state;
     assert_eq!(command(r#""status":"completed","exitCode":0,"aggregatedOutput":"eprintln!(\"Deckline 已拦截未授权的 Git 操作\");""#),State::Passed);
-    assert_eq!(command(r#""status":"failed","exitCode":126"#),State::Declined);
+    assert_eq!(command(r#""status":"failed","exitCode":126"#),State::Failed);
+    assert_eq!(command(r#""status":"failed","exitCode":126,"stderr":"Deckline 用户拒绝了本次 Git 操作，请勿重试""#),State::Declined);
     for message in ["Deckline 已拦截未授权的 Git 操作","Deckline: this Git operation was not approved","Deckline blocked this operation"] {
         assert_eq!(command(&format!(r#""status":"failed","stderr":"log\n  {message}  \r\n""#)),State::Declined);
         assert_eq!(command(&format!(r#""status":"completed","exitCode":1,"aggregatedOutput":"{message}""#)),State::Declined);

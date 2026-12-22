@@ -219,6 +219,7 @@ impl Job {
         let reason=match result {
             Decision::Denied=>"第 1 步 Git 操作被拒绝，已暂停交给下一步",
             Decision::TimedOut=>"第 1 步 Git 确认超时，已暂停交给下一步",
+            Decision::Changed=>"Git 目标已变化，已暂停交给下一步",
             Decision::WindowFailed=>"第 1 步 Git 弹窗创建失败，已暂停交给下一步",
             Decision::Approved=>return,
         };

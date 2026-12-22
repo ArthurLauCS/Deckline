@@ -221,7 +221,7 @@ fn workbench_rules_are_hidden_only_at_the_end_of_a_prompt() {
         assert!(strip_rules(&format!("{task}{rule}\n用户继续写")).is_none());
     }
     let mut prompt="请 Claude 复核 main.rs".to_owned();
-    let _turn=crate::dispatch::Turn::begin(&mut prompt,std::path::Path::new("."),None).unwrap();
+    let _turn=crate::dispatch::Turn::begin(&mut prompt,std::path::Path::new("."),None,"").unwrap();
     prompt.push_str("\n上次任务号 ABCD1234，同任务续问时可用 follow。");
     assert_eq!(strip_rules(&prompt).as_deref(),Some("请 Claude 复核 main.rs"));
     assert!(strip_rules("普通提问").is_none());

@@ -4,6 +4,8 @@
 mod json;
 mod language;
 #[allow(dead_code)]
+mod fault;
+#[allow(dead_code)]
 mod projects;
 // 各入口只消费共享模块中属于自己的一侧。模型启动、解析和守卫代码由 Host 使用，
 // 归档和控件数据由工作台使用。保持原模块路径以复用同一套协议测试。
@@ -22,6 +24,8 @@ mod protected;
 #[allow(dead_code)]
 mod process;
 
+#[allow(dead_code)]
+mod profile;
 #[allow(dead_code)]
 mod dispatch;
 #[allow(dead_code)]

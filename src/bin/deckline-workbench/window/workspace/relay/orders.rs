@@ -63,7 +63,7 @@ impl App {
             } else if let Some(s)=&mut c.gemini {
                 s.dispatch_endpoint()
             } else { None };
-        let turn=Turn::begin(text,&self.directory,endpoint)?;
+        let turn=Turn::begin(text,&self.directory,endpoint,"")?;
         if (turn.continuation || c.relay.dispatch.recent) && let Some(last)=c.relay.history.last() {
             text.push_str(&format!("\n上次任务号 {}，同任务续问时可用 follow。",last.borrow().id));
         }

@@ -11,7 +11,7 @@ pub struct Job {
     tail:Arc<Mutex<Vec<u8>>>,
 }
 
-pub fn launch(cmd:&mut Command,name:&'static str)->io::Result<(Child,Job)> {
+pub(crate) fn spawn_job(cmd:&mut Command)->io::Result<(Child,OwnedHandle)> {
     unsafe {
         let handle=Owned(CreateJobObjectW(None,None)?);
         let mut info=JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -29,21 +29,26 @@ pub fn launch(cmd:&mut Command,name:&'static str)->io::Result<(Child,Job)> {
             Ok(())
         };
         if let Err(e)=start() { let _=child.kill(); let _=child.wait(); return Err(e.into()) }
-        let mut stderr=child.stderr.take().unwrap();
-        let job=Job { handle:Some(OwnedHandle::from_raw_handle(std::mem::ManuallyDrop::new(handle).0.0)),name,tail:Default::default() };
-        let tail=job.tail.clone();
-        thread::Builder::new().spawn(move ||{
-            let mut buf=[0;4096];
-            while let Ok(n)=stderr.read(&mut buf) {
-                if n==0 { break }
-                let mut last=tail.lock().unwrap();
-                last.extend_from_slice(&buf[..n]);
-                let excess=last.len().saturating_sub(16384);
-                last.drain(..excess);
-            }
-        })?;
-        Ok((child,job))
+        Ok((child,OwnedHandle::from_raw_handle(std::mem::ManuallyDrop::new(handle).0.0)))
     }
+}
+
+pub fn launch(cmd:&mut Command,name:&'static str)->io::Result<(Child,Job)> {
+    let (mut child,handle)=spawn_job(cmd)?;
+    let mut stderr=child.stderr.take().unwrap();
+    let job=Job { handle:Some(handle),name,tail:Default::default() };
+    let tail=job.tail.clone();
+    thread::Builder::new().spawn(move ||{
+        let mut buf=[0;4096];
+        while let Ok(n)=stderr.read(&mut buf) {
+            if n==0 { break }
+            let mut last=tail.lock().unwrap();
+            last.extend_from_slice(&buf[..n]);
+            let excess=last.len().saturating_sub(16384);
+            last.drain(..excess);
+        }
+    })?;
+    Ok((child,job))
 }
 
 impl Job {

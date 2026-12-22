@@ -127,7 +127,6 @@ impl Meter {
         self.step=Some(task.steps.len());
         let baseline=if fresh { Some(zero()) } else if self.missing_baseline { None } else { self.last.tokens.clone() };
         let mut bytes=[0;7];
-        if agent=="Codex" { bytes[0]=crate::protocol::STYLE_GUIDE.len(); }
         bytes[2]=history;
         bytes[if relay {5} else {6}]=prompt;
         task.steps.push(Step { agent,model,start:Instant::now(),elapsed:None,baseline,usage:None,writes:0,bytes,skills:Default::default(),calls:Default::default() });

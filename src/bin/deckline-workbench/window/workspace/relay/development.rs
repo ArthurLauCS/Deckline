@@ -60,8 +60,6 @@ impl Development {
             Step::Review=>text.push_str(&format!("你是独立复核者，重新读取 {name}，用工作台回读的差异对照实际文件和验收标准。只需读取目标文件，不做无关探测。首行只写 PASS 或 RECHECK，下一行写依据、未测项及需要修正的问题。")),
             Step::Report=>{
                 text.push_str("你是原发起人，向用户汇总实际写入、独立复核结论、证据和未测试项目。复核未通过时明确说未通过。");
-                // 规则 7：只给汇总这一步加精简排版引导，编辑与复核的固定格式不动。
-                text.push_str(crate::protocol::STYLE_GUIDE);
             }
             Step::Clarify=>text.push_str("你是发起人，只答复已有技术事实，不代替用户做决定。"),
         }

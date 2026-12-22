@@ -60,6 +60,19 @@ impl Session {
         Some(session)
     }
     pub fn observe(agent:&str,id:&str)->Option<Self> { Self::open(agent,id,false) }
+    // 新线程的首条 Git 命令可能先于 Host 处理 Ready。只在独立的 Git 代理进程短等同一编号，
+    // 不等用户审批也不阻塞界面。未能关联仍照常弹确认框，绝不把缺少会话当成放行。
+    fn for_command(agent:&str,id:&str)->Option<Self> {
+        mapping(agent,id)?;
+        let started=Instant::now();
+        loop {
+            let session=Self::observe(agent,id);
+            if session.is_some() || agent!="Codex" || started.elapsed()>=std::time::Duration::from_millis(500) {
+                return session
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
     pub fn locate(&self,main:isize,pane:isize) {
         self.data().pane.store(pane,Release);
         self.data().main.store(main,Release);
@@ -77,7 +90,7 @@ impl Session {
     }
     pub fn blocked(&self)->Option<Decision> {
         match self.data().blocked.load(Acquire) {
-            2=>Some(Decision::Denied),3=>Some(Decision::TimedOut),4=>Some(Decision::WindowFailed),_=>None,
+            2=>Some(Decision::Denied),3=>Some(Decision::TimedOut),4=>Some(Decision::WindowFailed),5=>Some(Decision::Changed),_=>None,
         }
     }
     fn open(agent:&str,id:&str,create:bool)->Option<Self> {
@@ -119,14 +132,42 @@ impl Session {
 }
 
 pub(super) fn confirm(agent:&str,id:&str,command:&str,dir:&Path)->Decision {
-    let session=Session::open(agent,id,false);
+    let session=Session::for_command(agent,id);
     let title=session.as_ref().map(|s|get(&s.data().title)).unwrap_or_else(||id.to_owned());
     let base=session.as_ref().map(|s|PathBuf::from(get(&s.data().dir))).filter(|p|p.is_absolute());
+    let repo=super::target(command,dir);
+    let scope=super::Scope::capture(&repo);
     let details=super::details(agent,&title,command,dir,base.as_deref().unwrap_or(dir));
     if command.contains('\0') || details.contains('\0') || details.len()+command.len()>16384 {
         if let Some(s)=&session { s.finish(0,Decision::WindowFailed); }
         Decision::WindowFailed
-    } else { show(details,command.to_owned(),session.as_ref()) }
+    } else {
+        let decision=show(details,command.to_owned(),session.as_ref());
+        if decision==Decision::Approved && scope!=super::Scope::capture(&repo) {
+            if let Some(s)=session { s.finish(0,Decision::Changed); }
+            Decision::Changed
+        } else { decision }
+    }
+}
+
+#[test]
+fn early_codex_command_links_to_its_turn_even_if_ready_is_still_in_transit() {
+    use std::{thread,time::Duration};
+    let id=format!("early-{}",std::process::id());
+    thread::scope(|scope|{
+        let (end,rx)=std::sync::mpsc::channel();
+        let key=&id;
+        let host=scope.spawn(move ||{
+            thread::sleep(Duration::from_millis(45));
+            let lease=Session::publish("Codex",key,"#3",Path::new("C:/example"),123,0).unwrap();
+            let _=rx.recv_timeout(Duration::from_secs(3));
+            lease.blocked()
+        });
+        let handle=Session::for_command("Codex",&id);
+        if let Some(s)=&handle { s.finish(0,Decision::Denied); }
+        end.send(()).unwrap();
+        assert_eq!(host.join().unwrap(),Some(Decision::Denied),"不能丢失第一步的拒绝");
+    });
 }
 
 #[test]
@@ -138,12 +179,13 @@ fn results_and_parallel_waits_are_scoped_to_one_turn() {
     assert_eq!(other.data().main.load(Acquire),123);
     assert!(Session::open("Claude",&id,false).is_none());
     let mut reasons=std::collections::HashSet::new();
-    for (result,tag) in [(Decision::Approved,"allow"),(Decision::Denied,"deny"),(Decision::TimedOut,"timeout"),(Decision::WindowFailed,"error")] {
+    for (result,tag) in [(Decision::Approved,"allow"),(Decision::Denied,"deny"),(Decision::TimedOut,"timeout"),(Decision::WindowFailed,"error"),(Decision::Changed,"changed")] {
         assert!(reasons.insert(result.reason()));
         let key=match result {
             Decision::Approved=>tr("已批准","approved"),
             Decision::Denied=>tr("拒绝","denied"),
             Decision::TimedOut=>tr("不要自动重试","Do not retry automatically"),
+            Decision::Changed=>tr("分支","branch"),
             Decision::WindowFailed=>tr("手动执行","manually"),
         };
         assert!(result.reason().contains(key));

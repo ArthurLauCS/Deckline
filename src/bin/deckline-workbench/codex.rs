@@ -1,4 +1,4 @@
-//! 后台为各工作区共享一份中文版 app-server。标准输入只写 JSON 行，模型增量不走终端转义序列。
+//! 后台为各工作区共享一份官方 app-server。标准输入只写 JSON 行，模型增量不走终端转义序列。
 use crate::json::{Json,quote};
 #[cfg(test)]
 use crate::history::History;
@@ -84,6 +84,16 @@ impl From<&str> for Prompt {
 }
 
 impl Prompt {
+    /// 自带指令走 Codex 的原生接口：`/compact` 压缩上下文，`/review` 审查改动，后面可以跟审查要求。
+    fn native(&self,thread:&str)->Option<(&'static str,String)> {
+        if !self.images.is_empty() { return None }
+        let text=self.text.trim();
+        if text=="/compact" { return Some(("thread/compact/start",format!(r#"{{"threadId":{}}}"#,quote(thread)))) }
+        let ask=text.strip_prefix("/review").filter(|s|s.is_empty() || s.starts_with(char::is_whitespace))?.trim();
+        let target=if ask.is_empty() { r#"{"type":"uncommittedChanges"}"#.into() } else { format!(r#"{{"type":"custom","instructions":{}}}"#,quote(ask)) };
+        Some(("review/start",format!(r#"{{"threadId":{},"target":{target}}}"#,quote(thread))))
+    }
+
     // 图片已在读取线程转成数据 URL。直接写管道，避免为整条请求多次分配大字符串。
     fn write_turn(&self,out:&mut impl Write,id:usize,thread:&str,options:&str) -> std::io::Result<()> {
         self.write_input(out,id,thread,"turn/start",options)
@@ -113,6 +123,8 @@ impl Prompt {
 }
 
 enum Input {
+    /// 这条会话要隐藏的技能，在建立或恢复线程时生效。
+    Skills(String),
     Steer(TurnId,Prompt),
     Prompt(Prompt,bool,Access,Option<Settings>),
     Inspect,
@@ -131,15 +143,18 @@ pub mod rules;
 #[allow(unused_imports)]
 pub use service::Client;
 
+/// 官方 Codex。npm 装的直接用包里的程序，不经脚本转一手，也不多占一个 node 进程；其他安装方式用 PATH 里的入口。
 pub fn executable()->Option<PathBuf> {
+    const NPM:&str="node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe";
     let path=env::var_os("PATH")?;
-    ["codex-zh.cmd","codex.exe","codex.cmd"].iter().find_map(|name|
-        env::split_paths(&path).filter(|d|d.is_absolute()).map(|d|d.join(name)).find(|p|p.is_file()))
+    let dirs=env::split_paths(&path).filter(|d|d.is_absolute()).collect::<Vec<_>>();
+    ["codex.exe",NPM,"codex.cmd"].iter().find_map(|name|dirs.iter().map(|d|d.join(name)).find(|p|p.is_file()))
 }
 
 pub fn workspace() -> Result<PathBuf,String> {
-    // 从开发目录双击 exe 时，资源管理器传来的当前目录不一定是项目根目录。
-    if let Ok(exe) = env::current_exe() {
+    // 隔离工作台只使用启动目录。正常从开发目录双击 exe 时，优先识别其所在项目。
+    let isolated=env::var_os("DECKLINE_DATA_DIR").is_some_and(|p|std::path::Path::new(&p).is_absolute());
+    if !isolated && let Ok(exe)=env::current_exe() {
         for dir in exe.ancestors().skip(1) {
             if dir.join("src/bin/deckline-workbench/main.rs").is_file() && dir.join("Cargo.toml").is_file() { return Ok(dir.to_owned()) }
         }
@@ -196,6 +211,8 @@ struct Turn {
     shown: String,
     final_message:String,
     any: bool,
+    /// 这一轮执行的自带指令走的接口，普通对话为空。
+    native:&'static str,
 }
 
 // 前缀只决定还需展示哪些字，交接和历史始终以客户端确认的正文为准。
@@ -235,7 +252,8 @@ impl Turn {
             "item/completed" if field(item,"type")=="imageGeneration"=>{
                 item.get("result").str().filter(|s|!s.is_empty() && s.len()<=48*1024*1024).map(|s|Event::Image(s.into()))
             }
-            "item/agentMessage/delta" => self.text(field(p,"itemId"),field(p,"delta"),false),
+            // 审查过程中的分片是给程序看的结构化数据，只显示最后整理好的结论。
+            "item/agentMessage/delta" if self.native.is_empty() => self.text(field(p,"itemId"),field(p,"delta"),false),
             "item/completed" if field(item,"type")=="agentMessage" => {
                 let text=field(item,"text");
                 let event=self.text(field(item,"id"),text,true);
@@ -316,6 +334,7 @@ struct Session {
     inspect:usage::Inspect,
     verify:Option<usize>,
     chosen:Option<Settings>,
+    skills:String,
 }
 
 #[cfg(test)]
@@ -340,15 +359,16 @@ fn stop_caps_a_stalled_start_and_idle_has_no_deadline() {
 }
 
 impl Session {
-    /// 建立或恢复线程的请求。权限按本会话所选，规则 7 的简洁排版引导放在开发者指令层，不改用户消息。
+    /// 建立或恢复线程的请求。只指定权限和要隐藏的技能，提示词、工具和其他配置都用 Codex 自己的。
     fn open_params(&self,cwd:&str)->(&'static str,String) {
         let (method,selector) = if self.resume.is_empty() {
             ("thread/start",format!(r#""ephemeral":{}"#,self.temporary))
         } else {
             ("thread/resume",format!(r#""threadId":{},"excludeTurns":true"#,quote(&self.resume)))
         };
-        (method,format!(r#"{{{selector},"sandbox":"{}","approvalPolicy":"{}","approvalsReviewer":"user","cwd":{},"developerInstructions":{}}}"#,
-            self.access.sandbox(),self.access.policy(),quote(cwd),quote(crate::protocol::STYLE_GUIDE)))
+        (method,format!(r#"{{{selector},"sandbox":"{}","approvalPolicy":"{}","approvalsReviewer":"user","cwd":{}{}}}"#,
+            self.access.sandbox(),self.access.policy(),quote(cwd),
+            if self.skills.is_empty() { String::new() } else { format!(r#","config":{{"skills.config":[{}]}}"#,self.skills) }))
     }
 
     fn timeout(&mut self,stop:bool) {
@@ -365,6 +385,14 @@ impl Session {
         let emit=|event|{ let _=events.send(event); };
         match input {
             Input::Inspect => self.inspect.schedule(),
+            Input::Skills(skills)=>if skills!=self.skills && self.turn.id.is_empty() && self.starting.is_none() {
+                self.skills=skills;
+                // 技能名单在打开线程时读取，已打开的线程先放下，下一轮按原编号重新接上。
+                if !self.thread_id.is_empty() && !self.temporary {
+                    release(out,seq,&self.thread_id)?;
+                    self.resume=std::mem::take(&mut self.thread_id);
+                }
+            }
             Input::List => {
                 self.entries.clear();
                 self.cursor.clear();
@@ -459,6 +487,8 @@ impl Session {
                         }
                         if method=="turn/started" && self.starting.is_some() && self.turn.id.is_empty() {
                             self.turn.id = field(p.get("turn"),"id").into();
+                            // 压缩请求的答复里没有轮次编号，以这条通知为准。
+                            if self.turn.native=="thread/compact/start" { self.starting=None; emit(Event::Running); }
                         }
                         if !self.turn.id.is_empty() && field(p,"turnId")==self.turn.id {
                             let item=p.get("item");
@@ -480,7 +510,13 @@ impl Session {
                             && let Some(ms)=p.get("turn").get("durationMs").num().filter(|n|*n>=0.) {
                             emit(Event::Duration(ms as u64));
                         }
+                        let compact=self.turn.native=="thread/compact/start";
                         if let Some(mut event) = self.turn.notification(method,p) {
+                            if compact && matches!(event,Event::Done) {
+                                let text=crate::language::tr("上下文已压缩，可以接着聊。","Context compacted. You can keep going.");
+                                self.turn.final_message=text.into();
+                                emit(Event::Text(text.into()));
+                            }
                             // 主对话保留进度，但自动交接只使用本轮最后一条已完成的回答。
                             if matches!(event,Event::Done) {
                                 emit(Event::FinalText(std::mem::take(&mut self.turn.final_message)));
@@ -577,6 +613,7 @@ impl Session {
                         self.thread_id = id.clone();
                         emit(Event::Ready { model,effort:field(result,"reasoningEffort").into(),id,path:field(t,"path").into() });
                     } else if self.starting==Some(n) {
+                        if self.turn.native=="thread/compact/start" { return Ok(()) }
                         self.starting = None;
                         self.turn.id = field(result.get("turn"),"id").into();
                         if self.turn.id.is_empty() { return Err("服务未返回本轮编号".into()) }
@@ -603,6 +640,11 @@ impl Session {
             self.turn = Turn::default();
             *seq += 1;
             self.starting = Some(*seq);
+            if let Some((method,params))=text.native(&self.thread_id) {
+                self.turn.native=method;
+                request(out,*seq,method,&params)?;
+                return Ok(())
+            }
             let options=self.chosen.as_ref().map(Settings::overrides).unwrap_or_default();
             text.write_turn(out,*seq,&self.thread_id,&options).map_err(|e|format!("无法写入 Codex · {e}"))?;
         }
@@ -623,12 +665,20 @@ impl Access {
         use crate::language::tr;
         match self { Self::Read=>tr("只读","Read only"),Self::Review=>tr("改动前询问","Ask first"),Self::Full=>tr("完整权限","Full access") }
     }
+    pub fn capped(self,limit:Self)->Self {
+        match (self,limit) {
+            (Self::Read,_)|(_,Self::Read)=>Self::Read,
+            (Self::Review,_)|(_,Self::Review)=>Self::Review,
+            _=>Self::Full,
+        }
+    }
+
     pub fn hint(self,agent:&str)->&'static str {
         use crate::language::tr;
         match (self,agent) {
             (Self::Read,"Codex")=>tr("不改文件，可运行只读命令","Read-only commands, no edits"),
             (Self::Read,_)=>tr("只读文件，不运行命令","Read files, no commands"),
-            (Self::Review,"Codex")=>tr("每条命令、写入和 Git 都先询问","Ask before every command, edit or Git"),
+            (Self::Review,"Codex")=>tr("本机规则可放行命令，写入和高危 Git 需确认","Local rules may allow commands. Confirm writes and risky Git."),
             (Self::Review,_)=>tr("改文件、跑命令和 Git 前先询问","Ask before edits, commands or Git"),
             (Self::Full,_)=>tr("可直接改文件、运行命令和 Git","Edit anywhere, run commands and Git"),
         }
@@ -1075,9 +1125,9 @@ mod tests {
         client.shutdown();
     }
 
-    // 规则 27/7：审批模式用 untrusted 逐条询问；新建和恢复线程都带排版引导的开发者指令。
+    // 规则 27：审批模式用 untrusted 逐条询问。除权限和隐藏的技能外不附加任何配置。
     #[test]
-    fn open_requests_carry_access_and_the_layout_guide() {
+    fn open_requests_only_carry_access_and_hidden_skills() {
         let mut s=Session::default();
         for (access,policy,sandbox) in [(Access::Read,"never","read-only"),(Access::Review,"untrusted","read-only"),(Access::Full,"never","danger-full-access")] {
             s.access=access;
@@ -1087,9 +1137,28 @@ mod tests {
                 assert_eq!(method,if resume.is_empty() { "thread/start" } else { "thread/resume" });
                 let j=Json::parse(&params).unwrap();
                 assert_eq!((field(&j,"approvalPolicy"),field(&j,"sandbox"),field(&j,"approvalsReviewer")),(policy,sandbox,"user"));
-                assert_eq!(field(&j,"developerInstructions"),crate::protocol::STYLE_GUIDE);
+                assert!(matches!(j.get("developerInstructions"),Json::Null) && matches!(j.get("config"),Json::Null));
             }
         }
+        s.skills=r#"{"name":"collab","enabled":false}"#.into();
+        let j=Json::parse(&s.open_params("C:/repo").1).unwrap();
+        assert_eq!(field(&j.get("config").get("skills.config").arr()[0],"name"),"collab");
+    }
+
+    #[test]
+    fn built_in_commands_use_the_native_interface() {
+        let call=|text:&str|Prompt::from(text).native("t-1");
+        assert_eq!(call(" /compact ").unwrap(),("thread/compact/start",r#"{"threadId":"t-1"}"#.into()));
+        assert!(call("/review").unwrap().1.contains("uncommittedChanges"));
+        let (method,params)=call("/review 只看并发问题").unwrap();
+        assert_eq!((method,field(Json::parse(&params).unwrap().get("target"),"instructions")),("review/start","只看并发问题"));
+        assert!(call("/reviewer").is_none() && call("看看 /compact").is_none());
+        // 审查中的结构化分片不显示，压缩没有正文。
+        let mut t=Turn { id:"a".into(),native:"review/start",..Default::default() };
+        let p=Json::parse(r#"{"turnId":"a","itemId":"m","delta":"{\"findings\""}"#).unwrap();
+        assert!(t.notification("item/agentMessage/delta",&p).is_none());
+        t.native="";
+        assert!(matches!(t.notification("item/agentMessage/delta",&p),Some(Event::Text(_))));
     }
 
     #[test]

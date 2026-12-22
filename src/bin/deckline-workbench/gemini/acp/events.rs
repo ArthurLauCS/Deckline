@@ -118,7 +118,7 @@ impl Turn {
             return Ok(())
         }
         pipe.send(&outcome(&tag,""))?;
-        self.emit(Event::Denied("无法核对 Gemini 的单次授权请求，已拒绝".into()))
+        self.emit(Event::Denied("未执行。无法核对 Gemini 的单次授权或会话身份".into()))
     }
     pub(super) fn decide(&mut self,mut send:impl FnMut(&str)->Checked<()>)->Checked<()> {
         while let Ok((r,choice))=self.clicks.try_recv() {
@@ -129,7 +129,7 @@ impl Turn {
             if !ok {
                 if let Some(i)=self.state.calls.iter().position(|(id,..)|*id==q.item) {
                     self.state.calls[i].1.state="denied".into();
-                    self.show_operation(i,"已拒绝本次操作","")?;
+                    self.show_operation(i,"用户拒绝，本次操作未执行","")?;
                 } else { self.emit(Event::Denied("已拒绝 Gemini 本次操作".into()))?; }
             }
             self.emit(Event::Resolved(r))?;
@@ -148,6 +148,7 @@ impl Turn {
         let detail=if summary.target.is_empty() { path.lines().next().unwrap_or("") } else { &summary.target };
         if !detail.is_empty() { title+=&format!(" {detail}"); }
         if tool.state=="readonly" { title=format!("只读已拦截 · {title}"); }
+        else if tool.state()==State::Declined && output.starts_with("未执行。") { title=output.to_string(); }
         else if tool.state()==State::Declined { title=format!("已拒绝 · {title}"); }
         if tool.state()!=State::Running {
             let data=format!("[{},{},{}]",quote(path),quote(output),quote(diff));
@@ -209,11 +210,11 @@ impl Turn {
                 };
                 if self.state.access==Some(Access::Read) && calls[i].1.state()==State::Failed && gate::mutating(&calls[i].1.name) {
                     calls[i].1.state="readonly".into();
-                    self.show_operation(i,"当前会话只读。等待本轮结束后，可点顶部权限切换到「改动前询问」。","")?;
+                    self.show_operation(i,"当前会话只读。等待本轮结束后，可点底栏权限切换到「改动前询问」。","")?;
                 } else {
                     let (_,tool,path)=&self.state.calls[i];
                     let mut diff=String::new();
-                    let mut output=raw.str().or_else(||["output","Result","Message","result","message"].iter().find_map(|k|raw.get(k).str())).unwrap_or("").to_owned();
+                    let mut output=raw.str().or_else(||["output","Result","Message","result","message","reason"].iter().find_map(|k|raw.get(k).str())).unwrap_or("").to_owned();
                     let fallback=output.is_empty();
                     for part in u.get("content").arr() {
                         if fallback && let Some(s)=part.get("content").get("text").str() {

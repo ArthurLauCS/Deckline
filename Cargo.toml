@@ -37,13 +37,17 @@ features = [
     "Win32_Storage_Compression",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_Console",
     "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
     "Win32_System_JobObjects",
+    "Win32_System_Kernel",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",
+    "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Pipes",
     "Win32_System_ProcessStatus",
@@ -60,9 +64,15 @@ features = [
     "Win32_UI_WindowsAndMessaging",
 ]
 
+# 只留行号，够定位出错位置，编译占用的内存和时间都明显减少
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.release]
 opt-level = 3
 lto = true
 codegen-units = 1
-panic = "abort"
-strip = true
+# 界面单条消息出错时要能接住并继续，不能整个进程退出
+panic = "unwind"
+# 符号写进单独的 pdb，不进安装包，用来把故障记录里的地址还原到行
+debug = "line-tables-only"
