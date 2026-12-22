@@ -1,6 +1,8 @@
-"""在私有桌面驱动实际的 v9 发布版。只向本次创建的窗口投递消息。
+"""在私有桌面驱动指定的编译版。只向本次创建的窗口投递消息。
 
-使用 run.py 准备模拟 CLI 和不同协议的 Host。界面坐标以双屏、100% 缩放、
+使用 run.py 准备模拟 CLI 和不同协议的 Host。tour 和 tourcli 用默认的一栏布局，按钮位置按窗口宽度算。
+设 LAB_COLUMNS=1 时其余场景也只放一栏，用来检查队友开在没显示的那一栏时照常工作。
+其余场景用可选的「两栏会话 + 项目放到第二块屏幕」，坐标以双屏、100% 缩放、
 主窗口客户区 1918 × 1031 为基准，其他显示配置需要重新量取按钮位置。
 """
 import ctypes as c
@@ -9,28 +11,46 @@ import json, os, pathlib, shutil, struct, subprocess, sys, time, uuid
 from PIL import Image, ImageChops
 
 here=pathlib.Path(__file__).resolve().parent
-lab=here.parents[1]/'target'/'v9-lab'
+lab=pathlib.Path(os.environ['LAB_ROOT'])
 if len(sys.argv)!=2 or not sys.argv[1].isalpha() or not __debug__:
     raise SystemExit('请使用 run.py 运行场景，保留断言')
 root=lab/(sys.argv[1]+str(os.getpid())+'-'+str(time.time_ns()))
+if sys.argv[1] in ('terminalclaude','terminalclear'):root=lab/('c'+str(os.getpid()))
 root.mkdir()
 case=sys.argv[1]
 print(root,flush=True)
 theme=os.environ.get('LAB_THEME','warm')
 os.environ['DECKLINE_TEST_SEQ']='1'
-release=lab.parent/'polish-verify-v9/release'
+release=pathlib.Path(os.environ['DECKLINE_E2E_RELEASE'])
+single=os.environ.get('LAB_COLUMNS')=='1' or sys.argv[1]=='terminalclear'
 ui=release/'deckline-workbench.exe'
 host=release/'deckline-host.exe'
 os.environ['LAB_HOST']=str(host)
-agents=case not in ('delay','rapid','image','stress','ask','queue','swap','layout','quit','wrong','crash')
+adjusting=case.startswith(('restrict','withdraw'))
+agents=not adjusting and case not in ('native','late','quota','restart','restarthalf','delay','rapid','tour','tourcli','toursmall','split','image','stress','scroll','ask','queue','swap','layout','quit','wrong','crash','taskbar')
+if case in ('terminal','editor'):agents=False
+# 多方协作的场景从团队会话出发，其余保持默认的单人。
+team=agents and case!='providers' and not case.startswith('terminal') or adjusting
 if agents or case=='rapid':
     for n in ('claude','agy'):shutil.copy(lab/'shim.exe',root/(n+'.exe'))
+if adjusting:shutil.copy(lab/'shim.exe',root/'agy.exe')
+if case in ('git','deny'):shutil.copy(lab/'shim.exe',root/'git.exe')
 os.environ.update(LAB_PY=sys.executable,LAB_AGENT=str(here/'mock.py'),LAB_CASE=case,PYTHONUTF8='1')
+tool=shutil.which('git')
 for key in ['DECKLINE_REAL_GIT','DECKLINE_REAL_GLAB','DECKLINE_REAL_GH','CODEX_THREAD_ID','DECKLINE_GIT_AGENT']:os.environ.pop(key,None)
-(root/'codex-zh.cmd').write_text('@echo off\n"'+sys.executable+'" -u "'+str(here/'mock.py')+'" codex\n')
-os.environ.update(DECKLINE_DATA_DIR=str(root),DECKLINE_HOST_PIPE=root.name,DECKLINE_HOST_IDLE_MS='3500',LOCALAPPDATA=str(root),APPDATA=str(root),USERPROFILE=str(root),HOME=str(root),CODEX_HOME=str(root/'codex'),PATH=str(root)+r';C:\Windows\System32;C:\Windows')
+(root/'codex.cmd').write_text('@echo off\n"'+sys.executable+'" -u "'+str(here/'mock.py')+'" codex'+' %*'+'\n')
+os.environ.update(DECKLINE_DATA_DIR=str(root),DECKLINE_HOST_PIPE=root.name,DECKLINE_HOST_IDLE_MS='3500',LOCALAPPDATA=str(root),APPDATA=str(root),USERPROFILE=str(root),HOME=str(root),CODEX_HOME=str(root/'codex'),PATH=str(root)+r';C:\Windows\System32;C:\Windows'+(';'+str(pathlib.Path(tool).parent) if case.startswith(('tour','split')) else ''))
+# 不读取真实账号、启动器或宿主进程所在工作区的配置。
+config=root/'.claude'
+config.mkdir()
+(config/'settings.json').write_text(json.dumps(dict(model='opus',effortLevel='medium')),encoding='utf8')
+os.environ['CLAUDE_CONFIG_DIR']=str(config)
+for key in list(os.environ):
+    if key.startswith('ORCA_') or key in ('DECKLINE_TOKEN','DECKLINE_PIPE','DECKLINE_CLAUDE_ID','DECKLINE_CLAUDE_MODE'):
+        os.environ.pop(key)
+os.chdir(root)
 u=c.windll.user32
-u.CreateDesktopW.restype=c.c_void_p
+u.CreateDesktopW.restype=c.c_void_p;u.ChildWindowFromPointEx.argtypes=[w.HWND,w.POINT,w.UINT];u.ChildWindowFromPointEx.restype=c.c_void_p
 desktop=u.CreateDesktopW(root.name,None,None,0,0x10000000,None)
 assert desktop and u.SetThreadDesktop(c.c_void_p(desktop))
 u.SetProcessDpiAwarenessContext(c.c_void_p(-4))
@@ -70,10 +90,12 @@ def edit(p,frame,side=0):
             r=w.RECT()
             u.GetWindowRect(h,c.byref(r))
             if r.bottom-r.top>30:edits.append((r.left,h))
+    # 一栏布局里藏着的那一栏和看得见的叠在一起，只取看得见的。
+    if single:edits=[e for e in edits if u.IsWindowVisible(e[1])] or edits
     return sorted(edits)[side][1] if edits else None
 procs=[]
 class Process:
-    def __init__(self,exe=None):
+    def __init__(self,exe=None,args=()):
         exe=str(exe or ui)
         k=c.windll.kernel32
         si=c.create_string_buffer(104)
@@ -81,7 +103,8 @@ class Process:
         struct.pack_into('I',si,0,104)
         struct.pack_into('Q',si,16,c.addressof(name))
         pi=c.create_string_buffer(24)
-        assert k.CreateProcessW(exe,None,None,None,False,0,None,None,si,pi),k.GetLastError()
+        command=c.create_unicode_buffer(subprocess.list2cmdline([exe,*args])) if args else None
+        assert k.CreateProcessW(exe,command,None,None,False,0,None,None,si,pi),k.GetLastError()
         h,thread,self.pid,_=struct.unpack('QQII',pi)
         self.handle=c.c_void_p(h)
         k.CloseHandle(c.c_void_p(thread))
@@ -94,30 +117,53 @@ class Process:
         if c.windll.kernel32.WaitForSingleObject(self.handle,int(timeout*1000)):raise subprocess.TimeoutExpired('test',timeout)
         return self.poll()
     def terminate(self):c.windll.kernel32.TerminateProcess(self.handle,1)
-def start(exe=None):
+def start(exe=None,chat=True):
+    """启动并等窗口出来。停在 CLI 的会直接回到 CLI，没有输入框可等，`chat` 传假。"""
     p=Process(exe)
     procs.append(p)
     def find():
         assert p.poll() is None, ('unexpected exit',p.returncode)
         return next((h for h,n in windows(p.pid) if n=='DecklineWorkbench'),None)
     frame=wait(find)
-    draft=wait(lambda:edit(p,frame))
+    draft=wait(lambda:edit(p,frame)) if chat else None
     time.sleep(.38)
     return p,frame,draft
 def close(h):assert u.PostMessageW(h,16,0,0)
 class Blob(c.Structure):_fields_=[("n",w.DWORD),("p",c.c_void_p)]
-def decode(b):
+class Aead(c.Structure):_fields_=[('size',w.DWORD),('version',w.DWORD),('nonce',c.c_void_p),('nn',w.DWORD),('aad',c.c_void_p),('an',w.DWORD),
+    ('tag',c.c_void_p),('tn',w.DWORD),('mac',c.c_void_p),('mn',w.DWORD),('ca',w.DWORD),('cd',c.c_uint64),('flags',w.DWORD)]
+def decode(b):return unseal(b).decode()
+def unseal(b):
+    if b.startswith(b'DLAES1\0'):
+        # 密钥由 DPAPI 保护，正文是 AES-256-GCM，和 protected.rs 一致。
+        end=11+struct.unpack('<I',b[7:11])[0]
+        key=unseal(b[11:end])
+        nonce,tag,body=(c.create_string_buffer(x,len(x)) for x in (b[end:end+12],b[end+12:end+28],b[end+28:]))
+        info=Aead(c.sizeof(Aead),1,c.addressof(nonce),12,None,0,c.addressof(tag),16)
+        handle,size,out=c.c_void_p(),w.DWORD(),c.create_string_buffer(len(body))
+        assert c.windll.bcrypt.BCryptGenerateSymmetricKey(c.c_void_p(481),c.byref(handle),None,0,key,32,0)==0
+        assert c.windll.bcrypt.BCryptDecrypt(handle,body,len(body),c.byref(info),None,0,out,len(body),c.byref(size),0)==0
+        c.windll.bcrypt.BCryptDestroyKey(handle)
+        return out.raw
     dst=Blob()
     buf=c.create_string_buffer(b)
     assert c.windll.crypt32.CryptUnprotectData(c.byref(Blob(len(b),c.addressof(buf))),None,None,None,None,1,c.byref(dst))
-    s=c.string_at(dst.p,dst.n).decode()
+    s=c.string_at(dst.p,dst.n)
     c.windll.kernel32.LocalFree(c.c_void_p(dst.p))
     return s
 
 wb=root/'Deckline/Workbench'
 desk=wb/'desk.bin'
+def prefs(more=''):
+    """写好界面设置。tour 留着默认布局，其余场景明确选两栏和第二块屏幕。"""
+    wb.mkdir(parents=True,exist_ok=True)
+    # toursmall 模拟旧版留下的双屏设置：没选过布局，升级后应回到一个窗口。
+    chosen='' if case in ('tour','tourcli','split','teamchain','teampair','terminalclear') else 'dock|true|true|626|0|0\n'+('' if case=='toursmall' else 'columns|'+os.environ.get('LAB_COLUMNS','2')+'\nreview|0\n')
+    (wb/'projects.txt').write_text('theme|'+theme+'\nlanguage|'+os.environ.get('LAB_LANGUAGE','zh')+'\n'+chosen+more,encoding='utf8')
+prefs('team_flow|auto\n' if team else '')
 def snapshot():
     b=desk.read_bytes()
+    if not b.startswith(b'DLWB3\0'):return json.loads(decode(b))
     i=10+struct.unpack('<I',b[6:10])[0]
     parts=decode(b[10:i]).split('\n')
     content=parts[1]
@@ -129,10 +175,18 @@ def snapshot():
 def rows():return snapshot()['desks'][0]['panes']
 def orders():return json.loads(snapshot()['orders'])
 def touch(s):(root/s).touch()
+def initial_config():
+    # 这些场景测发送后的工作流，首发要等测试客户端确实返回配置。启动期间的发送另有用例。
+    wait(lambda:'account/rateLimits/read' in calls() and (not adjusting or 'agy catalog-ready' in calls()))
+    time.sleep(.12)
 def submit(d,s):
     settext(d,s)
     u.SendMessageW(u.GetParent(d),0x8004,0,0)
-    assert not text(d),text(d)
+    # 模型配置还在读时点发送，读完会自动发出。
+    try:wait(lambda:not text(d),4)
+    except Exception:
+        grab(u.GetParent(d),'unsent')
+        raise AssertionError('提交后草稿仍在 '+text(d))
 def stop(p,h,quick=True):
     u.SendMessageW(h,16,int(quick),0)
     assert p.wait(5)==0
@@ -163,14 +217,17 @@ def client(h):
     r=w.RECT()
     u.GetClientRect(h,c.byref(r))
     return r.right,r.bottom
-def grab(h,name):
+def grab(h,name,icon=None):
     g=c.windll.gdi32
-    width,height=client(h)
+    width,height=(32,32) if icon else client(h)
     dc=u.GetDC(h)
     mem=g.CreateCompatibleDC(dc)
     bmp=g.CreateCompatibleBitmap(dc,width,height)
     old=g.SelectObject(mem,bmp)
-    assert u.PrintWindow(h,mem,3)
+    if icon:
+        g.PatBlt(mem,0,0,width,height,0x42)
+        assert u.DrawIconEx(mem,0,0,icon,width,height,0,None,3)
+    else:assert u.PrintWindow(h,mem,3)
     raw=c.create_string_buffer(width*height*4)
     info=struct.pack('IiiHHIIiiII',40,width,-height,1,32,0,0,0,0,0,0)
     assert g.GetDIBits(mem,bmp,0,height,raw,info,0)
@@ -179,18 +236,22 @@ def grab(h,name):
     g.DeleteObject(bmp)
     g.DeleteDC(mem)
     u.ReleaseDC(h,dc)
-    im.save(lab/(case+'-'+theme+'-'+os.environ.get('LAB_LANGUAGE','zh')+'-'+name+'.png'))
+    im.save(pathlib.Path(os.environ['LAB_RESULTS'])/(case+'-'+theme+'-'+os.environ.get('LAB_LANGUAGE','zh')+'-'+name+'.png'))
     print(name,h,width,height,flush=True)
     return im
 def click(h,x,y):
     xy=(int(y)<<16)+int(x)
     for m,b in [(512,0),(513,1),(514,0)]:u.SendMessageW(h,m,b,xy)
     time.sleep(.28)
-def drop(h):
+def drop(h,document=False):
     k=c.windll.kernel32
     k.GlobalAlloc.restype=k.GlobalLock.restype=c.c_void_p
-    path=root/'pic.png'
-    Image.effect_noise((1100,1100),55).save(path)
+    if document:
+        path=root/'example.txt'
+        path.write_text('引用内容：让 Claude 去修改。',encoding='utf8')
+    else:
+        path=root/'pic.png'
+        Image.effect_noise((1100,1100),55).save(path)
     data=struct.pack('<IiiII',20,0,0,0,1)+(str(path)+'\0\0').encode('utf-16-le')
     handle=c.c_void_p(k.GlobalAlloc(0x42,len(data)))
     address=k.GlobalLock(handle)
@@ -200,12 +261,303 @@ def drop(h):
     time.sleep(.8)
 def extras():
     global host
-    wb.mkdir(parents=True,exist_ok=True)
-    (wb/'projects.txt').write_text('theme|'+theme+'\nlanguage|'+os.environ.get('LAB_LANGUAGE','zh')+'\n',encoding='utf8')
     if case=='wrong':host=lab/'mismatch-build/release/deckline-host.exe'
     bg=livehost()
     p,h,d=start()
     a=u.GetParent(d)
+    if case=='editor':
+        # 在独立桌面、独立用户数据和空项目里验证，避免连接用户已开的编辑器。
+        initial_config()
+        submit(d,'CHAT-WHILE-OPENING-EDITOR')
+        wait(lambda:'codex RUNNING' in calls())
+        code=pathlib.Path(os.environ['LAB_CODE'])
+        assert code.is_absolute() and code.name.lower()=='code.exe' and code.is_file()
+        folder=root/'sample'
+        folder.mkdir()
+        (folder/'readme.txt').write_text('Deckline test')
+        editor=Process(code,['--disable-extensions','--disable-telemetry','--skip-welcome','--skip-release-notes',
+                             '--user-data-dir',str(root/'code-profile'),'--extensions-dir',str(root/'extensions'),str(folder)])
+        procs.append(editor)
+        def opened():
+            assert p.poll() is None and editor.poll() is None
+            return next((hw for hw,name in windows(editor.pid) if name=='Chrome_WidgetWin_1' and 'sample' in text(hw).lower()),None)
+        try:
+            window=wait(opened,24)
+            for n in range(3):
+                click(a,40,client(a)[1]-16)
+                grab(a,'editor-models'+str(n))
+                u.SendMessageW(a,0x100,27,0)
+                assert p.poll() is None
+            touch('codex')
+            wait(lambda:'codex DONE' in calls())
+            time.sleep(.5)
+            grab(a,'editor-done')
+            assert p.poll() is None
+            close(window)
+            editor.wait(8)
+            stop(p,h)
+        finally:
+            if editor.poll() is None:
+                for hw,name in windows(editor.pid):
+                    if name=='Chrome_WidgetWin_1':close(hw)
+                try:editor.wait(5)
+                except subprocess.TimeoutExpired:editor.terminate()
+        return
+    if case=='terminalclear':
+        # 全程留在 CLI 里用：在跑时侧栏要一直动，/clear 后页签跟着换，原来那条收进会话列表，重开后回到 CLI。
+        wait(lambda:'claude CONTROL get_usage' in calls())
+        time.sleep(.45)
+        touch('claude')
+        submit(d,'BEFORE-CLI')
+        wait(lambda:'claude DONE' in calls())
+        time.sleep(.45)
+        def typed(s):
+            for ch in s+'\r':u.SendMessageW(a,0x102,ord(ch),0)
+        side=child(p,h,'DecklineProjects')
+        def moving(name):
+            """隔一小会儿截两张侧栏，返回有多少像素变了。展开时只看底部的「进度」按钮，别处的未读描边不算。"""
+            x=grab(side,name)
+            time.sleep(.17)
+            y=grab(side,name)
+            change=ImageChops.difference(x,y).convert('L')
+            if wide:change=change.crop((0,change.height-60,change.width,change.height))
+            return sum(1 for v in change.getdata() if v>8)
+        for wide in (True,False):
+            click(a,*header(a)['cli'])
+            wait(lambda:'CLI-READY' in calls(),10)
+            time.sleep(.7)
+            (root/'slow-done').unlink(missing_ok=True)
+            typed('SLOW')
+            wait(lambda:calls().count('CLI-SLOW')==(1 if wide else 2))
+            time.sleep(.7)
+            grab(h,'running' if wide else 'rail-window')
+            changed=moving('running-side' if wide else 'rail')
+            print('在跑时侧栏变化的像素',changed,flush=True)
+            assert changed>0,'CLI 里在跑，侧栏却不动'
+            touch('slow-done')
+            wait(lambda:calls().count('CLI-SAVED SLOW')==(1 if wide else 2))
+            time.sleep(.9)
+            click(a,*header(a)['chat'])
+            time.sleep(.4)
+            titlebar(p,h,'sidebar')
+            time.sleep(.4)
+        click(a,*header(a)['cli'])
+        time.sleep(.4)
+        typed('/clear')
+        wait(lambda:'CLI-CLEARED' in calls())
+        time.sleep(1.2)
+        grab(h,'cleared')
+        old,new=calls().split('CLI-READY ')[1].split()[0],calls().split('CLI-CLEARED ')[1].split()[0]
+        typed('AFTER-CLEAR')
+        wait(lambda:'CLI-SAVED AFTER-CLEAR' in calls())
+        time.sleep(1)
+        grab(h,'after-clear')
+        click(a,*header(a)['chat'])
+        time.sleep(.7)
+        grab(h,'after-clear-chat')
+        click(a,*header(a)['cli'])
+        time.sleep(.4)
+        close(h)
+        assert p.wait(9)==0
+        kept=[r for r in sum(rows(),[]) if r['cli']]
+        assert len(kept)==1 and new in json.dumps(kept[0]) and kept[0]['title']=='AFTER-CLEAR',kept
+        assert not any(old in json.dumps(r) for r in sum(rows(),[]))
+        opened=calls().count('CLI-READY')
+        p,h,_=start(chat=False)
+        wait(lambda:calls().count('CLI-READY')==opened+1,12)
+        assert 'CLI-READY '+new in calls()
+        time.sleep(.8)
+        grab(h,'reopened')
+        # 彻底退出也要先把 CLI 收好，下次还回到 CLI。
+        assert u.PostMessageW(h,0x8000+165,0,0)
+        assert p.wait(12)==0
+        assert [r['cli'] for r in sum(rows(),[]) if new in json.dumps(r)]==[True]
+        return
+    if case.startswith('terminal'):
+        agent=case[8:] or 'codex'
+        if agent=='codex':initial_config()
+        else:
+            # 一栏布局不会替藏着的那一栏启动 Gemini。
+            wait(lambda:('claude CONTROL initialize' if single else 'agy catalog-ready') in calls())
+            time.sleep(.45)
+            if agent=='agy':
+                d=edit(p,h,-1)
+                a=u.GetParent(d)
+        touch(agent)
+        submit(d,'BEFORE-CLI')
+        wait(lambda:agent+' DONE' in calls())
+        time.sleep(.45)
+        # 再开一个标签，回到第一个。
+        submit(d,'/new')
+        settext(d,'SECOND-TAB')
+        width,height=client(a)
+        first,second=60,385 if agent=='claude' else 300
+        click(a,first,16)
+        assert not text(d)
+        settext(d,'DRAFT-KEPT')
+        switch=header(a)
+        shown=lambda:bool(u.IsWindowVisible(d))
+        def flip(chat):
+            """点一次切换，返回画面换过去用了多少毫秒。"""
+            begin=time.perf_counter()
+            x,y=map(int,switch['chat' if chat else 'cli'])
+            for m,b in [(513,1),(514,0)]:u.SendMessageW(a,m,b,(y<<16)+x)
+            while shown()!=chat:
+                assert time.perf_counter()-begin<2,('没有切过去',chat)
+                time.sleep(.001)
+            return (time.perf_counter()-begin)*1000
+        grab(a,'before')
+        first_open=flip(False)
+        wait(lambda:'CLI-READY' in calls(),10)
+        time.sleep(.6)
+        grab(a,'cli')
+        # 来回切换不关 CLI，不用等。
+        spent=[flip(i%2==0) for i in range(12)]
+        assert calls().count('CLI-READY')==1 and text(d)=='DRAFT-KEPT'
+        print('打开 %.0f 毫秒，来回切换'%first_open,' '.join('%.0f'%x for x in spent),flush=True)
+        # 最后一次停在 CLI。CLI 开着时标签照样能点，再点回来还是原来的 CLI。
+        assert not shown()
+        click(a,second,16)
+        assert shown() and text(d)=='SECOND-TAB',text(d)
+        grab(a,'second')
+        click(a,first,16)
+        assert not shown()
+        grab(h,'window')
+        full=w.RECT()
+        u.GetWindowRect(h,c.byref(full))
+        u.SetWindowPos(h,0,0,0,944,790,0x16)
+        time.sleep(.35)
+        grab(h,'narrow')
+        u.SetWindowPos(h,0,0,0,full.right-full.left,full.bottom-full.top,0x16)
+        time.sleep(.35)
+        assert client(a)==(width,height)
+        # 旁边那一栏也照样能用。
+        if not single:
+            other=u.GetParent(edit(p,h,0 if agent=='agy' else -1))
+            assert other!=a
+            settext(edit(p,h,0 if agent=='agy' else -1),'OTHER-PANE')
+            click(other,120,client(other)[1]-80)
+        for ch in 'SESSION-ROUNDTRIP':u.SendMessageW(a,0x102,ord(ch),0)
+        u.SendMessageW(a,0x102,13,0)
+        wait(lambda:'CLI-SAVED' in calls())
+        time.sleep(1.2)
+        grab(a,'answered')
+        flip(True)
+        time.sleep(.3)
+        wait(lambda:'session/load' in calls() if agent=='agy' else True)
+        time.sleep(1.5 if agent=='agy' else .3)
+        grab(a,'after')
+        assert text(d)=='DRAFT-KEPT' and calls().count(agent+' WORK')==1
+        # 从聊天发消息：闲着的 CLI 先退出，再由聊天接着写同一条会话。
+        flip(False)
+        wait(lambda:calls().count('CLI-READY')==(2 if agent=='agy' else 1),12)
+        time.sleep(1.2)
+        flip(True)
+        begin=time.perf_counter()
+        submit(d,'AFTER-CLI')
+        wait(lambda:calls().count(agent+' WORK')==2)
+        print('发送到开始回答 %.0f 毫秒'%((time.perf_counter()-begin)*1000),flush=True)
+        assert 'CLI-GONE' in calls()
+        wait(lambda:calls().count(agent+' DONE')==2)
+        time.sleep(.6)
+        grab(a,'sent')
+        # CLI 正在回答时从聊天点发送：不打断它，草稿留着，答完再发。
+        if agent!='agy':
+            opened=calls().count('CLI-READY')
+            flip(False)
+            wait(lambda:calls().count('CLI-READY')==opened+1,12)
+            time.sleep(1.2)
+            for ch in 'SLOW\r':u.SendMessageW(a,0x102,ord(ch),0)
+            wait(lambda:'CLI-SLOW' in calls())
+            time.sleep(.7)
+            flip(True)
+            settext(d,'WHILE-BUSY')
+            u.SendMessageW(a,0x8004,0,0)
+            time.sleep(.8)
+            grab(a,'held')
+            assert text(d)=='WHILE-BUSY' and calls().count(agent+' WORK')==2
+            touch('slow-done')
+            wait(lambda:calls().count(agent+' WORK')==3)
+            wait(lambda:calls().count(agent+' DONE')==3 and not text(d))
+            time.sleep(.6)
+            grab(a,'released')
+        settext(d,'DRAFT-KEPT')
+        # CLI 开着时直接关窗，先把会话接回来存好，再正常退出。
+        opened=calls().count('CLI-READY')
+        flip(False)
+        wait(lambda:calls().count('CLI-READY')==opened+1,12)
+        time.sleep(1.2)
+        assert not u.IsWindowVisible(d)
+        close(h)
+        assert p.wait(9)==0
+        saved=[r for side in rows() for r in side if r['draft']['text']=='DRAFT-KEPT']
+        assert len(saved)==1 and (saved[0]['id'] or saved[0]['gemini'])
+        return
+    if case=='providers':
+        # 指令表由客户端给出，选中后原样送到，单人会话不附加任何说明。
+        wait(lambda:'agy catalog-ready' in calls())
+        u.SetWindowPos(h,0,0,0,944,790,0x16)
+        time.sleep(.35)
+        for agent,box,name in [('claude',d,'doctor'),('agy',edit(p,h,-1),'compact')]:
+            pane=u.GetParent(box)
+            u.SendMessageW(box,0x102,ord('/'),0)
+            time.sleep(.1)
+            grab(pane,agent+'-loading')
+            wait(lambda:agent+(' CONTROL initialize' if agent=='claude' else ' session/new') in calls())
+            time.sleep(.6)
+            grab(pane,agent+'-menu')
+            for ch in name:u.SendMessageW(box,0x102,ord(ch),0)
+            time.sleep(.2)
+            grab(pane,agent+'-filter')
+            u.SendMessageW(pane,0x8004,0,0)
+            wait(lambda:agent+" NATIVE '/"+name+"'" in calls())
+            time.sleep(.5)
+            grab(pane,agent+'-done')
+            assert not text(box) and ' WORK' not in calls()
+            submit(box,'/usage')
+            time.sleep(.25)
+            grab(pane,agent+'-usage')
+            u.SendMessageW(pane,0x100,27,0)
+            for ch in '/lab-skill':u.SendMessageW(box,0x102,ord(ch),0)
+            time.sleep(.2)
+            u.SendMessageW(pane,0x8004,0,0)
+            time.sleep(.2)
+            assert text(box)=='/lab-skill ',repr(text(box))
+        assert "FOLDERS ['skills']" in calls()
+        stop(p,h)
+        return
+    if case=='native':
+        initial_config()
+        for width in (1440,944):
+            u.SetWindowPos(h,0,0,0,width,790,0x16)
+            time.sleep(.35)
+            u.SendMessageW(d,0x102,ord('/'),0)
+            time.sleep(.18)
+            grab(a,str(width)+'-menu')
+            submit(d,'/compact')
+            wait(lambda:calls().count('NATIVE thread/compact/start')==(1 if width==1440 else 2))
+            time.sleep(.5)
+            grab(a,str(width)+'-compact')
+        submit(d,'/review')
+        wait(lambda:'NATIVE review/start' in calls())
+        time.sleep(.5)
+        grab(a,'review')
+        assert 'RUNNING' not in calls()
+        for command in ('/permissions','/team'):
+            submit(d,command)
+            menu=wait(lambda:next((hw for hw,n in windows(p.pid,h) if n=='DecklineProjectMenu'),None))
+            time.sleep(.3)
+            grab(h,command[1:])
+            if command=='/team':
+                u.SendMessageW(menu,0x201,1,(90<<16)|40)
+                u.SendMessageW(menu,0x202,0,(90<<16)|40)
+                time.sleep(.3)
+                grab(a,'team-on')
+            else:u.SendMessageW(menu,0x100,27,0)
+            wait(lambda:not any(n=='DecklineProjectMenu' for _,n in windows(p.pid,h)))
+        stop(p,h)
+        assert rows()[0][0]['team']=='auto' and 'team_flow|auto' in (wb/'projects.txt').read_text(encoding='utf8')
+        return
     if case=='wrong':
         settext(d,'keep')
         u.SendMessageW(a,0x8004,0,0)
@@ -246,25 +598,29 @@ def extras():
             time.sleep(.45)
             width,height=client(a)
             im=grab(a,str(w0))
-            x=width//2
-            u.SendMessageW(a,512,0,((height-13)<<16)+x)
-            for trial in range(20):
-                for z in range(100):
-                    u.PostMessageW(a,512,0,((height-13)<<16)+x)
-                    u.PostMessageW(a,15,0,0)
-                time.sleep(.035)
-                im2=grab(a,str(w0)+'-hover')
-                card=ImageChops.difference(im,im2).crop((10,470,width-10,595)).getbbox()
-                if card and card[0]==2 and card[2]==width-22 and card[3]==120 and card[1]<=56 and im.crop((0,0,width,470)).tobytes()==im2.crop((0,0,width,470)).tobytes():break
-                time.sleep(.3)
-            time.sleep(.7)
             r=w.RECT()
             u.GetWindowRect(d,c.byref(r))
             pt=w.POINT(r.left,r.top)
             u.ScreenToClient(a,c.byref(pt))
-            rect=ImageChops.difference(im,im2).crop((10,470,width-10,595)).getbbox()
+            # 宽窗悬停在底栏中段看分支和路径，窄窗没有这一段，改看权限按钮的说明。
+            # 路径随临时目录变化，提示可能多折一行。检查整块区域，排除截到一半的画面。
+            hover,least=(480,64) if width>700 else (222,36)
+            def tooltip(rect):
+                if not rect:return False
+                x,y,right,bottom=rect
+                return x==12 and right==width-12 and bottom==590 and height//2<=y<=bottom-least
+            for trial in range(14):
+                # 私有桌面没有真实指针，系统会立即投递离开消息。先让一小批悬停和绘制连续入队。
+                for _ in range(24):
+                    u.PostMessageW(a,512,0,((height-13)<<16)+hover)
+                    u.PostMessageW(a,15,0,0)
+                time.sleep(.016)
+                im2=grab(a,str(w0)+'-hover')
+                rect=ImageChops.difference(im,im2).crop((0,0,width,pt.y-4)).getbbox()
+                if tooltip(rect):break
+                time.sleep(.08)
             print('edit top',pt.y,'card',rect)
-            assert rect and rect[0]==2 and rect[2]==width-22 and rect[3]==120 and rect[3]+470<=pt.y-4
+            assert tooltip(rect) and rect[3]<=pt.y-4
     if case=='ask':
         stop(p,h)
         data=snapshot()
@@ -296,7 +652,7 @@ def extras():
         time.sleep(.3)
         grab(a,'question')
         for n in range(2):
-            click(a,90,666)
+            click(a,90,810)
             click(a,821,901)
         wait(lambda:'REPLY' in calls() and 'BIG' in calls())
         touch('codex')
@@ -320,11 +676,12 @@ def extras():
         wait(lambda:'RUNNING' in calls())
         time.sleep(.35)
         grab(a,'first')
-        click(a,890,861)
+        width,height=client(a)
+        click(a,width-198,height-136)
         submit(d,'steer-one')
         wait(lambda:'STEER' in calls())
         time.sleep(.4)
-        click(a,890,861)
+        click(a,width-128,height-136)
         drop(a)
         grab(a,'with-file')
         submit(d,'queued')
@@ -378,12 +735,24 @@ def extras():
 def relay():
     bg=livehost()
     p,h,d=start()
+    if case in ('git','deny'):
+        stop(p,h)
+        data=snapshot()
+        owner=data['desks'][0]['panes'][1][0]
+        owner.update(full=False,review=True)
+        owner['gemini']['access']='review'
+        seed(data)
+        p,h,d=start()
     right=edit(p,h,-1)
     assert d!=right
+    # 模拟客户端返回目录后，留出后台轮询及窗口通知的时间。不要在加载中误点，也不重发。
+    wait(lambda:'agy catalog-ready' in calls())
+    time.sleep(.15)
     submit(right,'请让另外两位协作处理 LAB-ORDER')
-    first='codex' if case=='coldcodex' else 'agy' if case=='coldgemini' else 'claude'
+    first='codex' if case in ('coldcodex','git','deny') else 'agy' if case=='coldgemini' else 'claude'
     wait(lambda:first+' WORK' in calls())
     if case in ('parallel','partial'):wait(lambda:'codex WORK' in calls())
+    if case in ('git','deny'):wait(lambda:'HOOK ' in calls())
     time.sleep(.32)
     stop(p,h)
     print('orders',str(orders())[:420],flush=True)
@@ -415,6 +784,7 @@ def relay():
             stop(p,h)
         close(popup)
         wait(lambda:'denied' in calls())
+        assert 'unexpected git' not in calls()
     if case!='during' and case!='incomplete':
         touch(first)
         wait(lambda:first+' DONE' in calls())
@@ -440,7 +810,7 @@ def relay():
     if case=='deny':
         time.sleep(1.3)
         stop(p,h)
-        assert orders()[0]['paused'] and orders()[0]['git'] and 'codex WORK' not in calls()
+        assert orders()[0]['paused'] and orders()[0]['git'] and 'claude WORK' not in calls()
         return
     if case=='during':touch(first)
     if case in ('incomplete','tamper'):
@@ -475,6 +845,486 @@ def relay():
         time.sleep(1.6)
         stop(p,h)
         assert calls().count('REPORT')==1 and calls().count('claude WORK')==1
+def late_host():
+    # 主窗口已经画过首屏时再接入后台。配置就绪后必须能直接发送，不能要求手动刷新。
+    isolated=root/ui.name
+    shutil.copy(ui,isolated)
+    p,h,d=start(isolated)
+    # 侧栏自己查额度不经过后台，不算。
+    assert not [line for line in calls().splitlines() if 'CONTROL' not in line]
+    gemini=case.endswith('agy')
+    if gemini:d=edit(p,h,-1)
+    settext(d,'保留首次草稿')
+    probe='agy models' if gemini else 'config/read'
+    bg=livehost()
+    wait(lambda:probe in calls(),5)
+    if case in ('restart','restartagy'):
+        # 先点一次发送，再重启后台，已保留的草稿不能在配置恢复后自行发出。
+        u.SendMessageW(u.GetParent(d),0x8004,0,0)
+        time.sleep(.2)
+        assert text(d)=='保留首次草稿'
+        grab(u.GetParent(d),'pending')
+    if case=='quota':wait(lambda:'account/rateLimits/read' in calls())
+    if case=='restarthalf':
+        wait(lambda:'account/rateLimits/read' in calls())
+        time.sleep(.45)
+        assert calls().count(probe)==1,'同一个后台不能循环查询'
+    if case.startswith('restart'):
+        bg.terminate()
+        bg.wait(3)
+        touch('config-ready')
+        bg=livehost()
+        wait(lambda:calls().count(probe)>=2,7)
+    time.sleep(.6)
+    print('加载配置次数',calls().count(probe),'草稿保留',text(d)=='保留首次草稿')
+    assert text(d)=='保留首次草稿'
+    assert 'turn/start' not in calls() and 'session/prompt' not in calls()
+    submit(d,'不要派单，仅回复本次配置测试')
+    who='agy' if gemini else 'codex'
+    wait(lambda:who+' WORK' in calls())
+    touch(who)
+    wait(lambda:who+' DONE' in calls())
+    assert calls().count(who+' WORK')==1
+    assert calls().count(probe)==(2 if case.startswith('restart') else 1),calls()
+    stop(p,h)
+
+def adjust():
+    # 在发起人交接前关窗。分别模拟已确认追加、重连后才收到拒绝，附件本身不能放宽范围。
+    bg=livehost()
+    p,h,d=start()
+    a=u.GetParent(d)
+    initial_config()
+    submit(d,'请让 Gemini 核对 LAB-ADJUST')
+    wait(lambda:'RUNNING' in calls())
+    time.sleep(.3)
+    width,height=client(a)
+    click(a,width-198,height-136)
+    drop(a,document=True)
+    adjustment='只读调查，不要修改' if case.startswith('restrict') else '不用派单了，直接回答'
+    submit(d,adjustment)
+    wait(lambda:'STEER' in calls())
+    time.sleep(.4)
+    stop(p,h)
+    assert rows()[0][0]['subscription']
+    p,h,d=start()
+    touch('codex')
+    wait(lambda:'codex DONE' in calls())
+    if case.startswith('restrict'):wait(lambda:'agy WORK' in calls())
+    time.sleep(.9)
+    stop(p,h)
+    assert calls().count('STEER')==1
+    if case.endswith('late'):
+        saved=rows()[0][0]['spare']
+        assert len(saved)==1 and saved[0]['text']==adjustment and saved[0]['files'][0][1]=='example.txt'
+    if case.startswith('withdraw'):
+        assert 'agy WORK' not in calls() and not orders()
+    else:
+        peers=[r for r in rows()[1] if r.get('subscription')]
+        assert len(peers)==1 and peers[0]['gemini']['access']=='read' and not peers[0]['full']
+    assert bg.poll() is None
+
+def taskbar():
+    # 读取测试主窗交给任务栏的图标，弹窗自行消失后仍应保持红色。私有桌面不操作真实 Explorer。
+    wb.mkdir(parents=True,exist_ok=True)
+    prefs('silent|1\n')
+    bg=livehost()
+    p,h,d=start()
+    initial_config()
+    def icon():return u.SendMessageW(h,0x7f,1,0)
+    def popup():return any(n=='DecklineNotice' for _,n in windows(p.pid))
+    def reds(label):
+        im=grab(h,label,icon=icon())
+        return sum(r>160 and g<110 and b<115 for r,g,b in struct.iter_unpack('BBB',im.tobytes()))
+    before=icon()
+    submit(d,'不要派单，仅回复测试')
+    wait(lambda:'codex WORK' in calls())
+    touch('codex')
+    wait(lambda:'codex DONE' in calls())
+    wait(lambda:icon() and icon()!=before)
+    marked=icon()
+    red=reds('new')
+    wait(popup,6)
+    wait(lambda:not popup(),10)
+    assert icon()==marked and reds('after')==red
+    click(u.GetParent(d),405,355)
+    wait(lambda:icon() and icon()!=marked)
+    normal=reds('read')
+    print('图标红色像素',red,'已查看',normal)
+    assert red>normal+30 and bg.poll() is None
+    stop(p,h)
+
+def scroll():
+    bg=livehost()
+    p,h,d=start()
+    a=u.GetParent(d)
+    width,height=client(a)
+    def wheel(ticks):
+        pos=w.POINT(width//2,350)
+        u.ClientToScreen(a,c.byref(pos))
+        u.SendMessageW(a,0x20a,(ticks*120)<<16,((pos.y&65535)<<16)|(pos.x&65535))
+    def drag(y1,y2):
+        for m,button,y in [(513,1,y1),(512,1,y2),(514,0,y2)]:
+            u.SendMessageW(a,m,button,(y<<16)+width-6)
+    def view(name):
+        time.sleep(.3)
+        return grab(a,name).crop((275,124,width-60,height//2))
+    def wave(n):
+        if n:touch('wave'+str(n))
+        wait(lambda:'WAVE '+str(n) in calls(),10)
+        return view('wave'+str(n))
+    initial_config()
+    submit(d,'只输出测试行')
+    bottom=wave(0)
+    wheel(4)
+    up=view('wheel')
+    assert ImageChops.difference(bottom,up).getbbox(),'滚轮没有离开底部'
+    assert not ImageChops.difference(up,wave(1)).getbbox(),'流式更新改变了滚轮位置'
+    drag(425,190)
+    middle=view('drag')
+    assert ImageChops.difference(up,middle).getbbox(),'拖动没有改变阅读位置'
+    assert not ImageChops.difference(middle,wave(2)).getbbox(),'流式更新拉回了拖动位置'
+    wheel(-2)
+    down=view('down')
+    assert ImageChops.difference(middle,down).getbbox()
+    assert not ImageChops.difference(down,wave(3)).getbbox(),'向下滚动越过了预期位置'
+    drag(380,height-90)
+    tail=view('tail')
+    assert ImageChops.difference(down,tail).getbbox()
+    assert ImageChops.difference(tail,wave(4)).getbbox(),'主动拖到底后没有恢复跟随'
+    touch('codex')
+    wait(lambda:'codex DONE' in calls())
+    time.sleep(.6)
+    stop(p,h)
+    assert calls().count('turn/start')==1 and bg.poll() is None
+
+def sample():
+    """一个有改动的临时仓库，底稿只放进暂存区。"""
+    proj=root/'work'
+    (proj/'src').mkdir(parents=True)
+    source=[f'fn line_{i}() {{ println!("{i}"); }}' for i in range(60)]
+    (proj/'src/main.rs').write_text('\n'.join(source)+'\n')
+    (proj/'readme.md').write_text('# demo\n')
+    for args in (['init','-q','-b','main'],['add','.']):subprocess.run([tool,'-C',str(proj),*args],check=True,capture_output=True)
+    source[10]='fn line_10() { println!("changed"); }'
+    source.insert(30,'fn added() {}')
+    (proj/'src/main.rs').write_text('\n'.join(source)+'\n')
+    (proj/'new.txt').write_text('hello\nworld\n')
+    os.chdir(proj)
+def child(p,h,name):return next((hw for hw,n in windows(p.pid,h) if n==name),None)
+def header(a):
+    """标签行几个按钮的位置：聊天、CLI、查找、更多。不到 600 宽或两栏放不进一行时按钮换到第二行，「聊天 | CLI」在最左。"""
+    width,_=client(a)
+    tools=width-68
+    if width<600:return dict(chat=(39,54),cli=(85,54),search=(tools+14,54),more=(tools+46,54))
+    view=tools-106
+    return dict(chat=(view+23,18),cli=(view+69,18),search=(tools+14,18),more=(tools+46,18))
+def dismiss(p,h):
+    menu=child(p,h,'DecklineProjectMenu') or child(p,h,'DecklineLayouts')
+    if menu:u.SendMessageW(menu,0x100,27,0)
+    time.sleep(.2)
+def field(p,parent):
+    """父窗口里最高的那个输入框。"""
+    found=[]
+    for hw,n in windows(p.pid,parent):
+        if n.lower()=='edit':found.append((client(hw)[1],hw))
+    return max(found)[1] if found else None
+def titlebar(p,h,name):
+    """标题栏右侧的按钮：布局、改动、侧边栏。点在按钮中间。"""
+    bar=child(p,h,'DecklineTitle')
+    wide=88 if os.environ.get('LAB_LANGUAGE')=='en' else 70
+    x=client(bar)[0]-138-52-dict(layout=17,changes=34+wide//2,sidebar=34+wide+17)[name]
+    click(bar,x,17)
+def columns(p,h):
+    """现在看得见的会话栏，从左到右。"""
+    found=[]
+    for hw,n in windows(p.pid,h):
+        if n=='DecklineWorkbenchPane':
+            r=w.RECT();u.GetWindowRect(hw,c.byref(r));found.append((r.left,hw))
+    return [hw for _,hw in sorted(found)]
+def drag(h,start,path,release=True):
+    """按住拖一段。path 是相对起点的位移，窗口跟着移动时按屏幕坐标换算。"""
+    x,y=map(int,start)
+    base=w.POINT(x,y);u.ClientToScreen(h,c.byref(base))
+    u.SendMessageW(h,513,1,(y<<16)+x)
+    for dx,dy in path:
+        pt=w.POINT(base.x+dx,base.y+dy);u.ScreenToClient(h,c.byref(pt))
+        at=((pt.y&0xffff)<<16)|(pt.x&0xffff)
+        u.SendMessageW(h,512,1,at);time.sleep(.02)
+    if release:u.SendMessageW(h,514,0,at);time.sleep(.4)
+    return at
+def checker(p,h):
+    wrong=[]
+    def check(name,ok):
+        print('ok  ' if ok else 'BAD ',name,flush=True)
+        if not ok:wrong.append(name);grab(h,'bad-'+str(len(wrong)))
+    return check,wrong
+def split():
+    """单人会话：拖标签分两栏、拖中间条、拖回一栏。"""
+    sample()
+    bg=livehost()
+    p,h,d=start()
+    check,wrong=checker(p,h)
+    initial_config();time.sleep(.8)
+    touch('codex')
+    # 放宽窗口，两栏和改动栏都放得下，中间条才有地方拖。
+    u.SetWindowPos(h,0,0,0,1860,900,0x16);time.sleep(.5)
+    submit(d,'FIRST-CHAT');wait(lambda:'codex DONE' in calls());time.sleep(.5)
+    submit(d,'/new');submit(d,'SECOND-CHAT');wait(lambda:calls().count('codex DONE')==2);time.sleep(.5)
+    a=columns(p,h)[0]
+    wide=client(a)[0]
+    check('先是一栏',len(columns(p,h))==1);grab(h,'01-one')
+    # 拖到右边三分之一处，先看提示再松手
+    drag(a,(60,18),[(30,20),(200,200),(wide-160,300)],False);time.sleep(.1);grab(h,'02-aim')
+    u.SendMessageW(a,514,0,(318<<16)|(wide-100));time.sleep(.5);grab(h,'03-split')
+    two=columns(p,h);check('拖标签分成两栏',len(two)==2)
+    bar=child(p,h,'DecklineDivider');check('中间有拖动条',bar and client(bar)[0]>=8)
+    def pull(name):
+        before,other=[client(x)[0] for x in columns(p,h)]
+        drag(bar,(4,300),[(i*10,0) for i in range(1,13)]);now=client(columns(p,h)[0])[0]
+        drag(bar,(4,300),[(-i*10,0) for i in range(1,45)]);back=client(columns(p,h)[0])[0]
+        check(name+f' {before}→{now}→{back}',abs(now-min(before+120,before+other-340))<3 and back==340 and now-before>60)
+        grab(h,'narrow-%d'%len(columns(p,h))+('-chat' if name.endswith('聊天之间能拖') else '-cli' if name.startswith('CLI') else '-mix'))
+        # 双击回到对半，再看整条上下都点得到拖动条
+        u.SendMessageW(bar,515,1,(300<<16)+4);time.sleep(.3)
+        even=[client(x)[0] for x in columns(p,h)];check(name+' 双击回到对半',abs(even[0]-even[1])<3)
+        r=w.RECT();u.GetWindowRect(bar,c.byref(r));top=w.POINT(r.left+5,r.top);u.ScreenToClient(h,c.byref(top))
+        check(name+' 整条都点得到',all(u.ChildWindowFromPointEx(h,w.POINT(top.x+dx,top.y+y),1)==bar for dx in (-4,0,3) for y in range(20,r.bottom-r.top-20,60)))
+    pull('聊天和聊天之间能拖')
+    left,right=columns(p,h)
+    click(right,*narrow(right)['cli']);wait(lambda:calls().count('CLI-READY')==1,10);time.sleep(.6);grab(h,'04-chat-cli')
+    pull('聊天和 CLI 之间能拖')
+    click(left,*narrow(left,24)['cli']);wait(lambda:calls().count('CLI-READY')==2,10);time.sleep(.6);grab(h,'05-cli-cli')
+    pull('CLI 和 CLI 之间能拖')
+    side=child(p,h,'DecklineProjects');old=client(side)[0]
+    drag(left,(3,300),[(i*6,0) for i in range(1,11)]);check('CLI 旁边也能拖侧边栏',client(side)[0]-old in range(50,70))
+    for x,back in ((left,24),(right,0)):click(x,*narrow(x,back)['chat'])
+    time.sleep(.4)
+    # 把右边的标签拖回左边，右栏空了就合回一栏
+    left,right=columns(p,h)
+    drag(right,(60,18),[(-40,40),(-300,200),(-500,300)]);time.sleep(.5);grab(h,'06-merged')
+    check('拖走最后一个标签合回一栏',len(columns(p,h))==1)
+    stop(p,h)
+    assert not wrong,wrong
+def narrow(a,back=0):
+    """并排两栏时按钮在第二行。最左一栏有返回箭头时「聊天 | CLI」右移 24。"""
+    width,_=client(a)
+    return dict(chat=(39+back,54),cli=(85+back,54),swap=(16+92+8+46,54),fold=(16+92+8+41,54),search=(width-54,54),more=(width-22,54))
+def teamwork():
+    """团队会话：选好分工就分栏，队友开工出现、做完留到下一轮，主对话能换边、能收起。"""
+    bg=livehost()
+    p,h,d=start()
+    check,wrong=checker(p,h)
+    wait(lambda:'agy catalog-ready' in calls());time.sleep(.6)
+    two=columns(p,h);check('团队会话自动分两栏',len(two)==2);grab(h,'01-board')
+    main,mate=two
+    check('队友栏没有输入框',edit(p,mate) is None)
+    submit(edit(p,main),'请让另外两位协作处理 LAB-ORDER')
+    wait(lambda:'agy WORK' in calls());time.sleep(.7);grab(h,'02-working')
+    if case=='teampair':wait(lambda:'codex WORK' in calls())
+    touch('agy');wait(lambda:'agy DONE' in calls())
+    wait(lambda:'codex WORK' in calls(),8);time.sleep(.6);grab(h,'03-second')
+    # 换边：主对话到右边，进行中的协作不受影响
+    click(main,*narrow(main)['swap']);time.sleep(.4)
+    check('主对话换到右边',columns(p,h)==[mate,main]);grab(h,'04-swapped')
+    click(mate,*narrow(mate)['fold']);time.sleep(.4)
+    check('收起队友栏',columns(p,h)==[main]);grab(h,'05-folded')
+    touch('codex');report();grab(h,'06-done')
+    stop(p,h)
+    r=next(c['relay'] for pane in rows() for c in pane if c and (c.get('relay') or {}).get('history'))['history'][-1];assert r['delivered']
+    p,h,d=start();time.sleep(.6)
+    now=columns(p,h);check('收起过的，重开后还是收起',len(now)==1);main=now[0]
+    click(main,387,18);time.sleep(.6)
+    check('点「队友」重新展开',len(columns(p,h))==2);grab(h,'07-reopen')
+    stop(p,h)
+    assert not wrong,wrong
+def tour():
+    """在一栏布局下把聊天、CLI、改动栏和标题栏上的按钮逐个点一遍。"""
+    sample()
+    bg=livehost()
+    p,h,d=start()
+    a=u.GetParent(d)
+    wrong=[]
+    def check(name,ok):
+        print('ok  ' if ok else 'BAD ',name,flush=True)
+        if not ok:wrong.append(name);grab(h,'bad-'+str(len(wrong)))
+    menu=lambda:child(p,h,'DecklineProjectMenu')
+    layouts=lambda:child(p,h,'DecklineLayouts')
+    panel=lambda:child(p,h,'DecklineChanges')
+    side=lambda:child(p,h,'DecklineProjects')
+    settings=lambda:json.loads(json.dumps(dict(l.split('|',1) for l in (wb/'projects.txt').read_text(encoding='utf8').splitlines() if '|' in l)))
+    column=lambda n:u.GetParent(edit(p,h,n))
+    def head(name):click(a,*header(a)[name])
+    def diff():titlebar(p,h,'changes')
+    def shown(d):return bool(u.IsWindowVisible(d))
+    opening='Please go through the code comments' if os.environ.get('LAB_LANGUAGE')=='en' else '请结合下面的代码评论'
+    def typed():
+        f=root/'cli-input.txt'
+        return f.read_text(encoding='utf8') if f.exists() else ''
+    def comment(body,save=False):
+        """选第一行代码写评论，再点「存下本条」或「全部入草稿」。改动列表有四行。"""
+        m=panel()
+        width,height=client(m)
+        click(m,60,42+26*4+32+24*2+10)
+        settext(field(p,m),body)
+        time.sleep(.1)
+        grab(h,'note-'+body)
+        click(m,*((width-210,height-24) if save else (width-84,height-24)))
+        time.sleep(.3)
+    panes=lambda:len([1 for hw,n in windows(p.pid,h) if n=='DecklineWorkbenchPane'])
+    title=child(p,h,'DecklineTitle')
+    def layout(row,name):
+        titlebar(p,h,'layout')
+        click(layouts(),200,55+65*row+30)
+        time.sleep(.6)
+        grab(h,name)
+    initial_config()
+    time.sleep(1)
+    touch('codex')
+    submit(d,'BEFORE-CLI')
+    wait(lambda:'codex DONE' in calls())
+    time.sleep(.6)
+    grab(h,'01-chat')
+    if case=='tour':
+        check('默认只有一栏',panes()==1)
+        check('改动栏默认开着',panel())
+        # 标签行
+        diff();check('± 改动收起',not panel())
+        diff();check('± 改动打开',panel())
+        head('search');check('查找打开',len([1 for hw,n in windows(p.pid,a) if n.lower()=='edit'])>=2)
+        u.SendMessageW(a,0x100,27,0)
+        head('more');grab(h,'02-more');head('more')
+        # 标题栏
+        titlebar(p,h,'layout');check('窗口布局菜单',layouts());grab(h,'03-layouts');dismiss(p,h)
+        wide=client(side())[0]
+        titlebar(p,h,'sidebar');time.sleep(.3);check('侧边栏收起',not side() or client(side())[0]<wide)
+        titlebar(p,h,'sidebar');time.sleep(.3);check('侧边栏展开',side() and client(side())[0]==wide)
+        # 改动栏自己的按钮
+        m=panel()
+        width,height=client(m)
+        click(m,120,20);grab(h,'08-source')
+        click(m,width-234,20);check('改动查找',any(n.lower()=='edit' and client(hw)[1]<30 for hw,n in windows(p.pid,m)));grab(h,'04-find')
+        click(m,width-198,20);grab(h,'05-files')
+        click(m,width-234,20)
+        click(m,width-138,20);time.sleep(.4);check('改动全屏',panel() and client(panel())[0]>width+200);grab(h,'06-full')
+        click(panel(),client(panel())[0]-156,20);time.sleep(.4);check('退出全屏',panel() and client(panel())[0]==width)
+        click(m,width-76,20)
+        click(m,20,20);time.sleep(.3);check('改动栏折成细条',client(panel())[0]<100);grab(h,'07-fold')
+        click(panel(),10,60);time.sleep(.3);check('细条展开',client(panel())[0]==width)
+        click(m,60,42+26*2+13)
+        # 评论进草稿
+        comment('SAVE-ONE',True);check('存下本条不动草稿',not text(d));grab(h,'09-saved')
+        comment('CHAT-NOTE');check('评论进聊天草稿',text(d).startswith(opening));grab(h,'10-draft')
+        check('评论后改动栏还在',panel())
+        settext(d,'')
+        # 底栏
+        width,height=client(a)
+        for x in (60,270,340):
+            click(a,x,height-16);grab(h,'11-foot-'+str(x));dismiss(p,h);u.SendMessageW(a,0x100,27,0)
+        # 正文和输入区的按钮
+        click(a,551,height-177);grab(h,'12-mine');click(a,551,height-177)
+        click(a,52,height-177);grab(h,'13-questions');click(a,52,height-177)
+        click(a,610,height-56);time.sleep(.3)
+        skills=child(p,h,'DecklineSkills');check('技能面板',skills);grab(h,'14-skills')
+        if skills:u.SendMessageW(skills,0x100,27,0)
+        # 侧边栏的进度和额度
+        width,height=client(side())
+        for x,name in ((119,'15-progress'),(191,'16-quota')):
+            click(side(),x,height-32);time.sleep(.3);grab(h,name);click(side(),x,height-32)
+        check('看完进度和额度还在原会话',shown(d))
+        # 设置
+        click(side(),width-40,height-20);check('设置菜单',menu());grab(h,'18-settings')
+        for i in (0,3,4,5,6):
+            click(menu(),60,40+32*i+16);grab(h,'19-settings-'+str(i));click(menu(),60,40+32*i+16)
+        dismiss(p,h)
+    elif case=='toursmall':
+        frames=lambda:len([1 for hw,n in windows(p.pid) if n in ('DecklineWorkbench','DecklineSecond')])
+        check('旧的双屏设置回到一个窗口',frames()==1 and panes()==1)
+        def resize(width):
+            u.SetWindowPos(h,0,0,0,width,790,0x16)
+            time.sleep(.4)
+        submit(d,'/new')
+        # 会话按活动时间排，只记到秒。隔开一秒，列表顺序才固定。
+        time.sleep(1.1)
+        submit(d,'SECOND-CHAT')
+        wait(lambda:calls().count('codex DONE')==2)
+        time.sleep(.6)
+        grab(h,'two-tabs')
+        head('cli')
+        wait(lambda:'CLI-READY' in calls(),10)
+        time.sleep(.6)
+        # CLI 开着，从侧边栏的会话列表换到另一条，再换回来。侧边栏的坐标从标题栏下面算起。
+        bar=side()
+        click(bar,189,243);time.sleep(.3);grab(h,'chats')
+        # 没看过的排在前面，先各看一遍，顺序才不再变。
+        for _ in range(2):click(bar,120,330);time.sleep(.35)
+        seen=[]
+        for y in (330,390,330,390):
+            click(bar,120,y);time.sleep(.35);seen.append(shown(d));grab(h,'visit-'+str(len(seen)))
+        print('侧边栏换会话后是否在聊天',seen)
+        check('侧边栏能在 CLI 会话和聊天会话间换',len(set(seen[:2]))==2 and seen[:2]==seen[2:])
+        if shown(d):
+            click(bar,120,330 if seen[0]==False else 390);time.sleep(.3)
+        check('从侧边栏回到 CLI 会话',not shown(d))
+        for width in (1100,820,560):
+            resize(width)
+            grab(h,'cli-'+str(width))
+            diff();time.sleep(.4)
+            check('窄窗 %d 打开改动'%width,panel());grab(h,'diff-'+str(width))
+            m=panel()
+            click(m,client(m)[0]-30,20);time.sleep(.4)
+            check('窄窗 %d 关掉改动回到 CLI'%width,not panel() and not shown(d))
+        # 刚从侧边栏跳过来，最左边多一个返回箭头，「聊天 | CLI」右移 24。
+        click(a,109,54);check('已经在 CLI 时再点 CLI 不动',not shown(d))
+        click(a,63,54);check('窄窗回到聊天',shown(d));grab(h,'chat-560')
+        resize(1424)
+        head('cli');check('放宽后还能进 CLI',not shown(d) and calls().count('CLI-READY')==1)
+        # 关掉开着 CLI 的标签：CLI 一起收掉，落到另一条会话。
+        x=client(a)[0]
+        grab(h,'end')
+    else:
+        head('cli')
+        wait(lambda:'CLI-READY' in calls(),10)
+        time.sleep(.8)
+        grab(h,'12-cli')
+        check('CLI 里输入框藏起',not shown(d))
+        check('CLI 里改动栏还在',panel())
+        for ch in 'abc':u.SendMessageW(a,0x102,ord(ch),0)
+        time.sleep(.3)
+        check('CLI 收到键盘',typed().endswith('abc'))
+        diff();check('CLI 里收起改动',not panel())
+        diff();check('CLI 里打开改动',panel())
+        click(panel(),60,42+26*2+13)
+        before=typed()
+        comment('CLI-NOTE')
+        time.sleep(.4)
+        got=typed()[len(before):]
+        print(repr(got))
+        check('评论进 CLI 输入框','CLI-NOTE' in got and opening in got)
+        check('评论没有替用户提交',got.startswith('\x1b[200~') and got.endswith('\x1b[201~'))
+        check('仍停在 CLI',not shown(d));grab(h,'13-cli-note')
+        head('chat');check('回到聊天',shown(d));check('聊天草稿没被改',not text(d))
+        head('cli');check('再进 CLI 立刻显示',not shown(d));grab(h,'14-cli-again')
+        head('search');check('CLI 里点查找回到聊天',shown(d))
+        u.SendMessageW(a,0x100,27,0)
+        head('cli')
+        head('more');check('CLI 里点更多回到聊天',shown(d));grab(h,'15-more')
+        head('more')
+        # 布局来回换，CLI 一直开着
+        head('cli');check('更多收起后能进 CLI',not shown(d))
+        layout(1,'16-two');check('两栏并排',panes()==2)
+        frames=lambda:len([1 for hw,n in windows(p.pid) if n in ('DecklineWorkbench','DecklineSecond')])
+        layout(2,'17-overview');check('项目放到第二块屏幕',frames()==2 and not shown(d))
+        layout(3,'17-split');check('会话分到两个窗口',frames()==2 and not shown(d))
+        layout(0,'17-one');check('回到一栏',panes()==1 and frames()==1)
+        check('改动栏跟着展开',panel() and client(panel())[0]>300)
+        # 新标签和回到 CLI 标签
+        click(a,178,18);time.sleep(.3);grab(h,'20-add')
+        dismiss(p,h)
+        check('CLI 没被重开',calls().count('CLI-READY')==1)
+        head('chat');check('最后回到聊天',shown(d))
+    stop(p,h)
+    print(settings())
+    assert bg.poll() is None and not wrong,wrong
 def other():
     global ui
     bg=livehost()
@@ -500,7 +1350,8 @@ def other():
         assert calls().count('claude WORK')==5 and not rows()[0][0]['subscription']
         return
     else:
-        submit(d,'test-v9')
+        initial_config()
+        submit(d,'test-local')
         wait(lambda:'turn/start' in calls())
         if case!='delay':wait(lambda:'RUNNING' in calls())
         if case=='stress':wait(lambda:'increment 500' in calls())
@@ -544,11 +1395,22 @@ def other():
             print('seq',proc.pid,len(seq),'bytes',count)
         assert count==6000*1810,count
 try:
-    if case in ('wrong','quit','crash','layout','image','queue','ask'):extras()
+    if case in ('editor','versions'):extras()
+    elif case.startswith('terminal') or case in ('wrong','quit','crash','layout','image','queue','ask','native','providers'):extras()
+    elif case in ('late','lateagy','restart','restarthalf','restartagy','quota'):late_host()
+    elif adjusting:adjust()
+    elif case=='taskbar':taskbar()
+    elif case=='scroll':scroll()
+    elif case=='split':split()
+    elif case in ('teamchain','teampair'):teamwork()
+    elif case.startswith('tour'):tour()
     elif agents:relay()
     else:other()
     print('PASS',case,flush=True)
 except:
+    # 留一张失败时的画面。
+    for win,name in windows(procs[-1].pid) if procs else []:
+        if name=='DecklineWorkbench':grab(win,'failed')
     print(calls()[-1600:])
     if desk.exists():print(str(rows())[:1300])
     for f in root.glob('err*'):
@@ -561,4 +1423,6 @@ finally:
             for h,n in windows(p.pid):
                 if n=='DecklineWorkbench':u.PostMessageW(h,0x8000+165,0,0)
             try:p.wait(.45)
-            except subprocess.TimeoutExpired:p.terminate()
+            except subprocess.TimeoutExpired:
+                p.terminate()
+                p.wait(2)
