@@ -13,30 +13,56 @@ struct Picker {
 
 thread_local! { static MENU:RefCell<Option<Picker>>=const {RefCell::new(None)}; }
 
-fn options()->[(Mode,&'static str);3] { [
-    (Mode::Joined,crate::language::tr("合在一个窗口","Single window")),
-    (Mode::Overview,crate::language::tr("副屏项目总览","Projects on second screen")),
-    (Mode::Chats,crate::language::tr("左右对话分屏","Separate chats")),
-] }
+const ROWS:usize=4;
+
+/// 名称和一句说明。第一项是默认布局。
+fn options()->[(&'static str,&'static str);ROWS] {
+    use crate::language::tr;
+    [
+        (tr("一栏会话","One column"),tr("左边项目，中间会话，右边改动","Projects, chat, changes")),
+        (tr("两栏会话并排","Two columns"),tr("同一个项目左右各开一条会话","Two chats of one project side by side")),
+        (tr("项目放到第二块屏幕","Projects on second screen"),tr("主屏只留会话，两个窗口一起移动","The main screen keeps the chats")),
+        (tr("会话分到两个窗口","Chats in two windows"),tr("左右两栏各占一个窗口，可放两块屏幕","Each column gets its own window")),
+    ]
+}
+
+/// 现在用的是哪一项。
+fn active()->usize {
+    match mode() { Mode::Joined=>!single() as usize,Mode::Overview=>2,Mode::Chats=>3 }
+}
+
+pub(super) fn name()->&'static str { options()[active()].0 }
 
 const FIRST:f32=55.;
 /// 选项按钮高与行距随字号增长：标准 61 / 65，偏大 65 / 69。
 fn button_h()->f32 { 61.+(SIZE.get().body-15.).max(0.)*2. }
 fn row_h()->f32 { button_h()+4. }
-/// 「改动禅模式」一行的高度，偏大字号同样加高。
+/// 「全屏看改动」一行的高度，偏大字号同样加高。
 fn zen_h()->f32 { 42.+(SIZE.get().body-15.).max(0.) }
 /// 副屏总览时「锁定两窗」按钮的顶边。
-fn lock_y()->f32 { FIRST+3.*row_h()+zen_h()+5. }
-/// 浮窗总高：选项、禅模式行，总览时再加锁定按钮。
-fn height()->f32 { FIRST+3.*row_h()+zen_h()+10.+if mode()==Mode::Overview { 46. } else { 0. } }
+fn lock_y()->f32 { side_y()+zen_h()+5. }
+/// 「全屏看改动」一行的顶边。
+fn zen_y()->f32 { FIRST+ROWS as f32*row_h() }
+/// 「团队分栏时主对话放哪边」一行的顶边，和上一行一样高。
+fn side_y()->f32 { zen_y()+zen_h() }
+/// 浮窗总高：选项、全屏改动行、主对话位置行，总览时再加锁定按钮。
+fn height()->f32 { side_y()+zen_h()+10.+if mode()==Mode::Overview { 46. } else { 0. } }
 /// 「已锁定 · 解锁」在偏大字号下也放得下。
 const LOCK:f32=128.;
+/// 副屏总览时「主屏改两栏」按钮的左边界和宽度。
+const COLUMNS:[f32;2]=[152.,160.];
 
 fn choose(row:usize) {
-    if let Some(choice)=options().get(row) { apply(choice.0); }
-    else {
+    if row<ROWS {
         dismiss();
-        if changes::from_layout().is_err() { sidebar::error(crate::language::tr("无法打开改动禅模式","Unable to open Zen view")); }
+        if row<2 { set_single(row==0); }
+        apply([Mode::Joined,Mode::Joined,Mode::Overview,Mode::Chats][row]);
+    } else if row>ROWS {
+        dismiss();
+        columns::set_main_right(!columns::main_right());
+    } else {
+        dismiss();
+        if changes::from_layout().is_err() { sidebar::error(crate::language::tr("无法全屏打开改动","Unable to open full-window changes")); }
     }
 }
 
@@ -81,12 +107,12 @@ pub(super) fn open(parent:HWND) -> Result<()> {
             lpszClassName:w!("DecklineLayouts"),..Default::default() };
         RegisterClassW(&wc);
         let hwnd=CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP,wc.lpszClassName,w!("Layouts"),WS_CHILD|WS_CLIPSIBLINGS,
-            (rc.right-w)/2,(rc.bottom-h)/2,w,h,Some(parent),None,Some(wc.hInstance),None)?;
+            (rc.right-w-(8.*scale) as i32).max(0),super::super::chrome::height(parent)+(4.*scale) as i32,w,h,Some(parent),None,Some(wc.hInstance),None)?;
         let surface=match gfx.surface_at(hwnd,w as u32,h as u32,false) {
             Ok(s)=>s,
             Err(e)=>{ let _=DestroyWindow(hwnd); return Err(e) }
         };
-        let row=options().iter().position(|o|o.0==mode()).unwrap_or_default();
+        let row=active();
         round_window(hwnd,w,h,scale);
         let focus=GetFocus();
         MENU.with_borrow_mut(|slot|*slot=Some(Picker { hwnd,focus,gfx,fonts,surface,scale,row,motion:Default::default() }));
@@ -106,35 +132,48 @@ impl Picker {
         let p=Paint { gfx:&self.gfx,fonts:&self.fonts,press:None };
         let f=&self.fonts;
         p.round(1.,1.,width-2.,height()-2.,8.,PAL.popup);
-        if width>=422. { p.line(20.,12.,135.,crate::language::tr("显示器布局","Layout"),&f.single_bold,PAL.text); }
+        if width>=422. { p.line(20.,12.,135.,crate::language::tr("窗口布局","Layout"),&f.single_bold,PAL.text); }
         for (x,text) in [(width-283.,if motion::enabled() { crate::language::tr("动效已开","Motion on") } else { crate::language::tr("动效已关","Motion off") }),(width-181.,crate::language::tr("还原尺寸","Reset size"))] {
             p.round(x,12.,94.,30.,5.,PAL.hover);
             p.paragraph(rect(x,12.,94.,30.),text,&f.action,PAL.muted);
         }
         p.round(width-79.,12.,60.,30.,5.,PAL.hover);
         p.paragraph(rect(width-79.,12.,60.,30.),crate::language::tr("关闭","Close"),&f.action,PAL.text);
-        for (index,(option,title)) in options().iter().enumerate() {
+        for (index,(title,note)) in options().iter().enumerate() {
             let y=FIRST+index as f32*row_h();
-            let active=*option==mode();
+            let active=index==self::active();
             let hot=self.motion.hovered().is_some_and(|area|area[1]==y);
             let bg=self.motion.menu_color(active,hot);
             p.round(13.,y,width-26.,button_h(),7.,bg);
             if index==self.row { p.round(13.,y+15.,3.,button_h()-30.,2.,PAL.accent); }
             let c=if active || hot { PAL.text } else { PAL.muted };
-            p.fill(34.,y+25.,23.,18.,c);
-            p.fill(36.,y+27.,19.,14.,bg);
-            if index>0 { p.fill(if index==1 { 41. } else { 45. },y+25.,2.,18.,c); }
-            p.line(70.,y+(button_h()-23.)/2.,width-150.,title,&f.single_bold,c);
-            if active { p.line(width-74.,y+(button_h()-23.)/2.,56.,crate::language::tr("当前","Active"),&f.single,c); }
+            // 小图照着实际样子画：一个窗口、窗口分两栏、两个窗口。
+            let top=y+(button_h()-18.)/2.;
+            let frame=|x:f32,w:f32|{ p.fill(x,top,w,18.,c); p.fill(x+1.5,top+1.5,w-3.,15.,bg); };
+            match index {
+                0=>{ frame(32.,28.); p.fill(40.,top+4.,12.,10.,c); }
+                1=>{ frame(32.,28.); p.fill(39.,top+4.,8.,10.,c); p.fill(49.,top+4.,8.,10.,c); }
+                2=>{ frame(32.,9.); frame(43.,17.); p.fill(47.,top+4.,9.,10.,c); }
+                _=>{ for x in [32.,47.] { frame(x,13.); p.fill(x+3.5,top+4.,6.,10.,c); } }
+            }
+            let line=(f.metrics.action*1.55).ceil();
+            let y=y+(button_h()-line*2.)/2.;
+            p.line(74.,y,width-150.,title,&f.single_bold,c);
+            p.line(74.,y+line,width-92.,note,&f.single,PAL.muted);
+            if active { p.line(width-74.,y,56.,crate::language::tr("当前","Active"),&f.single,PAL.link); }
         }
-        let y=FIRST+3.*row_h();
-        if self.row==3 { p.round(13.,y,width-26.,zen_h(),5.,self.motion.menu_color(true,self.motion.hovered().is_some_and(|a|a[1]==y))); }
+        let y=zen_y();
+        for (row,y) in [(ROWS,y),(ROWS+1,side_y())] { if self.row==row { p.round(13.,y,width-26.,zen_h(),5.,self.motion.menu_color(true,self.motion.hovered().is_some_and(|a|a[1]==y))); } }
+        let side=if columns::main_right() { crate::language::tr("团队分栏时主对话在右边 · 点击换到左边","Team lead sits on the right · Click for left") } else { crate::language::tr("团队分栏时主对话在左边 · 点击换到右边","Team lead sits on the left · Click for right") };
+        p.line(32.,side_y()+(zen_h()-23.)/2.,width-64.,side,&f.single,PAL.muted);
         p.fill(19.,y,width-38.,1.,PAL.line);
-        p.line(32.,y+(zen_h()-23.)/2.,width-64.,if changes::zen() { crate::language::tr("退出改动禅模式","Exit Zen view") } else { crate::language::tr("改动禅模式","Changes · Zen") },&f.single_bold,PAL.text);
+        p.line(32.,y+(zen_h()-23.)/2.,width-64.,if changes::zen() { crate::language::tr("退出全屏改动","Exit full-window changes") } else { crate::language::tr("全屏看改动","Full-window changes") },&f.single_bold,PAL.text);
         if mode()==Mode::Overview {
             let locked=dock::locked();
             p.round(16.,lock_y(),LOCK,34.,6.,if locked { PAL.surface } else { PAL.hover });
             p.paragraph(rect(16.,lock_y(),LOCK,34.),if locked { crate::language::tr("已锁定 · 解锁","Unlock") } else { crate::language::tr("锁定两窗","Lock pair") },&f.action,PAL.muted);
+            p.round(COLUMNS[0],lock_y(),COLUMNS[1],34.,6.,PAL.hover);
+            p.paragraph(rect(COLUMNS[0],lock_y(),COLUMNS[1],34.),if single() { crate::language::tr("主屏改两栏会话","Two columns here") } else { crate::language::tr("主屏改一栏会话","One column here") },&f.action,PAL.muted);
         }
         if let Some([x,y,w,h])=self.motion.hovered() && (y<FIRST || y==lock_y()) {
             p.veil(x,y,w,h,5.,PAL.text,0.13*self.motion.hover_ease());
@@ -145,7 +184,9 @@ impl Picker {
     }
 }
 
-extern "system" fn proc_menu(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM) -> LRESULT {
+extern "system" fn proc_menu(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT { shield(hwnd,msg,wp,lp,menu_event) }
+
+fn menu_event(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
     unsafe {
         match msg {
             WM_PAINT=>{
@@ -163,11 +204,14 @@ extern "system" fn proc_menu(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM) -> LRESULT {
                     let w=bounds(hwnd).unwrap_or_default().right as f32/m.scale;
                     let row=y-FIRST;
                     let area=if msg!=WM_MOUSEMOVE { None }
-                        else if (0. ..row_h()*3.+zen_h()).contains(&row) && row%row_h()<button_h() {
+                        else if (0. ..row_h()*ROWS as f32).contains(&row) && row%row_h()<button_h() {
                             m.row=(row/row_h()) as usize;
-                            Some([13.,FIRST+m.row as f32*row_h(),w-26.,if m.row==3 { zen_h() } else { button_h() }])
+                            Some([13.,FIRST+m.row as f32*row_h(),w-26.,button_h()])
+                        } else if (zen_y()..zen_y()+2.*zen_h()).contains(&y) {
+                            m.row=ROWS+usize::from(y>=side_y());
+                            Some([13.,if y>=side_y() { side_y() } else { zen_y() },w-26.,zen_h()])
                         } else {
-                            [[w-283.,12.,94.,30.],[w-181.,12.,94.,30.],[w-79.,12.,60.,30.],[16.,lock_y(),LOCK,34.]]
+                            [[w-283.,12.,94.,30.],[w-181.,12.,94.,30.],[w-79.,12.,60.,30.],[16.,lock_y(),LOCK,34.],[COLUMNS[0],lock_y(),COLUMNS[1],34.]]
                                 .into_iter().find(|&a|(a[1]!=lock_y() || mode()==Mode::Overview) && tabs::inside(a,x,y))
                         };
                     if m.motion.hover(hwnd,area) { let _=InvalidateRect(Some(hwnd),None,false); }
@@ -175,7 +219,7 @@ extern "system" fn proc_menu(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM) -> LRESULT {
             }
             WM_KEYDOWN if wp.0==27=>dismiss(),
             WM_KEYDOWN if matches!(wp.0,38|40)=>{
-                let count=options().len()+1;
+                let count=ROWS+2;
                 MENU.with_borrow_mut(|m|if let Some(m)=m { m.motion.hover(hwnd,None); m.row=(m.row+if wp.0==38 { count-1 } else { 1 })%count; });
                 let _=InvalidateRect(Some(hwnd),None,false);
             }
@@ -203,11 +247,9 @@ extern "system" fn proc_menu(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM) -> LRESULT {
                     dismiss();
                     dock::toggle();
                 }
-                else if x>=13. && x<w-13. && (FIRST+row_h()*3. ..FIRST+row_h()*3.+zen_h()).contains(&y) { choose(3); }
-                else if x>=13. && x<w-13. && y>=FIRST && (y-FIRST)%row_h()<button_h()
-                    && let Some(choice)=options().get(((y-FIRST)/row_h()) as usize) {
-                    apply(choice.0);
-                }
+                else if mode()==Mode::Overview && tabs::inside([COLUMNS[0],lock_y(),COLUMNS[1],34.],x,y) { dismiss(); set_single(!single()); }
+                else if x>=13. && x<w-13. && (zen_y()..zen_y()+2.*zen_h()).contains(&y) { choose(ROWS+usize::from(y>=side_y())); }
+                else if x>=13. && x<w-13. && (FIRST..zen_y()).contains(&y) && (y-FIRST)%row_h()<button_h() { choose(((y-FIRST)/row_h()) as usize); }
             }
             WM_KILLFOCUS=>{ let _=PostMessageW(Some(hwnd),WM_CLOSE,WPARAM(0),LPARAM(0)); }
             WM_CLOSE=>dismiss(),
@@ -227,6 +269,6 @@ fn layout_rows_grow_with_the_font_size_and_stay_inside_the_picker() {
     // 偏大字号下标题行高 (17×1.55 取整) 在按钮内上下留白；禅模式行与锁定按钮都在浮窗内。
     let line=(SIZE.get().action*1.55).ceil();
     assert!(button_h()-line>=30. && zen_h()>=line+16.);
-    assert!(FIRST+3.*row_h()+zen_h()<=height() && lock_y()+34.<=height()+46.);
+    assert!(side_y()+zen_h()<=height() && lock_y()+34.<=height()+46.);
     SIZE.set(crate::style::METRICS);
 }

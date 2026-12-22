@@ -11,6 +11,7 @@ bench = false
 
 [dependencies]
 windows-numerics = "0.3"
+alacritty_terminal = "0.26"
 
 [dependencies.windows]
 version = "0.62"

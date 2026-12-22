@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::hash::{DefaultHasher,Hasher};
 use std::{fs,io::{self,BufRead,Read}};
 use crate::protected::{protect,LIMIT};
+use crate::profile::Flow;
 const INVALID:io::ErrorKind=io::ErrorKind::InvalidData;
 #[cfg(test)]
 pub(super) mod tests;
@@ -173,6 +174,11 @@ impl App {
         self.reopening=Some(local_history(&self.chat,&self.directory,Some(self.hwnd)));
     }
 
+    /// 记录还没读完就换到别的会话：这次读取作废，回来时重新读。
+    pub(in crate::window) fn stop_reopening(&mut self) {
+        if self.reopening.take().is_some() { self.chat.loading=false; }
+    }
+
     pub(in crate::window) fn reopened(&mut self) {
         let Some(history)=self.reopening.as_ref().and_then(|r|r.try_recv().ok()) else { return };
         self.reopening=None;
@@ -200,6 +206,8 @@ impl App {
         // 阶段 1 规则 7：放回了上翻位置或未读起点时不再跟随底部，新回复不会把用户从原处拉走。
         self.follow=self.reader.following();
         if let Some(query)=self.chat.locate_text.take() { self.locate_body(query); }
+        // 离开时停在 CLI 的，记录读好就接着开。
+        self.cli_pending();
     }
 }
 
@@ -310,9 +318,9 @@ fn capture(a:&App,c:&chat::Chat,current:bool,images:&mut [usize;2],patches:&mut 
     }};
     let gemini=c.gemini.as_ref().map_or_else(||"null".into(),|s|s.save_with_budget(images));
     Ok(format!(concat!(r#"{{"handoffTurn":{},"subscription":{},"number":{},"highest":{},"waiting":{},"relay":{},"gemini":{},"claude":{},"id":{},"path":{},"review":{},"full":{},"current":{},"question":{},"title":{},"name":{},"pin":{},"archive":{},"#,
-        r#""preview":{},"meter":{},"explicit":{},"redirect":{},"unread":{},"outcome":{},"origin":{},"excerpt":{},"draft":{},"btw":{},"unsent":{},"start":{},"end":{},"spare":[{}],"reviews":{},"activity":{},"position":{},"unreadAt":{},"closedFile":{},"localId":{}}}"#),
-        if c.relay.live() {c.turn} else {0},subscription,c.number,a.sessions.highest,relay::waiting(a,c),c.relay.snapshot(),gemini,c.claude.is_some(),quote(id),path(&c.path),c.access==Permission::Review,c.access==Permission::Full,current,question.map_or(0,|q|q+1),quote(title),quote(&c.marks.name),
-        c.marks.pinned,c.marks.archived,a.sessions.previews.contains(&c.key),preferences::meter(c),c.explicit,c.redirect.map_or("null",|v|if v { "true" } else { "false" }),c.unread,outcome,quote(origin),quote(excerpt),body,quote(&btw),unsent,selection.0,selection.1,spare.join(","),c.reviews.snapshot(patches)?,c.activity.get(),position,unread_at,quote(&c.closed_file),quote(&c.local_id)))
+        r#""preview":{},"folded":{},"cli":{},"meter":{},"explicit":{},"team":{},"redirect":{},"unread":{},"outcome":{},"origin":{},"excerpt":{},"draft":{},"btw":{},"unsent":{},"start":{},"end":{},"spare":[{}],"reviews":{},"activity":{},"position":{},"unreadAt":{},"closedFile":{},"localId":{}}}"#),
+        if c.relay.live() {c.turn} else {0},subscription,c.number,a.sessions.highest.get(),relay::waiting(a,c),c.relay.snapshot(),gemini,c.claude.is_some(),quote(id),path(&c.path),c.access==Permission::Review,c.access==Permission::Full,current,question.map_or(0,|q|q+1),quote(title),quote(&c.marks.name),
+        c.marks.pinned,c.marks.archived,a.sessions.previews.contains(&c.key),columns::folded(c.key),c.cli_wait || c.shows_cli(),preferences::meter(c),c.explicit,c.flow.map_or("null".into(),|f|quote(f.key())),c.redirect.map_or("null",|v|if v { "true" } else { "false" }),c.unread,outcome,quote(origin),quote(excerpt),body,quote(&btw),unsent,selection.0,selection.1,spare.join(","),c.reviews.snapshot(patches)?,c.activity.get(),position,unread_at,quote(&c.closed_file),quote(&c.local_id)))
 }
 
 // v2 增加会话 reviews、relay 的派单历史和后台标记。v1 缺失字段均按空值读取，不恢复执行权。
@@ -423,7 +431,12 @@ impl Store {
             result.and_then(|_|fs::rename(&tmp,target)).inspect_err(|_|{ let _=fs::remove_file(&tmp); })
         };
         if let Some(old)=old {
-            write(&file.with_extension(if self.recovered { "damaged" } else { "bak" }),&old)?;
+            // 换加密写法前的那份单独留着，换回旧版工作台时还能用。
+            if records::older(&old) { let _=fs::hard_link(file,file.with_extension("old")); }
+            // 上一份只换个名字留作备份，不再整份重写。文件系统不支持时才复制。
+            let kept=file.with_extension(if self.recovered { "damaged" } else { "bak" });
+            let _=fs::remove_file(&kept);
+            if fs::hard_link(file,&kept).is_err() { write(&kept,&old)?; }
         }
         write(file,&bytes)?;
         self.recovered=false;
@@ -505,12 +518,16 @@ fn checkpoint()->io::Result<()> {
 }
 
 fn start_write(force:bool)->io::Result<()> {
-    let text=snapshot()?;
-    let hash=Store::stamp(text.as_bytes());
-    if !force && AUTO.with_borrow(|a|a.previous==Some(hash)) && !crate::bridge::needs_save() { return Ok(()) }
+    let begin=Instant::now();
+    let (text,held)=crate::gemini::hold(snapshot);
+    let text=text?;
+    if begin.elapsed().as_millis()>=60 { crate::fault::note(&format!("整理工作现场用了 {} 毫秒 · {} KB",begin.elapsed().as_millis(),text.len()/1024)); }
     let mut store=STORE.with_borrow(Clone::clone).ok_or(INVALID)?;
-    let job=std::thread::Builder::new().spawn(move ||{
-        store.save(&text)?;
+    let same=if force || crate::bridge::needs_save() { None } else { AUTO.with_borrow(|a|a.previous) };
+    let job=std::thread::Builder::new().name("save".into()).spawn(move ||{
+        let text=crate::gemini::fill(&text,&held);
+        let hash=Store::stamp(text.as_bytes());
+        if same!=Some(hash) { store.save(&text)?; }
         Ok((store,hash))
     })?;
     AUTO.with_borrow_mut(|a|{ a.writes+=1; a.task=Some(job); });
@@ -566,10 +583,9 @@ fn install(a:&mut App,rows:&[Json])->io::Result<()> {
         if v.get("current").bool() { current=Some(n); }
         if v.get("unread").bool() { unread.push(n); }
     }
-    a.sessions.highest=(highest as u32).max(a.sessions.highest);
+    a.sessions.highest.update(|n|n.max(highest as u32));
     for (n,_) in rows.iter().enumerate().filter(|(_,v)|matches!(v,Json::Null)) {
-        a.sessions.highest+=1;
-        a.slot_mut(n).number=a.sessions.highest;
+        a.slot_mut(n).number=a.next_number();
     }
     if let Some(n)=current { a.select_slot(n); }
     else if !rows.is_empty() && a.create_slot() { a.full_thread(); }
@@ -580,6 +596,21 @@ fn install(a:&mut App,rows:&[Json])->io::Result<()> {
     }
     // 阶段 1 规则 7：未读起点与阅读位置已在装入每条会话时放好（有上翻位置的留在原处，没有的从第一条未读开始），这里不再无条件跳转。
     Ok(())
+}
+
+// 工作区和会话目录共用核对逻辑。旧记录只导入问答，不能从不一致的权限记录恢复执行权。
+fn saved_gemini(data:&Json,review:bool,full:bool)->Option<crate::gemini::Session> {
+    use crate::gemini::{Access,Session};
+    if data.get("transport")==&Json::Null || value(data,"transport")=="acp" && (data.get("access")==&Json::Null || value(data,"access")=="local") {
+        if full { return None }
+        let mut local=Session::direct();
+        local.load_turns(data)?;
+        local.stamp("已导入历史问答，后续消息将新建本机会话。");
+        return Some(local)
+    }
+    let session=Session::load(data)?;
+    let mode=session.access();
+    ((mode==Access::Full)==full && (mode==Access::Review)==review).then_some(session)
 }
 
 /// 把一条保存的会话装进当前页签，返回它的显示编号。工作现场恢复与从会话目录重新打开共用。
@@ -595,14 +626,7 @@ fn load_row(a:&mut App,v:&Json,n:usize,history:bool)->io::Result<u64> {
         if v.get("claude").bool() { a.init_claude(None,History::claude()); }
         else { a.fresh(true); }
     } else if !matches!(v.get("gemini"),Json::Null) {
-        let data=v.get("gemini");
-        if data.get("transport")==&Json::Null || value(data,"transport")=="acp" && (data.get("access")==&Json::Null || value(data,"access")=="local") {
-            let mut local=crate::gemini::Session::direct();
-            local.load_turns(data).ok_or(INVALID)?;
-            local.stamp("已导入历史问答，后续消息将新建本机会话。");
-            a.init_gemini(local);
-        } else { a.init_gemini(crate::gemini::Session::load(data).ok_or(INVALID)?); }
-        if full!=(a.chat.access==Permission::Full) { return Err(INVALID.into()) }
+        a.init_gemini(saved_gemini(v.get("gemini"),review,full).ok_or(INVALID)?);
     } else if v.get("claude").bool() {
         use crate::claude::project::Project;
         let project=if id.is_empty() { Project::new(&a.directory).map(|mut p|{p.access=access;p}) }
@@ -631,6 +655,7 @@ fn load_row(a:&mut App,v:&Json,n:usize,history:bool)->io::Result<u64> {
     c.reviews=changes::Reviews::load(v.get("reviews"));
     if let Some(patch)=c.reviews.turn() { c.patch_seen=patch.len(); c.patch=patch; }
     c.explicit=v.get("explicit").bool();
+    c.flow=Flow::parse(value(v,"team"));
     if let Json::Bool(value)=v.get("redirect") { c.redirect=Some(*value); }
     c.cold=!id.is_empty();
     if !c.cold { c.relay.markers(&mut a.reader,false); }
@@ -645,6 +670,9 @@ fn load_row(a:&mut App,v:&Json,n:usize,history:bool)->io::Result<u64> {
     c.outcome=match v.get("outcome").u64() { 1=>Some(Change::Failed),2=>Some(Change::Partial),3=>Some(Change::Stopped),4=>Some(Change::Closed),5=>Some(Change::Interrupted),6=>Some(Change::Interrupted),_=>None };
     if c.outcome==Some(Change::Interrupted) { c.status=crate::language::tr("上次执行结果待核对，未自动重发","Check the last result. Nothing was resent.").into(); }
     if v.get("preview").bool() && c.relay.background() { a.sessions.previews.insert(c.key); }
+    if v.get("folded").bool() { columns::keep_folded(c.key); }
+    // 上次停在 CLI 那一面的，回到这个标签时接着开。
+    c.cli_wait=v.get("cli").bool() && !c.temporary;
     let (text,files)=load_draft(v.get("draft"))?;
     a.files=files;
     a.draft.replace(&text);
@@ -693,8 +721,8 @@ pub(in crate::window) fn reopen_row(a:&mut App,row:&str,history:bool)->io::Resul
     }
     let number=a.chat.number;
     let clash=(0..=a.sessions.others.len()).filter(|&i|i!=a.sessions.active).any(|i|a.slot(i).number==number);
-    if clash { a.sessions.highest+=1; a.chat.number=a.sessions.highest; }
-    else { a.sessions.highest=a.sessions.highest.max(number); }
+    if clash { a.chat.number=a.next_number(); }
+    else { a.sessions.highest.update(|n|n.max(number)); }
     a.chat.explicit=true;
     Ok(())
 }

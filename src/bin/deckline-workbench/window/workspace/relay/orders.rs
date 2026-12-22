@@ -14,6 +14,7 @@ pub(super) struct Dispatch {
 
 #[derive(Clone)]
 pub(super) struct Offer {
+    repo:u64,
     source:Address,
     tree:PathBuf,
     epoch:u64,
@@ -34,15 +35,27 @@ impl Ticket {
 }
 
 impl App {
-    pub(super) fn preview_orders(&mut self,peers:&[Address]) {
+    /// 队友开工时出现在队友栏。`front` 为假说明派单的主对话不在前面，只添标签；
+    /// 用户正在这一栏写话时也不换走他看的那条。
+    pub(super) fn preview_orders(&mut self,peers:&[Address],front:bool) {
         for addr in peers { self.sessions.previews.insert(addr.key); }
+        restore::changed();
+        settle_soon();
+        if !front || self.slot_draft(&self.chat) || self.chat.tasks.answering() { return }
         if let Some(n)=peers[0].locate(self) {
             self.switch_quietly();
             self.select_slot_quietly(n);
             self.reveal_tabs(peers[0].key,peers.last().unwrap().key);
             screens::reveal_peer(self.hwnd);
-            restore::changed();
         }
+    }
+
+    /// 新一轮派单时收起这位主对话上一轮已经做完的队友，队友栏只留本轮的。有草稿、改过名、置顶或等处理的留着。
+    fn fold_previous(&mut self,owner:&Ticket,peers:&[Address]) {
+        let done=(0..=self.sessions.others.len()).map(|i|self.slot(i)).filter(|c|c.relay.background() && owner.leads(c) && !peers.iter().any(|p|p.key==c.key)
+            && !c.busy && !c.stopping && !c.queued() && !c.relay.live() && c.terminal.is_none() && c.tasks.pending().is_none() && !self.has_unsent(c)
+            && !c.reviews.pending() && !c.marks.pinned && c.marks.name.is_empty()).map(|c|c.key).collect::<Vec<_>>();
+        for key in done { self.sessions.previews.remove(&key); }
     }
 
     #[cfg(not(test))]
@@ -56,7 +69,7 @@ impl App {
     #[cfg(test)]
     pub(in crate::window) fn dispatch_prompt(&mut self,text:&mut String)->Option<Turn> {
         let c=&mut self.chat;
-        if c.temporary || c.relay.live() { return None }
+        if c.temporary || c.relay.live() || c.flow.is_none() { return None }
         let endpoint=if c.access==Permission::Read { None }
             else if let Some(s)=&mut c.claude {
                 s.dispatch_endpoint()
@@ -72,6 +85,7 @@ impl App {
 
     pub(in crate::window) fn bind_dispatch(&mut self,channel:Option<Turn>,targets:u8) {
         let scope=(!self.chat.temporary && !self.chat.relay.live()).then(||Offer {
+            repo:crate::guard::Scope::stamp(&self.directory),
             source:Address::at(self,&self.chat),tree:self.directory.clone(),epoch:POWER_EPOCH.get(),targets,
             continuation:channel.as_ref().is_some_and(|t|t.continuation),
         });
@@ -102,6 +116,7 @@ impl App {
     }
 
     pub(in crate::window) fn poll_dispatch(&mut self,finished:bool)->bool {
+        if !finished && self.chat.steering() { return false }
         let d=&self.chat.relay.dispatch;
         if d.failure.is_some() { return false }
         let valid=d.scope.as_ref().is_some_and(|s|s.epoch==POWER_EPOCH.get() && s.source==Address::at(self,&self.chat) && s.tree==self.directory)
@@ -121,7 +136,11 @@ impl App {
         self.chat.relay.dispatch.offer=None;
         match reply {
             Reply::None=>return false,
-            Reply::Rejected(reason,p)=>self.reject_dispatch(reason.message(),p.filter(|_|valid)),
+            Reply::Rejected(reason,p)=>{
+                let retry=p.filter(|_|valid);
+                if let Some(p)=&retry && let Err(reason)=self.check_adjustment(p) { self.reject_dispatch(reason,None); }
+                else { self.reject_dispatch(reason.message(),retry); }
+            }
             Reply::Accepted(p)=>{
                 let d=&mut self.chat.relay.dispatch;
                 d.consumed=true;
@@ -132,8 +151,19 @@ impl App {
         true
     }
 
+    fn check_adjustment(&self,proposal:&Proposal)->Check<()> {
+        if let Some(mask)=self.chat.tasks.order_targets {
+            if mask==0 { return Err(crate::language::tr("追加要求已取消本轮派单，未发送","Dispatch cancelled by your follow-up. Nothing sent.")) }
+            if !crate::dispatch::matches_targets(mask,proposal) { return Err(Failure::Target.message()) }
+        }
+        Ok(())
+    }
+
     fn order(&mut self,offer:Offer,proposal:Proposal)->Check<()> {
+        self.check_adjustment(&proposal)?;
+        if !crate::dispatch::matches_targets(offer.targets,&proposal) { return Err(Failure::Target.message()) }
         let (desk,side)=owner(self.hwnd).ok_or("原项目已关闭")?;
+        if offer.repo!=crate::guard::Scope::stamp(&self.directory) { return Err("仓库、分支或远端配置已变化，请重新核对派单") }
         if offer.source!=Address::at(self,&self.chat) || offer.epoch!=POWER_EPOCH.get() || offer.tree!=crate::projects::real(&desk.dir) || self.directory!=crate::projects::real(&desk.dir) ||
             !self.directory.is_dir() || self.chat.relay.live() || !self.chat.tasks.can_continue() ||
             self.chat.disconnected || self.chat.stopping || self.chat.temporary || self.chat.marks.archived || self.chat.tasks.pending().is_some() { return Err("派单已过期，未发送，请核对原会话") }
@@ -142,24 +172,34 @@ impl App {
         let mut fresh=Vec::new();
         let mut carry=Vec::new();
         let mut renewal=None;
+        let read_only=self.chat.tasks.read_only_order | crate::dispatch::read_only(&proposal.body);
         let follow=proposal.follow && offer.continuation && !crate::dispatch::independent(&proposal.body);
         for agent in [Some(proposal.first),proposal.second].into_iter().flatten() {
+            let limit=if read_only & crate::dispatch::agent_bit(agent)!=0 { Permission::Read } else { offer.source.access() };
             let prior=if follow { self.chat.relay.previous(proposal.task.as_deref(),agent) } else { None };
-            let mut context=None;
-            if let Some((id,number,previous))=prior &&
-                let Some(c)=std::iter::once(&dst.chat).chain(&dst.sessions.others).find(|c|c.number==number && c.agent()==agent)
-                && archive::reusable(&dst,c,&id) {
+            if follow && proposal.task.is_some() && prior.is_none() { return Err("未找到该任务的原答复者，未改派新会话") }
+            let mut next=None;
+            if let Some((id,number,previous,scope))=prior {
+                if scope.is_some_and(|s|s!=offer.repo) { return Err("原任务仓库、分支或远端配置已变化，请重新核对任务") }
+                let c=std::iter::once(&dst.chat).chain(&dst.sessions.others)
+                    .find(|c|c.number==number && c.agent()==agent && archive::reusable(&dst,c,&id))
+                    .ok_or(crate::language::tr("原接单会话已变化，请核对后重新派单","The original worker changed. Review before sending."))?;
+                let old=Address::at(&dst,c);
+                let mode=old.access().capped(limit);
                 let reason=archive::rollover(c.meter.context(),c.relay.followups,proposal.body.len()+REPORT_RULE.len()+512);
-                if reason.is_none() && !(c.cold && proposal.parallel) {
-                    people.push(Address::at(&dst,c));
+                if mode==old.access() && reason.is_none() && !(c.cold && proposal.parallel) {
+                    people.push(old);
                     continue
                 }
+                let mut heir=menu::heir(&mut dst,old)?;
+                heir.access=mode;
+                let c=menu::succeed(&mut dst,heir)?;
+                carry.push((c.key,previous));
                 renewal=Some(reason.unwrap_or_else(||"已换新会话".into()));
-                context=Some(previous);
+                next=Some(c);
             }
-            let c=menu::prepare(&mut dst,agent,Permission::Full)?;
-            if c.access!=Permission::Full || c.temporary { return Err("未能建立完整权限会话") }
-            if let Some(context)=context { carry.push((c.key,context)); }
+            let c=match next { Some(c)=>c,None=>menu::prepare(&mut dst,agent,limit)? };
+            if c.temporary { return Err("无法建立项目会话") }
             people.push(Address::at(&dst,&c));
             fresh.push(c);
         }
@@ -197,7 +237,8 @@ impl App {
         self.chat.relay.dispatch.consumed=true;
         self.chat.relay.dispatch.retry=None;
         let peers=job.borrow().people.clone();
-        dst.preview_orders(&peers[1..if proposal.parallel { 3 } else { 2 }]);
+        dst.fold_previous(&self.chat.relay,&peers);
+        dst.preview_orders(&peers[1..if proposal.parallel { 3 } else { 2 }],self.chat.active);
         self.info.clear();
         repaint(&job);
         Ok(())

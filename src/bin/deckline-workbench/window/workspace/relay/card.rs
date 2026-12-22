@@ -60,8 +60,8 @@ impl Job {
         if let Some((_,label))=self.request_at(i) {
             return Member { state:label,short:label,action:tr("去处理 ›","Review ›"),tone:if label==chat::git_label() { PAL.gold } else { PAL.link } }
         }
-        if self.reply_at(i).is_some_and(|s|s.len()>chat::MAX_HANDOFF) {
-            return Member { state:tr("超过 64 KB","Over 64 KB"),short:tr("超过 64 KB","Over 64 KB"),action:tr("看原文 ›","View ›"),tone:PAL.accent }
+        if self.reply_at(i).is_some_and(|s|s.len()>MAX_REPLY) {
+            return Member { state:tr("超过 128 KB","Over 128 KB"),short:tr("超过 128 KB","Over 128 KB"),action:tr("看原文 ›","View ›"),tone:PAL.accent }
         }
         // 并行成员回复已收到但还没交给发起人时，不能写 ✓。
         if let Some(held)=self.held(i) {
@@ -89,7 +89,9 @@ impl Job {
         use crate::language::tr;
         let done=self.state==State::Ended;
         let title=if done {
-            if self.delivered { tr("协作已完成","Team task complete") } else { tr("协作已停止","Team task stopped") }
+            if self.delivered && self.parallel.is_some() && self.handed.as_ref().is_some_and(|h|h.len()==1) {
+                tr("已汇总 1/2 份 · 可查看原文","1/2 summarized · View replies")
+            } else if self.delivered { tr("协作已完成","Team task complete") } else { tr("协作已停止","Team task stopped") }
         } else if !self.awake() { tr("已暂停后续步骤","Next steps paused") } else if self.state==State::Partial { tr("待选择回传内容","Select a reply") }
             else if self.step==Step::Report { tr("正在汇总","Summarizing") } else { tr("协作进度","Team progress") };
         let state=app.chat.display(app.slot_draft(&app.chat));
@@ -128,8 +130,33 @@ impl Job {
     }
 }
 
+/// 派出过的一位队友。
+pub(in crate::window) struct Mate { pub name:String,pub task:String,pub state:(&'static str,u32),pub index:usize,pub peer:usize }
+
 impl Ticket {
-    /// 正文里协作回执行的实时状态：已回复、超过 64 KB、进行中、等待或未交付，与协作条和详情抽屉同一口径。
+    /// 最近派出过的队友，新的在前。
+    pub(in crate::window) fn roster(&self)->Vec<Mate> {
+        let all=self.history.iter().enumerate().rev().flat_map(|(index,h)|(0..h.borrow().answers.len().min(2)).map(move |peer|(index,peer))).take(8).collect::<Vec<_>>();
+        let states=self.receipt_states(&all.iter().copied().enumerate().collect());
+        all.iter().enumerate().map(|(row,&(index,peer))|{
+            let h=self.history[index].borrow();
+            let a=&h.answers[peer];
+            Mate { name:format!("{} #{}",a.agent,a.number),task:h.task.trim().lines().next().unwrap_or_default().chars().take(60).collect(),state:states.get(&row).copied().unwrap_or(("",PAL.muted)),index,peer }
+        }).collect()
+    }
+
+    /// 这位队友在本次协作里的位置：第几步，或并行里的第几位。只有一位时不用说。
+    pub(in crate::window) fn part(&self,key:u64)->Option<String> {
+        use crate::language::tr;
+        let j=self.job.as_ref()?.try_borrow().ok()?;
+        let i=j.people.iter().skip(1).position(|p|p.key==key)?+1;
+        if j.people.len()<3 { return None }
+        Some(match (j.parallel.is_some(),crate::language::is_en()) {
+            (true,_)=>format!("{} {i}",tr("并行","Parallel")),(_,true)=>format!("Step {i}"),_=>format!("第 {i} 步"),
+        })
+    }
+
+    /// 正文里协作回执行的实时状态：已回复、超过 128 KB、进行中、等待或未交付，与协作条和详情抽屉同一口径。
     pub(in crate::window) fn receipt_states(&self,receipts:&std::collections::BTreeMap<usize,(usize,usize)>)->std::collections::HashMap<usize,(&'static str,u32)> {
         use crate::language::tr;
         let live=self.job.as_ref().and_then(|job|job.try_borrow().ok());
@@ -143,8 +170,8 @@ impl Ticket {
             }
             let record=entry.borrow();
             let text=record.answers.get(peer)?.text.len();
-            // 被 64 KB 限制拦下的回复保留原文可查，但没有交接，不能写成已回复。
-            if text>chat::MAX_HANDOFF { return Some((row,(tr("超过 64 KB","Over 64 KB"),PAL.accent))) }
+            // 被 128 KB 限制拦下的回复保留原文可查，但没有交接，不能写成已回复。
+            if text>MAX_REPLY { return Some((row,(tr("超过 128 KB","Over 128 KB"),PAL.accent))) }
             match record.handed(peer) {
                 Some(true)=>return Some((row,(tr("已回复 ✓","Replied ✓"),PAL.pos))),
                 // 旧存档缺交接名单：只说收到了，不打勾也不断言未交接。
@@ -162,7 +189,7 @@ impl Ticket {
         let Some(j)=self.job.as_ref().and_then(|j|j.try_borrow().ok()) else { return false };
         if j.state==State::Ended || !j.direct { return false }
         let Some(i)=j.people.iter().skip(1).position(|p|p.key==key).map(|i|i+1) else { return false };
-        j.request_at(i).is_none() && !j.running(i) && j.reply_at(i).is_some_and(|s|s.len()<=chat::MAX_HANDOFF)
+        j.request_at(i).is_none() && !j.running(i) && j.reply_at(i).is_some_and(|s|s.len()<=MAX_REPLY)
             && (j.parallel.is_none() || j.handed(i))
     }
 
@@ -428,7 +455,7 @@ impl App {
         for (i,addr) in j.people.iter().enumerate().skip(1) {
             let m=j.member(i,done);
             let action=if m.action.is_empty() { tr("打开会话 ›","Open chat ›") } else { m.action };
-            h.line(Kind::Text,&format!("{}{} · {} · {action}",addr.display_seat(),j.default_note(i),m.state));
+            h.line(Kind::Text,&format!("{}{} · {} · {action}",addr.seat(),j.default_note(i),m.state));
             let target=j.request_at(i).map_or(addr.key,|(key,_)|key);
             actions.push((h.rows.len()-1,target));
         }
@@ -440,7 +467,7 @@ impl App {
         else { h.append(task); h.finish(false); }
         let replies=(1..j.people.len()).filter_map(|i|{
             let text=record.as_ref().and_then(|r|r.answers.get(i-1)).map(|a|a.text.as_str()).filter(|s|!s.is_empty()).or_else(||j.reply_at(i))?;
-            Some((j.people[i].display_seat(),text))
+            Some((j.people[i].seat(),text))
         }).collect::<Vec<_>>();
         if !replies.is_empty() {
             h.line(Kind::Markdown(2),tr("各步原始回复","Step replies"));

@@ -16,9 +16,86 @@ pub(super) fn reset() {
 pub(super) fn view()->usize { VIEW.get() }
 pub(super) fn visible()->Option<[Pane;2]> { current().map(|d|d.panes) }
 
+/// 最近用的是哪一栏。只放一栏时就是正显示的那一栏。
+pub(super) fn side()->usize { LAST.get() }
+
+/// 只记下用的是哪一栏，怎么摆由调用方接着做。
+pub(super) fn settle_on(side:usize) {
+    LAST.set(side);
+    if let Some(desk)=current() { desk.side.set(Some(side)); }
+}
+
+/// 只放一栏时换成指定的一栏，返回有没有换。两栏都在时只记下用的是哪一栏。
+pub(super) fn show(side:usize,read:bool)->bool {
+    let old=LAST.replace(side);
+    if let Some(desk)=current() { desk.side.set(Some(side)); }
+    if old==side || !screens::single() { return false }
+    splitter::cancel();
+    let _=screens::resize();
+    if let Some(pair)=visible() { rest(pair[old]); wake(pair[side],read); }
+    sidebar::changed();
+    true
+}
+
+/// 这一栏不再显示：看过的回复算已读，画面占的内存先放掉。
+pub(super) fn rest(pane:Pane) {
+    with_app(pane.hwnd,|a|a.reader.release_images());
+    unsafe { let _=ShowWindow(pane.hwnd,SW_HIDE); }
+    with_app(pane.hwnd,|a|{
+        // 阶段 1 规则 7：切走项目即显式离开，看到过第一条未读的随之读掉，没看到的保留到回来。
+        chat::leave_unread(&mut a.chat);
+        // 回来时会整栏重画，不随后台会话保留隐藏前的整帧位图和局部失效区。
+        a.pulse=Default::default();
+        if a.gfx.resize(&a.surface.swap,1,1).is_ok() { a.size=(1,1); a.buffer_width=1; }
+        a.end_drag(false);
+        a.motion.hover(a.hwnd,None);
+    });
+}
+
+/// 这一栏重新显示：从没读过的地方接着看，整栏重画。
+pub(super) fn wake(pane:Pane,read:bool) {
+    with_app(pane.hwnd,|a|{
+        // 阶段 1 规则 7：只定位不清未读，滚到底看完或再次离开时才算已读。
+        if read && reading(pane.hwnd,&a.chat) { a.revisit(); a.acknowledge(); }
+        a.motion.change_page(pane.hwnd);
+    });
+    unsafe { let _=InvalidateRect(Some(pane.hwnd),None,false); }
+}
+
+/// 进入工作树时先看哪一栏：上次看的那一栏；第一次来时，左栏空着而右栏有会话就看右栏。
+fn first_side(d:&Desk)->usize {
+    let used=|i:usize|d.apps[i].try_borrow().is_ok_and(|a|a.used()>0);
+    d.side.get().unwrap_or_else(||(!used(0) && used(1)) as usize)
+}
+
+/// 只放一栏时另一栏里的会话数和最要紧的状态，没有会话就不提。
+pub(in crate::window) fn other_chats(hwnd:HWND)->Option<(usize,Change)> {
+    if !screens::single() || owner(hwnd).is_none() { return None }
+    if columns::lead().is_some() { return columns::peer_state(hwnd) }
+    other_pane(hwnd,|a|{
+        let state=(0..=a.sessions.others.len()).map(|i|a.slot(i)).filter(|c|!c.marks.archived).map(|c|c.display(a.slot_draft(c))).min_by_key(|s|s.priority())?;
+        let n=a.used();
+        (n>0).then_some((n,state))
+    })?
+}
+
+/// 另一栏的会话数或状态变了，标签行上的按钮跟着更新。
+pub(super) fn refresh_peer() {
+    let Some(pane)=visible().filter(|_|screens::single()).map(|pair|pair[side()]) else { return };
+    let now=other_chats(pane.hwnd);
+    if with_app(pane.hwnd,|a|a.sessions.peer!=now)==Some(true) { unsafe { let _=InvalidateRect(Some(pane.hwnd),None,false); } }
+}
+
+/// 并排时一栏的标题行高度变了，另一栏跟着重画，两边保持一样高。
+pub(in crate::window) fn redraw_peer(hwnd:HWND) {
+    if let Some(peer)=visible().and_then(|pair|pair.into_iter().find(|p|p.hwnd!=hwnd)) { unsafe { let _=InvalidateRect(Some(peer.hwnd),None,false); } }
+}
+
 pub(super) fn remember(d:&Desk,side:usize,focus:HWND) {
+    if screens::hidden(d.panes[side].hwnd) { return }
     d.last[side].set(focus);
-    if visible().is_some_and(|pair|pair[side].hwnd==d.panes[side].hwnd) { LAST.set(side); }
+    d.side.set(Some(side));
+    if visible().is_some_and(|pair|pair[side].hwnd==d.panes[side].hwnd) { LAST.set(side); chrome::refresh(); }
 }
 
 pub(super) fn focus() -> Option<(Pane,HWND)> {
@@ -32,6 +109,7 @@ pub(super) fn clear_focus_search() {
 }
 
 pub(super) fn locate(side:usize) {
+    show(side,true);
     if let Some(desk)=current() { restore(desk.panes[side],desk.last[side].get()); }
 }
 
@@ -50,6 +128,7 @@ pub(super) fn display(next:usize,read:[bool;2]) -> Result<()> {
     let before=visible().unwrap();
     if previous!=next { changes::leave_project()?; }
     VIEW.set(next);
+    if previous!=next { columns::settle(); }
     if let Err(e)=screens::resize() {
         VIEW.set(previous);
         let _=screens::resize();
@@ -59,17 +138,8 @@ pub(super) fn display(next:usize,read:[bool;2]) -> Result<()> {
     for side in 0..2 {
         let changed=previous!=next;
         if changed {
-            with_app(before[side].hwnd,|a|a.reader.release_images());
-            unsafe { let _=ShowWindow(before[side].hwnd,SW_HIDE); }
-            with_app(before[side].hwnd,|a| {
-                // 阶段 1 规则 7：切走项目即显式离开，看到过第一条未读的随之读掉，没看到的保留到回来。
-                chat::leave_unread(&mut a.chat);
-                a.chat.pause_queue();
-                if a.gfx.resize(&a.surface.swap,1,1).is_ok() { a.size=(1,1); a.buffer_width=1; }
-                a.selecting=false;
-                a.seeking=false;
-                a.motion.hover(a.hwnd,None);
-            });
+            rest(before[side]);
+            with_app(before[side].hwnd,|a|a.chat.pause_queue());
         }
         let hwnd=after[side].hwnd;
         with_app(hwnd,|a| {
@@ -92,8 +162,8 @@ pub(super) fn open(dir:&Path,focus:Option<usize>) -> Result<()> {
         for app in &desk.apps { app.borrow_mut().preset(); }
     }
     let old=view();
-    let side=focus.unwrap_or(LAST.get());
-    display(next,[true;2])?;
+    let side=focus.unwrap_or_else(||landing(next,LAST.get()));
+    arrive(next,side)?;
     if next!=old {
         PREVIOUS.with_borrow_mut(|stack| {
             if stack.len()>=32 { stack.remove(0); }
@@ -104,10 +174,22 @@ pub(super) fn open(dir:&Path,focus:Option<usize>) -> Result<()> {
     Ok(())
 }
 
+/// 换到这棵工作树时先看哪一栏。只放一栏的回到它上次用的那栏，选了两栏的留在同一栏。
+fn landing(next:usize,same:usize)->usize {
+    if screens::prefers_single() && screens::mode()!=screens::Mode::Chats { DESKS.with_borrow(|ds|first_side(&ds[next])) } else { same }
+}
+
+/// 分栏要按落脚的那一栏来定，先记下再换。
+fn arrive(next:usize,side:usize)->Result<()> {
+    let last=LAST.replace(side);
+    display(next,[true;2]).inspect_err(|_|LAST.set(last))
+}
+
 fn back(side:usize) {
     if sidebar::return_from_visit() { return }
     let Some(index)=PREVIOUS.with_borrow(|s|s.last().copied()) else { return };
-    if display(index,[true;2]).is_err() { return sidebar::error("无法返回，当前会话已保留") }
+    let side=landing(index,side);
+    if arrive(index,side).is_err() { return sidebar::error("无法返回，当前会话已保留") }
     PREVIOUS.with_borrow_mut(|s| { s.pop(); });
     sidebar::selected(current().unwrap().dir.clone());
     locate(side);
@@ -119,12 +201,20 @@ pub(in crate::window) fn has_back()->bool {
 
 pub(in crate::window) fn controls(p:&Paint,a:&App,l:&tabs::Layout) {
     if sidebar::drop_side()==Some(a.side) {
-        p.label(l.permission,l.area(tabs::Hit::Permission)[1]+4.,l.tools-l.permission-4.,crate::language::tr("松开切换工作树","Drop to switch worktree"),&p.fonts.bold,PAL.link);
+        p.label(l.view,l.area(tabs::Hit::View)[1]+2.,l.tools-l.view-4.,crate::language::tr("松开切换工作树","Drop to switch worktree"),&p.fonts.bold,PAL.link);
         return
     }
     if !l.search && l.back {
         let [x,y,w,h]=l.area(tabs::Hit::Back);
         p.paragraph(rect(x,y,w,h),"←",&p.fonts.action,PAL.text);
+    }
+}
+
+pub(in crate::window) fn permission_menu(hwnd:HWND) {
+    if with_app(hwnd,|a|a.can_switch_permission())!=Some(true) {
+        feedback(hwnd,crate::language::tr("请等当前会话空闲后再切换权限","Wait until this chat is idle"));
+    } else if sidebar::menu::permission_menu(hwnd).is_err() {
+        feedback(hwnd,crate::language::tr("无法打开权限菜单","Cannot open permissions"));
     }
 }
 
@@ -150,25 +240,12 @@ pub(in crate::window) fn click(hwnd:HWND,lp:LPARAM) -> bool {
                 else { sidebar::visit_step(target.pane,target.session,target.turn) };
             if let Err(e)=result { feedback(hwnd,e); }
         }
-        Changes=>{
-            let turn={
-                let a=desk.apps[side].borrow();
-                a.prefers_turn()
-            };
-            if turn {
-                let key=desk.apps[side].borrow().chat.key;
-                unsafe { let _=PostMessageW(Some(hwnd),CHANGES,WPARAM(1),LPARAM(key as isize)); }
-                return true
-            }
-            if !desk.apps[side].borrow().git { feedback(hwnd,crate::language::tr("当前目录不是 Git 仓库","This folder is not a Git repository")); return true }
-            if changes::open(hwnd,None).is_err() { feedback(hwnd,"暂时无法打开工作区改动"); }
-        }
         Back=>back(side),
-        Add|Permission=>{
-            if hit==Permission && !desk.apps[side].borrow().can_switch_permission() {
-                feedback(hwnd,"请等当前会话空闲后再切换权限");
-            } else if sidebar::menu::tab_menu(hwnd,hit==Permission,x).is_err() { feedback(hwnd,"无法打开对话菜单"); }
-        }
+        Swap=>columns::swap(),
+        Fold=>columns::fold(),
+        Peer if columns::lead().is_some()=>columns::open_team(),
+        Peer=>locate(1-side),
+        Add=>if sidebar::menu::tab_menu(hwnd,x).is_err() { feedback(hwnd,"无法打开对话菜单"); },
         _=>return false,
     }
     unsafe { let _=InvalidateRect(Some(hwnd),None,false); }

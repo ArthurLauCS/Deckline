@@ -126,10 +126,10 @@ fn encode(disk:bool)->String {
                 let dev=j.development.as_ref().map_or("null".into(),|dev|dev.park());
                 let expanded=j.expanded.as_ref().map_or("null".into(),|p|format!("[{},{}]",quote(&p.0),quote(&p.1)));
                 // 规则 28：dir 是实际工作目录（Host 按它核对运行中的成员），space 是稳定工作区身份（通用对话为虚拟路径）。
-                jobs.push(format!(concat!(r#"{{"token":{},"git":{},"dir":{},"space":{},"members":[{}],"id":{},"task":{},"step":{},"state":{},"ordered":{},"direct":{},"follow":{},"paused":{},"#,
+                jobs.push(format!(concat!(r#"{{"scope":"{}","token":{},"git":{},"dir":{},"space":{},"members":[{}],"id":{},"task":{},"step":{},"state":{},"ordered":{},"direct":{},"follow":{},"paused":{},"#,
                     r#""answers":[{}],"log":[{}],"carry":[{}],"branches":{},"handed":{},"dev":{},"expanded":{},"round":{},"renewal":{},"started":{},"#,
                     r#""notes":[{}],"attached":[{}],"attachedReceived":{},"sends":{},"prepared":{},"redirect":{},"resend":{},"redo":{},"returned":[{}],"branchNotes":[{}],"branchReceived":[{},{}]}}"#),
-                    j.token,j.git_pause.is_some(),quote(&key(crate::projects::real(&d.dir))),quote(&key(&d.dir)),members,quote(&j.id),quote(&j.question),number(j.step),state,j.ordered,j.direct,j.followup,!j.awake(),answers,log,carry,
+                    j.scope,j.token,j.git_pause.is_some(),quote(&key(crate::projects::real(&d.dir))),quote(&key(&d.dir)),members,quote(&j.id),quote(&j.question),number(j.step),state,j.ordered,j.direct,j.followup,!j.awake(),answers,log,carry,
                     branches,j.handed.as_ref().map_or("null".into(),|l|format!("[{}]",l.iter().map(usize::to_string).collect::<Vec<_>>().join(","))),dev,expanded,j.questions.park(),quote(j.renewal.as_deref().unwrap_or("")),j.started.unwrap_or(0),
                     notes,attached,j.attached_received,j.sends,j.prepared.map_or("null".into(),|n|n.to_string()),redirect,resend,redo,returned,
                     branch_notes,j.branch_received[0],j.branch_received[1]));
@@ -306,6 +306,7 @@ fn bind(v:&Json,from_disk:bool)->Option<()> {
     }
     if !matches!(people.len(),2|3) { return None }
     let mut j=Job::new(v.get("id").str()?.into(),people,v.get("task").str()?.into());
+    if v.get("scope").str().is_some_and(|s|s.parse::<u64>().ok()!=Some(j.scope)) { return None }
     j.token=v.get("token").u64();
     if j.token==0 { return None }
     if v.get("git").bool() { j.git_pause=Some("Git 操作未通过，已暂停"); }
@@ -326,7 +327,8 @@ fn bind(v:&Json,from_disk:bool)->Option<()> {
     j.log=v.get("log").arr().iter().map(|s|Some(s.str()?.to_owned())).collect::<Option<_>>()?;
     for pair in v.get("answers").arr() {
         let [label,answer]=pair.arr() else { return None };
-        j.answers.push((label.str()?.into(),answer.str()?.into()));
+        // 旧现场的名字前面还带着「左栏 」「右栏 」。
+        j.answers.push((label.str()?.trim_start_matches("左栏 ").trim_start_matches("右栏 ").into(),answer.str()?.into()));
     }
     for pair in v.get("carry").arr() {
         let [k,s]=pair.arr() else { return None };
@@ -410,7 +412,8 @@ fn bind(v:&Json,from_disk:bool)->Option<()> {
         if role==0 {
             j.entry=c.relay.history.iter().find(|e|{
                 let e=e.borrow();
-                e.id==j.id && !e.delivered && e.ended==0 && e.task==j.question && e.answers.len()==slots.len()-1 &&
+                e.id==j.id && !e.delivered && e.ended==0 && e.task==j.question &&
+                    (e.answers.len()==slots.len()-1 || e.parallel && slots.len()==3 && e.answers.len()>2 && e.answers[2..].iter().all(|a|a.text.is_empty())) &&
                     e.answers.iter().zip(&j.people[1..]).all(|(a,p)|a.side==p.side && a.number==p.number && a.agent==p.agent)
             }).cloned();
             if j.ordered && (j.entry.is_none() || !j.direct || j.development.is_some()) { return None }

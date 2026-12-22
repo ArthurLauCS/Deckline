@@ -36,6 +36,13 @@ impl Attachments {
         self.image_open=false;
     }
 
+    /// 换了绘图设备，旧位图不能再用。正在看大图时先回到对话。
+    pub fn release_images(&mut self) {
+        if self.image_open { self.close(); }
+        self.thumbnail=None;
+        self.decoding=None;
+    }
+
     fn preview(&mut self,gfx:&Gfx) -> Result<()> {
         let thumbnail=self.thumbnail.take().filter(|(i,_)|*i==self.current).and_then(|(_,bitmap)|bitmap);
         self.close();

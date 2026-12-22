@@ -33,7 +33,7 @@ fn preset_and_tab_menu_use_existing_slots_without_connecting() {
                 assert_eq!(a.header_hit(w,x+21.,y+12.),Some(tabs::Hit::Tab(i)));
             }
             assert_eq!(a.header_hit(w,l.add+8.,14.),Some(tabs::Hit::Add));
-            assert!(l.permission== (if l.back { 40. } else { 16. }) && l.tools+92.<=w);
+            assert!(l.view== (if l.back { 40. } else { 16. }) && l.tools+60.<=w);
         }
         a.select_slot(0);
         assert_eq!(a.draft.text(),"原草稿");
@@ -126,10 +126,12 @@ fn pair()->(TestWindow,[Pane;2]) {
 fn choose_permission(pane:Pane,x:i32) {
     pane.draw();
     let (left,top)=pane.inspect(|a|{
-        let [l,t,w,h]=a.permission_rect(a.size.0 as f32/a.scale).unwrap();
+        let [l,t,w,h]=toolbar::access_area(a.size.0 as f32/a.scale,a.size.1 as f32/a.scale);
         ((l+w/2.) as i32,(t+h/2.) as i32)
     });
     pane.click(left,top);
+    let mut msg=MSG::default();
+    if unsafe { PeekMessageW(&mut msg,Some(pane.hwnd),PERMISSIONS,PERMISSIONS,PM_REMOVE) }.as_bool() { unsafe { DispatchMessageW(&msg); } }
     pane.draw();
     let downs=(x/110) as usize;
     for vk in std::iter::repeat_n(40,if downs>0 { downs+1 } else { 0 }).chain([13]) {
@@ -406,7 +408,7 @@ fn handoff_does_not_overwrite_send_or_follow_another_project() {
     });
     let copy=||{
         left.header_click(tabs::Hit::More);
-        let (x,y)=left.inspect(|a|(a.size.0 as f32/a.scale-92.,a.header_height()+59.));
+        let (x,y)=left.inspect(|a|(a.size.0 as f32/a.scale-92.,a.header_height()+127.));
         left.click(x as i32,y as i32);
         unsafe {
             let mut msg=MSG::default();

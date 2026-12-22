@@ -8,9 +8,18 @@ pub(super) struct Answer {
     pub text:String,
 }
 
+impl Answer {
+    fn label(&self)->String {
+        use crate::language::tr;
+        format!("{} · {} #{} · {}",tr("协作","Team"),self.agent,self.number,tr("打开会话 ›","Open chat ›"))
+    }
+}
+
 pub(super) struct Record {
+    pub scope:Option<u64>,
     pub id:String,
     pub task:String,
+    // 前两项为当前成员，之后只保留被替换成员的入口，不作为答卷或回执。
     pub answers:Vec<Answer>,
     pub delivered:bool,
     pub parallel:bool,
@@ -23,11 +32,11 @@ pub(super) struct Record {
 pub(super) type Entry=Rc<RefCell<Record>>;
 
 impl Record {
-    /// 第 peer 位成员的回复是否真正交给了发起人。并行时只有被合并或被选中、且发起会话确认接收的才算；超过 64 KB 的一律不算。
+    /// 第 peer 位成员的回复是否真正交给了发起人。并行时只有被合并或被选中、且发起会话确认接收的才算；超过 128 KB 的一律不算。
     /// 旧的并行存档没有交接名单，无法确定交出的是哪一份，返回 None，不按长度猜测。
     pub(super) fn handed(&self,peer:usize)->Option<bool> {
         let Some(a)=self.answers.get(peer) else { return Some(false) };
-        if a.text.is_empty() || a.text.len()>chat::MAX_HANDOFF { return Some(false) }
+        if a.text.is_empty() || a.text.len()>MAX_REPLY { return Some(false) }
         if !self.parallel { return Some(true) }
         self.handed.as_ref().map(|list|list.contains(&peer))
     }
@@ -49,7 +58,7 @@ impl Record {
             if side.u64()>1 { return None }
             answers.push(Answer { side:side.u64() as usize,number:n.u64().try_into().ok()?,agent:agent.str()?.into(),text:text.str()?.into() });
         }
-        Some(Rc::new(RefCell::new(Self { id:v.get("id").str()?.into(),task:v.get("task").str()?.into(),answers,
+        Some(Rc::new(RefCell::new(Self { scope:v.get("scope").str().and_then(|s|s.parse().ok()),id:v.get("id").str()?.into(),task:v.get("task").str()?.into(),answers,
             ended:v.get("ended").u64(),parallel:v.get("parallel").bool(),delivered:v.get("delivered").bool(),summary:v.get("summary").str().unwrap_or_default().into(),
             handed:matches!(v.get("handed"),Json::Arr(_)).then(||v.get("handed").arr().iter().map(|n|n.u64() as usize).collect()) })))
     }
@@ -57,7 +66,8 @@ impl Record {
     pub(super) fn save(&self)->String {
         let answers=self.answers.iter().map(|a|format!("[{},{},{},{}]",a.side,a.number,quote(&a.agent),quote(&a.text))).collect::<Vec<_>>().join(",");
         let handed=self.handed.as_ref().map_or(String::new(),|list|format!(r#","handed":[{}]"#,list.iter().map(usize::to_string).collect::<Vec<_>>().join(",")));
-        format!(r#"{{"id":{},"task":{},"answers":[{answers}],"ended":{},"parallel":{},"delivered":{},"summary":{}{handed}}}"#,quote(&self.id),quote(&self.task),self.ended,self.parallel,self.delivered,quote(&self.summary))
+        let scope=self.scope.map_or(String::new(),|s|format!(r#","scope":"{s}""#));
+        format!(r#"{{"id":{}{scope},"task":{},"answers":[{answers}],"ended":{},"parallel":{},"delivered":{},"summary":{}{handed}}}"#,quote(&self.id),quote(&self.task),self.ended,self.parallel,self.delivered,quote(&self.summary))
     }
 }
 
@@ -65,18 +75,24 @@ impl Ticket {
     pub(super) fn track(&mut self,job:&Shared) {
         let mut j=job.borrow_mut();
         let answers=j.people[1..].iter().map(|a|Answer {side:a.side,number:a.number,agent:a.agent.into(),text:String::new()}).collect();
-        let entry=Rc::new(RefCell::new(Record { id:j.id.clone(),task:j.question.clone(),answers,summary:String::new(),ended:0,parallel:j.parallel.is_some(),delivered:false,handed:j.parallel.is_some().then(Vec::new) }));
+        let entry=Rc::new(RefCell::new(Record { scope:Some(j.scope),id:j.id.clone(),task:j.question.clone(),answers,summary:String::new(),ended:0,parallel:j.parallel.is_some(),delivered:false,handed:j.parallel.is_some().then(Vec::new) }));
         j.entry=Some(entry.clone());
         self.history.push(entry);
     }
+    pub(super) fn refresh_member(&self,r:&mut Reader,entry:&Entry,peer:usize) {
+        let Some(index)=self.history.iter().position(|e|Rc::ptr_eq(e,entry)) else { return };
+        if let Some((&row,_))=r.receipts.iter().find(|(_,v)|**v==(index,peer)) {
+            r.rewrite_label(row,entry.borrow().answers[peer].label());
+        } else { self.markers(r,true); }
+    }
+
     pub(in crate::window) fn markers(&self,r:&mut Reader,follow:bool) {
         let start=r.receipts.last_key_value().map_or(0,|(_,v)|v.0+1);
         for (index,entry) in self.history.iter().enumerate().skip(start) {
             let h=entry.borrow();
             // 回执只写成员和入口，不带随机任务号；点回执仍定位到对应会话或原文。
-            use crate::language::tr;
-            for (i,a) in h.answers.iter().enumerate() {
-                r.turn_info(&format!("{} · {} #{} · {}",tr("协作","Team"),a.agent,a.number,tr("打开会话 ›","Open chat ›")),follow);
+            for (i,a) in h.answers.iter().take(2).enumerate() {
+                r.turn_info(&a.label(),follow);
                 r.receipts.insert(r.history.rows.len()-1,(index,i));
             }
             r.relay_action_row(index,follow);
@@ -110,7 +126,7 @@ impl Ticket {
     pub(in crate::window::workspace) fn belongs(&self,id:&str)->bool { self.dedicated && !id.is_empty() && self.latest==id }
 
     // 只允许最近一轮仍属于原任务的后台答复者。手动选中的普通会话不进入自动匹配。
-    pub(super) fn previous(&self,task:Option<&str>,agent:&str)->Option<(String,u32,String)> {
+    pub(super) fn previous(&self,task:Option<&str>,agent:&str)->Option<(String,u32,String,Option<u64>)> {
         let entry=match task {
             Some(id)=>self.history.iter().rev().find(|e|e.borrow().id.eq_ignore_ascii_case(id))?,
             None=>self.history.last()?,
@@ -118,7 +134,7 @@ impl Ticket {
         if !entry.delivered { return None }
         let a=entry.answers.iter().find(|a|a.agent==agent && !a.text.is_empty())?;
         let context=entry.context(a);
-        Some((entry.id.clone(),a.number,context))
+        Some((entry.id.clone(),a.number,context,entry.scope))
     }
 }
 
@@ -144,8 +160,8 @@ pub(super) fn rollover(context:Option<(u64,u64,u64)>,count:u8,prompt:usize)->Opt
 }
 
 pub(super) fn reusable(a:&App,c:&chat::Chat,id:&str)->bool {
-    c.relay.dedicated && c.relay.latest==id && c.access==Permission::Full && !c.temporary && !c.disconnected &&
-        !c.busy && !c.stopping && !c.queued() && !c.relay.live() && !c.loading && !c.unread && c.tasks.pending().is_none() &&
+    c.relay.dedicated && c.relay.latest==id && !c.temporary && !c.disconnected &&
+        !c.busy && !c.stopping && !c.queued() && !c.relay.live() && !c.loading && c.terminal.is_none() && !c.unread && c.tasks.pending().is_none() &&
         !a.slot_draft(c) && !c.has_notes() && !c.has_spare() && !c.reviews.pending() && !c.marks.pinned && c.marks.name.is_empty()
 }
 

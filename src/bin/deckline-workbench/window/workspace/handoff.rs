@@ -2,7 +2,7 @@
 use super::*;
 
 pub(in crate::window) fn conversation(a:&App)->bool {
-    a.chat.active && !a.chat.menu && !a.chat.loading && !a.chat.meter.open() && !a.chat.tasks.open() && !a.files.open()
+    a.chat.active && !a.cli_visible() && !a.chat.menu && !a.chat.loading && !a.chat.meter.open() && !a.chat.tasks.open() && !a.files.open()
 }
 
 struct Source {
@@ -44,6 +44,7 @@ pub(super) struct OptionRow {
 }
 
 fn extract(a:&mut App)->std::result::Result<Rc<Source>,&'static str> {
+    if a.cli_visible() { return Err("请先从 CLI 切回聊天再交接") }
     if !conversation(a) { return Err("请返回对话再交接") }
     let selected=a.reader.has_selection();
     let text=if selected { a.reader.selected_up_to(chat::MAX_HANDOFF).ok_or("所选内容超过 64 KB，请分段复制")? }
@@ -62,12 +63,13 @@ fn extract(a:&mut App)->std::result::Result<Rc<Source>,&'static str> {
 fn unavailable(a:&App,c:&chat::Chat)->Option<&'static str> {
     if c.relay.live() { Some("接力中") }
     else if c.disconnected { Some("已断开") }
-    else if c.busy || c.queued() || c.loading { Some("正在运行") }
+    else if c.busy || c.queued() || c.loading || c.terminal.as_ref().is_some_and(|t|t.in_use()) { Some("正在运行") }
     else if a.slot_draft(c) || c.has_spare() { Some("有草稿或附件") }
     else { None }
 }
 
 fn place(a:&mut App,source:&Source,(label,goal):(&str,&str))->std::result::Result<(),&'static str> {
+    if a.cli_visible() { return Err("另一栏正开着 CLI，请先切回聊天") }
     if !conversation(a) { return Err("请让另一栏先返回对话") }
     if a.chat.relay.live() { return Err("另一栏正在接力，请选择其他会话") }
     if a.chat.disconnected { return Err("另一栏已断开，请先新建或恢复会话") }
@@ -99,6 +101,8 @@ fn finish(from:HWND,to:Pane,result:std::result::Result<(),&'static str>) {
     if let Err(e)=result { feedback(from,e); return }
     feedback(from,"已放入另一栏草稿，尚未发送");
     notify();
+    // 只放一栏时换到收到草稿的那一栏，方便接着核对。
+    if let Some((_,side))=owner(to.hwnd) { panes::show(side,true); }
     unsafe {
         screens::show_target(to.hwnd);
         let _=SetFocus(Some(to.draft));

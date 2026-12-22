@@ -116,9 +116,17 @@ pub(super) struct Recent {
 #[derive(Default)]
 pub(super) struct Sessions {
     pub compact:bool,
+    /// 标签和按钮放得进一行。两栏并排时还要看另一栏，见 `fit_header`。
+    pub fits:bool,
+    /// 只放一栏时，另一栏有几条会话、最要紧的是什么状态。
+    pub peer:Option<(usize,workspace::Change)>,
+    /// 团队分栏里这一栏是主对话还是队友，以及现在露面的队友。
+    pub role:workspace::columns::Role,
+    pub team:Vec<u64>,
     pub tab_width:f32,
     pub measured:std::collections::HashMap<String,f32>,
-    pub highest:u32,
+    /// 已经用到的最大会话编号，同一棵工作树的两栏共用，编号因此不会重复。
+    pub highest:Rc<std::cell::Cell<u32>>,
     pub first_tab:usize,
     pub visible_key:u64,
     pub visible_count:usize,
@@ -231,6 +239,14 @@ impl App {
             c.has_spare() || self.slot_draft(c)
     }
 
+    /// 这一栏里有内容的会话数，空白页签不算。
+    pub(super) fn used(&self)->usize {
+        (0..=self.sessions.others.len()).map(|i|self.slot(i)).filter(|c|!c.marks.archived && self.filled(c)).count()
+    }
+
+    /// 聊过、写了草稿或正替别的会话干活，不是空白页签。
+    pub(super) fn filled(&self,c:&chat::Chat)->bool { c.relay.background() || self.conversed(c) || self.slot_draft(c) }
+
     /// 阶段 1 规则 2：已发生实际对话的主会话（有真实消息或任务记录）。空白页签、只有草稿的页签和协作专用会话不算。
     /// 只决定侧栏会话列表与会话目录，不影响页签本身和工作现场里草稿的保存。
     pub(super) fn conversed(&self,c:&chat::Chat)->bool {
@@ -255,7 +271,7 @@ impl App {
     /// 阶段 1 规则 6：自动归档不收的会话——运行中、待审批或待回答、有任何未发草稿（含未提交的 Diff 批注）、已置顶，
     /// 以及正在显示的当前页签（窗口最小化不算离开）。
     pub(super) fn keeps_open(&self,c:&chat::Chat)->bool {
-        c.marks.pinned || c.busy || c.stopping || c.loading || c.agents>0 || c.queued() || c.relay.live()
+        c.marks.pinned || c.busy || c.stopping || c.loading || c.terminal.is_some() || c.agents>0 || c.queued() || c.relay.live()
             || c.tasks.pending().is_some() || c.git_wait.is_some() || c.relay.attention(c.key).is_some() || c.relay.needs_decision(c.key)
             || self.btw_running(c) || self.has_unsent(c) || c.reviews.pending()
             || c.key==self.slot(self.sessions.active).key && workspace::displayed(self.hwnd)
@@ -274,14 +290,20 @@ impl App {
         n
     }
 
+    pub(super) fn next_number(&self)->u32 {
+        let n=self.sessions.highest.get().max(self.chat.number)+1;
+        self.sessions.highest.set(n);
+        n
+    }
+
     pub(super) fn new_slot(&mut self)->chat::Chat {
-        let mut c=chat::Chat::new(&self.directory,self.side);
-        self.sessions.highest=self.sessions.highest.max(self.chat.number)+1;
-        c.number=self.sessions.highest;
+        let mut c=chat::Chat::new(&self.directory);
+        c.number=self.next_number();
         c
     }
 
     pub(super) fn create_slot(&mut self) -> bool {
+        self.stop_reopening();
         if !self.chat.active || self.chat.loading || self.details.is_some() { return false }
         let c=self.new_slot();
         self.sessions.others.push(c);
@@ -329,7 +351,7 @@ impl App {
         if matches!(mode,Mode::Saved|Mode::Confirm|Mode::Full) { workspace::remember_permission(self.chat.access); }
         if placeholder && agent!="Codex" {
             self.chat.number=self.sessions.others.remove(0).number;
-            self.sessions.highest-=1;
+            self.sessions.highest.update(|n|n-1);
             self.sessions.active=0;
         }
         self.chat.explicit=true;
@@ -423,7 +445,7 @@ impl App {
 
     pub(super) fn can_switch_permission(&self)->bool {
         let c=&self.chat;
-        c.active && !c.temporary && !c.busy && !c.stopping && !c.loading && !c.cold &&
+        c.active && !c.temporary && !c.busy && !c.stopping && !c.loading && !c.cold && c.terminal.as_ref().is_none_or(|t|t.idle()) &&
             !c.disconnected && !c.queued() && !c.relay.live() && c.tasks.pending().is_none() && self.details.is_none()
     }
 
@@ -438,6 +460,10 @@ impl App {
             workspace::remember_permission(access);
             return
         }
+        // 权限在打开 CLI 时就定下了，换了以后重新打开。
+        let back=self.cli_visible();
+        if !self.reclaim_cli() { return }
+        let c=&mut self.chat;
         let empty=self.reader.history.questions.is_empty();
         if let Some(s)=&mut c.gemini {
             let mode=match access { Permission::Read=>Access::Read,Permission::Review=>Access::Review,Permission::Full=>Access::Full };
@@ -454,7 +480,7 @@ impl App {
             // Codex 的旧线程可能仍在卸载，用独立连接恢复原编号。
             c.client=None;
             c.listing=false;
-            c.meter.loading=false;
+            c.meter.cancel_inspection();
             if !c.id.is_empty() {
                 let client=Client::launch(Some(self.directory.clone()));
                 client.reopen(&c.id);
@@ -471,6 +497,7 @@ impl App {
         workspace::remember_permission(access);
         c.status=format!("{} · {}",crate::language::tr("当前会话","Current chat"),access.label());
         workspace::notify();
+        if back { self.open_cli(None); }
     }
 
     pub(super) fn use_current_mode(&mut self) {
@@ -590,7 +617,7 @@ impl App {
         let len=self.sessions.others.len()+1;
         for step in 1..len {
             let i=(self.sessions.active+if reverse { len-step } else { step })%len;
-            if !self.slot(i).marks.archived && (!self.slot(i).relay.background() || self.sessions.previews.contains(&self.slot(i).key)) { self.select_slot(i); break }
+            if self.on_strip(i) { self.select_slot(i); break }
         }
     }
 
@@ -598,6 +625,7 @@ impl App {
     pub(super) fn select_slot_quietly(&mut self,n:usize) { self.select_tab(n,false); }
 
     fn select_tab(&mut self,n:usize,focus:bool) {
+        self.stop_reopening();
         if !self.chat.active || self.chat.loading || self.details.is_some() { return }
         self.reset_saved();
         let active=self.sessions.active;
@@ -612,9 +640,10 @@ impl App {
         if n==active {
             // 阶段 1 规则 7：只有正文里真的看到了新内容才算已读；用户正在上翻时保留未读与顶部「回到未读」。
             self.acknowledge();
-            if focus { self.draft.focus(false); }
+            if focus { self.focus_input(); }
             return
         }
+        self.end_drag(false);
         self.sessions.slide=Some((self.header_layout(self.size.0 as f32/self.scale).tab(active)[0],Instant::now()));
         self.motion.start(self.hwnd);
         self.chat.pause_queue();
@@ -660,7 +689,9 @@ impl App {
         self.sync_draft_badge();
         self.info.clear();
         self.poll_files();
-        if focus { self.draft.focus(false); }
+        self.cli_pending();
+        workspace::settle_soon();
+        if focus { self.focus_input(); }
     }
 
     pub(super) fn confirming(&self,key:u64)->bool {
@@ -669,6 +700,8 @@ impl App {
 
     fn decision(&self,c:&chat::Chat)->Decision {
         use Decision::*;
+        if let Some(reason)=c.terminal.as_ref().and_then(|t|t.interrupts()) { return Confirm(reason) }
+        if c.terminal.as_ref().is_some_and(|t|t.busy()) { return Block(crate::language::tr("CLI 正在回答","the CLI is working")) }
         if c.loading || c.listing || c.active && (self.details.is_some() || self.loading.is_some()) { return Block(crate::language::tr("加载中","loading")) }
         if c.tasks.pending().is_some() { return Block(crate::language::tr("待审批或回答","awaiting review")) }
         if c.relay.live() { return Block(crate::language::tr("协作中","collaborating")) }
@@ -710,6 +743,8 @@ impl App {
     fn sort(&self,c:&chat::Chat)->Sort {
         if self.btw_running(c) { return Sort::Keep(crate::language::tr("顺便问正在回答","BTW in progress")) }
         if let Decision::Block(reason)=self.decision(c) { return Sort::Keep(reason) }
+        // 批量关闭不替用户中断 CLI 里的事。AGY 的问答要收回 CLI 才读得到，开着的先留下。
+        if let Some(t)=&c.terminal && let Some(reason)=t.note().or_else(||c.gemini.is_some().then(||crate::language::tr("CLI 还开着","CLI open"))) { return Sort::Keep(reason) }
         if self.has_unsent(c) { return Sort::Keep(crate::language::tr("有草稿","draft")) }
         let risks=self.risks(c);
         if !risks.is_empty() { Sort::Risk(risks) } else if c.relay.background() { Sort::Fold } else { Sort::Close }
@@ -731,7 +766,7 @@ impl App {
         risks
     }
 
-    fn find_key(&self,key:u64)->Option<usize> { (0..=self.sessions.others.len()).find(|&i|self.slot(i).key==key) }
+    pub(super) fn find_key(&self,key:u64)->Option<usize> { (0..=self.sessions.others.len()).find(|&i|self.slot(i).key==key) }
 
     /// 已收起、可以重新显示的协作预览，按会话顺序排列。
     pub(super) fn folded_previews(&self)->Vec<(u64,String)> {
@@ -981,6 +1016,13 @@ impl App {
         if !self.chat.active { self.switch(true); }
         let key=self.slot(n).key;
         let decision=self.decision(self.slot(n));
+        let confirmed=!matches!(decision,Decision::Block(_)) && (self.confirming(key) || self.slot(n).terminal.as_ref().is_some_and(|t|t.interrupts().is_none()));
+        if confirmed && let Some(t)=&mut self.slot_mut(n).terminal {
+            t.then_remove=true;
+            t.close();
+            self.info=crate::language::tr("正在从 CLI 接回会话，随后关闭","Resuming from the CLI, then closing.").into();
+            return
+        }
         match decision {
             Decision::Block(reason)=>{ self.info=format!("{reason}{}",crate::language::tr("，暂不能关闭",". Cannot close yet.")); return }
             Decision::Confirm(_)|Decision::Draft if !self.confirming(key)=>{
@@ -998,7 +1040,7 @@ impl App {
     /// 收起或关闭一个页签，返回是否已离开标签栏。
     /// 阶段 1 规则 5：主会话先收进会话列表（整条记录写好）再移除页签；暂时存不下（附件仍在读取、磁盘写入失败）时
     /// 保留原页、输入与草稿并说明原因，绝不出现「提示已关闭但列表里找不到」。
-    fn remove_slot(&mut self,n:usize,fold:bool)->bool {
+    pub(super) fn remove_slot(&mut self,n:usize,fold:bool)->bool {
         use crate::language::tr;
         let key=self.slot(n).key;
         let listed=if fold { None } else {
@@ -1020,7 +1062,7 @@ impl App {
             let neighbor=self.ordinary().filter(|&i|i!=n && !self.slot(i).marks.archived).min_by_key(|&i|(self.slot(i).loading,i.abs_diff(n)));
             if let Some(i)=neighbor { self.select_slot(i); }
             else if !self.create_slot() { undo(); return false }
-            else { self.full_thread(); }
+            else { self.full_thread(); workspace::columns::emptied(self.side); }
         }
         if self.sessions.active==n { undo(); return false }
         self.sessions.previews.remove(&key);

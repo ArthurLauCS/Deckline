@@ -282,7 +282,7 @@ fn closed_owner_keeps_its_collaboration_and_peers_never_list_on_top() {
     let (_window,[left,right])=setup();
     run_action(Action::Page(Tab::Chats));
     left.inspect(|a|{
-        a.chat.relay=relay::Ticket::load(&crate::json::Json::parse(r#"{"history":[{"id":"AA123456","task":"核对","answers":[[1,2,"Codex","完成"]],"delivered":true}]}"#).unwrap());
+        a.chat.relay=relay::Ticket::load(&crate::json::Json::parse(r#"{"history":[{"id":"AA123456","task":"核对","answers":[[1,3,"Codex","完成"]],"delivered":true}]}"#).unwrap());
         talk(a,"thread-owner","派单核对目录");
     });
     right.inspect(|a|{
@@ -305,7 +305,7 @@ fn closed_owner_keeps_its_collaboration_and_peers_never_list_on_top() {
     assert_eq!(rows.len(),1);
     assert!(rows[0].closed && rows[0].children==1);
     let peers=catalog::find(rows[0].target.session).unwrap().peers;
-    assert_eq!(peers,vec![(1,2,"Codex".to_owned(),"AA123456".to_owned())]);
+    assert_eq!(peers,vec![(1,3,"Codex".to_owned(),"AA123456".to_owned())]);
     access(|b|b.feed.expanded.insert(rows[0].target.session));
     let rows=access(|b|b.chats()).unwrap();
     assert_eq!(rows.len(),2);
@@ -618,14 +618,14 @@ fn reading_position_and_unread_start_survive_a_restart() {
     assert_eq!(restore::locate(&reader,(999,0)),None);
     let dir=std::env::current_dir().unwrap();
     let target=reader.history.questions[7].0+1;
-    let mut c=chat::Chat::new(&dir,0);
+    let mut c=chat::Chat::new(&dir);
     let (q,d)=restore::anchor(&reader,target);
     c.position=Some((q,d,12.));
     let rebuilt=restore::restored_reader(&mut c,History::demo(20));
     assert_eq!(rebuilt.top_row(),Some(target),"上翻的阅读位置原样放回");
     assert_eq!(rebuilt.top_offset(),12.);
     // 未读：没有上翻位置时从第一条未读开始。
-    let mut c=chat::Chat::new(&dir,0);
+    let mut c=chat::Chat::new(&dir);
     let unread=reader.history.questions[9].0;
     c.unread=true;
     c.pending_unread=Some(restore::anchor(&reader,unread));
@@ -1046,7 +1046,7 @@ fn team_requests_bubble_up_sort_first_and_keep_the_place() {
     run_action(Action::Page(Tab::Chats));
     let now=catalog::now();
     left.inspect(|a|{
-        a.chat.relay=relay::Ticket::load(&crate::json::Json::parse(r#"{"history":[{"id":"EE123456","task":"核对","answers":[[1,2,"Codex","完成"]],"delivered":true}]}"#).unwrap());
+        a.chat.relay=relay::Ticket::load(&crate::json::Json::parse(r#"{"history":[{"id":"EE123456","task":"核对","answers":[[1,4,"Codex","完成"]],"delivered":true}]}"#).unwrap());
         talk(a,"thread-owner","有协作待审批的主会话");
         a.chat.activity.set(now-5*86_400);
         assert!(a.create_slot());
@@ -1490,6 +1490,129 @@ fn coming_back_while_a_long_reply_is_still_streaming_starts_at_the_first_new_row
     });
 }
 
+#[test]
+fn parked_or_waiting_panes_drop_their_cached_frame_until_work_resumes() {
+    let (_window,[left,_])=setup();
+    let original=current().unwrap().dir.clone();
+    left.inspect(|a|{
+        a.switch(true);
+        a.chat.busy=true;
+        a.chat.started=Some(std::time::Instant::now());
+        a.draw(a.hwnd).unwrap();
+        assert!(a.pulse.frame.is_some());
+    });
+    activate(&original.join("src")).unwrap();
+    left.inspect(|a|assert!(a.pulse.frame.is_none(),"切出后不再保留整帧"));
+    activate(&original).unwrap();
+    left.inspect(|a|{
+        a.draw(a.hwnd).unwrap();
+        assert!(a.pulse.frame.is_some());
+        a.chat.tasks.ask_relay(10,"确认".into(),"是否继续".into());
+        a.draw(a.hwnd).unwrap();
+        assert!(a.pulse.frame.is_none(),"只等确认不需要保留整帧");
+        a.chat.tasks=Default::default();
+        a.draw(a.hwnd).unwrap();
+        assert!(a.pulse.frame.is_some());
+        a.chat.busy=false;
+        a.chat.started=None;
+    });
+}
+
+#[test]
+fn input_history_drag_and_cancel_stay_in_their_original_pane() {
+    let (_window,[left,_])=setup();
+    left.inspect(|a|{
+        let hwnd=a.hwnd;
+        a.switch(true);
+        a.reader=Reader::new(History::demo(100));
+        a.reader.tail();
+        a.draw(hwnd).unwrap();
+        let (w,h)=(a.size.0 as f32/a.scale,a.size.1 as f32/a.scale);
+        let scale=a.scale;
+        let at=|x:f32,y:f32|LPARAM(((y*scale) as isize)<<16 | (x*scale) as isize);
+        let bottom=h-FOOT-a.composer(h)-a.task_bar()-a.file_bar()-a.feedback_height();
+        let first=a.reader.top_row();
+        for msg in [WM_LBUTTONDOWN,WM_LBUTTONUP] { a.event(hwnd,msg,WPARAM(0),at(w-90.,bottom-20.)); }
+        a.draw(hwnd).unwrap();
+        assert!(a.reader.input_list().is_some());
+        a.event(hwnd,WM_LBUTTONDOWN,WPARAM(1),at(w-6.,bottom-55.));
+        assert_eq!(unsafe { GetCapture() },hwnd);
+        a.event(hwnd,WM_MOUSEMOVE,WPARAM(1),at(w-6.,50.));
+        a.draw(hwnd).unwrap();
+        assert_eq!(a.reader.input_list().unwrap().top_row(),None);
+        assert_eq!(a.reader.top_row(),first);
+        a.event(hwnd,WM_CANCELMODE,WPARAM(0),LPARAM(0));
+        assert!(unsafe { GetCapture() }.is_invalid());
+        assert!(a.seeking.is_none());
+        a.reader.close_overlay();
+        a.draw(hwnd).unwrap();
+        a.event(hwnd,WM_LBUTTONDOWN,WPARAM(1),at(w-6.,200.));
+        assert_eq!(unsafe { GetCapture() },hwnd);
+        let original=a.sessions.active;
+        assert!(a.create_slot());
+        a.select_slot(original);
+        assert!(unsafe { GetCapture() }.is_invalid());
+        assert!(a.seeking.is_none());
+    });
+}
+
+// 连续输出时，用户可以先回看旧内容，再一次滚动或拖动越过未读区。
+fn manual_scroll_during_stream(drag:bool) {
+    let (_window,[left,_])=setup();
+    left.inspect(|a|{
+        a.switch(true);
+        a.reader=Reader::new(History::demo(6));
+        a.reader.tail();
+        a.chat.busy=true;
+        a.chat.id="thread-scroll".into();
+        for _ in 0..2 { a.draw(a.hwnd).unwrap(); }
+        let hwnd=a.hwnd;
+        let mut pt=POINT { x:a.size.0 as i32/2, y:a.size.1 as i32/2 };
+        unsafe { let _=ClientToScreen(hwnd,&mut pt); }
+        let mouse=LPARAM((pt.y as isize)<<16 | pt.x as u16 as isize);
+        let wheel=|ticks:i16| WPARAM(((ticks*120) as u16 as usize)<<16);
+        assert!(a.follow);
+        assert!(a.event(hwnd,WM_MOUSEWHEEL,wheel(16),mouse));
+        a.draw(hwnd).unwrap();
+        assert!(!a.follow);
+
+        let old=(a.reader.top_row(),a.reader.top_offset());
+        for _ in 0..4 {
+            a.reader.append(&"\n\n正在输出，继续回看前面的正文。".repeat(22),a.follow);
+            a.mark_unread_start();
+            a.draw(hwnd).unwrap();
+            assert_eq!((a.reader.top_row(),a.reader.top_offset()),old);
+        }
+        let start=a.unread_start().unwrap();
+        assert!(!a.chat.unread_seen);
+        if drag {
+            let x=a.size.0 as isize-5;
+            let at=|y:isize|LPARAM(y<<16 | x);
+            let bottom=at(a.size.1 as isize-4);
+            assert!(a.event(hwnd,WM_LBUTTONDOWN,WPARAM(0),at(a.size.1 as isize/3)));
+            assert!(a.seeking.is_some());
+            a.event(hwnd,WM_MOUSEMOVE,WPARAM(1),bottom);
+            a.event(hwnd,WM_LBUTTONUP,WPARAM(0),bottom);
+        } else {
+            for _ in 0..12 { a.event(hwnd,WM_MOUSEWHEEL,wheel(-16),mouse); }
+        }
+        a.draw(hwnd).unwrap();
+        assert!(a.follow && a.reader.passed(start));
+        for _ in 0..3 {
+            a.reader.append("\n又一行正文",a.follow);
+            a.draw(hwnd).unwrap();
+            assert!(a.reader.sees_end() && a.follow,"滚到末尾后又回到了 {:?}，未读起点 {start}",a.reader.top_row());
+        }
+        a.chat.busy=false;
+    });
+}
+
+#[test]
+fn wheel_crosses_unread_during_stream() { manual_scroll_during_stream(false); }
+
+#[test]
+fn thumb_crosses_unread_during_stream() { manual_scroll_during_stream(true); }
+
 /// #3：接回后台任务时，正文重放完、未读起点放回之前不判断已读，不会先清标记后放起点。
 #[test]
 fn replay_keeps_unread_until_the_saved_start_is_back() {
@@ -1724,7 +1847,7 @@ fn history_rows_follow_list_edits_and_english_has_no_leftover_chinese() {
         for r in &h.rows { assert!(!cjk(&r.text),"{}",r.text); }
     }
     left.inspect(|a|{
-        let mut c=chat::Chat::new(&a.directory,0);
+        let mut c=chat::Chat::new(&a.directory);
         let _=restore::restored_reader(&mut c,History::demo(1));
         assert!(!cjk(&c.status),"{}",c.status);
     });

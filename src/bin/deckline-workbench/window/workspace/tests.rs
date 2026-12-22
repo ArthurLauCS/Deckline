@@ -1,5 +1,7 @@
 use super::*;
 mod split;
+mod seats;
+mod single;
 mod agents;
 use std::{thread,time::Duration};
 
@@ -192,6 +194,18 @@ impl Pane {
     }
 }
 
+/// 点窗口标题栏上的「± 改动」，左键开合，右键选来源。
+pub(super) fn click_changes(frame:HWND,right:bool) {
+    unsafe {
+        let bar=FindWindowExW(Some(frame),None,w!("DecklineTitle"),windows::core::PCWSTR::null()).unwrap();
+        let scale=GetDpiForWindow(frame) as f32/96.;
+        let (left,_)=chrome::changes_corner(frame,scale);
+        let pos=LPARAM((((16.*scale) as isize)<<16)|((left+30.)*scale) as isize);
+        if right { SendMessageW(bar,WM_RBUTTONUP,None,Some(pos)); }
+        else { for msg in [WM_LBUTTONDOWN,WM_LBUTTONUP] { SendMessageW(bar,msg,None,Some(pos)); } }
+    }
+}
+
 #[test]
 fn click_send_mode_and_queue_preview_preserves_the_other_pane() {
     let (frame,[left,right])=build().unwrap();
@@ -253,8 +267,11 @@ fn wide_header_hysteresis_draft_and_send_controls_stay_in_their_pane() {
     let (frame,[left,right])=build().unwrap();
     let _window=TestWindow(frame);
     let default=right.inspect(|a|a.chat.redirect());
+    // 两栏标题行一样高：对面放得下一行，这边才按自己的宽度决定。
+    right.inspect(|a|a.sessions.fits=true);
     left.inspect(|a|{
-        assert_eq!(a.footer_identity(300.),format!("#{}",a.chat.number));
+        assert!(a.footer_identity(456.).is_empty());
+        assert_eq!(a.footer_identity(640.),format!("#{}",a.chat.number));
         assert_eq!(a.footer_identity(1280.),format!("{} · #{}",crate::projects::name(&a.directory),a.chat.number));
         a.draft.replace("untouched");
         assert!(a.create_slot());
@@ -262,14 +279,15 @@ fn wide_header_hysteresis_draft_and_send_controls_stay_in_their_pane() {
         assert!(a.slot_draft(c));
         assert_eq!(c.display(a.slot_draft(c)),Change::Session("有草稿"));
         a.place_header(1000.,96).unwrap();
-        let limit=(a.sessions.tab_width*2.+274.+if a.header_layout(1000.).back {34.} else {0.}).max(600.);
+        let l=a.header_layout(1000.);
+        let limit=(a.sessions.tab_width*2.+242.+if l.back {34.} else {0.}+if l.seat[1]>0. {l.seat[1]+8.} else {0.}).max(600.);
         for (w,height) in [(1000.,36.),(limit+5.,36.),(limit-1.,72.),(limit+10.,72.),(1000.,36.)] {
             a.place_header(w,96).unwrap();
             assert_eq!(a.header_height(),height);
             let layout=a.header_layout(w);
-            let [x,y,..]=layout.area(tabs::Hit::Changes);
-            assert_eq!(a.header_hit(w,x+10.,y+10.),Some(tabs::Hit::Changes));
-            if layout.compact { assert!(layout.add+28.<layout.permission); }
+            let [x,y,..]=layout.area(tabs::Hit::Search);
+            assert_eq!(a.header_hit(w,x+10.,y+10.),Some(tabs::Hit::Search));
+            if layout.compact { assert!(layout.add+28.<layout.view); }
         }
         a.chat.busy=true;
         a.set_send_mode(!default);
@@ -290,11 +308,12 @@ fn wide_header_hysteresis_draft_and_send_controls_stay_in_their_pane() {
         assert_eq!(a.chat.redirect(),default);
         assert_eq!(a.draft.text(),"untouched");
     });
-    right.inspect(|a|assert_eq!(a.chat.redirect(),default));
+    right.inspect(|a|{ assert_eq!(a.chat.redirect(),default); a.sessions.fits=false; });
+    left.inspect(|a|{ a.place_header(1000.,96).unwrap(); assert_eq!(a.header_height(),72.,"对面放不下，这边也用两行"); });
 }
 
 #[test]
-fn only_three_right_controls_and_both_manual_relay_routes_work() {
+fn only_two_right_controls_and_both_manual_relay_routes_work() {
     let (frame,[pane,_])=build().unwrap();
     let _window=TestWindow(frame);
     pane.draw();
@@ -303,11 +322,11 @@ fn only_three_right_controls_and_both_manual_relay_routes_work() {
         for w in [300.,380.,446.,620.,960.] {
             a.place_header(w,96).unwrap();
             let l=a.header_layout(w);
-            let [permission,_,width,_]=l.area(Permission);
-            let [left,y,..]=l.area(Changes);
-            assert!(permission+width<=left-14.);
-            for dx in (left-l.tools) as i32..100 {
-                let expected=match dx { ..=27=>Some(Changes),32..=59=>Some(Search),64..=91=>Some(More),_=>None };
+            let [view,_,width,_]=l.area(View);
+            let [left,y,..]=l.area(Search);
+            assert!(view+width<=left-14.);
+            for dx in 0..68 {
+                let expected=match dx { ..=27=>Some(Search),32..=59=>Some(More),_=>None };
                 assert_eq!(a.header_hit(w,l.tools+dx as f32,y+14.),expected);
             }
             a.sessions.search_open=true;
@@ -328,7 +347,7 @@ fn only_three_right_controls_and_both_manual_relay_routes_work() {
         } else {
             pane.inspect(|a|a.draft.replace("保留任务"));
             pane.header_click(tabs::Hit::More);
-            let (x,y)=pane.inspect(|a|(a.size.0 as f32/a.scale-92.,a.header_height()+25.));
+            let (x,y)=pane.inspect(|a|(a.size.0 as f32/a.scale-92.,a.header_height()+93.));
             pane.click(x as i32,y as i32);
             pane.inspect(|a|assert_eq!(a.draft.text(),"保留任务"));
         }

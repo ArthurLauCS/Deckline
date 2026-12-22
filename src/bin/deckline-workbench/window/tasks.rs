@@ -9,10 +9,14 @@ pub(super) const BAR: f32 = 40.;
 // 左边给选项和原生输入框留空间，右边绘制及命中都用同一列宽。
 pub(super) fn action_width(w:f32)->f32 { (w-224.).clamp(132.,242.) }
 fn field_width(w:f32)->f32 { (w-action_width(w)-28.).max(28.) }
-// 右端始终给「返回对话」留出独立点击区域。
-fn next_button(w:f32) -> std::ops::Range<f32> {
-    if w<536. { (w-194.).clamp(174.,266.) ..(w-126.).max(174.) } else { 304. ..408. }
+#[derive(Default)]
+struct BarLayout {
+    request:std::ops::Range<f32>,
+    plan:std::ops::Range<f32>,
+    next:std::ops::Range<f32>,
+    back:std::ops::Range<f32>,
 }
+
 #[cfg(test)]
 mod tests;
 
@@ -72,7 +76,9 @@ impl Pending {
         let RequestKind::Ask { questions,.. }=&self.request.kind else { return };
         let q=&questions[self.index];
         let mut h=History::default();
-        h.line(Kind::Label,&format!("{} {} / {} · {}",crate::language::tr("问题","Question"),self.index+1,questions.len(),q.title));
+        let mut label=format!("{} {} / {}",crate::language::tr("问题","Question"),self.index+1,questions.len());
+        if !q.title.trim().is_empty() { label+=" · "; label+=q.title.trim(); }
+        h.line(Kind::Label,&label);
         h.line(Kind::Heading,&q.text);
         for (i,(label,desc)) in q.options.iter().enumerate() {
             let title=label.replace("(Recommended)",crate::language::tr("（推荐）","(Recommended)"));
@@ -107,6 +113,20 @@ impl Pending {
         }
     }
 
+    fn action_label(&self,hit:composer::Input,width:f32)->Option<&'static str> {
+        use composer::Input::*;
+        use crate::language::tr;
+        Some(match hit {
+            Answer if self.relay() && !self.sending && width<124.=>tr("确认回答","Send reply"),
+            Answer=>self.submit_label(),
+            Previous=>tr("上一题","Back"),
+            Cancel if self.relay() && self.cancel_until.is_some_and(|t|Instant::now()<t)=>if width<124. { tr("确认取消","Cancel now") } else { tr("再次确认取消","Confirm cancel") },
+            Cancel if self.relay()=>tr("取消接力","Cancel"),
+            Cancel if width<72.=>tr("停止","Stop"),
+            Cancel=>tr("停止本轮","Stop"),_=>return None,
+        })
+    }
+
     fn submit_label(&self) -> &'static str {
         if self.sending { return crate::language::tr("提交中…","Sending…") }
         if self.index+1<self.answers.len() { return crate::language::tr("下一题","Next") }
@@ -130,6 +150,8 @@ pub(super) struct Tasks {
     pub(super) final_received:bool,
     // 仅记本轮用户可见的提问，供中断后手动接手。附件、工具输出和派单指令不进草稿。
     pub(super) brief:Option<String>,
+    pub(super) read_only_order:u8,
+    pub(super) order_targets:Option<u8>,
     test_failures:usize,
     uncertain:bool,
     declined: usize,
@@ -140,7 +162,22 @@ pub(super) struct Tasks {
 }
 
 impl Tasks {
+    pub(super) fn replay(&mut self) {
+        // 同一轮重放时仅重建展示和工具状态，新的一轮由发送入口重新构造 Tasks。
+        *self=Self { order_targets:self.order_targets,read_only_order:self.read_only_order,..Default::default() };
+    }
+
+    // 用户已按下立即调整。即使客户端来不及接收，也不能按旧范围发出仍在本地等待的派单。
+    pub(super) fn restrict_order(&mut self,text:&str) {
+        if let Some(mask)=crate::dispatch::adjusted_targets(text) {
+            self.order_targets=Some(self.order_targets.map_or(mask,|old|old & mask));
+        }
+        self.read_only_order|=crate::dispatch::read_only(text);
+    }
+
     pub(super) fn remember_input(&mut self,text:&str,append:bool) {
+        if append { self.restrict_order(text); }
+        else { self.read_only_order|=crate::dispatch::read_only(text); }
         let mut body=if append {
             let Some(mut original)=self.brief.take() else { return };
             original.push_str("\n\n〔追加要求〕\n");
@@ -319,7 +356,7 @@ impl Tasks {
         if let Some((_,reader))=&mut self.plan {
             for row in &mut reader.history.rows {
                 if row.kind==Kind::User {
-                    row.text=row.text.replacen("› 进行中","未确认完成",1);
+                    if let Some((_,step))=row.text.split_once(" · ") { row.text=format!("{} · {step}",crate::language::tr("未确认完成","Not confirmed")); }
                     row.kind=Kind::Label;
                 }
             }
@@ -340,9 +377,14 @@ impl Tasks {
         self.answering() && self.queue.front().is_some_and(|p|matches!(p.request.kind,RequestKind::Ask {..}|RequestKind::Relay {..}))
     }
 
-    pub fn question_height(&self,h:f32)->f32 {
-        if !self.inline() { return 0. }
-        ((h-HEADER-FOOT-BAR-COMPOSER)*0.48).clamp(1.,252.).floor()
+    pub fn question_height(&self)->f32 {
+        if self.inline() { self.queue[0].reader.viewport_height() } else { 0. }
+    }
+
+    pub fn fit_question(&mut self,fonts:&Fonts,w:f32,h:f32)->Result<f32> {
+        if !self.inline() { return Ok(0.) }
+        let limit=((h-HEADER-FOOT-BAR-COMPOSER)*0.48).clamp(1.,252.).floor();
+        self.queue[0].reader.fit_rows(fonts,w,limit)
     }
 
     pub fn draw_question(&mut self,p:&Paint,w:f32,top:f32,height:f32)->Result<()> {
@@ -359,6 +401,12 @@ impl Tasks {
             p.gfx.dc.SetTransform(&old);
             result
         }
+    }
+
+    pub fn question_reader(&mut self)->Option<(u64,usize,&mut Reader)> {
+        if !self.inline() { return None }
+        let p=self.queue.front_mut()?;
+        Some((p.key,p.index,&mut p.reader))
     }
 
     pub fn scroll_question(&mut self,dy:f32) {
@@ -380,41 +428,75 @@ impl Tasks {
         p.paragraph(rect(x,y,w,30.),label,&p.fonts.action,if active { PAL.text } else { PAL.muted });
     }
 
+    // 先给右侧操作留位置，再排待办和计划。绘制、悬停和点击共用同一组边界。
+    fn bar_layout(&self,w:f32)->BarLayout {
+        let mut bar=BarLayout::default();
+        let compact=w<456.;
+        let left=if compact { 8. } else { 16. };
+        let mut end=w-left;
+        if self.open() {
+            bar.back=end-if compact { 60. } else { 103. }..end;
+            end=bar.back.start-8.;
+        }
+        if self.answering() && self.queue.len()>1 {
+            let width=if w<536. { 64. } else { 104. };
+            let start=(end-width).min(304.);
+            bar.next=start..start+width;
+            end=start-8.;
+        }
+        if self.plan.is_some() {
+            let start=if self.queue.is_empty() && end<268. { left } else { (end-if compact { 60. } else { 88. }).min(174.) };
+            bar.plan=start..end.min(start+122.);
+            end=start-8.;
+        }
+        if !self.queue.is_empty() { bar.request=left..end.min(left+280.); }
+        bar
+    }
+
+    fn pending_label(&self,width:f32)->Option<String> {
+        let label=self.pending()?;
+        if width<120. && self.queue.len()>1 { return Some(format!("{} {}",crate::language::tr("待办","Tasks"),self.queue.len())) }
+        let label=if width<120. || crate::language::is_en() && width<198. { crate::language::tr("待办","Pending") } else { label };
+        Some(if self.queue.len()>1 { format!("{label} · {}",self.queue.len()) } else { label.into() })
+    }
+
     pub fn bar(&self,p:&Paint,y:f32,w:f32) {
         p.fill(0.,y,w,BAR,PAL.panel);
         p.fill(0.,y,w,1.,PAL.line);
-        if let Some(label)=self.pending() {
-            let width=if self.plan.is_none() { (next_button(w).start-24.).max(150.) } else { 150. };
-            let text=if self.queue.len()>1 { format!("{label} · {}",self.queue.len()) } else { label.into() };
-            p.round(16.,y+5.,width,30.,5.,PAL.hover);
-            p.paragraph(rect(16.,y+5.,width,30.),&text,&p.fonts.caption,PAL.text);
+        let bar=self.bar_layout(w);
+        let width=bar.request.end-bar.request.start;
+        if let Some(text)=self.pending_label(width) {
+            p.round(bar.request.start,y+5.,width,30.,5.,PAL.hover);
+            p.paragraph(rect(bar.request.start,y+5.,width,30.),&text,&p.fonts.caption,PAL.text);
         }
-        let next=next_button(w);
-        if let Some((progress,_))=&self.plan && next.start>182. { Self::button(p,174.,y+5.,next.start-182.,progress,self.view==View::Plan); }
-        if let Some((done,total,current))=self.progress() {
-            let span=(next.start-182.).max(0.);
-            p.fill(174.,y+33.,span,2.,PAL.line);
-            p.fill(174.,y+33.,span*(done as f32/total as f32),2.,PAL.pos);
+        if let Some((progress,_))=&self.plan && let Some((done,total,current))=self.progress() {
+            let x=bar.plan.start;
+            let span=bar.plan.end-x;
+            let label=if mono_width(progress,p.fonts.metrics.action)+6.>span { crate::language::tr("计划","Plan") } else { progress };
+            Self::button(p,x,y+5.,span,label,self.view==View::Plan);
+            p.fill(x,y+33.,span,2.,PAL.line);
+            p.fill(x,y+33.,span*(done as f32/total as f32),2.,PAL.pos);
             if self.queue.is_empty() {
-                p.line(16.,y+8.,152.,if done==total { crate::language::tr("计划已完成","Plan complete") } else if current.is_empty() { crate::language::tr("任务计划","Plan") } else { crate::language::tr("正在执行","Running") },&p.fonts.single_bold,if done==total { PAL.pos } else { PAL.link });
-                p.line(next.start+4.,y+8.,w-next.start-if self.open() { 132. } else { 18. },current,&p.fonts.single,PAL.muted);
+                if x>=174. {
+                    p.line(16.,y+8.,152.,if done==total { crate::language::tr("计划已完成","Plan complete") } else if current.is_empty() { crate::language::tr("任务计划","Plan") } else { crate::language::tr("正在执行","Running") },&p.fonts.single_bold,if done==total { PAL.pos } else { PAL.link });
+                }
+                let width=if self.open() { bar.back.start } else { w }-bar.plan.end-20.;
+                if width>36. { p.line(bar.plan.end+12.,y+8.,width,current,&p.fonts.single,PAL.muted); }
             }
         }
-        if self.answering() && self.queue.len()>1 {
-            Self::button(p,next.start,y+5.,next.end-next.start,if w<536. { crate::language::tr("下一项","Next") } else { crate::language::tr("下一项待办","Next task") },false);
+        if !bar.next.is_empty() { Self::button(p,bar.next.start,y+5.,bar.next.end-bar.next.start,if w<536. { crate::language::tr("下一项","Next") } else { crate::language::tr("下一项待办","Next task") },false); }
+        if self.open() {
+            let label=match (self.inline(),w<456.) {
+                (true,true)=>crate::language::tr("收起","Hide"), (false,true)=>crate::language::tr("返回","Back"),
+                (true,false)=>crate::language::tr("收起问题","Hide"), (false,false)=>crate::language::tr("返回对话","Back"),
+            };
+            Self::button(p,bar.back.start,y+5.,bar.back.end-bar.back.start,label,false);
         }
-        if self.open() { Self::button(p,w-119.,y+5.,103.,if self.inline() { crate::language::tr("收起问题","Hide") } else { crate::language::tr("返回对话","Back") },false); }
     }
 
-    /// 任务栏上可点的按钮，相对任务栏顶部，用于悬停反馈。
     pub fn bar_controls(&self,w:f32)->Vec<[f32;4]> {
-        let next=next_button(w);
-        let mut list=Vec::new();
-        if self.pending().is_some() { list.push([16.,5.,if self.plan.is_none() { (next.start-24.).max(150.) } else { 150. },30.]); }
-        if self.plan.is_some() && next.start>182. { list.push([174.,5.,next.start-182.,30.]); }
-        if self.answering() && self.queue.len()>1 { list.push([next.start,5.,next.end-next.start,30.]); }
-        if self.open() { list.push([w-119.,5.,103.,30.]); }
-        list
+        let bar=self.bar_layout(w);
+        [bar.request,bar.plan,bar.next,bar.back].into_iter().filter(|r|!r.is_empty()).map(|r|[r.start,5.,r.end-r.start,30.]).collect()
     }
 
     pub fn input(&self,answer:&mut edit::Edit,dpi:u32,w:f32,y:f32) -> Result<()> {
@@ -427,7 +509,11 @@ impl Tasks {
 
     pub fn approvals(&self,w:f32,y:f32)->impl Iterator<Item=(usize,&'static str,tabs::Area)> {
         self.queue.front().filter(|p|!p.sending).and_then(|p|p.approval_choices()).unwrap_or([None;2])
-            .into_iter().enumerate().filter_map(move |(i,label)|Some((i,label?,[16.,y+8.+38.*i as f32,field_width(w),30.])))
+            .into_iter().enumerate().filter_map(move |(i,label)|{
+                let label=label?;
+                let label=if i==0 && self.relay_edit() && field_width(w)<158. { crate::language::tr("仅写入一次","Write once") } else { label };
+                Some((i,label,[16.,y+8.+38.*i as f32,field_width(w),30.]))
+            })
     }
 
     pub fn pick_approval(&mut self,x:f32,dy:f32,w:f32) {
@@ -459,13 +545,12 @@ impl Tasks {
         }
         // 确认区和普通发送区始终错开，避免连点发出草稿。
         for (hit,[x,y,width,h]) in layout.buttons() {
-            use composer::Input::*;
-            let label=match hit {
-                Answer=>active.submit_label(),Previous=>crate::language::tr("上一题","Back"),
-                Cancel if active.relay()=>if active.cancel_until.is_some_and(|t|Instant::now()<t) { crate::language::tr("再次确认取消","Confirm cancel") } else { crate::language::tr("取消接力","Cancel") },
-                Cancel=>crate::language::tr("停止本轮","Stop"),_=>continue,
-            };
-            let (bg,fg)=if hit==Answer { confirm_colors(active.sending,active.approval_choices().map(|_|active.answers[0].choice)) } else { (PAL.surface,PAL.text) };
+            let Some(label)=active.action_label(hit,width) else { continue };
+            let (bg,fg)=if hit==composer::Input::Answer {
+                let choice=active.answers[active.index].choice;
+                let approval=if active.approval_choices().is_some() { Some(choice) } else if !active.custom() && choice.is_none() { Some(None) } else { None };
+                confirm_colors(active.sending,approval)
+            } else { (PAL.surface,PAL.text) };
             p.round(x,y,width,h,5.,bg);
             p.paragraph(rect(x,y,width,h),label,&p.fonts.action,fg);
         }
@@ -548,8 +633,8 @@ impl App {
         self.chat.meter.close();
         let tasks=&mut self.chat.tasks;
         tasks.save_answer(&self.answer);
-        let next=next_button(w);
-        if next.contains(&x) && tasks.answering() && tasks.queue.len()>1 {
+        let bar=tasks.bar_layout(w);
+        if bar.next.contains(&x) {
             tasks.queue.rotate_left(1);
             tasks.queue[0].unopened=false;
             let p=&tasks.queue[0];
@@ -557,13 +642,13 @@ impl App {
             workspace::relay::sync_request(&self.chat);
             return
         }
-        if (16. ..if tasks.plan.is_none() { next.start-8. } else { 166. }).contains(&x) && let Some(p)=tasks.queue.front_mut() {
+        if bar.request.contains(&x) && let Some(p)=tasks.queue.front_mut() {
             p.unopened=false;
             tasks.view=View::Request;
             self.answer.replace(&p.answers[p.index].text);
-        } else if (174. ..next.start-8.).contains(&x) && tasks.plan.is_some() {
+        } else if bar.plan.contains(&x) {
             tasks.view=View::Plan;
-        } else if x>=w-119. { tasks.close(); }
+        } else if bar.back.contains(&x) { tasks.close(); }
     }
 
     pub(super) fn answer_key(&mut self,key:usize) {

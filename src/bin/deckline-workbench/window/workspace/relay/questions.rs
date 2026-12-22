@@ -127,7 +127,7 @@ impl Job {
     pub(super) fn pending_text(&self)->(String,String) {
         let recipient=self.people[self.resumable().role()];
         (if crate::language::is_en() {
-            format!("Task {} · {}\n{} asked. {} continues after your answer: {}",self.id,self.subject(),self.current().display_seat(),recipient.display_seat(),self.resumable().display_title())
+            format!("Task {} · {}\n{} asked. {} continues after your answer: {}",self.id,self.subject(),self.current().seat(),recipient.seat(),self.resumable().display_title())
         } else { format!("任务 {} · {}\n{} 提问，答复后由 {} 继续{}",self.id,self.subject(),self.current().seat(),recipient.seat(),self.resumable().title()) },
             self.questions.question.clone())
     }

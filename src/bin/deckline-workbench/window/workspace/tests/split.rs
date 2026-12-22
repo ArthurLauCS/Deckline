@@ -171,6 +171,16 @@ fn locked_windows_never_leave_a_gap_when_the_seam_reverses() {
     }
 }
 
+/// 按住中间的拖动条，`dx` 是相对按下位置移动了多少 DIP。拖动条自己会跟着走，所以按屏幕位置换算。
+fn seam()->impl Fn(u32,f32) {
+    let left=||{ let mut r=RECT::default(); unsafe { GetWindowRect(splitter::bar(),&mut r).unwrap(); } r.left };
+    let start=left();
+    move |msg,dx|{
+        let scale=unsafe { GetDpiForWindow(splitter::bar()) } as f32/96.;
+        pointer(splitter::bar(),msg,5.+dx-(left()-start) as f32/scale,250.);
+    }
+}
+
 // 规则 6：单双栏取分栏器的真实布局。合在一个窗口里并排时，把分隔条拖到让一栏占 75% 以上也仍是双栏、不限宽；
 // 左右对话分屏时每栏独占窗口，才按单栏限宽。
 #[test]
@@ -179,9 +189,8 @@ fn dragging_the_seam_far_to_one_side_never_turns_a_pair_into_a_single_column() {
     let scale=unsafe { GetDpiForWindow(window.0) } as f32/96.;
     unsafe { SetWindowPos(window.0,None,-24000,0,(2400.*scale) as i32,(800.*scale) as i32,SWP_NOACTIVATE|SWP_NOZORDER|SWP_SHOWWINDOW).unwrap(); }
     for pane in [left,right] { pane.draw(); }
-    pointer(right.hwnd,WM_LBUTTONDOWN,2.,250.);
-    pointer(right.hwnd,WM_MOUSEMOVE,1500.,250.);
-    pointer(right.hwnd,WM_LBUTTONUP,1500.,250.);
+    let drag=seam();
+    for (msg,dx) in [(WM_LBUTTONDOWN,0.),(WM_MOUSEMOVE,1500.),(WM_LBUTTONUP,1500.)] { drag(msg,dx); }
     let (mut own,mut other)=(RECT::default(),RECT::default());
     unsafe { GetClientRect(left.hwnd,&mut own).unwrap(); GetClientRect(right.hwnd,&mut other).unwrap(); }
     assert!(own.right*4>=(own.right+other.right)*3,"左栏已拖到占两栏 75% 以上：{}/{}",own.right,own.right+other.right);
@@ -201,16 +210,22 @@ fn middle_drag_keeps_both_painted_surfaces_flush_before_returning() {
         SetWindowPos(window.0,None,-24000,0,(1540.*scale) as i32,(720.*scale) as i32,SWP_NOACTIVATE|SWP_NOZORDER|SWP_SHOWWINDOW).unwrap();
     }
     for pane in [left,right] { pane.draw(); }
-    pointer(right.hwnd,WM_LBUTTONDOWN,2.,250.);
+    let drag=seam();
+    drag(WM_LBUTTONDOWN,0.);
     assert!(splitter::active(splitter::Handle::Middle));
     for dx in [80.,-110.,42.,-12.] {
-        pointer(right.hwnd,WM_MOUSEMOVE,2.+dx,250.);
-        let mut seam=None;
+        drag(WM_MOUSEMOVE,dx);
+        // 左栏、拖动条、右栏一直紧挨着，中间不露缝。
+        let mut edge=None;
+        for hwnd in [left.hwnd,splitter::bar(),right.hwnd] {
+            let mut r=RECT::default();
+            unsafe { GetWindowRect(hwnd,&mut r).unwrap(); }
+            if let Some(x)=edge { assert_eq!(x,r.left); }
+            edge=Some(r.right);
+        }
         for pane in [left,right] {
             let mut r=RECT::default();
             unsafe { GetWindowRect(pane.hwnd,&mut r).unwrap(); }
-            if let Some(x)=seam { assert_eq!(x,r.left); }
-            seam=Some(r.right);
             assert_eq!(pane.inspect(|a|a.size.0 as i32),r.right-r.left,"pending paint during drag");
         }
     }
@@ -241,15 +256,16 @@ fn independent_sizes_survive_switches_and_drag_cancellation() {
     assert!((inputs[0]-188.).abs()<1.1 && inputs[1]==COMPOSER);
     left.draw();
     assert_eq!(left.inspect(|a|a.reader.top_glyph().0),60);
-    pointer(right.hwnd,WM_LBUTTONDOWN,2.,250.);
-    pointer(right.hwnd,WM_MOUSEMOVE,92.,250.);
+    let drag=seam();
+    drag(WM_LBUTTONDOWN,0.);
+    drag(WM_MOUSEMOVE,90.);
     assert!(splitter::current_layout().ratio>0.54);
     assert!(splitter::cancel());
     assert_eq!(splitter::current_layout().ratio,0.5);
     for pane in [left,right] { pane.draw(); }
-    pointer(right.hwnd,WM_LBUTTONDOWN,2.,250.);
-    pointer(right.hwnd,WM_MOUSEMOVE,-70.,250.);
-    pointer(right.hwnd,WM_LBUTTONUP,2.,250.);
+    drag(WM_LBUTTONDOWN,0.);
+    drag(WM_MOUSEMOVE,-72.);
+    drag(WM_LBUTTONUP,-72.);
     let single=splitter::current_layout();
     assert!(single.ratio<0.47);
     switch(Mode::Overview).unwrap();

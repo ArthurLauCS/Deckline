@@ -383,7 +383,7 @@ impl App {
     /// 覆盖模式下按在抽屉外任何位置（正文、顶栏、底栏、输入框）都收起抽屉。返回 true 表示这次消息已处理。
     pub(super) fn drawer_pointer(&mut self,hwnd:HWND,msg:u32,lp:LPARAM)->bool {
         if !matches!(msg,WM_MOUSEMOVE|WM_LBUTTONDOWN|WM_LBUTTONUP|WM_LBUTTONDBLCLK|WM_RBUTTONDOWN|WM_RBUTTONUP|WM_MBUTTONDOWN|WM_MBUTTONUP) { return false }
-        if self.selecting || self.seeking || self.nav_drag || self.chat.meter.dragging() { return false }
+        if self.selecting || self.seeking.is_some() || self.nav_drag || self.chat.meter.dragging() { return false }
         let (x,y)=((lp.0 as i16) as f32/self.scale,((lp.0>>16) as i16) as f32/self.scale);
         let (w,h)=(self.size.0 as f32/self.scale,self.size.1 as f32/self.scale);
         let Some(frame)=self.drawer_frame(w,self.drawer_bottom(h)) else { return false };
@@ -417,8 +417,7 @@ impl App {
                     Some(Click::Btw)=>{ self.sync_btw(); self.btw_focus=true; }
                     Some(Click::Load(section))=>self.open_drawer(section),
                     Some(Click::Choose)=>{
-                        let mut models=self.chat.meter.models.clone();
-                        if self.chat.claude.is_some() && models.is_empty() { models=crate::claude::models(); }
+                        let models=self.chat.meter.models.clone();
                         let d=self.drawer.as_mut().unwrap();
                         d.first_choice=0;
                         d.choices=vec![None];

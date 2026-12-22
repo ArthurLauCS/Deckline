@@ -113,7 +113,7 @@ pub(super) fn apply(target:Target,cmd:Edit) {
         }
         Edit::Archive(value)=>{
             if value && c.temporary { tone=Tone::Warn; return crate::language::tr("临时会话不进会话列表，不能归档","Temporary chats aren't listed and can't be archived") }
-            if value && (c.relay.live() || c.busy || c.queued() || c.loading || c.tasks.pending().is_some()) { tone=Tone::Warn; return crate::language::tr("任务尚未结束，稍后再归档","Finish the current task before archiving") }
+            if value && (c.relay.live() || c.busy || c.queued() || c.loading || c.terminal.as_ref().is_some_and(|t|t.busy()) || c.tasks.pending().is_some()) { tone=Tone::Warn; return crate::language::tr("任务尚未结束，稍后再归档","Finish the current task before archiving") }
             c.marks.archived=value;
             if value { c.marks.pinned=false; }
             // 移出归档时把最近活动记为此刻，下一次自动归档检查不会立刻又收回去。

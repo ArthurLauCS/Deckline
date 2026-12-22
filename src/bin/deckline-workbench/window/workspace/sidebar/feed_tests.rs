@@ -23,6 +23,25 @@ fn completed_dispatch_rejection_is_logged_once_and_keeps_retry() {
 }
 
 #[test]
+fn footer_clicks_toggle_without_reopening_in_message_loop() {
+    let (_window,_pair)=setup();
+    for small in [false,true] {
+        let (hwnd,lparam)=access(|b|{
+            b.collapsed=small;
+            let x=if small { 18. } else { b.footer().into_iter().find(|e|matches!(e.3,Action::Quota)).unwrap().0+8. };
+            (b.hwnd,LPARAM((((b.size.1 as f32-32.*b.scale) as isize)<<16)|(x*b.scale) as isize))
+        }).unwrap();
+        for shown in [true,false,true] {
+            monitor::outside(&MSG {hwnd,message:WM_LBUTTONDOWN,lParam:lparam,..Default::default()});
+            unsafe { SendMessageW(hwnd,WM_LBUTTONDOWN,None,Some(lparam)); SendMessageW(hwnd,WM_LBUTTONUP,None,Some(lparam)); }
+            assert_eq!(monitor::selected(true),shown);
+        }
+        monitor::outside(&MSG {hwnd,message:WM_LBUTTONDOWN,..Default::default()});
+        assert!(monitor::window().is_none());
+    }
+}
+
+#[test]
 fn quota_opens_from_wide_and_collapsed_sidebar_without_navigation() {
     let (_window,pair)=setup();
     for small in [false,true] {
@@ -598,9 +617,9 @@ fn switching_either_side_keeps_both_drafts_and_returns_as_a_pair() {
             assert_eq!(panes::visible().unwrap().map(|p|p.hwnd),pair.map(|p|p.hwnd));
             for p in pair { p.draw(); }
         }
-        let w=pair[1-side].inspect(|a|(a.size.0 as f32/a.scale) as i32);
-        assert!(w>100);
-        pair[1-side].header_click(tabs::Hit::Back);
+        // 返回箭头只在最左边那一栏。
+        for (i,p) in pair.into_iter().enumerate() { assert_eq!(p.inspect(|a|a.header_layout(a.size.0 as f32/a.scale).back),i==0); }
+        pair[0].header_click(tabs::Hit::Back);
         assert_eq!(panes::visible().unwrap().map(|p|p.hwnd),[left.hwnd,right.hwnd]);
         assert_eq!(left.inspect(|a|a.draft.text()),"左边原项目");
         right.inspect(|a|{
@@ -982,6 +1001,18 @@ fn pages_keep_filters_and_single_request_opens_its_owner() {
 }
 
 #[test]
+fn builds_match_only_when_the_connected_host_reports_the_same_stamp() {
+    use crate::wire::caps;
+    let current=crate::host_tests::host_caps();
+    assert_eq!(current&caps::ALL,caps::ALL);
+    assert_eq!(current>>caps::BUILD_SHIFT,caps::current_build());
+    assert_eq!(build_info(true,current)[2],crate::language::tr("构建一致","Matching builds"));
+    assert_ne!(build_info(true,current)[2],build_info(true,current^(1<<caps::BUILD_SHIFT))[2]);
+    assert_ne!(build_info(true,current)[2],build_info(true,caps::ALL)[2]);
+    assert_eq!(build_info(false,current),build_info(false,0));
+}
+
+#[test]
 fn permission_only_changes_invalidate_search_and_diagnostics_use_fixed_labels() {
     let (_window,[left,_])=setup();
     let target=left.inspect(|a|{
@@ -998,6 +1029,7 @@ fn permission_only_changes_invalidate_search_and_diagnostics_use_fixed_labels() 
     left.inspect(|a|a.chat.access=Permission::Full);
     assert!(!hits());
     let summary=diagnostic_summary(1.5,true,[true,false,true],Some(Change::Session("C:/private/token=secret")));
+    assert!(summary.contains(crate::language::tr("工作台构建","Workbench build")),"{summary}");
     assert!(summary.contains("150%") && summary.contains("Host") && summary.contains("Gemini"));
     assert!(summary.contains(&format!("v{}",crate::wire::VERSION)));
     assert!(summary.contains(crate::language::tr("活跃会话","Active sessions")));
@@ -1091,7 +1123,7 @@ fn restored_collaboration_filters_by_task_and_keeps_the_original_worker() {
     let saved={
         let (_window,[left,right])=setup();
         left.inspect(|a|{
-            a.chat.relay=relay::Ticket::load(&crate::json::Json::parse(r#"{"history":[{"id":"AA123456","task":"核对","answers":[[1,2,"Codex","完成"]],"delivered":true}]}"#).unwrap());
+            a.chat.relay=relay::Ticket::load(&crate::json::Json::parse(r#"{"history":[{"id":"AA123456","task":"核对","answers":[[1,3,"Codex","完成"]],"delivered":true}]}"#).unwrap());
         });
         right.inspect(|a|{
             assert!(a.create_slot());

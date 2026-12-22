@@ -202,6 +202,8 @@ impl Usage {
         let a=&self.accounts[NAMES.iter().position(|&s|s==agent).unwrap_or(0)];
         match a.status {
             "未登录"|"登录过期"=>tr("需登录","Sign in"),
+            "查询受限"=>tr("查询受限，请稍后刷新","Rate limited. Retry later"),
+            "查询失败"=>tr("暂时无法读取额度","Quota unavailable"),
             "" if a.five.is_some() || a.week.is_some()=>tr("已就绪","Ready"),
             _=>tr("已安装，登录待确认","Installed, sign-in unverified"),
         }
@@ -250,8 +252,14 @@ impl Usage {
             std::thread::spawn(move ||{
                 let (result,periods)=match i {
                     0=>codex(lane),
-                    1=>(dir.as_deref().map_or(Fetch::NoLogin,|d|quota::fetch(d,quota::proxy(d).as_deref())),[0;2]),
-                    _=>(gemini(||crate::agy::quota_summary(None),||crate::agy::refresh(None)),[0;2]),
+                    1=>(crate::window::commands::native::claude_usage().unwrap_or_else(||{
+                        dir.as_deref().map_or(Fetch::NoLogin,|d|quota::fetch(d,quota::proxy(d).as_deref()))
+                    }),[0;2]),
+                    _=>(crate::window::commands::native::gemini_usage().unwrap_or_else(||{
+                        // 隔离工作台不回退到系统凭据，避免测试会话显示真实账号的额度。
+                        if std::env::var_os("DECKLINE_DATA_DIR").is_some() { return Fetch::NoLogin }
+                        gemini(||crate::agy::quota_summary(None),||crate::agy::refresh(None))
+                    }),[0;2]),
                 };
                 if tx.send((i,result,periods)).is_ok() {
                     unsafe { let _=PostMessageW(Some(HWND(h as _)),READY,WPARAM(0),LPARAM(0)); }

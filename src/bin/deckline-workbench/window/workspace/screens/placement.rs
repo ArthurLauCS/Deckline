@@ -43,6 +43,12 @@ fn apply_to(hwnd:HWND,j:&Json) {
 pub(in crate::window::workspace) fn reopen()->Result<()> {
     let saved=SAVED.take().unwrap_or(Json::Null);
     apply_to(HOSTS.get().main,saved.get("main"));
+    // 以前会自动占用第二块屏幕。没选过布局的先回到一个窗口、一栏会话，想要双屏再从布局菜单里选。
+    if sidebar::columns().is_none() {
+        sidebar::save_columns(true);
+        dock::forget();
+        return Ok(())
+    }
     let mode=match saved.get("mode").u64() {
         2=>Mode::Chats,
         1=>Mode::Overview,

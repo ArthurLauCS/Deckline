@@ -1,4 +1,30 @@
 use super::*;
+
+#[test]
+fn replay_preserves_pending_limits_without_treating_unconfirmed_text_as_sent() {
+    let mut tasks=Tasks::default();
+    tasks.remember_input("让两家协作",false);
+    tasks.restrict_order("只给 Claude 只读调查");
+    tasks.replay();
+    tasks.remember_input("让两家协作",false);
+    assert_eq!(tasks.brief.as_deref(),Some("让两家协作"));
+    assert_eq!(tasks.order_targets,Some(2));
+    assert_eq!(tasks.read_only_order,7);
+    tasks.remember_input("改为交给 Gemini",true);
+    assert_eq!(tasks.order_targets,Some(0));
+    tasks.replay();
+    tasks.remember_input("让两家协作",false);
+    assert_eq!(tasks.order_targets,Some(0),"恢复不能重新放开已经取消的派单");
+}
+
+#[test]
+fn failed_tools_let_the_queue_continue_and_a_denial_stops_it() {
+    let mut tasks=Tasks::default();
+    tasks.record_operation(&crate::operation::Operation::local("a","Bash","执行命令".into(),State::Failed,"","钩子拦截"));
+    assert!(tasks.can_continue() && !tasks.denied());
+    tasks.record_operation(&crate::operation::Operation::local("b","Bash","拒绝".into(),State::Declined,"",""));
+    assert!(!tasks.can_continue() && tasks.denied());
+}
 use crate::codex::sample_request;
 
 #[test]
@@ -377,6 +403,149 @@ fn approval_choices_stay_outside_long_diffs_and_respect_deny_only() {
 }
 
 #[test]
+fn compact_task_labels_fit_the_same_bounds_as_their_hit_areas() {
+    let hwnd=create().unwrap();
+    let mut a=App::new(hwnd).unwrap();
+    a.switch(true);
+    let mut clipped=Vec::new();
+    for en in [false,true] {
+        crate::language::set(en);
+        for large in [false,true] {
+            let m=Metrics::for_size(large);
+            SIZE.set(m);
+            a.fonts=Rc::new(Fonts::from_metrics(m).unwrap());
+            for kind in 0..4 {
+                let t=&mut a.chat.tasks;
+                *t=Tasks::default();
+                match kind {
+                    0=>{ let (q,h)=question(); t.push(q,h); t.queue[0].index=1; }
+                    1=>{ t.ask_relay(400,"说明".into(),"确认".into()); t.queue[0].cancel_until=Some(Instant::now()+std::time::Duration::from_secs(10)); }
+                    2=>t.ask_edit(401,"a.txt".into(),History::default()),
+                    _=>{ let (q,h)=approval(); t.push(q,h); },
+                }
+                let (q,h)=question();
+                t.push(q,h);
+                t.plan(Plan { steps:vec![("验证".into(),"inProgress".into())],explanation:String::new() });
+                t.view=View::Request;
+                if kind==2 {
+                    t.queue[0].sending=true;
+                    assert!(t.approvals(300.,0.).next().is_none());
+                    t.queue[0].sending=false;
+                }
+                let t=&a.chat.tasks;
+                for w in [300.,340.,375.,420.,464.,536.] {
+                    let mut fit=|text:&str,width:f32,font|unsafe {
+                        let layout=a.fonts.dw.CreateTextLayout(&text.encode_utf16().collect::<Vec<_>>(),font,1000.,100.).unwrap();
+                        let mut size=Default::default();
+                        layout.GetMetrics(&mut size).unwrap();
+                        if size.width+4.>width { clipped.push(format!("{text} ({:.0}/{width}) @ {w}",size.width)); }
+                    };
+                    let bar=t.bar_layout(w);
+                    let width=bar.request.end-bar.request.start;
+                    fit(&t.pending_label(width).unwrap(),width,&a.fonts.caption);
+                    for (_,label,[_,_,width,_]) in t.approvals(w,0.) { fit(label,width-34.,&a.fonts.single_bold); }
+                    for (hit,[_,_,width,_]) in a.input_layout(w,0.).buttons() {
+                        fit(t.queue[0].action_label(hit,width).unwrap(),width,&a.fonts.action);
+                    }
+                }
+            }
+        }
+    }
+    crate::language::set(false);
+    SIZE.set(METRICS);
+    drop(a);
+    unsafe { DestroyWindow(hwnd).unwrap(); }
+    clipped.sort();
+    clipped.dedup();
+    assert!(clipped.is_empty(),"{clipped:?}");
+}
+
+#[test]
+fn narrow_task_bar_keeps_every_action_reachable() {
+    let mut tasks=Tasks::default();
+    let (q,h)=question();
+    tasks.push(q,h);
+    let (q,h)=approval();
+    tasks.push(q,h);
+    tasks.view=View::Request;
+    for plan in [false,true] {
+        if plan { tasks.plan(Plan { steps:vec![("验证".into(),"inProgress".into())],explanation:String::new() }); }
+        for w in [300.,320.,350.,375.,420.,464.,530.,536.,750.] {
+            let hit=tasks.bar_controls(w);
+            assert_eq!(hit.len(),3+usize::from(plan),"{w} {hit:?}");
+            let mut end=0.;
+            for &[left,_,width,_] in &hit {
+                assert!(width>=50. && left>=end && left+width<=w,"{w} {hit:?}");
+                end=left+width+4.;
+            }
+        }
+    }
+}
+
+#[test]
+fn short_question_uses_only_its_rows_and_no_empty_heading_separator() {
+    let hwnd=create().unwrap();
+    let mut a=App::new(hwnd).unwrap();
+    a.switch(true);
+    a.review_thread();
+    a.chat.busy=true;
+    let (q,h)=sample_request("item/tool/requestUserInput",r#"{"turnId":"t","itemId":"q","questions":[
+        {"id":"pick","header":"  ","question":"选哪一个？","options":[{"label":"第一个"}]}]}"#);
+    a.chat.tasks.push(q,h);
+    a.draw(hwnd).unwrap();
+    assert!(a.chat.tasks.inline());
+    assert_eq!(a.chat.tasks.queue[0].reader.history.text(0),"问题 1 / 1");
+    let h=a.size.1 as f32/a.scale;
+    let height=a.chat.tasks.question_height();
+    assert!((68. ..160.).contains(&height),"{height}");
+    assert!(a.chat.tasks.queue[0].reader.following());
+    let bottom=h-FOOT-a.composer(h)-BAR;
+    let scale=a.scale;
+    click(&mut a,hwnd,(80.*scale) as i32,((bottom-25.)*scale) as i32);
+    assert_eq!(a.chat.tasks.queue[0].answers[0].choice,Some(0));
+    drop(a);
+    unsafe { DestroyWindow(hwnd).unwrap(); }
+}
+
+#[test]
+fn dragging_a_long_question_never_moves_the_chat_or_submits_an_answer() {
+    let hwnd=create().unwrap();
+    let mut a=App::new(hwnd).unwrap();
+    a.switch(true);
+    a.review_thread();
+    a.chat.busy=true;
+    a.reader=Reader::new(History::demo(30));
+    a.chat.tasks.ask_relay(400,"请补充".into(),"长问题\n".repeat(100));
+    a.draw(hwnd).unwrap();
+    assert!(a.chat.tasks.inline());
+    a.answer.replace("未提交的回答");
+    let (w,h)=(a.size.0 as f32/a.scale,a.size.1 as f32/a.scale);
+    let bottom=h-FOOT-a.composer(h)-BAR;
+    let top=bottom-a.chat.tasks.question_height();
+    let drag=|a:&mut App,msg,y:f32|{
+        let lp=LPARAM((((y*a.scale) as i32)<<16 | ((w-6.)*a.scale) as i32) as isize);
+        a.event(hwnd,msg,WPARAM(0),lp);
+        a.draw(hwnd).unwrap();
+    };
+    let first=a.reader.top_row();
+    assert_eq!(a.chat.tasks.queue[0].reader.top_row(),None);
+    drag(&mut a,WM_LBUTTONDOWN,top+7.);
+    drag(&mut a,WM_MOUSEMOVE,bottom+10.);
+    assert!(a.chat.tasks.queue[0].reader.following());
+    assert_eq!(a.reader.top_row(),first);
+    drag(&mut a,WM_MOUSEMOVE,top-5.);
+    assert_eq!(a.chat.tasks.queue[0].reader.top_row(),None);
+    assert_eq!(a.answer.text(),"未提交的回答");
+    assert!(!a.chat.tasks.queue[0].sending);
+    a.chat.tasks.close();
+    drag(&mut a,WM_MOUSEMOVE,bottom+10.);
+    drag(&mut a,WM_LBUTTONUP,bottom+10.);
+    assert_eq!(a.reader.top_row(),first);
+    drop(a);
+    unsafe { DestroyWindow(hwnd).unwrap(); }
+}
+
+#[test]
 fn navigate_requests_without_sending_or_losing_the_draft() {
     let hwnd=create().unwrap();
     let mut app=App::new(hwnd).unwrap();
@@ -398,7 +567,7 @@ fn navigate_requests_without_sending_or_losing_the_draft() {
     app.draw(hwnd).unwrap();
     assert!(app.chat.tasks.answering());
     assert!(app.chat.tasks.queue[0].reply().is_none());
-    let top=y-BAR as i32-app.chat.tasks.question_height(app.size.1 as f32/app.scale) as i32;
+    let top=y-BAR as i32-app.chat.tasks.question_height() as i32;
     press(&mut app,90,top+86);
     assert_eq!(app.chat.tasks.queue[0].answers[0].choice,Some(0));
     press(&mut app,w-190,y+20);

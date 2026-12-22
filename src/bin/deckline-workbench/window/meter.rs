@@ -47,8 +47,9 @@ pub(super) struct Meter {
     start: Option<Instant>,
     seconds: u64,
     pub(super) top: usize,
-    /// 阶段 1 规则 8：新建会话已预读过一次配置与模型列表，失败时不反复重连。
-    primed:bool,
+    /// 同一个后台只预读一次，换了后台且还没有拿到配置时可以补读。
+    primed_by:u32,
+    pub(super) waiting:bool,
     /// 阶段 1 规则 8：面板是为首条消息打开的。首轮不给空的「默认」档，有具体档位的模型直接选具体档位。
     pub(super) first:bool,
 }
@@ -112,15 +113,16 @@ pub(super) fn usage_width(w:f32) -> f32 {
     if w>=850. { return 360. }
     let small=crate::style::SIZE.get().small;
     let entry=if w>=600. { crate::language::tr("用量 ›","Usage ›") } else { crate::language::tr("用量","Usage") };
-    let need=26.+mono_width(&context_label(Some(100)),small).ceil()+6.+6.+mono_width(entry,small)+12.+4.;
+    let need=26.+mono_width(&context_label(w,Some(100)),small).ceil()+6.+6.+mono_width(entry,small)+12.+4.;
     need.max(if w>=600. { 154. } else { 122. }).ceil()
 }
 /// 模型按钮优先于中间的提示文字：中等宽度下最多 280，宽窗 330，推理档位与下拉箭头能完整显示。
-pub(super) fn model_end(w:f32)->f32 { (w-usage_width(w)-120.).clamp(88.,if w>=1100. { 330. } else { 280. }) }
+pub(super) fn model_end(w:f32)->f32 { (w-usage_width(w)-toolbar::access_width(w)-team::width(w)-if w>=600. { 84. } else { 18. }).clamp(88.,if w>=1100. { 330. } else { 280. }) }
 
-/// 上下文圆环旁的文字：前缀标签加百分比，未知时显示破折号。
-pub(super) fn context_label(value:Option<u64>)->String {
-    format!("{} {}",crate::language::tr("上下文","Ctx"),value.map_or_else(||"—".into(),|v|format!("{v}%")))
+/// 上下文圆环旁的文字：前缀标签加百分比，未知时显示破折号。一栏很窄时只留百分比，给单人和团队的按钮腾地方。
+pub(super) fn context_label(w:f32,value:Option<u64>)->String {
+    let value=value.map_or_else(||"—".into(),|v|format!("{v}%"));
+    if w<380. { value } else { format!("{} {value}",crate::language::tr("上下文","Ctx")) }
 }
 
 /// 面板顶栏按钮按全等宽字宽留位：标签宽加 12 的内边距，至少 46。
@@ -245,11 +247,19 @@ impl Meter {
         if self.last.settings.model.is_empty() { &self.defaults } else { &self.last.settings }
     }
 
+    fn effort_for<'a>(&'a self,base:&'a Settings)->&'a str {
+        if !base.effort.is_empty() { return &base.effort }
+        self.models.iter().find(|m|m.id==base.model).map_or("",|m|m.default.as_str())
+    }
+
     /// 阶段 1 规则 8：推理档位留空表示沿用模型默认档。模型列表已读到时换成具体档位，底栏显示的就是实际生效的档位。
     pub(super) fn effective(&self,base:&Settings)->Settings {
-        let mut s=base.clone();
-        if s.effort.is_empty() && let Some(m)=self.models.iter().find(|m|m.id==s.model) && !m.default.is_empty() { s.effort=m.default.clone(); }
-        s
+        Settings { model:base.model.clone(), effort:self.effort_for(base).into() }
+    }
+
+    fn model_name<'a>(&'a self,id:&'a str)->&'a str {
+        self.models.iter().find(|m|m.id==id && (m.name.starts_with("Opus ") || m.name.starts_with("Sonnet ") ||
+            m.name.starts_with("Haiku ") || m.name.starts_with("Fable ") || m.name.ends_with(" · agy"))).map_or(id,|m|m.name.as_str())
     }
 
     fn caption(&self) -> String {
@@ -259,7 +269,7 @@ impl Meter {
             return if self.loading { crate::language::tr("正在读取模型… ▾","Loading model… ▾") } else { crate::language::tr("模型与推理 ▾","Model ▾") }.into()
         }
         let selected=self.effective(selected);
-        format!("{prefix} {} · {} ▾",selected.model,effort(&selected.effort)).trim_start().to_owned()
+        format!("{prefix} {} · {} ▾",self.model_name(&selected.model),effort(&selected.effort)).trim_start().to_owned()
     }
 
     pub(super) fn context(&self)->Option<(u64,u64,u64)> {
@@ -318,7 +328,7 @@ impl Meter {
                 (crate::language::tr("推理档位","Effort").into(),level.into(),if pick { PAL.accent } else { PAL.text },None),
                 context,(crate::language::tr("本轮耗时","Duration").into(),self.time(),PAL.text,None),
                 (crate::language::tr("会话记录","History").into(),format!("{turns} {} · {tools} {}",crate::language::tr("轮","turns"),crate::language::tr("次工具调用","tool calls")),PAL.link,None)];
-            rows.push((crate::language::tr("账号剩余额度","Quota left").into(),workspace::quota_summary("Gemini"),PAL.text,None));
+            rows.push((crate::language::tr("剩余额度","Quota left").into(),workspace::quota_summary("Gemini"),PAL.text,None));
             if let Some(t)=&self.last.tokens {
                 rows.push((crate::language::tr("缓存命中率","Cache hit rate").into(),percent(t.cache_percent()),PAL.link,None));
                 rows.push((crate::language::tr("本轮合计","Turn total").into(),format!("{} Token",count(t.total)),PAL.text,None));
@@ -335,7 +345,7 @@ impl Meter {
                 (if stats.missing>0 { crate::language::tr("已统计","Counted") } else { crate::language::tr("会话合计","Chat total") }.into(),if stats.counted==0 { "—".into() } else { format!("{} Token",count(Some(stats.total))) },PAL.link,None)];
             if !self.routed.is_empty() { rows.push((crate::language::tr("实际模型","Actual model").into(),self.routed.clone(),PAL.text,None)); }
             if self.start.is_some() { rows.push((crate::language::tr("正在生成","Generating").into(),self.time(),PAL.link,None)); }
-            rows.push((crate::language::tr("账号剩余额度","Quota left").into(),workspace::quota_summary("Claude"),PAL.text,None));
+            rows.push((crate::language::tr("剩余额度","Quota left").into(),workspace::quota_summary("Claude"),PAL.text,None));
             if let Some(t)=stats.last {
                 let input=t.input.saturating_add(t.read).saturating_add(t.write);
                 rows.push((crate::language::tr("缓存命中率","Cache hit rate").into(),percent((input>0).then(||t.read.saturating_mul(100)/input)),PAL.link,None));
@@ -379,7 +389,7 @@ impl Meter {
         rows
     }
 
-    fn footer(&self,p:&Paint,w:f32,h:f32,tip:&str,color:u32,mode:&str,caption:&str,summary:&str) {
+    fn footer(&self,p:&Paint,w:f32,h:f32,tip:&str,color:u32,caption:&str,summary:&str) {
         let y=h-FOOT;
         let f=&p.fonts;
         let right=usage_width(w);
@@ -388,15 +398,14 @@ impl Meter {
         // 待生效的模型切换用强调色提示，不再变灰像是失效。
         if self.pending().is_some() { p.round(14.,y+7.,3.,18.,1.5,PAL.link); }
         p.paragraph(rect(18.,y+4.,end-22.,24.),if end<150. { crate::language::tr("模型 ▾","Model ▾") } else { caption },&f.caption,if self.pending().is_some() { PAL.link } else { PAL.text });
-        let left=if !mode.is_empty() && w-right-end>=190. {
-            p.line(end+10.,y+4.,76.,mode,&f.single,PAL.muted);
-            end+92.
-        } else { end+10. };
-        p.line(left,y+4.,w-right-left-8.,tip,&f.single,color);
+        let limit=w-right-6.;
+        let [x,_,width,_]=team::area(w,h);
+        let left=x+width+10.;
+        if limit>left { p.line(left,y+4.,limit-left,tip,&f.single,color); }
         p.button(w-right,y+4.,right-12.,24.,self.tab==Tab::Usage);
         let value=self.context().map(|v|v.2);
         p.context_ring(w-right+15.,y+16.,value);
-        let label=context_label(value);
+        let label=context_label(w,value);
         let span=mono_width(&label,f.metrics.small).ceil()+6.;
         p.paragraph(rect(w-right+26.,y+4.,span,24.),&label,&f.single,if value.is_some() { PAL.link } else { PAL.muted });
         let rest=right-12.-26.-span-6.;
@@ -414,6 +423,43 @@ impl Meter {
         } else { crate::language::tr("用量 ›","Usage ›").into() }
     }
 
+    // 只有可用于 Codex 首发的配置才能在页签间共享，旧后台留下的半份结果不占用新后台的读取机会。
+    fn defaults_ready(&self)->bool {
+        let name=&self.defaults.model;
+        !name.is_empty() && !name.eq_ignore_ascii_case("default") && !self.effort_for(&self.defaults).is_empty()
+    }
+
+    /// 型号或默认配置还在读取。
+    pub(super) fn waiting_models(&self)->bool { self.catalog.is_some() || self.reading_defaults() }
+
+    // 模型、档位确认之后，单独等待额度不影响发送。
+    fn reading_defaults(&self)->bool {
+        self.waiting || self.loading && (self.defaults.model.is_empty() || self.defaults.effort.is_empty() && self.models.is_empty())
+    }
+
+    pub(super) fn cancel_inspection(&mut self) {
+        if self.reading_defaults() {
+            self.primed_by=0;
+            self.defaults=Settings::default();
+        }
+        self.waiting=false;
+        self.loading=false;
+    }
+
+    fn query_catalog(&mut self,hwnd:HWND,claude:bool,refresh:bool) {
+        let handle=hwnd.0 as usize;
+        let (tx,rx)=mpsc::channel();
+        self.catalog_error=None;
+        self.models.clear();
+        self.catalog=Some(rx);
+        std::thread::spawn(move || {
+            let result=if claude { commands::native::claude_models(refresh) } else { crate::bridge::models(refresh) };
+            if tx.send(result).is_ok() {
+                unsafe { let _=PostMessageW(Some(HWND(handle as _)),MEASURED,WPARAM(0),LPARAM(0)); }
+            }
+        });
+    }
+
     fn finish_catalog(&mut self)->bool {
         let Some(rx)=&self.catalog else { return false };
         match rx.try_recv() {
@@ -429,13 +475,13 @@ impl Meter {
 
 impl chat::Chat {
     fn sync_meter(&mut self) {
+        self.meter.finish_catalog();
         if let Some(session)=&self.claude {
             self.meter.locked=(!session.can_switch()).then_some(if session.project.is_none() {
                 crate::language::tr("临时对话不保存记录，请新建会话切换模型","Start a saved chat to switch models.")
             } else { crate::language::tr("项目会话成功保存一轮后可切换模型","Save the first turn to switch models.") });
         }
         if let Some(session)=&self.gemini {
-            self.meter.finish_catalog();
             if self.meter.tab==Tab::Usage || self.meter.gemini.is_none() { self.meter.gemini=Some(session.usage()); }
             self.meter.locked=None;
         }
@@ -476,7 +522,8 @@ impl App {
     }
 
     pub(super) fn footer_identity(&self,w:f32)->String {
-        let room=w-usage_width(w)-model_end(w)-18.;
+        let [x,_,width,_]=team::area(w,0.);
+        let room=w-usage_width(w)-x-width-18.;
         if room<30. { return String::new() }
         let number=format!("#{}",self.chat.number);
         if room<105. { return number }
@@ -508,7 +555,9 @@ impl App {
             else if let Some(s)=&self.chat.claude { s.settings.clone() }
             else if let Some(g)=&self.chat.gemini { g.settings() }
             else {
-                if m.loading { return Err(tr("正在读取本机模型配置，读取完成后再发送","Reading the local model settings. Send when it finishes.")) }
+                if m.reading_defaults() {
+                    return Err(tr("正在读取本机模型配置，读完自动发送","Reading the local model settings. Sends when ready."))
+                }
                 m.defaults.clone()
             };
         let s=m.effective(&base);
@@ -516,11 +565,17 @@ impl App {
         if s.model.is_empty() || s.model.eq_ignore_ascii_case("default") {
             return Err(tr("未能确认默认模型，请先在底栏选择模型与推理档位，再发送","Couldn't confirm the default model. Pick a model and effort below before sending."))
         }
+        if let Some(model)=m.models.iter().find(|x|x.id==s.model) && (self.chat.claude.is_some() || self.chat.gemini.is_some()) {
+            if model.efforts.iter().all(String::is_empty) && s.effort.is_empty() { return Ok(s) }
+            if !s.effort.is_empty() && !model.efforts.contains(&s.effort) {
+                return Err(tr("当前型号不支持这个档位，请重新选择","Pick a supported effort for this model."))
+            }
+        }
         if s.effort.is_empty() && self.chat.gemini.is_some() {
             // Gemini 按模型目录区分：本身没有档位列表的模型按「标准/默认」放行；有具体档位的要选定其中一档。
             return match m.models.iter().find(|x|x.id==s.model) {
                 Some(x) if x.efforts.iter().all(String::is_empty)=>Ok(s),
-                None if m.models.is_empty() && m.catalog.is_some()=>Err(tr("正在读取 Gemini 模型列表，读取完成后再发送","Reading the Gemini model list. Send when it finishes.")),
+                None if m.models.is_empty() && m.catalog.is_some()=>Err(tr("正在读取 Gemini 模型列表，读完自动发送","Reading the Gemini model list. Sends when ready.")),
                 Some(_)=>Err(tr("该模型有具体推理档位，请先在底栏选定一档，再发送","This model has effort levels. Pick one below before sending.")),
                 None=>Err(tr("未能确认该模型的推理档位，请先在底栏选定模型与档位，再发送","Couldn't confirm this model's effort. Pick a model and effort below before sending.")),
             }
@@ -531,12 +586,30 @@ impl App {
         Ok(s)
     }
 
-    /// 阶段 1 规则 8：第 n 个页签发第一条消息前的核对。不在前台的页签临时换到当前位置判断，不改动任何状态。
+    // 点击发送可能先于模型列表的窗口通知。这里只取已经到达的结果，不等、不代发。
+    pub(super) fn first_problem(&mut self)->Option<&'static str> {
+        if !self.first_turn() { return None }
+        // 新建后还没来得及画出底栏就点了发送：现在就去读默认配置，读完自动发出，不让用户白选一次。
+        if self.chat.meter.next.is_none() { self.prime_settings(); }
+        self.chat.meter.finish_catalog();
+        self.first_settings().err()
+    }
+
+    pub(super) fn explain_first_problem(&mut self,reason:&str) {
+        self.info=reason.into();
+        let m=&self.chat.meter;
+        if m.waiting_models() {
+            self.show_header_info();
+            self.info.clear();
+        } else { self.open_meter(self.hwnd,Tab::Models,false); }
+    }
+
+    /// 阶段 1 规则 8：核对第 n 个页签的首条消息。不在前台的页签临时换到当前位置，只接收已返回的配置。
     /// 已不是首轮、或首轮配置已确认时返回 None。
     pub(super) fn slot_first_gate(&mut self,n:usize)->Option<&'static str> {
         let other=(n!=self.sessions.active).then(||n-usize::from(n>self.sessions.active));
         if let Some(i)=other { std::mem::swap(&mut self.chat,&mut self.sessions.others[i]); }
-        let reason=if self.first_turn() { self.first_settings().err() } else { None };
+        let reason=self.first_problem();
         if let Some(i)=other { std::mem::swap(&mut self.chat,&mut self.sessions.others[i]); }
         reason
     }
@@ -567,31 +640,31 @@ impl App {
         let m=&self.chat.meter;
         if self.first_turn() {
             return match self.first_settings() {
-                Ok(s)=>format!("{} · {} ▾",s.model,effort(&s.effort)),
-                Err(_) if m.loading && self.chat.claude.is_none() && self.chat.gemini.is_none() && m.next.is_none()=>tr("正在读取模型… ▾","Loading model… ▾").into(),
+                Ok(s)=>format!("{} · {} ▾",m.model_name(&s.model),effort(&s.effort)),
+                Err(_) if m.next.is_none() && (m.catalog.is_some() || m.reading_defaults() && self.chat.claude.is_none() && self.chat.gemini.is_none())=>tr("正在读取模型… ▾","Loading model… ▾").into(),
                 Err(_)=>{
                     let base=m.next.clone().or_else(||self.chat.claude.as_ref().map(|s|s.settings.clone())).or_else(||self.chat.gemini.as_ref().map(|g|g.settings())).unwrap_or_else(||m.defaults.clone());
                     if base.model.is_empty() || base.model.eq_ignore_ascii_case("default") { tr("请选择模型与推理档位 ▾","Pick model & effort ▾").into() }
-                    else { format!("{} · {} ▾",base.model,tr("请选推理档位","pick effort")) }
+                    else { format!("{} · {} ▾",m.model_name(&base.model),tr("请选推理档位","pick effort")) }
                 }
             }
         }
         if m.next.is_some() { return m.caption() }
         if let Some(session)=&self.chat.gemini {
             let s=m.effective(&session.settings());
-            return format!("{} · {} ▾",s.model,effort(&s.effort))
+            return format!("{} · {} ▾",m.model_name(&s.model),effort(&s.effort))
         }
         if let Some(session)=&self.chat.claude {
             // 首轮按会话里的设置（本机 Claude 设置里的模型与推理档位）启动，底栏显示同一份。
             let s=&session.settings;
-            if !s.model.is_empty() { return format!("{} · {} ▾",s.model,effort(&s.effort)) }
+            if !s.model.is_empty() { return format!("{} · {} ▾",m.model_name(&s.model),effort(m.effort_for(s))) }
             if !s.effort.is_empty() { return format!("{} · {} ▾",crate::language::tr("Claude 账号默认模型","Claude default model"),effort(&s.effort)) }
             return if session.model.is_empty() { crate::language::tr("Claude · 模型与推理 ▾","Claude · Model ▾").into() } else { format!("{} ▾",session.model) }
         }
         m.caption()
     }
 
-    pub(super) fn meter_footer(&self,p:&Paint,w:f32,h:f32,tip:&str,color:u32,mode:&str) {
+    pub(super) fn meter_footer(&self,p:&Paint,w:f32,h:f32,tip:&str,color:u32) {
         let m=&self.chat.meter;
         let caption=self.model_caption();
         let summary=if self.chat.gemini.is_some() {
@@ -602,7 +675,9 @@ impl App {
             identity=self.footer_identity(w);
             &identity
         } else { tip };
-        m.footer(p,w,h,tip,color,mode,&caption,&summary);
+        m.footer(p,w,h,tip,color,&caption,&summary);
+        self.draw_access(p,w,h);
+        self.draw_team(p,w,h);
     }
 
     pub(super) fn meter_submitted(&mut self) {
@@ -618,37 +693,47 @@ impl App {
     /// Codex 先借用同一目录下已读到的本机配置，没有时连上服务读一次配置与模型列表（与发送时同一份配置）；
     /// Gemini 预读模型列表，把「沿用模型默认档」换成具体档位。Claude 在建会话时已读本机设置。
     pub(super) fn prime_settings(&mut self) {
-        if cfg!(test) || !self.chat.active || self.chat.menu || self.chat.loading || self.chat.busy || self.chat.meter.primed || !workspace::foreground(self.hwnd) { return }
-        if self.chat.claude.is_some() { return }
-        if self.chat.gemini.is_some() {
+        // 首屏可能早于 Host 握手。离线时不消耗首轮预读机会，接回通知会安排重画。
+        self.chat.meter.waiting=false;
+        let host=crate::bridge::host_pid();
+        if cfg!(test) || !crate::bridge::ready() || !self.chat.active || self.chat.menu || self.chat.loading || self.chat.busy || self.chat.meter.primed_by==host || !workspace::foreground(self.hwnd) { return }
+        if self.chat.claude.is_some() || self.chat.gemini.is_some() {
             let meter=&mut self.chat.meter;
             if !meter.models.is_empty() || meter.catalog.is_some() { return }
-            meter.primed=true;
-            let handle=self.hwnd.0 as usize;
-            let (tx,rx)=mpsc::channel();
-            meter.catalog=Some(rx);
-            std::thread::spawn(move || {
-                if tx.send(crate::bridge::models(false)).is_ok() {
-                    unsafe { let _=PostMessageW(Some(HWND(handle as _)),MEASURED,WPARAM(0),LPARAM(0)); }
-                }
-            });
+            meter.primed_by=host;
+            meter.query_catalog(self.hwnd,self.chat.claude.is_some(),false);
             return
         }
-        if !self.chat.id.is_empty() || !self.chat.meter.defaults.model.is_empty() || self.chat.meter.loading { return }
-        self.chat.meter.primed=true;
-        let known=|a:&App|std::iter::once(&a.chat).chain(&a.sessions.others).filter(|c|c.claude.is_none() && c.gemini.is_none())
-            .map(|c|&c.meter).find(|m|!m.defaults.model.is_empty()).map(|m|(m.defaults.clone(),m.models.clone()));
+        if !self.chat.id.is_empty() || self.chat.meter.loading || self.chat.meter.defaults_ready() { return }
+        let (mut pending,mut incomplete)=(false,false);
+        let mut known=|a:&App|std::iter::once(&a.chat).chain(&a.sessions.others).filter(|c|c.claude.is_none() && c.gemini.is_none())
+            .map(|c|&c.meter).find_map(|m|{
+                if m.primed_by==host && m.reading_defaults() { pending=true; return None }
+                if m.defaults_ready() { return Some((m.defaults.clone(),m.models.clone())) }
+                incomplete|=m.primed_by==host;
+                None
+            });
         // 只借用同一目录下读到的本机配置（项目级配置可能不同），别的目录的值不冒充本会话的默认值。
         let dir=crate::projects::key(&self.directory);
         if let Some((defaults,models))=known(self).or_else(||other_pane(self.hwnd,|a|if crate::projects::key(&a.directory)==dir { known(a) } else { None }).flatten()) {
+            self.chat.meter.primed_by=host;
             self.chat.meter.defaults=defaults;
             if self.chat.meter.models.is_empty() { self.chat.meter.models=models; }
             return
         }
+        // 另一个页签正在读同一项目。只在这段时间等它，页签关闭后下一次检查自行接手。
+        if pending && unsafe { SetTimer(Some(self.hwnd),PRIME_MODELS,100,None) }!=0 {
+            self.chat.meter.waiting=true;
+            return
+        }
+        // 同一后台已答复但缺少默认配置。其他页不自动重复查询，仍可手动选择或刷新。
+        if incomplete { self.chat.meter.primed_by=host; return }
         self.connect();
         let Some(client)=&self.chat.client else { return };
         if unsafe { SetTimer(Some(self.hwnd),chat::POLL,16,None) }==0 { return }
         self.chat.meter.loading=client.inspect();
+        if self.chat.meter.loading { self.chat.meter.primed_by=host; }
+        else { self.chat.client=None; }
     }
 
     pub(super) fn finish_catalog(&mut self)->bool {
@@ -675,30 +760,23 @@ impl App {
         if let Some(session)=&self.chat.claude {
             // 阶段 1 规则 8：还没有服务回报时，面板按会话里将要实发的设置定位当前项，与底栏同步。
             if meter.last.settings.model.is_empty() { meter.defaults=session.settings.clone(); }
-            if tab==Tab::Models && meter.models.is_empty() { meter.models=crate::claude::models(); }
-            // #7：本机 Claude 设置写的是完整型号（不在四个简写里）时，面板补上这一行并选中它，与底栏显示的同一型号。
-            let shown=meter.next.as_ref().unwrap_or_else(||meter.current()).model.clone();
-            if !shown.is_empty() && !shown.eq_ignore_ascii_case("default") && !meter.models.iter().any(|m|m.id==shown) && let Some(first)=meter.models.first() {
-                let mut exact=first.clone();
-                exact.name=shown.clone();
-                exact.id=shown;
-                meter.models.insert(0,exact);
+            if tab==Tab::Models && meter.catalog.is_none() && (refresh || meter.models.is_empty()) {
+                if cfg!(test) { meter.models=crate::claude::models(); }
+                else { meter.query_catalog(hwnd,true,refresh); }
+            }
+            // 配置指定了目录之外的完整型号时，只展示该型号已知的档位。
+            let shown=meter.next.as_ref().unwrap_or_else(||meter.current()).clone();
+            if !meter.models.is_empty() && !shown.model.is_empty() && !shown.model.eq_ignore_ascii_case("default") &&
+                !meter.models.iter().any(|m|m.id==shown.model) {
+                meter.models.insert(0,Model { id:shown.model.clone(),name:shown.model,text_only:true,
+                    default:shown.effort.clone(),efforts:vec![shown.effort] });
             }
             return
         }
         if let Some(session)=&self.chat.gemini {
             meter.defaults=session.settings();
             if tab==Tab::Usage || meter.locked.is_some() || meter.catalog.is_some() || !refresh && !meter.models.is_empty() { return }
-            let handle=hwnd.0 as usize;
-            let (tx,rx)=mpsc::channel();
-            meter.catalog_error=None;
-            meter.models.clear();
-            meter.catalog=Some(rx);
-            std::thread::spawn(move || {
-                if tx.send(crate::bridge::models(refresh)).is_ok() {
-                    unsafe { let _=PostMessageW(Some(HWND(handle as _)),MEASURED,WPARAM(0),LPARAM(0)); }
-                }
-            });
+            meter.query_catalog(hwnd,false,refresh);
             return
         }
         self.connect();
@@ -716,7 +794,7 @@ impl App {
             if !chat.busy {
                 chat.client=None;
                 chat.listing=false;
-                chat.disconnected=!chat.id.is_empty();
+                chat.disconnected = !chat.id.is_empty();
                 meter.stale=true;
             }
         }

@@ -13,11 +13,11 @@ pub(in crate::window) struct Attention {
 }
 
 impl Attention {
-    pub(in crate::window) fn compact(self)->String { format!("{} · {}",self.addr.short(),self.label) }
+    pub(in crate::window) fn compact(self)->String { format!("{} · {}",self.addr.seat(),self.label) }
 
     pub(in crate::window) fn text(self)->String {
         let more=if self.count>1 { format!(" +{}",self.count-1) } else { String::new() };
-        format!("{} · {}{more}",self.addr.display_seat(),self.label)
+        format!("{} · {}{more}",self.addr.seat(),self.label)
     }
 }
 

@@ -13,7 +13,7 @@ pub(in crate::window::workspace) struct Dock {
 }
 
 impl Default for Dock {
-    fn default()->Self { Self { enabled:true,reopen:true,outer:626,seam:0,inset:0 } }
+    fn default()->Self { Self { enabled:true,reopen:false,outer:626,seam:0,inset:0 } }
 }
 
 impl Dock {
@@ -228,6 +228,9 @@ fn save(pref:Dock) {
     PREF.set(pref);
     sidebar::save_dock(pref);
 }
+
+/// 下次不自动占用第二块屏幕。
+pub(super) fn forget() { save(Dock { reopen:false,..PREF.get() }); }
 
 pub(super) fn remember() { save(Dock { reopen:locked(),..PREF.get() }); }
 

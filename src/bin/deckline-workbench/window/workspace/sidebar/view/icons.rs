@@ -55,6 +55,29 @@ struct Cache {
 
 thread_local! { static CACHE:RefCell<Cache>=RefCell::new(Cache::default()); }
 
+// 进程退出时线程池可能已销毁。趁绘图设备还在主线程上，先释放 WARP 位图。
+pub(in crate::window::workspace::sidebar) fn release() { drop(CACHE.take()); }
+
+#[test]
+fn shutdown_releases_warp_bitmaps_before_process_exit() {
+    let gfx=crate::window::App::device().unwrap();
+    unsafe {
+        let props=D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat:D2D1_PIXEL_FORMAT { format:windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,alphaMode:D2D1_ALPHA_MODE_PREMULTIPLIED },
+            bitmapOptions:D2D1_BITMAP_OPTIONS_TARGET,dpiX:96.,dpiY:96.,..Default::default()
+        };
+        let target=gfx.dc.CreateBitmap(D2D_SIZE_U {width:24,height:24},None,0,&props).unwrap();
+        gfx.dc.SetTarget(&target);
+    }
+    let image=render(&gfx.dc,SYMBOLS[0],PAL.text).unwrap();
+    CACHE.with_borrow_mut(|cache|{
+        cache.device=Some(unsafe { gfx.dc.GetDevice().unwrap() });
+        cache.images.insert(("focus",PAL.text),image);
+    });
+    super::super::shutdown();
+    CACHE.with_borrow(|cache|assert!(cache.images.is_empty() && cache.device.is_none()));
+}
+
 pub(in crate::window::workspace::sidebar) fn choices()->impl Iterator<Item=(&'static str,&'static str)> {
     let labels=["焦点","爪印","盾牌","对话","闪电","代码","图层","桌面","归档","卡片","分支","小鱼","查找","清单","节点","方块","旗帜","地图","网格","邮件","太阳","叶子","钥匙","时钟","网络","大门","书本","月亮"];
     assert_eq!(labels.len(),SYMBOLS.len());

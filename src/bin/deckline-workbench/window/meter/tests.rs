@@ -1,5 +1,5 @@
 use super::*;
-use super::picker::right_buttons;
+use super::picker::refresh_button;
 use crate::codex::usage::Usage;
 use crate::json::Json;
 
@@ -128,7 +128,7 @@ fn narrow_sync_hits_both_edges_and_center_without_cancelling_a_choice() {
             app.chat.meter.next=choice.clone();
             crate::style::SIZE.set(Metrics::for_size(true));
             crate::language::set(true);
-            let [(sync,_),_,_]=right_buttons(w,undo);
+            let (sync,_,_)=refresh_button(w,undo);
             for x in [sync.start+1.,(sync.start+sync.end)/2.,sync.end-1.] {
                 app.chat.meter.loading=false;
                 app.pick_meter(hwnd,x,HEADER+19.,w,750.);
@@ -154,16 +154,16 @@ fn narrow_panels_keep_undo_and_refresh_apart_and_loading_whole() {
             for w in [276.,356.,440.,500.,744.] {
                 for undo in [false,true] {
                     let [_,usage,(reset,_)]=tabs(w);
-                    let [(refresh,sync),(back,_),(_,loading)]=right_buttons(w,undo);
+                    let (refresh,sync,loading)=refresh_button(w,undo);
                     let left=if undo { reset.end } else { usage.0.end };
-                    assert!(refresh.start>=left && refresh.end<=back.start && back.end<=w,"{w} {undo} {refresh:?} {back:?} {left}");
+                    assert!(refresh.start>=left && refresh.end<=w-10.,"{w} {undo} {refresh:?} {left}");
                     // 标签要么完整放下，要么收成图标，不会出现 Loadi… 之类的半截字。
                     let room=refresh.end-refresh.start;
                     for label in [sync,loading] { assert!(mono_width(label,crate::style::SIZE.get().action)<=room-4.,"{w} {label} {room}"); }
                     for (r,label) in tabs(w) { assert!(mono_width(label,crate::style::SIZE.get().action)<=r.end-r.start-4.,"{w} {label}"); }
                 }
                 // 300、380 宽子栏在没有待撤销选择时，刷新按钮显示完整文字。
-                assert_eq!(right_buttons(w,false)[2].1,crate::language::tr("读取中","Loading"),"{w}");
+                assert_eq!(refresh_button(w,false).2,crate::language::tr("读取中","Loading"),"{w}");
             }
         }
     }
@@ -393,6 +393,9 @@ fn new_chats_show_the_model_and_effort_the_first_turn_will_use() {
         app.chat.meter=sample;
         assert_eq!(app.model_caption(),format!("gpt-6.2-sol · {} ▾",tr("中","Medium")));
         assert_eq!(app.first_settings().unwrap(),Settings { model:"gpt-6.2-sol".into(),effort:"medium".into() });
+        app.chat.meter.loading=true;
+        assert_eq!(app.first_settings().unwrap().effort,"medium","模型和档位已确定，额度慢不阻塞首发");
+        app.chat.meter.loading=false;
         app.chat.meter.defaults.effort="xhigh".into();
         assert_eq!(app.model_caption(),format!("gpt-6.2-sol · {} ▾",tr("超高","Extra high")));
         // 发送前改档：显示所选，且所选就是首轮随消息带上的设置。
@@ -521,6 +524,78 @@ fn first_send_waits_for_a_confirmed_model_and_carries_exactly_what_is_shown() {
     app.draft.replace("Claude 第一条");
     app.submit(hwnd);
     assert!(!app.chat.busy && app.draft.text()=="Claude 第一条" && app.chat.meter.open());
+    drop(app);
+    unsafe { DestroyWindow(hwnd).unwrap(); }
+}
+
+#[test]
+fn only_confirmed_codex_defaults_can_be_shared_with_another_tab() {
+    let mut m=Meter { defaults:Settings { model:"local".into(),effort:String::new() },..Default::default() };
+    m.next=Some(Settings { model:"手选模型".into(), effort:"high".into() });
+    assert!(!m.defaults_ready(),"手选项不能冒充本机默认档位");
+    m.models.push(Model { text_only:true,name:"local".into(),id:"local".into(),efforts:vec!["low".into()],default:"low".into() });
+    assert!(m.defaults_ready(),"模型列表确认了该模型的具体档位");
+    m.defaults.model="default".into();
+    m.defaults.effort="low".into();
+    assert!(!m.defaults_ready(),"泛称不能代替具体型号");
+    m.defaults.model="other".into();
+    m.loading=true;
+    assert!(m.defaults_ready(),"已知模型与档位不必等用量");
+}
+
+#[test]
+fn changing_access_during_startup_can_resume_an_incomplete_read_without_losing_a_choice() {
+    let hwnd=create().unwrap();
+    let mut a=App::new(hwnd).unwrap();
+    a.switch(true);
+    a.full_thread();
+    a.draft.replace("等我确认后再发");
+    let chosen=Settings { model:"手选模型".into(),effort:"high".into() };
+    let m=&mut a.chat.meter;
+    m.primed_by=1234;
+    m.loading=true;
+    m.models.clear();
+    m.defaults=Settings { model:"尚未读到档位".into(),effort:String::new() };
+    m.next=Some(chosen.clone());
+    a.switch_permission(Permission::Review);
+    assert_eq!(a.chat.access,Permission::Review);
+    assert!(!a.chat.meter.loading && a.chat.meter.primed_by==0);
+    assert!(a.chat.meter.defaults.model.is_empty(),"不把旧连接的半份配置交给其他页签");
+    assert_eq!(a.first_settings().unwrap(),chosen);
+    assert_eq!(a.draft.text(),"等我确认后再发");
+    let m=&mut a.chat.meter;
+    m.primed_by=1234;
+    m.loading=true;
+    m.defaults=Settings { model:"已经读到档位".into(),effort:"low".into() };
+    a.switch_permission(Permission::Full);
+    assert_eq!(a.chat.access,Permission::Full);
+    assert_eq!(a.chat.meter.defaults.effort,"low");
+    assert_eq!(a.chat.meter.next,Some(chosen));
+    assert!(!a.chat.busy);
+    drop(a);
+    unsafe { DestroyWindow(hwnd).unwrap(); }
+}
+
+#[test]
+fn pending_defaults_keep_draft_and_consume_ready_catalog_before_the_next_click() {
+    let hwnd=create().unwrap();
+    let mut app=App::new(hwnd).unwrap();
+    app.switch(true);
+    assert!(app.new_gemini());
+    let id=app.chat.gemini.as_ref().unwrap().settings().model;
+    let (tx,rx)=mpsc::channel();
+    app.chat.meter.models.clear();
+    app.chat.meter.catalog=Some(rx);
+    app.draft.replace("加载期间的消息");
+    app.submit(hwnd);
+    assert_eq!(app.draft.text(),"加载期间的消息");
+    assert!(!app.chat.busy && !app.chat.meter.open(),"仍在读取时不弹空白选择面板");
+    assert!(app.header_info.is_some());
+    tx.send(Ok(vec![Model { text_only:true,name:id.clone(),id,efforts:vec![String::new()],default:String::new() }])).unwrap();
+    let n=app.sessions.active;
+    assert!(app.slot_first_gate(n).is_none(),"结果已在队列，窗口通知还未处理时也能用已确认的配置");
+    assert!(app.chat.meter.catalog.is_none() && !app.chat.busy);
+    assert_eq!(app.draft.text(),"加载期间的消息");
     drop(app);
     unsafe { DestroyWindow(hwnd).unwrap(); }
 }

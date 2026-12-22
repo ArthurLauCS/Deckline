@@ -3,6 +3,9 @@ use super::*;
 const MAGIC:&[u8]=b"DLWB3\0";
 pub(super) const DISK_LIMIT:usize=LIMIT+8*1024*1024;
 
+/// 早先由 DPAPI 直接加密的现场。
+pub(super) fn older(data:&[u8])->bool { !crate::protected::current(data.strip_prefix(MAGIC).and_then(|d|d.get(4..)).unwrap_or(data)) }
+
 pub(super) fn encode(text:&str)->io::Result<Vec<u8>> {
     let id=format!("{:?}",unsafe { windows::Win32::System::Com::CoCreateGuid() }.map_err(io::Error::other)?);
     let mut parts=text.split('\n');
@@ -24,36 +27,65 @@ pub(super) fn encode(text:&str)->io::Result<Vec<u8>> {
     Ok(data)
 }
 
+/// 几条线程一起解开各条会话。会话之间互不依赖，坏掉的留空。
+fn open_rows(rows:&[(String,Option<&[u8]>)])->Vec<Option<Json>> {
+    use std::sync::{Mutex,atomic::{AtomicUsize,Ordering::Relaxed}};
+    let open=|(prefix,bytes):&(String,Option<&[u8]>)|{
+        let text=String::from_utf8(protect((*bytes)?,false).ok()?).ok()?;
+        let mut j=Json::parse(text.strip_prefix(prefix)?).filter(|j|matches!(j,Json::Obj(_)))?;
+        if let Json::Obj(m)=&mut j && let Some(Json::Obj(g))=m.get_mut("gemini") && let Some(Json::Arr(details))=g.get_mut("details") {
+            for v in details { if let Json::Arr(row)=v && let Some(Json::Str(s))=row.get_mut(2) { *s=crate::protected::renew(std::mem::take(s)); } }
+        }
+        Some(j)
+    };
+    let (next,done)=(AtomicUsize::new(0),Mutex::new(vec![None;rows.len()]));
+    std::thread::scope(|s|for _ in 0..rows.len().min(4) {
+        s.spawn(||loop {
+            let n=next.fetch_add(1,Relaxed);
+            let Some(row)=rows.get(n) else { break };
+            let j=open(row);
+            done.lock().unwrap()[n]=j;
+        });
+    });
+    done.into_inner().unwrap()
+}
+
+/// 把解开的会话放回目录里各自的位置。
+fn place(j:&mut Json,rows:&mut [Option<Json>]) {
+    match j {
+        Json::Str(s)=>if let Some(row)=s.strip_prefix('\u{1}').and_then(|n|n.parse::<usize>().ok()).and_then(|n|rows.get_mut(n)) { *j=row.take().unwrap_or(Json::Null); },
+        Json::Arr(list)=>for v in list { place(v,rows); },
+        Json::Obj(map)=>for v in map.values_mut() { place(v,rows); },
+        _=>{}
+    }
+}
+
 pub(super) fn decode(data:&[u8])->io::Result<(Json,bool)> {
     let mut damaged=false;
-    let text=if let Some(data)=data.strip_prefix(MAGIC) {
+    let j=if let Some(data)=data.strip_prefix(MAGIC) {
         let len=u32::from_le_bytes(data.get(..4).ok_or(INVALID)?.try_into().unwrap()) as usize;
         let mut pos=4+len;
         let header=String::from_utf8(protect(data.get(4..pos).ok_or(INVALID)?,false)?).map_err(|_|INVALID)?;
         let mut parts=header.split('\n');
         let id=parts.next().ok_or(INVALID)?;
         let mut text=parts.next().ok_or(INVALID)?.to_owned();
-        let mut n=0;
+        let mut rows=Vec::new();
         while let Some(length)=parts.next() {
             let end=pos.checked_add(length.parse().map_err(|_|INVALID)?).ok_or(INVALID)?;
-            let prefix=format!("{id}/{n}/");
-            let row=data.get(pos..end).and_then(|b|protect(b,false).ok()).and_then(|b|String::from_utf8(b).ok());
-            if let Some(s)=row.as_deref().and_then(|s|s.strip_prefix(&prefix)).filter(|s|matches!(Json::parse(s),Some(Json::Obj(_)))) {
-                text.push_str(s);
-            } else {
-                damaged=true;
-                text.push_str("null");
-            }
-            text.push_str(parts.next().ok_or(INVALID)?);
+            // 先占个位，会话只解析一遍，解开后直接放进来。
+            text.push_str(&format!("\"\\u0001{}\"{}",rows.len(),parts.next().ok_or(INVALID)?));
+            rows.push((format!("{id}/{}/",rows.len()),data.get(pos..end)));
             pos=end;
-            n+=1;
         }
         if pos<data.len() { return Err(INVALID.into()) }
-        text
+        let mut j=Json::parse(&text).ok_or(INVALID)?;
+        let mut rows=open_rows(&rows);
+        damaged=rows.iter().any(Option::is_none);
+        place(&mut j,&mut rows);
+        j
     } else {
-        String::from_utf8(protect(data,false)?).map_err(|_|INVALID)?
+        Json::parse(&String::from_utf8(protect(data,false)?).map_err(|_|INVALID)?).ok_or(INVALID)?
     };
-    let j=Json::parse(&text).ok_or(INVALID)?;
     if !matches!(j.get("format").u64(),1|2) || j.get("desks").arr().is_empty() { return Err(INVALID.into()) }
     Ok((j,damaged))
 }
@@ -90,9 +122,7 @@ pub(super) fn isolate(j:&mut Json)->bool {
                 let g=v.get("gemini");
                 let id=value(v,"id");
                 let valid=if !matches!(g,Json::Null) {
-                    if g.get("transport")==&Json::Null || value(g,"transport")=="acp" && (g.get("access")==&Json::Null || value(g,"access")=="local") {
-                        !full && crate::gemini::Session::direct().load_turns(g).is_some()
-                    } else { crate::gemini::Session::load(g).is_some_and(|s|(s.access()==crate::gemini::Access::Full)==full) }
+                    saved_gemini(g,v.get("review").bool(),full).is_some()
                 } else { !v.get("claude").bool() || id.is_empty() || crate::claude::project::Project::reopen(&dir,id,Permission::Read).is_some() };
                 if !matches!(v,Json::Obj(_)) || !valid || full && v.get("review").bool() || num.max(v.get("highest").u64())>100_000_000 || !numbers.insert(num) {
                     *v=Json::Null;
@@ -110,6 +140,21 @@ pub(super) fn isolate(j:&mut Json)->bool {
         true
     });
     damaged
+}
+
+#[test]
+fn gemini_records_preserve_only_matching_access_and_isolate_bad_neighbors() {
+    for outer in ["read","review","full"] {
+        for inner in ["read","review","full"] {
+            let desk=format!(r#"{{"desks":[{{"dir":"C:/test","panes":[[{{"review":{},"full":{},"gemini":{{"transport":"acp","access":"{inner}","turns":[]}}}},{{"draft":{{"text":"草稿"}}}}]]}}]}}"#,
+                outer=="review",outer=="full");
+            let mut data=Json::parse(&desk).unwrap();
+            assert_eq!(isolate(&mut data),outer!=inner,"{outer} / {inner}");
+            let rows=data.get("desks").arr()[0].get("panes").arr()[0].arr();
+            assert_eq!(rows[0]==Json::Null,outer!=inner);
+            assert_eq!(value(rows[1].get("draft"),"text"),"草稿");
+        }
+    }
 }
 
 #[test]

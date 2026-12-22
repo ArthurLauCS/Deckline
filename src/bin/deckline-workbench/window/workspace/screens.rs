@@ -22,10 +22,10 @@ struct Hosts {
 
 impl Hosts {
     fn pane(self,side:usize) -> HWND {
-        if self.mode==Mode::Chats && self.second_left==(side==0) { self.second } else { self.main }
+        if self.mode==Mode::Chats && self.second_left!=columns::right(side) { self.second } else { self.main }
     }
 
-    fn projects(self) -> HWND { if self.mode==Mode::Overview { self.second } else { self.pane(0) } }
+    fn projects(self) -> HWND { if self.mode==Mode::Overview { self.second } else { self.pane(columns::at(0)) } }
 }
 
 thread_local! {
@@ -34,6 +34,8 @@ thread_local! {
     static SWITCHING:Cell<bool>=const { Cell::new(false) };
     static DIFF_PLACEMENT:Cell<Option<WINDOWPLACEMENT>>=const {Cell::new(None)};
     static MINIMIZED:Cell<[bool;2]>=const { Cell::new([false;2]) };
+    /// 会话区只放一栏。另一栏的会话照常运行，从侧栏或标签行可以换过去。
+    static SINGLE:Cell<bool>=const { Cell::new(true) };
 }
 
 pub(super) fn start(main:HWND) {
@@ -42,10 +44,14 @@ pub(super) fn start(main:HWND) {
     HOSTS.set(Hosts { main,..Default::default() });
     DIFF_PLACEMENT.set(None);
     MINIMIZED.set([false;2]);
+    // 已有测试按两栏量位置，一栏的测试自己切换。
+    SINGLE.set(!cfg!(test));
+    columns::reset();
 }
 pub(super) fn minimized()->bool { unsafe { IsIconic(HOSTS.get().main).as_bool() } }
 
 pub(super) fn mode() -> Mode { HOSTS.get().mode }
+pub(super) fn frame()->HWND { HOSTS.get().main }
 pub(super) fn host(side:usize) -> HWND { HOSTS.get().pane(side) }
 
 pub(super) fn diff_host()->HWND {
@@ -54,8 +60,70 @@ pub(super) fn diff_host()->HWND {
 }
 
 pub(super) fn covered(hwnd:HWND)->bool {
-    changes::zen() && unsafe { GetAncestor(hwnd,GA_ROOT)==diff_host() }
+    hidden(hwnd) || changes::zen() && unsafe { GetAncestor(hwnd,GA_ROOT)==diff_host() }
 }
+
+/// 会话区现在是不是只放一栏。左右分窗时每个窗口各有一栏，不算。
+pub(super) fn single()->bool { mode()!=Mode::Chats && columns::split().map_or(SINGLE.get(),|open|!open) }
+
+/// 用户平时要一栏还是两栏。团队分栏时实际栏数以 `single` 为准。
+pub(super) fn prefers_single()->bool { SINGLE.get() }
+
+/// 会话区放不放得下两栏。
+pub(super) fn roomy()->bool {
+    let main=HOSTS.get().main;
+    let scale=unsafe { GetDpiForWindow(main) }.max(1) as f32/96.;
+    mode()==Mode::Chats || bounds(main).is_ok_and(|r|r.right as f32>=(columns::ROOM-16.)*scale)
+}
+
+/// 会话名前面的「左栏 · 」。只放一栏时用户看不到左右，不用说。
+pub(super) fn seat(side:usize,tail:&str)->String {
+    use crate::language::tr;
+    if single() { return String::new() }
+    format!("{}{tail}",if columns::right(side) { tr("右栏","Right") } else { tr("左栏","Left") })
+}
+
+/// 只放一栏时没显示的那一栏。
+pub(super) fn hidden(hwnd:HWND)->bool { single() && panes::visible().is_some_and(|pair|pair[1-panes::side()].hwnd==hwnd) }
+
+/// 选一栏或两栏，并记住。正在用的那一栏保持不动。
+pub(super) fn set_single(single:bool) {
+    let was=self::single();
+    if SINGLE.replace(single)==single { return }
+    sidebar::save_columns(single);
+    columns::settle();
+    reflow(was);
+    adjust(HOSTS.get().main);
+}
+
+/// 合回一栏并记住，怎么摆由调用方接着做。
+pub(super) fn keep_single() { SINGLE.set(true); sidebar::save_columns(true); }
+
+/// 分栏变了以后重新摆放：藏起来的一栏放掉画面，新露出的一栏接着看。
+pub(super) fn reflow(was:bool) {
+    splitter::cancel();
+    let _=resize();
+    let now=single();
+    if let Some(pair)=panes::visible() {
+        let (shown,other)=(pair[panes::side()],pair[1-panes::side()]);
+        if now && !was { panes::rest(other); } else if was && !now { panes::wake(other,true); }
+        unsafe { let _=InvalidateRect(Some(shown.hwnd),None,false); }
+    }
+    sidebar::changed();
+}
+
+/// 左右对调后重新摆放。左右分窗时两栏各换到对方的窗口。
+pub(super) fn rehost()->Result<()> {
+    reparent(HOSTS.get())?;
+    resize()?;
+    if let Some(pair)=panes::visible() { for p in pair { unsafe { let _=InvalidateRect(Some(p.hwnd),None,false); } } }
+    Ok(())
+}
+
+pub(super) fn layout_name()->&'static str { picker::name() }
+
+/// 启动时按上次的选择摆放，不保存。
+pub(super) fn restore_columns(single:bool) { SINGLE.set(single); }
 
 // 只临时最大化副屏，不改常驻布局和窗体锁定偏好。
 pub(super) fn diff_zoom(enter:bool) {
@@ -134,7 +202,7 @@ fn create(state:Hosts) -> Result<(HWND,bool)> {
             }
         };
         let hwnd=CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP,w!("DecklineSecond"),w!("Deckline"),
-            WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,rect.left,rect.top,rect.right-rect.left,rect.bottom-rect.top,
+            WS_OVERLAPPEDWINDOW,rect.left,rect.top,rect.right-rect.left,rect.bottom-rect.top,
             Some(state.main),None,Some(GetModuleHandleW(None)?.into()),None)?;
         if let Some(desk)=current() && let Ok(app)=desk.apps[0].try_borrow() { backdrop(hwnd,&app.gfx); }
         caption(hwnd);
@@ -143,7 +211,7 @@ fn create(state:Hosts) -> Result<(HWND,bool)> {
 }
 
 pub(super) fn backdrop(hwnd:HWND,gfx:&Gfx) {
-    if let Ok(surface)=gfx.backdrop(hwnd,color(PAL.bg)) {
+    if let Ok(surface)=gfx.paint_fill(color(PAL.bg)).and_then(|_|gfx.backdrop(hwnd)) {
         BACKDROPS.with_borrow_mut(|layers|layers.push((hwnd,surface)));
     }
 }
@@ -168,15 +236,11 @@ pub(super) fn colors(hwnd:HWND) {
 
 pub(super) fn restyle(gfx:&Gfx) {
     dismiss_popups();
-    BACKDROPS.with_borrow(|layers|for (_,surface) in layers {
-        if gfx.bind(&surface.swap,96.).is_ok() {
-            unsafe {
-                gfx.dc.BeginDraw();
-                gfx.dc.Clear(Some(&color(PAL.bg)));
-                if gfx.dc.EndDraw(None,None).is_ok() { let _=gfx.present(&surface.swap); }
-            }
-        }
-    });
+    let _=gfx.paint_fill(color(PAL.bg));
+    repaint();
+}
+
+pub(super) fn repaint() {
     let hosts=HOSTS.get();
     for h in [hosts.main,hosts.second] {
         if h.is_invalid() { continue }
@@ -184,6 +248,19 @@ pub(super) fn restyle(gfx:&Gfx) {
         chrome::resize(h);
         unsafe { let _=RedrawWindow(Some(h),None,None,RDW_INVALIDATE|RDW_FRAME|RDW_ALLCHILDREN); }
     }
+}
+
+/// 换绘图设备前收起临时弹窗，它们各自拿着旧设备；底色层直接重建。
+pub(super) fn revive(gfx:&Gfx)->Result<()> {
+    dismiss_popups();
+    gfx.paint_fill(color(PAL.bg))?;
+    BACKDROPS.with_borrow_mut(|layers|{
+        for (hwnd,surface) in layers {
+            gfx.detach(surface);
+            *surface=gfx.backdrop(*hwnd)?;
+        }
+        Ok(())
+    })
 }
 
 fn reparent(next:Hosts) -> Result<()> {
@@ -223,7 +300,7 @@ pub(super) fn title(name:&str,project:Option<&str>) {
         Mode::Joined=>"",
         Mode::Overview if window==state.second=>crate::language::tr("项目总览","Projects"),
         Mode::Overview=>crate::language::tr("双栏对话","Chats"),
-        Mode::Chats if window==state.pane(0)=>crate::language::tr("左栏","Left pane"),
+        Mode::Chats if window==state.pane(columns::at(0))=>crate::language::tr("左栏","Left pane"),
         Mode::Chats=>crate::language::tr("右栏","Right pane"),
     };
     for h in [state.main,state.second] {
@@ -337,9 +414,10 @@ fn arrange() -> Result<()> {
 }
 
 pub(super) fn resize_pair() -> Result<()> {
-    let Some([first,_])=panes::visible() else { return Ok(()) };
+    let first=if single() { panes::side() } else { columns::at(0) };
+    let Some(pair)=panes::visible() else { return Ok(()) };
     let mut origin=POINT::default();
-    unsafe { MapWindowPoints(Some(first.hwnd),Some(host(0)),std::slice::from_mut(&mut origin)); }
+    unsafe { MapWindowPoints(Some(pair[first].hwnd),Some(host(first)),std::slice::from_mut(&mut origin)); }
     layout_pair(origin.x.max(0))
 }
 
@@ -355,34 +433,43 @@ fn layout_pair(offset:i32) -> Result<()> {
             unsafe { SetWindowPos(bar,Some(HWND_TOP),0,0,0,0,SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE)?; }
         }
         for (i,pane) in pair.iter().enumerate() {
-            if hosts.pane(i)==host { unsafe { let _=ShowWindow(pane.hwnd,SW_HIDE); } }
+            if hosts.pane(i)==host || single() && i!=panes::side() { unsafe { let _=ShowWindow(pane.hwnd,SW_HIDE); } }
         }
         if hosts.mode==Mode::Joined { return Ok(()) }
         if hosts.mode==Mode::Chats {
             let main=bounds(hosts.main)?;
-            let i=usize::from(hosts.second_left);
-            let x=if i==0 { offset } else { 0 };
+            let i=columns::at(usize::from(hosts.second_left));
+            let x=if hosts.second_left { 0 } else { offset };
             return place(pair[i],x,main.right-x,main.bottom)
         }
     }
-    let mut left=bounds(hosts.pane(0))?;
-    left.right=changes::position(hosts.pane(0),left)?;
+    // 左右是看到的位置，对应第几栏由 columns 决定。
+    let [first,last]=[columns::at(0),columns::at(1)];
+    let mut left=bounds(hosts.pane(first))?;
+    left.right=changes::position(hosts.pane(first),left)?;
     if hosts.mode==Mode::Chats {
-        let mut right=bounds(hosts.pane(1))?;
-        right.right=changes::position(hosts.pane(1),right)?;
-        place(pair[0],offset,left.right-offset,left.bottom)?;
-        place(pair[1],0,right.right,right.bottom)?;
+        let mut right=bounds(hosts.pane(last))?;
+        right.right=changes::position(hosts.pane(last),right)?;
+        place(pair[first],offset,left.right-offset,left.bottom)?;
+        place(pair[last],0,right.right,right.bottom)?;
+    } else if single() {
+        let side=panes::side();
+        place(pair[side],offset,left.right-offset,left.bottom)?;
+        unsafe { for h in [pair[1-side].hwnd,splitter::bar()] { let _=ShowWindow(h,SW_HIDE); } }
     } else {
-        let mid=splitter::mid((left.right-offset).max(0),unsafe { GetDpiForWindow(hosts.pane(0)) } as f32/96.);
-        let title=super::chrome::height(hosts.pane(0));
+        let scale=unsafe { GetDpiForWindow(hosts.pane(first)) } as f32/96.;
+        let bar=(splitter::BAR*scale).round() as i32;
+        let mid=splitter::mid((left.right-offset-bar).max(0),scale);
+        let title=super::chrome::height(hosts.pane(first));
         let height=(left.bottom-title).max(1);
         if mid>0 {
-            // 同一父窗口内，两栏的边界一次生效，避免先收窄的一侧露出空隙。
+            // 同一父窗口内，两栏和中间的拖动条一次生效，避免先收窄的一侧露出空隙。
             unsafe {
                 let flags=SWP_NOACTIVATE|SWP_NOZORDER|SWP_SHOWWINDOW;
-                let batch=BeginDeferWindowPos(2)?;
-                let batch=DeferWindowPos(batch,pair[0].hwnd,None,offset,title,mid,height,flags)?;
-                let batch=DeferWindowPos(batch,pair[1].hwnd,None,offset+mid,title,left.right-offset-mid,height,flags)?;
+                let batch=BeginDeferWindowPos(3)?;
+                let batch=DeferWindowPos(batch,pair[first].hwnd,None,offset,title,mid,height,flags)?;
+                let batch=DeferWindowPos(batch,splitter::bar(),None,offset+mid,title,bar,height,flags)?;
+                let batch=DeferWindowPos(batch,pair[last].hwnd,None,offset+mid+bar,title,left.right-offset-mid-bar,height,flags)?;
                 EndDeferWindowPos(batch)?;
             }
         }
@@ -409,6 +496,7 @@ pub(super) fn size_changed(frame:HWND,minimized:bool) {
         }
     }
     let _=resize();
+    settle_soon();
 }
 
 // 从任务栏激活时，Windows 有时把焦点交给上次使用的副窗口。
@@ -432,7 +520,8 @@ pub(super) fn mark_visible(frame:HWND) {
     if let Some(pair)=panes::visible() {
         for pane in pair {
             // 阶段 1 规则 7：窗口恢复显示时与其他入口同一判断：只定位到第一条未读，不替用户读掉新回复。
-            with_app(pane.hwnd,|a|if unsafe { IsChild(frame,a.hwnd).as_bool() } && !covered(a.hwnd) {
+            if covered(pane.hwnd) { continue }
+            with_app(pane.hwnd,|a|if unsafe { IsChild(frame,a.hwnd).as_bool() } {
                 a.revisit();
                 a.acknowledge();
                 unsafe { let _=InvalidateRect(Some(pane.hwnd),None,false); }
@@ -446,7 +535,7 @@ fn dismiss_popups() {
     picker::dismiss();
     skills::dismiss();
     if let Some(pair)=panes::visible() {
-        for pane in pair { with_app(pane.hwnd,|a|a.chat.meter.close()); }
+        for pane in pair { with_app(pane.hwnd,|a|{ a.chat.meter.close(); a.close_more(); }); }
     }
 }
 
@@ -462,7 +551,9 @@ pub(super) fn minimum(hwnd:HWND) -> POINT {
         _ if changes::zen() && hwnd==diff_host()=>640.,
         Mode::Overview if hwnd==hosts.second=>320.,
         Mode::Chats=>520.,
-        _=>944.,
+        // 团队分栏放不下时自己合成一栏，不因此限制窗口能缩多小。
+        _ if SINGLE.get()=>520.,
+        _=>columns::ROOM,
     };
     let scale=unsafe { GetDpiForWindow(hwnd) } as f32/96.;
     POINT { x:(width*scale) as i32,y:(420.*scale) as i32 }
@@ -484,7 +575,7 @@ pub(super) fn focus(hwnd:HWND) {
 }
 
 pub(super) fn reveal_peer(child:HWND) {
-    if !panes::visible().is_some_and(|pair|pair.iter().any(|p|p.hwnd==child)) { return }
+    if hidden(child) || !panes::visible().is_some_and(|pair|pair.iter().any(|p|p.hwnd==child)) { return }
     unsafe {
         let frame=GetAncestor(child,GA_ROOT);
         if covered(child) { changes::reveal_chats(); }
@@ -510,7 +601,7 @@ pub(super) fn show_target(child:HWND) {
 
 pub(super) fn command(hwnd:HWND,msg:u32) {
     match msg {
-        PICK=>{ if picker::open(hwnd).is_err() { sidebar::error(crate::language::tr("无法打开双屏菜单","Could not open display menu")); } }
+        PICK=>{ dismiss_popups(); if picker::open(hwnd).is_err() { sidebar::error(crate::language::tr("无法打开窗口布局","Could not open the layout menu")); } }
         JOIN=>apply(Mode::Joined),
         WM_DISPLAYCHANGE if mode()!=Mode::Joined && other_screen(HOSTS.get().main).is_none()=>{
             let second=HOSTS.get().second;
@@ -528,7 +619,9 @@ pub(super) fn command(hwnd:HWND,msg:u32) {
     }
 }
 
-pub(super) extern "system" fn second_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM) -> LRESULT {
+pub(super) extern "system" fn second_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT { shield(hwnd,msg,wp,lp,second_event) }
+
+fn second_event(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM) -> LRESULT {
     match msg {
         WM_SYSCOMMAND if wp.0 as u32&0xfff0==SC_MINIMIZE=>{
             unsafe { SendMessageW(HOSTS.get().main,msg,Some(wp),Some(lp)) }

@@ -27,6 +27,10 @@ fn dialog<T>(f:impl FnOnce(&mut Dialog)->T)->Option<T> {
 
 fn title()->HSTRING { HSTRING::from(tr("默认打开方式","Default apps")) }
 
+pub(super) fn close() {
+    if let Some(d)=DIALOG.take() { unsafe { let _=DestroyWindow(d.hwnd); } }
+}
+
 pub(super) fn restyle() {
     if let Some(hwnd)=dialog(|d|d.hwnd) { unsafe {
         screens::colors(hwnd);
@@ -202,7 +206,9 @@ fn native_rules_window_switches_resets_and_redraws_each_theme() {
     appearance(Theme::Warm,false,false).unwrap();
 }
 
-extern "system" fn proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
+extern "system" fn proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT { shield(hwnd,msg,wp,lp,dialog_event) }
+
+fn dialog_event(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
     unsafe {
         match msg {
             WM_PAINT=>{

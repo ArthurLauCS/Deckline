@@ -1,6 +1,6 @@
 //! 会话与本地预览分开保管。切换时交换阅读器、草稿、查找内容，绝不把预览文件拼到请求里。
 use super::*;
-use crate::codex::{Entry,Event};
+use crate::{codex::{Entry,Event},profile::{Flow,Profile}};
 #[cfg(not(test))]
 mod remote;
 use workspace::{record,Change};
@@ -61,6 +61,12 @@ pub(super) struct Chat {
     // 同项目同栏里的显示编号，关闭前面的会话不影响它。实际投递仍核对 key 与 turn。
     #[cfg(not(test))]
     pub remote:remote::Resume,
+    pub(super) terminal:Option<super::terminal::Terminal>,
+    /// 等这轮结束（或会话接回）后再做：切到 CLI、到了以后替用户输入的命令、发送草稿。
+    pub(super) cli_wait:bool,
+    pub(super) cli_typed:Option<String>,
+    /// 点过发送、等条件齐了再发，记下当时的后台进程。后台重启过就作废，草稿不会自己发出去。
+    pub(super) send_later:Option<u32>,
     pub number:u32,
     pub relay:workspace::relay::Ticket,
     pub marks:Marks,
@@ -108,6 +114,8 @@ pub(super) struct Chat {
     pub meter: meter::Meter,
     pub temporary: bool,
     pub access: Permission,
+    /// 单人会话为空，团队会话是当前的分工流程。
+    pub flow:Option<Flow>,
     pub tasks: tasks::Tasks,
     pub menu: bool,
     pub loading: bool,
@@ -176,6 +184,13 @@ pub(super) fn initial_meter()->super::meter::Meter {
     m
 }
 
+/// 新会话沿用上次选的工作方式。
+#[cfg(not(test))]
+pub(super) fn initial_flow()->Option<Flow> { workspace::flow() }
+/// 协作测试都从团队会话出发。
+#[cfg(test)]
+pub(super) fn initial_flow()->Option<Flow> { workspace::flow().or(Some(Flow::Auto)) }
+
 /// 阶段 1 规则 7：用户显式离开这条会话（切到别的页签、切走项目）。第一条未读已真正显示过的随之读掉并收起分割线；
 /// 没看到的保留未读与起点，生成中途记下的起点也保留到用户真正看到。
 pub(super) fn leave_unread(c:&mut Chat) {
@@ -211,6 +226,7 @@ impl Chat {
         if let Some((key,label))=self.local_request() { return Change::Request(key,label) }
         if let Some(item)=self.relay.attention(self.key) { return Change::Request(item.request,item.label) }
         if self.relay.needs_decision(self.key) { return Change::RelayDecision }
+        if self.terminal.as_ref().is_some_and(|t|t.waiting()) { return Change::Asking }
         let idle=if self.asleep() { Change::Session("已休眠") }
             else if self.outcome==Some(Change::Stopped) { Change::Stopped }
             else { Change::Session(if self.active { "当前" } else { "已打开" }) };
@@ -223,7 +239,7 @@ impl Chat {
             self.stopping.then_some(Change::Session("停止中")),
             // 下游这一步已交接、只等其他成员或汇总时，标签与侧栏都写「已交接」，不再算运行中。
             // 并行成员已回复但还没交给发起人时写「已收到」，未被选中写「未选中」，都不写「已交接」。
-            (self.busy || self.agents>0 || self.relay.live() && !self.relay.handed_off(self.key) && self.relay.held(self.key).is_none()).then_some(Change::Running),
+            (self.working() || self.relay.live() && !self.relay.handed_off(self.key) && self.relay.held(self.key).is_none()).then_some(Change::Running),
             (!self.busy && self.relay.handed_off(self.key)).then_some(Change::Session("已交接")),
             (!self.busy).then(||self.relay.held(self.key)).flatten().map(|held|Change::Session(match held { "未选中"=>"未选中","已选择"=>"已选择",_=>"已收到" })),
             self.queued().then_some(Change::Session("已排队")),
@@ -284,6 +300,11 @@ impl Chat {
     pub(super) fn begin_replay(&mut self,now:Instant) {
         self.work.begin(now);
         self.replaying=true;
+    }
+
+    /// 这一轮按哪种方式送出。协作中的成员和收尾轮照样看得到团队技能，但不再派单。
+    pub(super) fn profile(&self)->Profile {
+        if self.relay.live() { Profile { team:true,..Default::default() } } else { Profile::new(self.flow,workspace::team_skills()) }
     }
 
     pub fn mode(&self)->&'static str {
@@ -381,6 +402,12 @@ impl Chat {
     pub fn queued(&self) -> bool { self.queued.is_some() }
 
     pub(super) fn steering(&self)->bool { self.steering.is_some() }
+    fn wait_for_steer(&mut self,draft:Draft) {
+        // 只当用户按下立即调整并发出时才收紧。正文等客户端确认后再写入对话。
+        self.tasks.restrict_order(&draft.0);
+        self.steering=Some(draft);
+        workspace::restore::changed();
+    }
 
     pub(super) fn diff_label(&self)->String {
         let task=self.task.patch();
@@ -415,7 +442,7 @@ impl Chat {
         self.busy || self.loading || self.listing || self.meter.loading || self.woken
     }
 
-    fn set_subject(&mut self,text:&str) {
+    pub(super) fn set_subject(&mut self,text:&str) {
         self.subject=if self.claude.is_some() && self.temporary { "Claude 临时会话".into() }
             else { text.lines().next().unwrap_or("").trim().chars().take(80).collect::<String>().replace("**","").replace('`',"") };
     }
@@ -428,13 +455,14 @@ impl Chat {
         self.notes.get(id).is_some_and(|note| !note.btw.is_empty() || !note.draft.is_empty() || !note.files.empty() || !note.spare.is_empty())
     }
 
-    pub fn new(dir:&std::path::Path,side:usize) -> Self {
+    pub fn new(dir:&std::path::Path) -> Self {
         Self {
             started:None,pulse:0,work:Default::default(),replaying:false,failed_reason:None,work_second:0,guard_label:None,git_wait:None,guard_title:String::new(),task:Default::default(),locate_text:None,patch:Default::default(),patch_seen:0,reviews:Default::default(),patch_large:false,last_time:String::new(),turn_notes:Vec::new(),steering:None,compose:Default::default(),
             #[cfg(test)]
             no_steer:false,
             #[cfg(not(test))]
             remote:Default::default(),
+            terminal:None,cli_wait:false,cli_typed:None,send_later:None,
             number:1,key:next_key(),turn:0,explicit:false,subject:String::new(),relay:Default::default(),
             marks:Marks::default(),finished:None,outcome:None,
             path:PathBuf::new(),cold:false,question:None,saved_title:String::new(),
@@ -443,7 +471,7 @@ impl Chat {
             active:false, busy:false, stopping:false, status:"等待发送".into(), meter:initial_meter(), client:None,
             access:Permission::Read,tasks:Default::default(),claude:None,gemini:None,agents:0,last_reply:None,complete:false,
             unsent:None,spare:Default::default(),btw_draft:String::new(),files:Default::default(),parked:Reader::new(History::welcome_at(false,dir)), edits:Default::default(),draft:String::new(), selection:(0,0),query:String::new(), follow:false,
-            listing:false,unread:false,temporary:false,menu:false,loading:false,rollout:None,woken:false,entries:Vec::new(),top:0,id:String::new(),notes:HashMap::new(),disconnected:false,
+            listing:false,unread:false,temporary:false,flow:initial_flow(),menu:false,loading:false,rollout:None,woken:false,entries:Vec::new(),top:0,id:String::new(),notes:HashMap::new(),disconnected:false,
             activity:std::cell::Cell::new(0),seen_rows:0,unread_from:None,pending_unread:None,position:None,closed_file:String::new(),local_id:String::new(),unread_seen:false,unarchive_pending:false,
         }
     }
@@ -528,19 +556,19 @@ impl App {
     }
 
     pub(super) fn fresh(&mut self, temporary: bool) {
-        if self.chat.loading || self.chat.busy { return }
+        if self.chat.loading || self.chat.busy || !self.reclaim_cli() { return }
         if let Some(c) = &self.chat.client { c.new_thread(); }
         self.change_thread(String::new(),String::new(),History::welcome_at(temporary,&self.directory),temporary);
     }
 
     pub(super) fn review_thread(&mut self) {
-        if self.chat.loading || self.chat.busy { return }
+        if self.chat.loading || self.chat.busy || !self.reclaim_cli() { return }
         if let Some(c)=&self.chat.client { c.new_thread(); }
         self.activate(String::new(),String::new(),History::review(),false,Permission::Review);
     }
 
     pub(super) fn full_thread(&mut self) {
-        if self.chat.loading || self.chat.busy { return }
+        if self.chat.loading || self.chat.busy || !self.reclaim_cli() { return }
         if let Some(c)=&self.chat.client { c.new_thread(); }
         self.activate(String::new(),String::new(),History::full(),false,Permission::Full);
     }
@@ -570,6 +598,7 @@ impl App {
             self.sessions.confirm=None;
             return
         }
+        if id.is_some() && !self.reclaim_cli() { return }
         if let Some(key)=id {
             if self.chat.listing { return }
             if other_pane(self.hwnd,|peer|peer.has_thread(key))==Some(true) {
@@ -632,6 +661,7 @@ impl App {
             self.info = crate::language::tr("请先停止回放或等待文件读完","Stop the replay or wait for the file to load").into();
             return
         }
+        self.end_drag(false);
         let chat = &mut self.chat;
         if !live { chat.pause_queue(); }
         chat.menu = false;
@@ -722,7 +752,8 @@ impl App {
             self.info=crate::language::tr("当前无法追加，草稿已保留","Cannot steer now. Draft kept").into();
             return
         }
-        if !self.chat.redirect() {
+        // 自带指令不能插进正在回答的一轮，排到这轮结束后执行。
+        if !self.chat.redirect() || crate::profile::native_command(&self.draft.text()) {
             self.toggle_queue();
             return
         }
@@ -750,7 +781,7 @@ impl App {
             return
         }
         self.files.close();
-        self.chat.steering=Some((draft,std::mem::take(&mut self.files)));
+        self.chat.wait_for_steer((draft,std::mem::take(&mut self.files)));
         self.draft.clear();
         self.info.clear();
         self.chat.status=format!("{} · {}",crate::language::tr("运行中追加（不中断），等待确认","Steering without stopping, waiting for confirmation"),self.chat.agent());
@@ -776,7 +807,7 @@ impl App {
             #[cfg(not(test))]
             let ok=c.client.as_ref().is_some_and(|client|client.steer(c.turn,prompt));
             if !ok { return Err(tr("未能追加，草稿已保留","Steer failed. Draft kept.")) }
-            c.steering=Some((text,Default::default()));
+            c.wait_for_steer((text,Default::default()));
             c.status=format!("{} · {}",tr("运行中追加，等待确认","Steering, waiting for confirmation"),c.agent());
             return Ok(Sent::Steered)
         }
@@ -857,7 +888,8 @@ impl App {
             self.info=self.disconnected_note().into();
             return
         }
-        if self.chat.menu || self.chat.loading || self.chat.cold { self.info=crate::language::tr("请先选择会话或等记录加载完成","Pick a chat or wait for it to load").into(); return }
+        if self.chat.menu { self.info=crate::language::tr("请先选择会话","Pick a chat first").into(); return }
+        if self.chat.loading || self.chat.cold { self.send_when_ready(crate::language::tr("记录读完就发送","Sends once the chat has loaded")); return }
         self.info.clear();
         if self.chat.busy {
             self.chat.relay.cancel();
@@ -882,12 +914,24 @@ impl App {
             return
         }
         if self.chat.relay.live() { self.info=crate::language::tr("接力中，点上方接力按钮可暂停或取消后续步骤","Relay running. Use the relay button above to pause or cancel").into(); return }
+        // 后台还没有就绪时，保留草稿，不误开模型选择面板。
+        if let Some(reason)=old_host() { self.info=reason.into(); self.show_header_info(); return }
+        if let Some(reason)=super::updates::replacing(self.chat.agent()) { self.chat.send_later=Some(crate::bridge::host_pid()); self.info=reason.into(); self.show_header_info(); return }
         // 阶段 1 规则 8：新会话首发前必须确认具体模型与推理档位。读不到准确默认值时不发送，打开模型面板请用户选定，草稿原样保留。
-        if self.first_turn() && let Err(reason)=self.first_settings() {
-            self.info=reason.into();
-            self.open_meter(hwnd,meter::Tab::Models,false);
+        if let Some(reason)=self.first_problem() {
+            // 点过发送就算数：配置一读完自动发出。期间改动草稿就取消，仍以再次点击为准。
+            self.chat.send_later=self.chat.meter.waiting_models().then(crate::bridge::host_pid);
+            self.explain_first_problem(reason);
             return
         }
+        // 会话还在 CLI 手里：闲着就当场收回，正在回答就等它答完。
+        if self.warn_background() { return }
+        if !self.reclaim_cli() {
+            let (waiting,busy)=self.chat.terminal.as_ref().map_or((false,false),|t|(t.waiting(),t.busy()));
+            self.send_when_ready(if waiting { crate::language::tr("CLI 在等你确认，处理完就发送","Sends after you answer the CLI") } else if busy { crate::language::tr("CLI 答完这轮就发送","Sends after the CLI finishes") } else { crate::language::tr("正在从 CLI 接回，马上发送","Resuming from the CLI, sending next") });
+            return
+        }
+        if self.chat.cold { self.send_when_ready(crate::language::tr("记录读完就发送","Sends once the chat has loaded")); return }
         let draft=self.draft.text();
         let (prompt,summary)=match self.prepare_message(&draft,&self.files) {
             Ok(data)=>data,
@@ -900,10 +944,18 @@ impl App {
         if self.chat.claude.is_none() && self.chat.gemini.is_none() { self.connect(); }
         if !self.start_turn(prompt,&summary) { return }
         self.files.close();
+        self.suggest_team(&draft);
         self.chat.unsent=Some((draft,std::mem::take(&mut self.files)));
         self.draft.clear();
         self.poll_files();
         self.draft.focus(false);
+    }
+
+    /// 现在还发不了：草稿留在输入框里，能发时自动发出。期间改动草稿就取消。
+    fn send_when_ready(&mut self,why:&str) {
+        self.chat.send_later=Some(crate::bridge::host_pid());
+        self.info=why.into();
+        self.show_header_info();
     }
 
     // 后续步骤直接发给绑定的会话，不读取输入框，也不切换用户正在看的页面。
@@ -927,8 +979,9 @@ impl App {
         Ok(())
     }
 
-    #[allow(unused_mut)]
+    #[cfg_attr(not(test),allow(unused_mut))]
     fn start_turn(&mut self,mut prompt:crate::codex::Prompt,summary:&str) -> bool {
+        if !self.reclaim_cli() { return false }
         // 阶段 1 规则 8：首轮显式带上的配置（显示值），发出后与手选一样进入核对。
         let first_choice=self.first_turn().then(||self.first_settings().ok()).flatten();
         // 规则 27：新发、排队续发与接力续发统一先核对后台能力；旧 Host 不发新轮，草稿保留。
@@ -1367,7 +1420,7 @@ impl App {
                         chat.status=crate::language::tr("已收到追加指令","Steer received").into();
                         chat.set_subject(&summary);
                     } else {
-                        self.return_queued(draft,"追加未获确认，请核对后再发");
+                        self.return_queued(draft,crate::language::tr("追加未获确认，请核对后再发","Steer not confirmed. Check before resending."));
                         update=true;
                         continue
                     }
@@ -1393,6 +1446,7 @@ impl App {
                     if chat.busy && !resumed && reader.refresh.is_empty() && chat.meter.tab!=meter::Tab::Usage { continue }
                 }
                 Event::Tool(op) => {
+                    chat.task.used_tool();
                     if chat.native_gemini() { workspace::restore::changed(); }
                     if !chat.tasks.final_received && op.state==history::operation::State::Running {
                         // 工具之前的说明保留在主对话，交给另一栏的只有最终回答。
@@ -1541,8 +1595,7 @@ impl App {
             let reporting=self.chat.relay.reporting(self.chat.key);
             // 取消后续或协作已失败之后才到的回复：仍可查阅，但不算交接、不亮普通未读、不发完成通知。
             let late=done && self.chat.relay.late_member(self.chat.key,self.chat.turn);
-            let side=if self.side==0 { tr("左栏","Left") } else { tr("右栏","Right") };
-            self.chat.task.record(format!("{side} {} #{}",self.chat.agent(),self.chat.number),&self.chat.patch);
+            self.chat.task.record(format!("{} #{}",self.chat.agent(),self.chat.number),&self.chat.patch);
             let result=workspace::relay::finish(self,done);
             // 并行成员这一份已收到，但要等另一位收齐、合并或发起人选择后才真正交接。
             let held=matches!(result,Ok(true)) && self.chat.relay.held(self.chat.key).is_some();

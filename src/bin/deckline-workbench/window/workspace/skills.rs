@@ -351,7 +351,9 @@ fn skills_wheel_only_scrolls_the_list() {
     dismiss();
 }
 
-extern "system" fn picker_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
+extern "system" fn picker_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT { shield(hwnd,msg,wp,lp,picker_event) }
+
+fn picker_event(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
     unsafe {
         match msg {
             WM_CTLCOLOREDIT=>return edit::background(HDC(wp.0 as _)),

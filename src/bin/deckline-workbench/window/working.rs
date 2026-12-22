@@ -194,7 +194,7 @@ impl Work {
     }
 }
 
-/// 成员名的最短写法：栏位首字加编号（「左栏 Codex #3」→「左#3」）。认不出编号时原样保留。
+/// 成员名的最短写法：只留 AI 名的首字母和编号（「Codex #3」→「C#3」）。认不出编号时原样保留。
 fn brief(seat:&str)->String {
     match (seat.chars().next(),seat.rfind('#')) { (Some(c),Some(at))=>format!("{c}{}",&seat[at..]),_=>seat.into() }
 }
@@ -299,9 +299,9 @@ mod tests {
         i.busy=false;
         i.relay=Some(("第 2/3 步 · Codex #64 处理中".into(),None));
         assert_eq!(describe(&i,&c,at(43)),Some(Work::Relay("第 2/3 步 · Codex #64 处理中".into(),None)));
-        i.relay=Some(("第 2/3 步".into(),Some(("右栏 Codex #64".into(),16))));
+        i.relay=Some(("第 2/3 步".into(),Some(("Codex #64".into(),16))));
         let quiet=describe(&i,&c,at(43)).unwrap();
-        assert!(quiet.attention() && quiet.moving() && quiet.text().contains("右栏 Codex #64 16 秒没有新进度"),"{}",quiet.text());
+        assert!(quiet.attention() && quiet.moving() && quiet.text().contains("Codex #64 16 秒没有新进度"),"{}",quiet.text());
     }
 
     #[test]
@@ -379,12 +379,12 @@ mod tests {
     // 规则 20：空间再紧也留下静默成员是谁，不退成只有秒数。
     #[test]
     fn a_narrow_status_still_names_the_quiet_member() {
-        let work=Work::Relay("等待成员".into(),Some(("左栏 Codex #3".into(),42)));
+        let work=Work::Relay("等待成员".into(),Some(("Codex #3".into(),42)));
         for room in [80usize,40,24,16,12,0] {
             let text=fit(&work,|s|s.chars().count()<=room);
             assert!(text.contains("#3") && text.contains("42"),"{room}: {text}");
         }
-        assert_eq!(fit(&work,|_|false),"左#3 42秒");
+        assert_eq!(fit(&work,|_|false),"C#3 42秒");
     }
 
     #[test]
@@ -457,7 +457,7 @@ mod tests {
         use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS;
         use Activity::*;
         let mut all=vec![Work::Waiting(5),Work::Replying(65),Work::Approval("Git".into()),
-            Work::Relay("第 2/3 步".into(),None),Work::Relay("第 2/3 步".into(),Some(("右栏 Codex #64".into(),16))),Work::Silent(16)];
+            Work::Relay("第 2/3 步".into(),None),Work::Relay("第 2/3 步".into(),Some(("Codex #64".into(),16))),Work::Silent(16)];
         for kind in [Command,Test,Read,Edit,Search,List,Web,Agent,Tool] {
             all.push(Work::Tool(kind,"reader.rs".into(),3));
             all.push(Work::Quiet(kind,String::new(),120,16));

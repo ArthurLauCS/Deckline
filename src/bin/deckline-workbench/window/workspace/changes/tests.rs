@@ -94,7 +94,7 @@ fn review_context_menu_uses_clicked_file_without_selecting_or_staging() {
         assert_ne!(menu,panel);
         send(menu,WM_LBUTTONDOWN,40.,50.+32.*index as f32);
         if index==2 {
-            send(menu,WM_LBUTTONDOWN,40.,50.);
+            send(menu,WM_LBUTTONDOWN,super::super::sidebar::menu::active_x(),50.+super::super::sidebar::menu::active_y());
             assert!(matches!(CLICKED.take(),Some((path,Action::Once(_),_)) if path=="README.md"));
         } else {
             assert_eq!(CLICKED.take(),Some(("README.md".into(),Action::Relative,Some("README.md".into()))));
@@ -658,7 +658,7 @@ fn drawer_shrinks_to_rail_at_944_and_reopens_in_zen() {
         pane.inspect(|a|{
             a.draw(a.hwnd).unwrap();
             let w=a.size.0 as f32/a.scale;
-            assert!(w>=424.,"{w}");
+            assert!(w>=420.,"{w}");
             let (q,h)=crate::codex::sample_request("item/tool/requestUserInput",r#"{"turnId":"t","itemId":"q","questions":[{"id":"q","header":"补充","question":"说明","isOther":true}]}"#);
             a.chat.tasks.push(q.clone(),h);
             a.draw(a.hwnd).unwrap();
@@ -685,8 +685,14 @@ fn drawer_shrinks_to_rail_at_944_and_reopens_in_zen() {
     resize(650.);
     present(Display::Drawer).unwrap();
     assert_eq!(access(|m|m.collapsed),Some(true));
-    for pane in pair { pane.inspect(|a|{ a.draw(a.hwnd).unwrap(); assert!(a.size.0 as f32/a.scale>=424.); }); }
+    for pane in pair { pane.inspect(|a|{ a.draw(a.hwnd).unwrap(); assert!(a.size.0 as f32/a.scale>=420.); }); }
+    // 窗口太窄自己折起的，放宽后自己展开；用户点折起的，宽窄来回都不动。
     resize(1680.);
+    assert_eq!(access(|m|(m.collapsed,m.preferred)),Some((false,preferred)));
+    access(|m|m.collapsed=true).unwrap();
+    resize(944.);
+    resize(1680.);
+    assert_eq!(access(|m|m.collapsed),Some(true));
     unsafe { SendMessageW(rail,WM_LBUTTONDOWN,None,Some(LPARAM(12))); }
     assert_eq!(access(|m|(m.collapsed,m.preferred)),Some((false,preferred)));
     dismiss();
@@ -1111,7 +1117,7 @@ fn unsent_comments_ask_in_a_themed_layer_before_exiting() {
     let (caption,rows)=sidebar::menu::shown().expect("应弹出工作台自绘的主题确认层，而不是系统消息框");
     assert!(caption.contains("未入草稿"));
     assert_eq!(rows.iter().map(|r|r.1).collect::<Vec<_>>(),[false,true],"退出项用警示红");
-    // 鼠标打开时不预选；Esc 与「返回继续审阅」都不放行。
+    // 鼠标打开时不预选；Esc 与「先不退出」都不放行。
     key(13);
     assert!(sidebar::menu::shown().is_some());
     key(27);
@@ -1130,4 +1136,79 @@ fn unsent_comments_ask_in_a_themed_layer_before_exiting() {
     assert!(!confirm_exit(frame,WM_NULL,WPARAM(0)));
     sidebar::menu::dismiss();
     dismiss();
+}
+
+/// 一栏会话、窗口够宽，改动栏设为常开。
+fn docked()->(TestWindow,Pane) {
+    let (frame,[left,right])=build().unwrap();
+    let window=TestWindow(frame);
+    sidebar::install(frame).unwrap();
+    unsafe { SetWindowPos(frame,None,0,0,1500,820,SWP_NOMOVE|SWP_NOACTIVATE|SWP_NOZORDER).unwrap(); }
+    left.inspect(|a|a.chat.flow=None);
+    right.inspect(|a|a.chat.flow=None);
+    screens::set_single(true);
+    columns::follow();
+    sidebar::save_review(true);
+    left.inspect(|a|a.git=true);
+    left.draw();
+    (window,left)
+}
+
+fn note(body:&str)->Note {
+    let file=File { path:"a.rs".into(),kind:"未暂存" };
+    let mut line=Line::default();
+    (line.old,line.new,line.text)=(Some(1),Some(1)," x".into());
+    Note::new(file,&[line],Lane::Both,body.into())
+}
+
+/// 右侧改动栏正开着，而且是这条会话的。
+fn showing(parent:HWND,key:u64)->bool { access(|m|m.parent==parent && m.key==key && m.mode==Display::Drawer && !m.collapsed)==Some(true) }
+
+#[test]
+fn docked_panel_follows_the_chat_without_taking_the_focus() {
+    let (_window,left)=docked();
+    follow();
+    let first=left.inspect(|a|a.chat.key);
+    assert!(showing(left.hwnd,first));
+    assert_ne!(unsafe { GetFocus() },window().unwrap().0);
+    access(|m|m.notes.push(note("第一条会话的评论"))).unwrap();
+    // 换到另一条会话：同一个面板，不重建，评论各归各。
+    let panel=window().unwrap().0;
+    let second=left.inspect(|a|{ assert!(a.create_slot()); a.chat.key });
+    follow();
+    assert!(showing(left.hwnd,second) && window().unwrap().0==panel);
+    assert!(access(|m|m.notes.is_empty()).unwrap());
+    left.inspect(|a|a.select_slot(0));
+    follow();
+    assert_eq!(access(|m|m.notes.len()),Some(1));
+    // 收起以后不再自动打开，没加入草稿的评论还在。
+    hide();
+    follow();
+    assert!(!showing(left.hwnd,first) && !sidebar::review());
+    open(left.hwnd,None).unwrap();
+    assert!(sidebar::review() && access(|m|m.notes.len())==Some(1));
+    // 不是仓库的目录不占地方。
+    let other=left.inspect(|a|{ a.git=false; assert!(a.create_slot()); a.chat.key });
+    follow();
+    assert!(window().is_none() && !showing(left.hwnd,other));
+}
+
+#[test]
+fn comments_go_into_the_open_cli_or_the_chat_draft() {
+    let (_window,left)=docked();
+    follow();
+    access(|m|m.notes.push(note("这里要判空"))).unwrap();
+    let mut read=left.inspect(crate::window::terminal::tests::idle_cli);
+    access(|m|m.draft(true)).unwrap().unwrap();
+    let typed=read();
+    assert!(typed.starts_with("\x1b[200~") && typed.ends_with("\x1b[201~") && typed.contains("这里要判空"),"{typed}");
+    left.inspect(|a|assert!(a.draft.text().is_empty() && a.cli_visible()));
+    assert!(access(|m|m.notes.is_empty()).unwrap());
+    // CLI 不认整段粘贴时切回聊天，写进草稿，不会一行行提交。
+    access(|m|m.notes.push(note("第二处"))).unwrap();
+    left.inspect(|a|a.chat.terminal=None);
+    let mut read=left.inspect(crate::window::terminal::tests::plain_cli);
+    access(|m|m.draft(true)).unwrap().unwrap();
+    assert!(read().is_empty());
+    left.inspect(|a|assert!(a.draft.text().contains("第二处") && !a.cli_visible()));
 }

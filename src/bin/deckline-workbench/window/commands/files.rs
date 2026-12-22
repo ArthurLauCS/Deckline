@@ -61,8 +61,8 @@ impl App {
         let Ok(paths)=scan.rx.try_recv() else { return };
         if menu.key!=self.chat.key || menu.token!=self.draft.text() || !menu.open { return }
         menu.scan=None;
-        menu.entries=vec!["attach";paths.len().max(1)];
-        menu.paths=paths;
+        menu.entries=paths.into_iter().map(|p|Entry { name:String::new(),note:p.display().to_string(),run:Run::File(p) }).collect();
+        if menu.entries.is_empty() { menu.entries=Menu::pick(0,&["attach"]).entries; }
         menu.hover=None;
     }
 }

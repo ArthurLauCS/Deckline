@@ -141,6 +141,27 @@ fn encrypted_restore_preserves_each_providers_explicit_choice_and_attachments() 
 }
 
 #[test]
+fn gemini_reopen_checks_both_access_records_before_loading() {
+    for (outer,inner,expected) in [(false,"review",None),(true,"read",None),(true,"review",Some(Permission::Review)),(false,"read",Some(Permission::Read))] {
+        let (_window,[left,_])=setup();
+        left.inspect(|a|{
+            let row=format!(r#"{{"review":{outer},"full":false,"gemini":{{"transport":"acp","access":"{inner}","turns":[]}}}}"#);
+            let before=a.chat.key;
+            let result=reopen_row(a,&row,false);
+            if let Some(mode)=expected {
+                result.unwrap();
+                assert_eq!(a.chat.access,mode);
+                assert!(a.chat.gemini.is_some());
+            } else {
+                assert!(result.is_err(),"{outer} / {inner}");
+                assert_eq!(before,a.chat.key);
+                assert!(a.chat.gemini.is_none());
+            }
+        });
+    }
+}
+
+#[test]
 fn only_the_explicit_full_access_slot_resumes_with_full_access() {
     let saved={
         let (_window,[left,_])=setup();
@@ -175,7 +196,7 @@ fn visible_numbers_survive_a_gap_and_restart() {
             a.chat.explicit=true;
             for _ in 0..3 { assert!(a.create_slot()); a.chat.explicit=true; }
             a.select_slot(2);
-            // 单击关闭第 2 条和最后一条，保留 #1 和 #3。
+            // 单击关闭第 2 条和最后一条，保留 #1 和 #4。#2 是另一栏的。
             for n in [3,1] {
                 a.chat.menu=true;
                 let y=HEADER+48.+42.*n as f32+15.;
@@ -183,7 +204,7 @@ fn visible_numbers_survive_a_gap_and_restart() {
                 a.pick_session(a.hwnd,x,y,900.);
             }
             assert_eq!(a.sessions.others.len(),1);
-            assert_eq!(a.slot(1).number,3);
+            assert_eq!(a.slot(1).number,4);
         });
         store.overwrite();
         store.read()
@@ -191,9 +212,10 @@ fn visible_numbers_survive_a_gap_and_restart() {
     let (_window,[left,_])=setup();
     restore(&saved).unwrap();
     left.inspect(|a|{
-        assert_eq!((a.slot(0).number,a.slot(1).number),(1,3));
+        assert_eq!((a.slot(0).number,a.slot(1).number),(1,4));
+        // 用过的编号不再发给新会话。
         assert!(a.create_slot());
-        assert_eq!(a.chat.number,5);
+        assert_eq!(a.chat.number,6);
     });
 }
 
@@ -391,14 +413,16 @@ fn stage4_idle_notification_does_not_reencrypt_an_unchanged_workspace() {
     pane.inspect(|a|a.draft.replace("没有新输入"));
     start_write(false).unwrap();
     finish_write().unwrap();
-    let n=next_write();
+    // 每次加密的结果都不同，文件逐字节相同就说明没有重写。
+    let disk=||fs::read(STORE.with_borrow(|s|s.as_ref().unwrap().file.clone())).unwrap();
+    let old=disk();
     start_write(false).unwrap();
     finish_write().unwrap();
-    assert_eq!(next_write(),n,"没有新内容时不应重写整个现场");
+    assert!(disk()==old,"没有新内容时不应重写整个现场");
     pane.inspect(|a|a.draft.replace("有新输入"));
     start_write(false).unwrap();
     finish_write().unwrap();
-    assert_eq!(next_write(),n+1);
+    assert!(disk()!=old);
 }
 
 #[test]

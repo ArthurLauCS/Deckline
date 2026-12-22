@@ -40,7 +40,7 @@ fn mode_text(key:&str)->&str {
 #[derive(Clone,Copy,PartialEq,Eq,Debug)]
 pub(in crate::window) enum Change {
     Session(&'static str),
-    RelayDecision,Delayed,Denied,
+    RelayDecision,Asking,Delayed,Denied,
     Running,Request(u64,&'static str),Resolved,Done,Partial,Stopped,Failed,Closed,Unread,Interrupted,
 }
 
@@ -66,6 +66,7 @@ impl Change {
             Self::Running=>(crate::language::tr("运行中","Running"),PAL.link),
             Self::Delayed=>(crate::language::tr("接力等回复","Awaiting reply"),PAL.gold),
             Self::RelayDecision=>(crate::language::tr("协作待核对","Review"),PAL.gold),
+            Self::Asking=>(crate::language::tr("CLI 等你确认","CLI needs you"),PAL.gold),
             Self::Request(_,s)=>(s,PAL.gold),
             Self::Resolved=>(crate::language::tr("请求结束","Resolved"),PAL.muted),
             Self::Done=>(crate::language::tr("已完成","Done"),PAL.pos),
@@ -81,7 +82,7 @@ impl Change {
 
     pub(in crate::window) fn priority(self)->usize {
         match self {
-            Self::Request(..)|Self::RelayDecision=>0,
+            Self::Request(..)|Self::RelayDecision|Self::Asking=>0,
             Self::Failed|Self::Partial|Self::Closed|Self::Interrupted|Self::Denied=>1,
             Self::Unread=>2,
             Self::Running|Self::Session("停止中")=>3,
@@ -200,14 +201,12 @@ pub(in crate::window) fn record(hwnd:HWND,chat:&chat::Chat,kind:Change,detail:&s
             row.stamp=format!("{:02}:{:02}:{:02}",time.wHour,time.wMinute,time.wSecond);
         }
         desktop::record(b,chat,row.target,kind);
-        let ask=matches!(kind,Change::Request(..)|Change::RelayDecision);
+        let ask=matches!(kind,Change::Request(..)|Change::RelayDecision|Change::Asking);
         if ask || matches!(kind,Change::Done|Change::Partial) {
             unsafe { let _=PostMessageW(Some(hwnd),NEW_NOTICE,WPARAM(chat.key as usize),LPARAM(ask as isize)); }
         }
         let visible=b.expanded() && b.tab()==Tab::Log;
-        let blocking=matches!(kind,Change::Request(..)|Change::RelayDecision|Change::Failed|Change::Closed|Change::Partial|Change::Delayed);
-        let frame=unsafe { GetAncestor(hwnd,GA_ROOT) };
-        let background=unsafe { GetForegroundWindow()!=frame };
+        let blocking=desktop::urgent(kind);
         let hidden=chat.unread || !reading(hwnd,chat);
         let reply=matches!(kind,Change::Done|Change::Partial);
         if (reply || matches!(kind,Change::Resolved|Change::Stopped|Change::Running|Change::Session(_)|Change::Closed|Change::Failed)) && b.alert.as_ref().is_some_and(|a|a.0.session==chat.key) {
@@ -217,16 +216,12 @@ pub(in crate::window) fn record(hwnd:HWND,chat:&chat::Chat,kind:Change,detail:&s
         if b.shelf.reminders!=Reminders::Mute && (blocking && (!has_request || row.target.request.is_some()) || b.shelf.reminders!=Reminders::Important && hidden && reply && b.alert.is_none()) {
             let (label,tone)=kind.label();
             let name=owner(hwnd).map(|(d,side)|{
-                format!("{} · {} {} #{}",b.task_title(&d.dir),if side==0 { crate::language::tr("左","L") } else { crate::language::tr("右","R") },chat.agent(),chat.number)
+                format!("{} · {}{} #{}",b.task_title(&d.dir),screens::seat(side," "),chat.agent(),chat.number)
             }).unwrap_or_default();
             if unsafe { SetTimer(Some(b.hwnd),ALERT,6000,None) }!=0 {
                 if b.editing.is_none() && b.naming.is_none() { b.notice.clear(); }
                 let tag=chat.relay.tag().map_or(String::new(),|id|format!(" · {id}"));
                 b.alert=Some((row.target,format!("{label}{tag} · {name} ›"),tone));
-            }
-            if blocking && background && !cfg!(test) {
-                let flash=FLASHWINFO { cbSize:std::mem::size_of::<FLASHWINFO>() as u32,hwnd:frame,dwFlags:FLASHW_TRAY,uCount:2,dwTimeout:0 };
-                unsafe { let _=FlashWindowEx(&flash); }
             }
         }
         let feed=&mut b.feed;
@@ -331,7 +326,7 @@ impl Sidebar {
                         }
                         if !children.is_empty() { grouped.insert(c.key,children); }
                     }
-                    let side=if a.side==0 { crate::language::tr("左栏","Left") } else { crate::language::tr("右栏","Right") };
+                    let side=screens::seat(a.side," · ");
                     if !self.feed.search.is_empty() {
                         let name=self.labels.get(&desk.dir).map_or("",String::as_str);
                         let title=a.slot_title(c);
@@ -352,7 +347,7 @@ impl Sidebar {
                     }
                     if c.temporary && !c.marks.name.is_empty() { row.detail=c.marks.name.clone(); }
                     row.stamp=when(row.activity,now);
-                    row.location=format!("{side} · {} #{} · {}",c.agent(),c.number,c.mode());
+                    row.location=format!("{side}{} #{} · {}",c.agent(),c.number,c.mode());
                     if let Some(task)=c.relay.task_number() { row.location+=&format!(" · {task}"); }
                     row.place=if lost { format!("{} · {}",crate::language::tr("失效目录","Missing folder"),projects::name(&desk.dir)) }
                         else if scoped { format!("{place} · {}",projects::name(&desk.dir)) } else { place.clone() };
@@ -371,7 +366,7 @@ impl Sidebar {
             let (visible,lost)=self.in_scope(&e.space);
             if !visible { return }
             let title=if e.marks.name.is_empty() { e.title.clone() } else { e.marks.name.clone() };
-            let side=if e.side==0 { crate::language::tr("左栏","Left") } else { crate::language::tr("右栏","Right") };
+            let side=screens::seat(e.side," · ");
             let place=self.task_title(&e.space).to_owned();
             if self.feed.search.is_empty() || self.query_hit(&format!("{title} {} #{} {} {} {side}",e.agent,e.number,mode_text(&e.mode),self.labels.get(&e.space).map_or("",String::as_str)).to_lowercase(),None) {
                 matched.insert(e.key);
@@ -389,7 +384,7 @@ impl Sidebar {
             let agent=Agent::ALL.into_iter().find(|a|a.name()==e.agent).map_or("Codex",Agent::name);
             rows.push(Row {
                 activity:e.activity,closed:true,
-                location:format!("{side} · {agent} #{} · {}",e.number,mode_text(&e.mode)),
+                location:format!("{side}{agent} #{} · {}",e.number,mode_text(&e.mode)),
                 place:if lost { format!("{} · {}",crate::language::tr("失效目录","Missing folder"),projects::name(&e.space)) }
                     else if scoped { format!("{place} · {}",projects::name(&e.space)) } else { place },
                 children:0,assist:None,pinned:e.marks.pinned,agent,
@@ -552,7 +547,9 @@ pub(super) fn reopen(key:u64)->std::result::Result<(),&'static str> {
 }
 
 // 同一槽位可重新开会话，队列也可旋转。只认原会话和原请求，失效时保持现有窗口。
-pub(super) fn visit(target:Target,back:Option<Place>) -> std::result::Result<(),&'static str> {
+pub(super) fn visit(mut target:Target,back:Option<Place>) -> std::result::Result<(),&'static str> {
+    // 会话可能已经搬到另一栏。
+    if let Some((desk,index))=owner(target.pane) && other_pane(target.pane,|a|a.find_key(target.session).is_some())==Some(true) { target.pane=desk.panes[1-index].hwnd; }
     let Some((desk,index))=owner(target.pane) else { return Err(crate::language::tr("工作区已关闭","Workspace closed")) };
     let slot={
         let a=desk.apps[index].borrow();
@@ -562,7 +559,10 @@ pub(super) fn visit(target:Target,back:Option<Place>) -> std::result::Result<(),
             let current=chat.guard_label.as_ref().and_then(|s|s.pending_handle());
             let handle=*hwnd;
             drop(a);
-            if current==Some(handle) && crate::window::focus_guard(handle) { return Ok(()) }
+            if current==Some(handle) && crate::window::focus_guard(handle) {
+                visited(target.session,target.request);
+                return Ok(())
+            }
             return Err(crate::language::tr("Git 确认已结束","Git confirmation ended"))
         }
         if a.chat.loading || a.details.is_some() || a.loading.is_some() || a.replay.is_some() {
@@ -578,6 +578,7 @@ pub(super) fn visit(target:Target,back:Option<Place>) -> std::result::Result<(),
         DESKS.with_borrow(|ds|ds.iter().position(|d|Rc::ptr_eq(d,&desk))).ok_or(crate::language::tr("工作区已关闭","Workspace closed"))?
     };
     if view!=panes::view() { panes::display(view,[false;2]).map_err(|_|crate::language::tr("工作树切换失败","Cannot switch worktree"))?; }
+    panes::show(index,false);
     let (focus,acknowledged)=with_app(target.pane,|a| {
         let unchanged=back.is_some_and(|p|a.chat.key==target.session && a.chat.active!=p.preview && a.chat.tasks.current_key()==target.request);
         if !unchanged {
@@ -598,11 +599,12 @@ pub(super) fn visit(target:Target,back:Option<Place>) -> std::result::Result<(),
             // 阶段 1 规则 7：从侧栏返回与切换页签一致——离开前停在末尾的从第一条未读接着看（切换时已定位），
             // 主动上翻过的留在原处，顶部提示「回到未读」；不跳底、不覆盖上次阅读位置。
         }
+        a.show_waiting_cli();
         // 返回时可能仍停在菜单、用量或附件页，也可能停在上翻的位置，不能替用户读掉没看到的回复。
         // 阶段 1 规则 7：跨项目从「全部项目 / 待办」直达原本就在显示的页签时，同一标签不经过切标签处理，这里同样先
         // 定位到第一条未读（离开前停在末尾的），不把跟随到底的末屏当作看过。
         if a.shows_reply() { a.revisit(); }
-        let visible=a.shows_reply();
+        let visible=a.shows_reply() || a.cli_visible();
         a.acknowledge();
         let focus=back.map(|p|p.focus).unwrap_or(if a.chat.tasks.answering() { a.answer.hwnd } else { a.hwnd });
         (focus,visible || target.request.is_some() && a.chat.tasks.open())
@@ -610,6 +612,7 @@ pub(super) fn visit(target:Target,back:Option<Place>) -> std::result::Result<(),
     access(|b| {
         b.selected=current().unwrap().dir.clone();
         b.feed.peek=None;
+        if acknowledged && back.is_none() { b.feed.notices.visit(target.session,target.request); }
         if acknowledged && b.alert.as_ref().is_some_and(|a|a.0.session==target.session) { b.alert=None; }
         b.overlay=false;
         b.notice.clear();

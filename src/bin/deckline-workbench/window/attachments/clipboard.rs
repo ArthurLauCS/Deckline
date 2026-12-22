@@ -44,6 +44,10 @@ pub(super) fn paths(drop:HDROP) -> Checked<Vec<PathBuf>> {
 
 enum Data { Files(Vec<PathBuf>), Text(String), Image(Vec<u8>,bool) }
 
+pub(in crate::window) fn terminal_text(hwnd:HWND)->Option<String> {
+    if let Data::Text(s)=clipboard(hwnd).ok()? { Some(s) } else { None }
+}
+
 fn clipboard(hwnd:HWND) -> Checked<Data> {
     unsafe {
         OpenClipboard(Some(hwnd)).map_err(|_|crate::language::tr("剪贴板正在使用，请重试","Clipboard busy. Try again."))?;
@@ -93,6 +97,7 @@ impl App {
     }
 
     pub(super) fn accept_files(&mut self,hwnd:HWND,files:Vec<PathBuf>,y:i32,composer:f32)->Checked<()> {
+        if self.cli_visible() { self.give_cli_files(&files); return Ok(()) }
         if files.len()==1 && (y as f32)<composer*self.scale && files[0].extension().is_some_and(|s|
             s.eq_ignore_ascii_case("jsonl") || s.eq_ignore_ascii_case("ndjson")) {
             self.open(hwnd,files[0].clone());

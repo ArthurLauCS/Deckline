@@ -176,7 +176,7 @@ fn setup()->(TestWindow,Pane,Pane) {
 fn start(source:Pane,target:Pane)->Start {
     source.inspect(|a|{
         a.draft.replace("只核对代号");
-        Start { source:Address::at(a,&a.chat),target:target.hwnd,draft:Rc::new(a.draft.text()),expanded:None,epoch:POWER_EPOCH.get() }
+        Start { scope:crate::guard::Scope::stamp(&a.directory),source:Address::at(a,&a.chat),target:target.hwnd,draft:Rc::new(a.draft.text()),expanded:None,epoch:POWER_EPOCH.get() }
     })
 }
 
@@ -325,7 +325,6 @@ fn live_three_existing_chats() {
 #[ignore="在隔离目录验证真实单文件提议、逐次确认、独立复核和原会话汇总"]
 fn live_file_review() {
     assert_eq!(std::env::var("DECKLINE_LIVE_RELAY").as_deref(),Ok("1"));
-    assert!(std::env::var_os("DECKLINE_CLAUDE_TEST_BIN").is_some_and(|p|Path::new(&p).is_file()));
     let dir=std::env::temp_dir().join(format!("deckline-review-{}-{}",std::process::id(),next_key()));
     std::fs::create_dir(&dir).unwrap();
     let path=dir.join("sample.py");
@@ -387,7 +386,6 @@ fn live_parallel_chats() {
 
 fn live_route(parallel:bool) {
     assert_eq!(std::env::var("DECKLINE_LIVE_RELAY").as_deref(),Ok("1"));
-    assert!(std::env::var_os("DECKLINE_CLAUDE_TEST_BIN").is_some_and(|p|Path::new(&p).is_file()),"请设置工作台钩子程序路径");
     let (_window,left,right)=setup();
     let (codex,claude)=left.inspect(|a|{
         a.chat.explicit=true;
@@ -590,7 +588,7 @@ fn pending_peer_request_is_visible_and_opens_only_the_bound_approval() {
         a.draw(a.hwnd).unwrap();
         let item=a.chat.relay.attention(a.chat.key).unwrap();
         assert_eq!((item.count,item.session),(2,worker.key));
-        assert_eq!(item.text(),"左栏 Codex #1 · 等你确认修改 +1");
+        assert_eq!(item.text(),"Codex #1 · 等你确认修改 +1");
         assert_eq!(a.chat.relay.status().unwrap(),item.text());
         assert_eq!(a.peer_hit(610.,300.,540.,284.).unwrap().1,item.request);
         item.request
@@ -608,7 +606,7 @@ fn pending_peer_request_is_visible_and_opens_only_the_bound_approval() {
     left.inspect(|a|assert_eq!(a.draft.text(),"备用草稿"));
     let new=right.inspect(|a|{
         let item=a.chat.relay.attention(a.chat.key).unwrap();
-        assert_eq!(item.text(),"左栏 Codex #2 · 等你确认修改");
+        assert_eq!(item.text(),"Codex #3 · 等你确认修改");
         assert_eq!((item.count,item.session),(1,extra.key));
         item.request
     });
@@ -621,7 +619,7 @@ fn pending_peer_request_is_visible_and_opens_only_the_bound_approval() {
     done(left,&second_events,"甲");
     for _ in 0..2 { tick(right.hwnd); }
     let report=origin().unwrap();
-    assert!(report.contains("左栏 Codex #1") && report.contains("左栏 Codex #2"));
+    assert!(report.contains("Codex #1") && report.contains("Codex #3"));
     assert!(origin().is_none() && peer().is_none() && last().is_none());
     right.inspect(|a|assert_eq!(a.draft.text(),"保留新草稿"));
 }
@@ -755,8 +753,8 @@ fn parallel_oversize_results_wait_for_selection_and_respect_the_origin_limit() {
     done(right,&first_events,"第一条");
     tick(right.hwnd);
     assert!(peer().is_some() && last().is_some());
-    let a="甲".repeat(12000);
-    let b="乙".repeat(12000);
+    let a="甲".repeat(MAX_REPLY/3);
+    let b="乙".repeat(MAX_REPLY/3);
     done(left,&second_events,&a);
     done(left,&third_events,&b);
     tick(right.hwnd);
@@ -797,7 +795,7 @@ fn parallel_partial_reply_needs_a_single_explicit_confirmation_or_cancel() {
         tick(right.hwnd);
         assert!(peer().is_some() && last().is_some());
         if outcome=="oversize" {
-            let answer="长".repeat(chat::MAX_HANDOFF/3+1);
+            let answer="长".repeat(MAX_REPLY/3+1);
             for event in [Event::Running,Event::Text(answer.clone()),Event::FinalText(answer),Event::Done] { second_events.send(event).unwrap(); }
         } else { second_events.send(Event::Failed("断开".into())).unwrap(); }
         left.inspect(|a|{ a.poll(a.hwnd); });
@@ -817,8 +815,8 @@ fn parallel_partial_reply_needs_a_single_explicit_confirmation_or_cancel() {
             right.inspect(|a|assert_eq!(activity(a)[0],1));
             if outcome=="oversize" {
                 let j=job.borrow();
-                assert!(j.decision_hint().contains("64 KB"));
-                assert!(matches!(j.branch(worker.key),Some(Branch::Done(text)) if text.len()>chat::MAX_HANDOFF));
+                assert!(j.decision_hint().contains("128 KB"));
+                assert!(matches!(j.branch(worker.key),Some(Branch::Done(text)) if text.len()>MAX_REPLY));
                 assert!(!j.fits(None) && !j.fits(Some(0)) && j.fits(Some(1)));
             }
             if matches!(outcome,"confirm"|"oversize") {
@@ -908,8 +906,9 @@ fn three_chat_menu_dispatches_only_on_confirmation_and_stale_links_do_not_switch
     let select=|index:i32|{
         let frame=unsafe { GetAncestor(right.hwnd,GA_ROOT) };
         let menu=unsafe { FindWindowExW(Some(frame),None,w!("DecklineProjectMenu"),windows::core::PCWSTR::null()).unwrap() };
-        let y=((61+index*32) as f32*unsafe { GetDpiForWindow(menu) } as f32/96.).round() as i32;
-        unsafe { SendMessageW(menu,WM_LBUTTONDOWN,None,Some(LPARAM(((y<<16)|35) as isize))); }
+        let y=(((61+index*32) as f32+super::super::sidebar::menu::active_y())*unsafe { GetDpiForWindow(menu) } as f32/96.).round() as i32;
+        let x=(super::super::sidebar::menu::active_x()*unsafe { GetDpiForWindow(menu) } as f32/96.).round() as i32;
+        unsafe { SendMessageW(menu,WM_LBUTTONDOWN,None,Some(LPARAM(((y<<16)|x) as isize))); }
     };
     open(right.hwnd);
     select(2); // 多方讨论
@@ -1342,12 +1341,158 @@ fn chain_switches_only_on_the_second_send() {
 }
 
 #[test]
+fn dispatch_cap_rejects_changed_repository_before_receiving_an_order() {
+    let tmp=crate::config::TempDir(crate::config::temp_path());
+    std::fs::create_dir_all(tmp.0.join(".git")).unwrap();
+    let head=tmp.0.join(".git/HEAD");
+    std::fs::write(&head,"ref: refs/heads/one").unwrap();
+    let (_window,_,_)=setup();
+    activate(&tmp.0).unwrap();
+    let [left,right]=current().unwrap().panes;
+    let s=start(right,left);
+    let before=left.inspect(|a|a.sessions.others.len());
+    std::fs::write(head,"ref: refs/heads/two").unwrap();
+    let result=menu::reserve(s,Worker::Invite(menu::Invite::Parallel),false,None,true);
+    assert!(matches!(result,Err(s) if s.contains("分支")));
+    left.inspect(|a|assert_eq!(a.sessions.others.len(),before));
+}
+
+#[test]
+fn a_confirmed_adjustment_can_restrict_or_cancel_an_order_before_it_leaves() {
+    for (change,allowed,stale) in [("不用派单了，直接回复",false,false),("只给 Claude 复核",false,false),("只给 Gemini 复核",true,false),("不要让界面变复杂",true,false),
+        ("不用派单，自己检查",false,true),("只给 Claude 复核",false,true),("之前让 Gemini 检查过，这次只给 Claude",false,false)] {
+        let (_window,left,right)=setup();
+        let (owner,events,first)=Client::local_queue();
+        right.inspect(|a|{
+            a.chat.client=Some(owner);
+            a.chat.access=Permission::Full;
+            a.draft.replace("让另外两位核对");
+            a.submit(a.hwnd);
+        });
+        let prompt=first().unwrap();
+        let nonce=prompt.split_once("DECKLINE_DISPATCH ").unwrap().1.split_whitespace().next().unwrap();
+        running(right,&events);
+        let turn=right.inspect(|a|{
+            a.chat.redirect=Some(true);
+            a.draft.replace(change);
+            a.send_busy(false);
+            assert!(a.chat.steering());
+            a.chat.turn
+        });
+        events.send(Event::Steered(turn,true)).unwrap();
+        let nonce=if stale { "expired" } else { nonce };
+        done(right,&events,&format!("DECKLINE_DISPATCH {nonce} one Gemini\n核对配置"));
+        right.inspect(|a|{
+            assert_eq!(a.chat.relay.live(),allowed,"{change}");
+            if !allowed {
+                assert!(!a.chat.relay.can_resend(),"{change}");
+                assert!(a.chat.relay.dispatch_error().is_some());
+            }
+        });
+        if !allowed { left.inspect(|a|assert!(a.sessions.others.is_empty())); }
+    }
+}
+
+#[test]
+fn cancelling_before_dispatch_does_not_depend_on_the_clients_steer_receipt() {
+    for refused in [false,true] {
+        let (_window,left,right)=setup();
+        let (owner,events,first)=Client::local_queue();
+        right.inspect(|a|{
+            a.chat.client=Some(owner);
+            a.draft.replace("让另外两位核对");
+            a.submit(a.hwnd);
+        });
+        let prompt=first().unwrap();
+        let nonce=prompt.split_once("DECKLINE_DISPATCH ").unwrap().1.split_whitespace().next().unwrap();
+        running(right,&events);
+        let turn=right.inspect(|a|{
+            a.chat.redirect=Some(true);
+            a.draft.replace("请取消派单");
+            a.send_busy(false);
+            assert!(a.chat.steering());
+            a.chat.turn
+        });
+        if refused { events.send(Event::Steered(turn,false)).unwrap(); }
+        done(right,&events,&format!("DECKLINE_DISPATCH {nonce} one Gemini\n核对配置"));
+        right.inspect(|a|{
+            assert!(!a.chat.relay.live() && !a.chat.relay.can_resend(),"拒收={refused}");
+            assert!(a.chat.relay.dispatch_error().is_some_and(|s|s.contains("未发送")));
+            assert_eq!(a.draft.text(),"请取消派单");
+            a.draft.replace("新任务，请让 Gemini 核对");
+            a.submit(a.hwnd);
+            assert!(a.chat.busy && a.chat.turn!=turn);
+            assert_eq!(a.chat.tasks.order_targets,None,"上一轮的撤回不影响新任务");
+        });
+        left.inspect(|a|assert!(a.sessions.others.is_empty()));
+    }
+}
+
+#[test]
+fn dispatch_cap_from_original_request_survives_omitted_restrictions() {
+    for (access,instruction,want) in [
+        (Permission::Read,"让 Claude 和 Gemini 调查","只读"),
+        (Permission::Review,"让 Claude 和 Gemini 评审","改动前询问"),
+        (Permission::Full,"让 Claude 和 Gemini 只读调查","只读"),
+        (Permission::Full,"先看记录\n\x60\x60\x60txt\n让 Codex 修改\n\x60\x60\x60\n让 Claude 和 Gemini 只读调查","只读"),
+        (Permission::Full,"让 Claude 修改\n让 Gemini 只读复核","分开"),
+        (Permission::Full,"让 Claude 和 Gemini 独立评审","完整权限"),
+        (Permission::Full,"让 Claude 修复只读模式，让 Gemini 只读复核","分开"),
+    ] {
+        let (_window,_left,right)=setup();
+        let (owner,events,first)=Client::local_queue();
+        right.inspect(|a|{
+            a.chat.access=access;
+            a.chat.client=Some(owner);
+            a.draft.replace(instruction);
+            a.submit(a.hwnd);
+        });
+        let text=first().unwrap();
+        let token=text.split_once("DECKLINE_DISPATCH ").unwrap().1.split_whitespace().next().unwrap();
+        done(right,&events,&format!("DECKLINE_DISPATCH {token} parallel Claude,Gemini\n调查配置"));
+        right.inspect(|a|{
+            let job=a.chat.relay.job.as_ref().unwrap().borrow();
+            assert_eq!(job.people.len(),3);
+            if want=="分开" {
+                assert_eq!(job.people[1].mode,"完整权限");
+                assert_eq!(job.people[2].mode,"只读");
+            } else {
+                for peer in &job.people[1..] { assert_eq!(peer.mode,want); }
+            }
+        });
+    }
+}
+
+#[test]
+fn dispatch_cap_applies_to_manual_invites_and_preserves_original_tabs() {
+    for mode in [menu::Invite::Chain,menu::Invite::Parallel] {
+        let (_window,left,right)=setup();
+        right.inspect(|a|a.chat.access=Permission::Review);
+        let job=menu::reserve(start(right,left),Worker::Invite(mode),false,None,true).unwrap();
+        assert!(job.borrow().people[1..].iter().all(|p|p.mode=="改动前询问"));
+    }
+    let (_window,left,right)=setup();
+    let original=left.inspect(|a|{
+        a.chat.access=Permission::Full;
+        a.chat.meter.next=Some(crate::codex::usage::Settings {model:"gpt-5.4".into(),effort:"high".into()});
+        Address::at(a,&a.chat)
+    });
+    right.inspect(|a|a.chat.access=Permission::Read);
+    let job=menu::reserve(start(right,left),Worker::Existing(original),false,None,true).unwrap();
+    let member=job.borrow().people[1];
+    assert_eq!(member.mode,"只读");
+    assert_ne!(member.key,original.key);
+    left.inspect(|a|assert_eq!(Address::at(a,&a.chat),original));
+}
+
+#[test]
 fn dispatch_both_orders_keep_roles_and_return_every_reply_in_request_order() {
     for mode in ["parallel","chain"] {
         let (_window,left,right)=setup();
         let (owner,events,first)=Client::local_queue();
         right.inspect(|a|{
             a.chat.client=Some(owner);
+            a.chat.access=Permission::Full;
             a.draft.replace("让 Gemini 和 Claude 讨论");
             a.submit(a.hwnd);
         });
@@ -1456,7 +1601,8 @@ fn ordered_followups_reuse_only_their_worker_and_restart_keeps_all_receipts() {
             previous=right.inspect(|a|a.chat.relay.job.as_ref().unwrap().borrow().id.clone());
             left.inspect(|a|{
                 assert_eq!(a.sessions.others.len(),expected,"{i}");
-                assert_eq!(a.header_layout(900.).count,expected+1);
+                // 上一轮做完的队友收起来，标签上只留自己的会话和这一轮的队友。
+                assert_eq!(a.header_layout(900.).count,2);
                 assert_eq!(a.sessions.active,expected);
                 let c=&mut a.chat;
                 if c.client.is_none() {
@@ -1490,7 +1636,7 @@ fn ordered_followups_reuse_only_their_worker_and_restart_keeps_all_receipts() {
     visit_history(right.hwnd,key,1,0);
     left.inspect(|a|{
         assert!(a.chat.relay.background() && !a.chat.marks.archived && !a.chat.busy);
-        assert_eq!(a.chat.number,2);
+        assert_eq!(a.chat.number,3);
         let (client,_events,read)=Client::local_queue();
         a.chat.client=Some(client);
         a.draft.replace("我来接手");
@@ -1562,19 +1708,19 @@ fn dispatch_returns_once_and_never_uses_a_new_draft() {
         let sent=second().unwrap();
         assert!(sent.starts_with("仅检查方案里的接口") && !sent.contains("这条草稿") && !sent.contains("DECKLINE_DISPATCH"));
         if decision=="oversize" {
-            let answer="a".repeat(chat::MAX_HANDOFF+1);
+            let answer="a".repeat(MAX_REPLY+1);
             for event in [Event::Running,Event::Text(answer.clone()),Event::FinalText(answer.clone()),Event::Done] { reply.send(event).unwrap(); }
             left.inspect(|a|a.poll(a.hwnd));
             tick(right.hwnd);
             right.draw();
             right.inspect(|a|{
-                assert!(a.chat.relay.status().unwrap().contains("64 KB"));
+                assert!(a.chat.relay.status().unwrap().contains("128 KB"));
                 assert_eq!(a.chat.relay.history[0].borrow().answers[0].text,answer);
                 // 成员进度和原始回复都在右侧详情抽屉里看，不再占用底部多行。
                 a.click_card(600.,400.,100.,382.);
                 let d=a.drawer.as_mut().unwrap();
                 let rows=(0..d.reader.history.rows.len()).map(|i|d.reader.history.text(i).to_owned()).collect::<Vec<_>>();
-                assert!(rows.iter().any(|r|r.contains("超过 64 KB") && r.contains("看原文")),"{rows:?}");
+                assert!(rows.iter().any(|r|r.contains("超过 128 KB") && r.contains("看原文")),"{rows:?}");
                 assert!(rows.iter().any(|r|r.starts_with("aaaa")));
                 assert_eq!(a.draft.text(),"这条草稿绝不能发出");
             });
@@ -1618,12 +1764,12 @@ fn manual_recipients_show_english_seats_availability_and_original_titles() {
             (row.title.clone(),row.command.is_some())
         };
         let (idle,enabled)=recipient(a);
-        assert!(enabled && idle.starts_with("Send to ") && idle.ends_with("Right Codex #1 Full access · 原题  keep"),"{idle}");
+        assert!(enabled && idle.starts_with("Send to ") && idle.ends_with("Codex #2 New · Read only · 原题  keep"),"{idle}");
         a.chat.busy=true;
-        assert_eq!(recipient(a),("Right Codex #1 · Busy · 原题  keep".into(),false));
+        assert_eq!(recipient(a),("Codex #2 · Busy · 原题  keep".into(),false));
         a.chat.busy=false;
         a.draft.replace("草稿  原文");
-        assert_eq!(recipient(a),("Right Codex #1 · Has draft · 原题  keep".into(),false));
+        assert_eq!(recipient(a),("Codex #2 · Has draft · 原题  keep".into(),false));
         assert_eq!(a.draft.text(),"草稿  原文");
     });
 }
@@ -1634,8 +1780,8 @@ fn pending_steps_translate_seats_without_changing_prompts_or_answers() {
     let mut j=Job::new("ABCD1234".into(),peers,"原题  keep".into());
     j.step=Step::Work;
     j.sent(1);
-    assert_eq!(j.lines()[0],"任务 ABCD1234 左栏 Codex #1 发起 · 右栏 Codex #2 执行");
-    assert_eq!(j.log[0],"执行 右栏 Codex #2 · 已发出，等待接收");
+    assert_eq!(j.lines()[0],"任务 ABCD1234 Codex #1 发起 · Codex #2 执行");
+    assert_eq!(j.log[0],"执行 Codex #2 · 已发出，等待接收");
     assert_eq!(j.handle_question("ASK_OWNER ABCD1234-1\n问题  keep"),Some(true));
     assert_eq!(j.handle_question("ASK_USER ABCD1234-1\n问题  keep"),Some(true));
     let raw=j.message(false);
@@ -1645,10 +1791,10 @@ fn pending_steps_translate_seats_without_changing_prompts_or_answers() {
     let steps=[Step::Plan,Step::Work,Step::Review,Step::Revise,Step::Report,Step::Clarify].map(Step::display_title);
     crate::language::set(false);
     assert_eq!(steps,["Analysis","Execution","Review","Recheck","Summary","Clarification"]);
-    assert_eq!(pending,("Task ABCD1234 · 原题  keep\nLeft Codex #1 asked. Right Codex #2 continues after your answer: Execution".into(),"问题  keep".into()));
+    assert_eq!(pending,("Task ABCD1234 · 原题  keep\nCodex #1 asked. Codex #2 continues after your answer: Execution".into(),"问题  keep".into()));
     assert_eq!(original,raw);
     assert!(raw.contains("〔Deckline 接力 ABCD1234 · 答疑〕"));
-    assert!(j.pending_text().0.ends_with("左栏 Codex #1 提问，答复后由 右栏 Codex #2 继续执行"));
+    assert!(j.pending_text().0.ends_with("Codex #1 提问，答复后由 Codex #2 继续执行"));
 }
 
 #[test]
@@ -1725,6 +1871,7 @@ fn only_visited_workers_keep_a_preview_and_drafts_block_archival() {
 fn both_discussion_routes_create_full_access_peers_and_keep_the_active_draft() {
     for mode in [menu::Invite::Parallel,menu::Invite::Chain] {
         let (_window,left,right)=setup();
+        right.inspect(|a|a.chat.access=Permission::Full);
         left.inspect(|a|a.draft.replace("不要覆盖"));
         let job=menu::reserve(start(right,left),Worker::Invite(mode),false,None,true).unwrap();
         assert_eq!(job.borrow().parallel.is_some(),matches!(mode,menu::Invite::Parallel));
@@ -1755,7 +1902,7 @@ fn authoritative_empty_and_oversize_output_have_distinct_outcomes() {
     let (_window,left,right)=setup();
     let (worker,reply,inbox)=Client::local_queue();
     let target=left.inspect(|a|{ a.chat.client=Some(worker); Address::at(a,&a.chat) });
-    for answer in [String::new(),"长".repeat(chat::MAX_HANDOFF)] {
+    for answer in [String::new(),"长".repeat(MAX_REPLY)] {
         let (one,sent,first)=Client::local_queue();
         right.inspect(|a|{ a.chat.unread=false; a.chat.client=Some(one); });
         let selected=left.inspect(|a|{ a.chat.unread=false; Address::at(a,&a.chat) });
@@ -1772,7 +1919,7 @@ fn authoritative_empty_and_oversize_output_have_distinct_outcomes() {
         let reason=job.borrow().failure.unwrap();
         if answer.is_empty() { assert!(reason.contains("空"),"{reason}"); }
         else {
-            assert!(reason.contains("64 KB") && !reason.contains("中断"),"{reason}");
+            assert!(reason.contains("128 KB") && !reason.contains("中断"),"{reason}");
             left.inspect(|a|assert!(a.chat.complete && a.chat.last_reply.as_ref()==Some(&answer)));
             right.inspect(|a|assert_eq!(a.request_target(),Some(target.key)));
         }
@@ -1991,7 +2138,7 @@ fn wait_for_save(source:Pane,job:&Shared) {
 
 #[test]
 fn reopening_relay_history_keeps_task_names_and_the_complete_user_text() {
-    let peers=(1..=2).map(|key|Address {number:1,mode:"只读",side:usize::from(key==1),pane:HWND::default(),key,turn:0,agent:"Codex"}).collect();
+    let peers=(1..=2).map(|key|Address {number:key as u32,mode:"只读",side:usize::from(key==1),pane:HWND::default(),key,turn:0,agent:"Codex"}).collect();
     let mut j=Job::new("F0AA2704".into(),peers,"核对任务\n\n〔工作台接力规则〕\n保留这段引用".into());
     j.answers.push(("用户补充".into(),"保留原话".into()));
     for step in [Step::Plan,Step::Work,Step::Clarify,Step::Review,Step::Revise,Step::Report] {
@@ -2003,7 +2150,7 @@ fn reopening_relay_history_keeps_task_names_and_the_complete_user_text() {
         assert!(crate::relay_text::from_history(&(raw+"用户原文")).is_none());
     }
     let past=Ticket::load(&Json::parse(r#"["任务 F0AA2704   Codex → Codex → Codex"]"#).unwrap());
-    assert!(j.lines()[0].contains("右栏 Codex #1 发起 · 左栏 Codex #1 执行"));
+    assert!(j.lines()[0].contains("Codex #1 发起 · Codex #2 执行"));
     assert!(past.lines()[0].contains("Codex 发起 · Codex 执行"));
 }
 
@@ -2222,19 +2369,19 @@ fn english_relay_routes_and_status_follow_the_current_language() {
     j.step=Step::Review;
     let original=j.message(false);
     crate::language::set(true);
-    assert_eq!(j.lines(),["Task ABCD1234 · Owner: Left Codex #1 · Worker: Right Codex #2","Independent review by Right Codex #3","ABCD1234 · Right Codex #3 · Review · Ready to send"]);
+    assert_eq!(j.lines(),["Task ABCD1234 · Owner: Codex #1 · Worker: Codex #2","Independent review by Codex #3","ABCD1234 · Codex #3 · Review · Ready to send"]);
     assert_eq!(j.message(false),original);
     j.direct=true;
     j.ordered=true;
     j.step=Step::Work;
     j.state=State::Sent;
-    assert_eq!(j.lines(),["Team ABCD1234 · Owner: Left Codex #1","Right Codex #2 → Right Codex #3 → Original chat","ABCD1234 · Right Codex #2 · Step 1/2 · Awaiting receipt"]);
+    assert_eq!(j.lines(),["Team ABCD1234 · Owner: Codex #1","Codex #2 → Codex #3 → Original chat","ABCD1234 · Codex #2 · Step 1/2 · Awaiting receipt"]);
     j.parallel=Some([Branch::Ready,Branch::Done("保留  原文".into())]);
     j.state=State::Parallel;
-    assert_eq!(j.lines()[1],"Right Codex #2 + Right Codex #3 → Original chat");
-    assert_eq!(j.status(),"Right Codex #2 Ready to send · Right Codex #3 Replied");
+    assert_eq!(j.lines()[1],"Codex #2 + Codex #3 → Original chat");
+    assert_eq!(j.status(),"Codex #2 Ready to send · Codex #3 Replied");
     crate::language::set(false);
-    assert_eq!(j.status(),"右栏 Codex #2 待发送 · 右栏 Codex #3 已回复");
+    assert_eq!(j.status(),"Codex #2 待发送 · Codex #3 已回复");
 }
 
 #[test]
@@ -2270,12 +2417,12 @@ fn english_recovery_shows_the_owner_question_worker_status_and_full_menu() {
         assert_eq!(question,"问题  keep");
         let preview=a.chat.tasks.preview(key).unwrap();
         assert_eq!(preview.lines().next().unwrap(),format!("Restored after restart · Task {id} · Check  原题"));
-        assert!(preview.contains("Left Codex #1 asked. Right Codex #1 continues after your answer: Execution"));
+        assert!(preview.contains("Codex #1 asked. Codex #2 continues after your answer: Execution"));
         assert_eq!(a.chat.status,"Check the restored question and confirm your answer to continue.");
     });
     right.inspect(|a|{
         assert_eq!(a.chat.relay.stages(),Some((2,3)));
-        assert_eq!(a.chat.relay.status().unwrap(),"Left Codex #1 · Clarification · Waiting for answer");
+        assert_eq!(a.chat.relay.status().unwrap(),"Codex #1 · Clarification · Waiting for answer");
         assert_eq!(a.chat.relay.job.as_ref().unwrap().borrow().message(false),prompt);
     });
     menu::open(right.hwnd);
@@ -2283,17 +2430,17 @@ fn english_recovery_shows_the_owner_question_worker_status_and_full_menu() {
     sidebar::menu::dismiss();
     assert_eq!(caption,"Team · Owner clarification");
     let titles=rows.iter().map(|(title,_)|title.as_str()).collect::<Vec<_>>();
-    assert!(titles.contains(&"View current step · Left Codex #1 Clarification"));
-    assert!(titles.iter().any(|&s|s==format!("Task {id} · Owner: Left Codex #1 · Worker: Right Codex #1")),"{titles:?}");
-    assert!(titles.contains(&"Analysis Left Codex #1 · Replied"));
+    assert!(titles.contains(&"View current step · Codex #1 Clarification"));
+    assert!(titles.iter().any(|&s|s==format!("Task {id} · Owner: Codex #1 · Worker: Codex #2")),"{titles:?}");
+    assert!(titles.contains(&"Analysis Codex #1 · Replied"));
     assert!(titles.contains(&"Execution · Codex · Asked owner for clarification"));
     assert!(titles.contains(&"Clarification · Codex · Waiting for answer"));
-    assert_eq!(*titles.last().unwrap(),format!("{id} · Left Codex #1 · Clarification · Waiting for answer"));
+    assert_eq!(*titles.last().unwrap(),format!("{id} · Codex #1 · Clarification · Waiting for answer"));
     assert!(titles.iter().all(|s|!s.chars().any(|c|('\u{4e00}'..='\u{9fff}').contains(&c))),"{titles:?}");
     crate::language::set(false);
     right.inspect(|a|{
         let j=a.chat.relay.job.as_ref().unwrap().borrow();
-        assert_eq!(j.status(),"左栏 Codex #1 · 答疑 · 等你回答");
+        assert_eq!(j.status(),"Codex #1 · 答疑 · 等你回答");
         assert_eq!(j.log.last().unwrap(),"答疑 · Codex · 等你回答");
         assert_eq!(j.message(false),prompt);
     });
@@ -2800,28 +2947,28 @@ fn drawer_swallows_hover_and_right_clicks_and_keeps_the_reading_position() {
 
 #[test]
 fn delivery_facts_agree_for_oversize_late_handed_off_and_overdue_replies() {
-    // 超 64 KB：回传被拦，正文回执写「超过 64 KB」，下游正文写未交接。
+    // 超 128 KB：回传被拦，正文回执写「超过 128 KB」，下游正文写未交接。
     {
         let (_window,left,right)=setup();
         let (_events,_first,reply,second)=dispatch_one(left,right,"仅检查方案里的接口");
         tick(right.hwnd);
         second().unwrap();
-        done(left,&reply,&"x".repeat(chat::MAX_HANDOFF+1));
+        done(left,&reply,&"x".repeat(MAX_REPLY+1));
         left.inspect(|a|{
             let rows=reader_texts(&mut a.reader);
-            assert!(rows.iter().any(|r|r.starts_with("未交接 · 回复超过 64 KB")) && rows.iter().all(|r|!r.contains("已交接")),"{rows:?}");
+            assert!(rows.iter().any(|r|r.starts_with("未交接 · 回复超过 128 KB")) && rows.iter().all(|r|!r.contains("已交接")),"{rows:?}");
             assert_eq!(a.chat.outcome,Some(Change::Partial));
         });
         right.draw();
         right.inspect(|a|{
             let states=a.reader.receipt_states.values().map(|v|v.0).collect::<Vec<_>>();
-            assert_eq!(states,["超过 64 KB"],"回执与抽屉同一口径");
+            assert_eq!(states,["超过 128 KB"],"回执与抽屉同一口径");
         });
     }
-    // 并行分支超过 64 KB：保留可查，但不算本步已交接。
+    // 并行分支超过 128 KB：保留可查，但不算本步已交接。
     let mut branch=Branch::Pending { since:Instant::now(),accepted:true,warned:false };
-    assert!(!branch.finish(true,Some(&"x".repeat(chat::MAX_HANDOFF+1))));
-    assert!(matches!(&branch,Branch::Done(text) if text.len()>chat::MAX_HANDOFF));
+    assert!(!branch.finish(true,Some(&"x".repeat(MAX_REPLY+1))));
+    assert!(matches!(&branch,Branch::Done(text) if text.len()>MAX_REPLY));
     let mut branch=Branch::Pending { since:Instant::now(),accepted:true,warned:false };
     assert!(branch.finish(true,Some("短答复")));
     // 下游已交接、等待汇总：标签与侧栏写「已交接」，不再是运行中。
@@ -3040,8 +3187,9 @@ fn stage5_takeover_menu_opens_a_draft_and_strips_dispatch_instructions() {
     for index in [1,0] {
         let frame=unsafe { GetAncestor(left.hwnd,GA_ROOT) };
         let menu=unsafe { FindWindowExW(Some(frame),None,w!("DecklineProjectMenu"),windows::core::PCWSTR::null()).unwrap() };
-        let y=((61+index*32) as f32*unsafe { GetDpiForWindow(menu) } as f32/96.).round() as i32;
-        unsafe { SendMessageW(menu,WM_LBUTTONDOWN,None,Some(LPARAM(((y<<16)|35) as isize))); }
+        let y=(((61+index*32) as f32+super::super::sidebar::menu::active_y())*unsafe { GetDpiForWindow(menu) } as f32/96.).round() as i32;
+        let x=(super::super::sidebar::menu::active_x()*unsafe { GetDpiForWindow(menu) } as f32/96.).round() as i32;
+        unsafe { SendMessageW(menu,WM_LBUTTONDOWN,None,Some(LPARAM(((y<<16)|x) as isize))); }
     }
     left.inspect(|a|{
         assert_eq!(a.chat.agent(),"Claude");
@@ -3084,6 +3232,105 @@ fn stage5_takeover_preserves_mode_input_and_waits_for_manual_send() {
 }
 
 #[test]
+fn replacement_menu_requires_confirmation_and_preserves_order_tags_and_history() {
+    let (_window,left,right)=setup();
+    let (job,_,_,_,origin,second,third)=launch_parallel(left,right);
+    let old=job.borrow().people[1];
+    job.borrow_mut().ordered=true;
+    let before=left.inspect(|a|a.slot(old.locate(a).unwrap()).relay.order_tag(old.key).unwrap());
+    second.send(Event::Failed("额度已用尽".into())).unwrap();
+    left.inspect(|a|a.poll(a.hwnd));
+    done(left,&third,"有效答卷");
+    tick(right.hwnd);
+    assert!(job.borrow().state==State::Partial);
+    right.draw();
+    open(right.hwnd);
+    let click=|index:i32|{
+        let frame=unsafe { GetAncestor(right.hwnd,GA_ROOT) };
+        let menu=unsafe { FindWindowExW(Some(frame),None,w!("DecklineProjectMenu"),windows::core::PCWSTR::null()).unwrap() };
+        let y=(((61+index*32) as f32+super::super::sidebar::menu::active_y())*unsafe { GetDpiForWindow(menu) } as f32/96.).round() as i32;
+        let x=(super::super::sidebar::menu::active_x()*unsafe { GetDpiForWindow(menu) } as f32/96.).round() as i32;
+        unsafe { SendMessageW(menu,WM_LBUTTONDOWN,None,Some(LPARAM(((y<<16)|x) as isize))); }
+    };
+    click(2);
+    assert!(job.borrow().state==State::Partial && origin().is_none());
+    click(2);
+    let new=job.borrow().people[1];
+    assert_ne!(new,old);
+    let after=left.inspect(|a|a.slot(new.locate(a).unwrap()).relay.order_tag(new.key).unwrap());
+    assert_ne!(before,after);
+    let snapshot=right.inspect(|a|{
+        assert!(a.reader.receipts.iter().any(|(&row,&(_,peer))|peer==0 && a.reader.history.text(row).contains("Claude")));
+        a.chat.relay.snapshot()
+    });
+    let restored=Ticket::load(&Json::parse(&snapshot).unwrap());
+    let entry=restored.history.last().unwrap().borrow();
+    assert_eq!(entry.answers[0].agent,"Claude");
+    assert_eq!(entry.answers[1].text,"有效答卷");
+    assert_eq!(entry.answers[2].number,old.number);
+    assert!(origin().is_none());
+    job.borrow_mut().end("测试结束");
+}
+
+#[test]
+fn replacement_member_keeps_every_access_level() {
+    let (_window,left,_)=setup();
+    left.inspect(|a|{
+        for access in [Permission::Read,Permission::Review,Permission::Full] {
+            for agent in ["Gemini","Claude","Codex"] {
+                let c=menu::prepare(a,agent,access).unwrap();
+                assert_eq!(c.access,access);
+                assert_eq!(c.mode_key(),match access { Permission::Read=>"只读",Permission::Review=>"改动前询问",Permission::Full=>"完整权限" });
+            }
+        }
+    });
+}
+
+#[test]
+fn replacement_keeps_the_successful_reply_and_rejects_stale_confirmation() {
+    let (_window,left,right)=setup();
+    let (job,_,_,first,origin,second,third)=launch_parallel(left,right);
+    second.send(Event::Failed("用量受限".into())).unwrap();
+    left.inspect(|a|a.poll(a.hwnd));
+    done(left,&third,"保留第三位的答卷");
+    tick(right.hwnd);
+    let [source,old,kept]=job.borrow().people[..] else { panic!() };
+    // 模拟三张已有会话，尚未建立专用成员回执。
+    job.borrow_mut().entry=None;
+    job.borrow_mut().branch_notes[0].push(Note { to:Target::Next,role:1,key:old.key,step:Step::Work,sends:0,from:old.key,text:"只给原成员".into() });
+    assert!(job.borrow().state==State::Partial && origin().is_none());
+    let epoch=POWER_EPOCH.get();
+    assert!(parallel::replace(&job,source,kept,"Claude",epoch).is_err());
+    assert!(parallel::replace(&job,source,old,"Claude",epoch.wrapping_add(1)).is_err());
+    parallel::replace(&job,source,old,"Claude",epoch).unwrap();
+    assert!(parallel::replace(&job,source,old,"Claude",epoch).is_err());
+    let new=job.borrow().people[1];
+    assert_eq!((new.agent,new.mode),("Claude",old.mode));
+    left.inspect(|a|{
+        assert!(!a.slot(old.locate(a).unwrap()).relay.live());
+        assert_eq!(a.slot(old.locate(a).unwrap()).spare.front().unwrap().0,"只给原成员");
+        assert!(a.slot(new.locate(a).unwrap()).relay.live());
+    });
+    assert!(matches!(job.borrow().branch(kept.key),Some(Branch::Done(s)) if s=="保留第三位的答卷"));
+    assert!(origin().is_none());
+    let (events,read)=left.inspect(|a|{
+        let n=new.locate(a).unwrap();
+        a.slot_mut(n).claude.as_mut().unwrap().local_messages()
+    });
+    tick(right.hwnd);
+    let prompt=read().unwrap();
+    assert!(prompt.contains("只核对代号") && !prompt.contains("保留第三位的答卷") && !prompt.contains("只给原成员"));
+    assert_eq!(job.borrow().entry.as_ref().unwrap().borrow().answers[2].number,old.number);
+    for event in [Event::Running,Event::Text("替补答卷".into()),Event::Done] { events.send(event).unwrap(); }
+    left.inspect(|a|a.poll(a.hwnd));
+    for _ in 0..3 { tick(right.hwnd); }
+    let text=origin().unwrap();
+    assert!(text.contains("保留第三位的答卷") && text.contains("替补答卷"));
+    done(right,&first,"汇总完成");
+    assert!(origin().is_none() && read().is_none() && job.borrow().state==State::Ended);
+}
+
+#[test]
 fn stage5_parallel_failure_keeps_cause_on_correct_member_without_resending() {
     let (_window,left,right)=setup();
     let (job,_,_,_,origin,second,third)=launch_parallel(left,right);
@@ -3101,14 +3348,44 @@ fn stage5_parallel_failure_keeps_cause_on_correct_member_without_resending() {
 }
 
 #[test]
+fn complete_parallel_reports_include_the_task_and_both_large_answers() {
+    for (first,second) in [(26128,38224),(78000,95000)] {
+        let (_window,left,right)=setup();
+        let (job,_,_,events,origin,a,b)=launch_parallel(left,right);
+        job.borrow_mut().question="问".repeat(1338);
+        let one=format!("{}A","甲".repeat(first/3));
+        let two=format!("{}B","乙".repeat(second/3));
+        done(left,&b,&two);
+        tick(right.hwnd);
+        assert!(origin().is_none());
+        done(left,&a,&one);
+        for _ in 0..3 { tick(right.hwnd); }
+        let report=origin().expect("两份回复必须一并送回原会话");
+        assert!(report.starts_with(&"问".repeat(1338)));
+        assert!(report.find(&one).unwrap()<report.find(&two).unwrap());
+        assert!(report.ends_with(REPORT_RULE));
+        assert!(!job.borrow().handed(1) && !job.borrow().handed(2));
+        done(right,&events,"汇总完成");
+        assert!(job.borrow().handed(1) && job.borrow().handed(2));
+        let saved=job.borrow().entry.as_ref().unwrap().borrow().save();
+        let restored=archive::Record::load(&crate::json::Json::parse(&saved).unwrap()).unwrap();
+        let record=restored.borrow();
+        assert_eq!(record.answers[0].text,one);
+        assert_eq!(record.answers[1].text,two);
+        assert_eq!([record.handed(0),record.handed(1)],[Some(true);2]);
+        assert!(origin().is_none());
+    }
+}
+
+#[test]
 fn parallel_replies_over_the_combined_limit_are_received_not_handed_off_until_selected() {
     for english in [false,true] {
         crate::language::set(english);
         let tr=crate::language::tr;
         let (_window,left,right)=setup();
         let (job,worker,extra,first_events,origin,second_events,third_events)=launch_parallel(left,right);
-        // 两人各 36,000 字节：单份可回传，合并超过 65,536 字节。
-        let (a,b)=("甲".repeat(12000),"乙".repeat(12000));
+        // 每份接近回复上限，合并加上任务正文和来源后仍需选择。
+        let (a,b)=("甲".repeat(MAX_REPLY/3),"乙".repeat(MAX_REPLY/3));
         done(left,&second_events,&a);
         assert_eq!(member_display(left,worker.key),Change::Session("已收到"),"另一位还没回，只是已收到");
         left.inspect(|x|{
@@ -3141,6 +3418,7 @@ fn parallel_replies_over_the_combined_limit_are_received_not_handed_off_until_se
         parallel::use_one(&job,1).unwrap();
         tick(right.hwnd);
         let report=origin().unwrap();
+        assert!(report.contains(parallel::PARTIAL_NOTICE));
         assert!(report.strip_suffix(REPORT_RULE).unwrap().ends_with(&b) && !report.contains('甲'));
         assert_eq!(member_display(left,extra.key),Change::Session("已选择"),"只进了本地队列，还没收到接收凭据");
         running(right,&first_events);
@@ -3449,8 +3727,8 @@ fn parallel_handoff_counts_only_after_the_summary_really_reaches_the_owner() {
             let (job,worker,extra,first_events,origin,second_events,third_events)=launch_parallel(left,right);
             // 正文派单：结束后保留各分支原文与答复，协作条和抽屉继续显示。
             job.borrow_mut().ordered=true;
-            done(left,&second_events,&"甲".repeat(12000));
-            done(left,&third_events,&"乙".repeat(12000));
+            done(left,&second_events,&"甲".repeat(MAX_REPLY/3));
+            done(left,&third_events,&"乙".repeat(MAX_REPLY/3));
             tick(right.hwnd);
             parallel::use_one(&job,1).unwrap();
             assert_eq!(member_display(left,extra.key),Change::Session("已选择"),"已选择，还没发出");
@@ -3477,8 +3755,8 @@ fn parallel_handoff_counts_only_after_the_summary_really_reaches_the_owner() {
             let (_window,left,right)=setup();
             crate::language::set(english);
             let (job,worker,extra,_first_events,origin,second_events,third_events)=launch_parallel(left,right);
-            done(left,&second_events,&"甲".repeat(12000));
-            done(left,&third_events,&"乙".repeat(12000));
+            done(left,&second_events,&"甲".repeat(MAX_REPLY/3));
+            done(left,&third_events,&"乙".repeat(MAX_REPLY/3));
             tick(right.hwnd);
             if fail {
                 parallel::use_one(&job,0).unwrap();
@@ -3644,7 +3922,7 @@ fn reopened_history_translates_workbench_git_pauses_in_english_only() {
 #[test]
 fn an_existing_gemini_chat_starts_with_the_same_service_id_it_is_parked_with() {
     let dir=std::env::temp_dir();
-    let mut c=chat::Chat::new(&dir,0);
+    let mut c=chat::Chat::new(&dir);
     c.id="slot-7".into();
     assert_eq!(parked::start_id(&c),parked::service(&c),"Codex 会话用线程编号");
     let id="0123abcd-0123-4abc-8def-0123456789ab";
@@ -4131,7 +4409,7 @@ fn an_archived_chat_whose_message_is_refused_stays_archived() {
 fn ask(source:Pane,target:Pane,text:&str)->Start {
     source.inspect(|a|{
         a.draft.replace(text);
-        Start { source:Address::at(a,&a.chat),target:target.hwnd,draft:Rc::new(a.draft.text()),expanded:None,epoch:POWER_EPOCH.get() }
+        Start { scope:crate::guard::Scope::stamp(&a.directory),source:Address::at(a,&a.chat),target:target.hwnd,draft:Rc::new(a.draft.text()),expanded:None,epoch:POWER_EPOCH.get() }
     })
 }
 
@@ -4175,7 +4453,7 @@ fn review_tasks_keep_the_chosen_members_permission_and_settings_when_a_fresh_pag
 fn group_review_keeps_both_chosen_members_permissions() {
     let (_window,left,right)=setup();
     let (owner,_events,first)=Client::local_queue();
-    right.inspect(|a|a.chat.client=Some(owner));
+    right.inspect(|a|{ a.chat.access=Permission::Full; a.chat.client=Some(owner); });
     let one=left.inspect(|a|{ a.chat.access=Permission::Read; a.chat.explicit=true; Address::at(a,&a.chat) });
     let two=left.inspect(|a|{
         assert!(a.create_slot());

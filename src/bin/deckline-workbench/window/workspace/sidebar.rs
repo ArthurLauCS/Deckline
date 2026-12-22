@@ -23,6 +23,7 @@ mod feed;
 mod fulltext;
 mod library;
 use feed::{Feed,Tab};
+use crate::profile::Flow;
 pub(super) use feed::Target;
 pub(in crate::window) use feed::{Change,record};
 pub(super) use feed::next_item;
@@ -30,6 +31,8 @@ pub(super) use feed::next_item;
 mod tests;
 #[cfg(test)]
 mod feed_tests;
+#[cfg(test)]
+mod cli_tests;
 #[cfg(test)]
 mod stage1_tests;
 
@@ -159,7 +162,6 @@ enum Action {
     OpenIn(PathBuf,usize),
     Pick,
     AddRoot,
-    Roots,
     Editors,
     Toggle,
     Editor(Editor),
@@ -215,8 +217,54 @@ pub(in crate::window) fn remember_permission(value:Permission) {
     });
 }
 
+/// 新会话沿用上次选的工作方式，没选过就是单人。
+pub(in crate::window) fn flow()->Option<Flow> {
+    access(|b|b.shelf.reserved.get("team_flow").and_then(|s|Flow::parse(s))).flatten()
+}
+
+pub(in crate::window) fn remember_flow(flow:Option<Flow>) {
+    access(|b|{
+        let next=flow.map_or("solo",Flow::key).to_owned();
+        if b.shelf.reserved.get("team_flow")!=Some(&next) { b.shelf.reserved.insert("team_flow".into(),next); b.save_later(); }
+    });
+}
+
+/// 只在团队会话里出现的技能名。
+pub(in crate::window) fn team_skills()->Vec<String> {
+    access(|b|b.shelf.team_skills()).unwrap_or_default()
+}
+
+/// 把一个技能设为团队专用，或放回所有会话。
+pub(in crate::window) fn set_team_skill(name:&str,team:bool) {
+    let Some(name)=crate::profile::skill_name(name) else { return };
+    access(|b|{
+        let mut names=b.shelf.team_skills();
+        if names.contains(&name)==team { return }
+        if team { names.push(name); } else { names.retain(|n|*n!=name); }
+        b.shelf.reserved.insert("team_skills".into(),names.join(","));
+        b.save_later();
+    });
+}
+
 pub(in crate::window) fn branch(dir:&Path)->String {
     access(|b|b.project(dir).map(|(_,tree)|tree.branch.clone())).flatten().unwrap_or_default()
+}
+
+fn build_info(online:bool,bits:u64)->[String;3] {
+    use crate::{language::tr,wire::caps};
+    let stamp=|ms:u64|sessions::local_time(ms/1000).map_or_else(||ms.to_string(),|t|
+        format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond,ms%1000));
+    let ui=caps::current_build();
+    let id=bits>>caps::BUILD_SHIFT;
+    let host=(online && bits&caps::BUILD!=0 && id!=0).then_some(id);
+    let status=match host {
+        Some(id) if id==ui=>tr("构建一致","Matching builds"),
+        Some(_)=>tr("构建不同，请核对版本","Different builds. Check versions."),
+        None if online=>tr("后台未提供构建信息","Host build unknown"),
+        None=>tr("后台未连接","Host offline"),
+    };
+    [format!("{} · {}",tr("工作台构建","Workbench build"),stamp(ui)),
+        format!("{} · {}",tr("后台构建","Host build"),host.map_or_else(||"—".into(),stamp)),status.into()]
 }
 
 // 只允许固定状态进入剪贴板。日志详情、请求文本和 CLI 路径均留在本机。
@@ -224,8 +272,9 @@ fn diagnostic_summary(scale:f32,online:bool,available:[bool;3],recent:Option<Cha
     use crate::language::tr;
     let mut lines=vec![format!("Deckline {} · {} {:.0}%",env!("CARGO_PKG_VERSION"),tr("缩放","Scale"),scale*100.),
         format!("Host · {}",if online { tr("已连接","Connected") } else if crate::bridge::incompatible() { tr("版本不兼容","Incompatible") } else { tr("未连接","Disconnected") })];
+    lines.extend(build_info(online,crate::bridge::caps()));
     let active=DESKS.with_borrow(|ds|ds.iter().flat_map(|d|&d.apps).filter_map(|a|a.try_borrow().ok())
-        .map(|a|std::iter::once(&a.chat).chain(&a.sessions.others).filter(|c|c.busy).count()).sum::<usize>());
+        .map(|a|std::iter::once(&a.chat).chain(&a.sessions.others).filter(|c|c.working()).count()).sum::<usize>());
     lines.push(format!("{} v{} · {} {active}",tr("后台协议","Host protocol"),crate::bridge::protocol(),tr("活跃会话","Active sessions")));
     for (agent,found) in ["Claude","Codex","Gemini"].into_iter().zip(available) {
         lines.push(format!("{agent} CLI · {}",if found { tr("已找到","Found") } else { tr("未找到","Not found") }));
@@ -279,7 +328,7 @@ pub(super) fn install(frame:HWND) -> Result<()> {
         pulse:None,dirty:false,found:Default::default(),labels:HashMap::new(),tree_index:HashMap::new(),
         monitor:monitor::List::default(),usage:Default::default(),heat:heat::Heat::start(hwnd),animation:None,clock:None,frame_pending:false,alert:None,notice_tone:None,
         feed:Feed::default(),chat_input:edit::Edit::new(hwnd,false)?,editing:None,
-        frame,hwnd,search:edit::Edit::new(hwnd,false)?,surface:gfx.surface_at(hwnd,1,1,false)?,gfx,fonts:desk.apps[0].borrow().fonts.clone(),
+        frame,hwnd,search:edit::Edit::new(hwnd,false)?,surface:gfx.pane_surface(hwnd)?,gfx,fonts:desk.apps[0].borrow().fonts.clone(),
         size:(1,1),scale:1.,collapsed:false,before_zen:None,narrow:false,overlay:false,loading:None,watching:None,rescan:false,missing:Default::default(),
         list:Vec::new(),query:String::new(),highlight:0,
         selected:desk.dir.clone(),recent:HashMap::new(),top:0,tree_top:0,notice:String::new(),
@@ -298,6 +347,10 @@ pub(super) fn install(frame:HWND) -> Result<()> {
     bar.label_projects();
     bar.reveal();
     BAR.with_borrow_mut(|b|*b=Some(bar));
+    if let Some(single)=columns() { screens::restore_columns(single); }
+    columns::restore_main_side(access(|b|b.shelf.reserved.get("main_side").is_some_and(|v|v=="right"))==Some(true));
+    // 首屏的会话早于设置建好，读到设置后补上默认的工作方式。
+    for cell in &desk.apps { cell.borrow_mut().chat.flow=chat::initial_flow(); }
     let (theme,large,prose)=access(|b|{
         let value=|k|b.shelf.reserved.get(k).map(String::as_str).unwrap_or_default();
         (Theme::parse(value("theme")),value("font_size")=="large",value("reading_font")!="mono")
@@ -344,6 +397,36 @@ pub(super) fn save_layouts(layouts:[splitter::Layout;3]) {
     access(|b| { b.shelf.layouts=layouts; b.save_later(); });
 }
 
+/// 侧边栏收着，只剩一条窄边。
+pub(super) fn folded()->bool { access(|b|!b.expanded()).unwrap_or(false) }
+
+/// 收起或展开侧边栏。
+pub(super) fn fold() {
+    access(|b|if b.narrow { b.overlay=!b.overlay; } else { b.collapsed=!b.collapsed; });
+    let _=screens::resize();
+    chrome::resize(screens::frame());
+    redraw();
+}
+
+/// 右侧改动栏要不要常开，默认开。
+pub(super) fn review()->bool { access(|b|b.shelf.reserved.get("review").map_or(!cfg!(test),|v|v!="0")).unwrap_or(false) }
+
+pub(super) fn save_review(open:bool) {
+    if review()!=open { access(|b|{ b.shelf.reserved.insert("review".into(),(open as u8).to_string()); b.save_later(); }); }
+}
+
+/// 没存过选择的都从一个窗口、一栏会话开始，以后按用户选的来。
+pub(super) fn columns()->Option<bool> { access(|b|b.shelf.reserved.get("columns").map(|v|v!="2")).flatten() }
+
+pub(super) fn save_columns(single:bool) {
+    access(|b|{ b.shelf.reserved.insert("columns".into(),if single { "1" } else { "2" }.into()); b.save_later(); });
+}
+
+/// 团队分栏时主对话放哪边。
+pub(super) fn save_main_side(right:bool) {
+    access(|b|{ b.shelf.reserved.insert("main_side".into(),if right { "right" } else { "left" }.into()); b.save_later(); });
+}
+
 pub(super) fn save_dock(dock:screens::Dock) {
     access(|b|if b.shelf.dock!=dock { b.shelf.dock=dock; b.save_later(); });
 }
@@ -362,8 +445,11 @@ pub(super) fn toggle_motion() {
     progress();
 }
 
+/// 会话区至少要这么宽。
+fn chats_width()->f32 { if splitter::paired() { 912. } else { 456. } }
+
 fn max_width(width:f32) -> f32 {
-    let room=match screens::mode() { screens::Mode::Chats=>456.,screens::Mode::Overview=>WIDTH,_=>912. };
+    let room=if screens::mode()==screens::Mode::Overview { WIDTH } else { chats_width() };
     (width-room).clamp(WIDTH,if screens::mode()==screens::Mode::Overview { 960. } else { 540. })
 }
 
@@ -414,12 +500,38 @@ pub(super) fn shutdown() {
     desktop::close();
     monitor::close();
     if let Some(mut bar)=BAR.with_borrow_mut(Option::take) { bar.usage.close(); bar.flush(); }
+    view::icons::release();
+}
+
+pub(super) fn revive(gfx:&Rc<Gfx>,fonts:&Rc<Fonts>)->Result<()> {
+    desktop::close();
+    monitor::close();
+    open_with::close();
+    view::icons::release();
+    access(|b|{
+        gfx.adopt(&mut b.gfx,&mut b.surface,b.hwnd)?;
+        b.fonts=fonts.clone();
+        b.size=(1,1);
+        Ok(())
+    }).unwrap_or(Ok(()))
 }
 
 pub(in crate::window) fn main_frame()->HWND { access(|b|b.frame).unwrap_or_default() }
 
+pub(in crate::window) fn visited(key:u64,request:Option<u64>) {
+    access(|b|{
+        b.feed.notices.visit(key,request);
+        b.feed.notices.schedule(b.hwnd);
+    });
+}
+
+pub(super) fn taskbar_ready() { desktop::update(true); }
+
 pub(super) fn redraw() {
-    access(|b|unsafe { let _=InvalidateRect(Some(b.hwnd),None,false); });
+    access(|b|unsafe {
+        b.feed.notices.schedule(b.hwnd);
+        let _=InvalidateRect(Some(b.hwnd),None,false);
+    });
 }
 
 pub(in crate::window) fn seen(key:u64) {
@@ -454,7 +566,7 @@ pub(super) fn position(frame:HWND,width:i32,height:i32) -> Result<i32> {
     }
     let Some((hwnd,shown,offset))=access(|b| {
         b.scale=scale;
-        let needed=if zen { 640. } else if screens::mode()==screens::Mode::Chats { 456. } else { 912. };
+        let needed=if zen { 640. } else { chats_width() };
         b.narrow=(width as f32)<(WIDTH+needed)*scale;
         if !b.narrow { b.overlay=false; }
         let shown=if b.expanded() {
@@ -491,7 +603,7 @@ fn recoverable(desk:&Desk)->bool {
         if !a.files.empty() || unsafe { GetWindowTextLengthW(a.draft.hwnd)>0 } { return true }
         std::iter::once(&a.chat).chain(&a.sessions.others).any(|c|
             a.has_unsent(c) || a.btw_running(c) || c.queued() || c.reviews.pending()
-            || c.tasks.pending().is_some() || c.busy || c.loading || c.agents>0 || c.relay.live() || c.relay.needs_decision(c.key))
+            || c.tasks.pending().is_some() || c.busy || c.loading || c.terminal.is_some() || c.agents>0 || c.relay.live() || c.relay.needs_decision(c.key))
     })
 }
 
@@ -504,9 +616,9 @@ fn opened()->Vec<Project> {
 impl Sidebar {
     fn wants_animation(&self,foreground:bool)->bool {
         let monitoring=monitor::window().is_some();
-        if !motion::enabled() || !self.expanded() && !monitoring { return false }
-        // 未读仍有静态绿框。前台、进度窗或新提醒可见时才需要流动描边，运行中的任务继续刷新。
-        let animate_unread=foreground || monitoring || self.alert.is_some();
+        if !motion::enabled() { return false }
+        // 运行中的任务一直动，收成窄边条也一样。未读仍有静态绿框，前台、进度窗或新提醒可见时才需要流动描边。
+        let animate_unread=(self.expanded() || monitoring) && (foreground || monitoring || self.alert.is_some());
         DESKS.with_borrow(|ds|ds.iter().flat_map(|d|&d.apps).any(|a|a.try_borrow().is_ok_and(|app|{
             let [_,unread,busy]=activity(&app);
             busy>0 || animate_unread && unread>0
@@ -930,6 +1042,24 @@ impl Sidebar {
         area(h-58.,50.)
     }
 
+    fn confirmation(&self)->Option<Target> {
+        let items=self.items(false);
+        let waiting=&items[..items.partition_point(|r|r.kind.priority()==0)];
+        if waiting.is_empty() { return None }
+        let next=waiting.iter().position(|r|Some(r.target)==self.feed.last).map_or(0,|n|(n+1)%waiting.len());
+        Some(waiting[next].target)
+    }
+
+    fn footer_at(&self,x:f32,y:f32)->Option<Action> {
+        if !self.expanded() {
+            let h=self.size.1 as f32/self.scale;
+            return (h-58. ..h-8.).contains(&y).then_some(Action::Quota)
+        }
+        let top=self.layout().buttons;
+        if !(top..top+29.).contains(&y) { return None }
+        self.footer().into_iter().find(|&(l,w,_,_)|(l..l+w).contains(&x)).map(|v|v.3)
+    }
+
     fn click(&mut self,x:f32,y:f32) -> Option<Action> {
         let h=self.size.1 as f32/self.scale;
         let pw=self.project_width();
@@ -941,7 +1071,7 @@ impl Sidebar {
                     return Some(Action::Visit(row.assist.unwrap_or(row.target)))
                 }
             }
-            return Some(if (h-58. ..h-8.).contains(&y) { Action::Quota } else { Action::Toggle })
+            return self.footer_at(x,y).or(Some(Action::Toggle))
         }
         if x<pw && (h-78. ..h-49.).contains(&y) && self.undo.is_some() {
             return (x>=pw-73.).then_some(Action::Organize(Command::Undo))
@@ -977,9 +1107,7 @@ impl Sidebar {
         if (87. ..TOP).contains(&y) && self.query.is_empty() && self.shelf.deck.groups().next().is_some() && (74. ..self.columns().0).contains(&x) {
             return Some(Action::Organize(Command::FoldAll))
         }
-        if (self.layout().buttons..self.layout().buttons+29.).contains(&y) {
-            return self.footer().into_iter().find(|&(l,w,_,_)|(l..l+w).contains(&x)).map(|(_,_,_,action)|action)
-        }
+        if let Some(action)=self.footer_at(x,y) { return Some(action) }
         if (TOP ..self.project_end()).contains(&y) {
             let row=self.row_at(x,y)?;
             if x>=pw-34. { return Some(Action::Options(self.shelf.identity(row),(x,y))) }
@@ -996,6 +1124,8 @@ impl Sidebar {
             return Some(Action::Open(self.chosen_tree(index)?.dir.clone()))
         }
         if self.feed.back.is_some() && (h-76. ..h-49.).contains(&y) && control>=163. { return Some(Action::Back) }
+        if (h-77. ..h-48.).contains(&y) && self.notice.is_empty() && self.naming.is_none() && self.undo.is_none()
+            && let Some(t)=self.confirmation() { return Some(Action::Visit(t)) }
         if (h-76. ..h-49.).contains(&y) && self.notice.is_empty() && self.naming.is_none() && self.tab()!=Tab::Inbox && !self.docked() && let Some((target,..))=&self.alert { return Some(Action::Visit(*target)) }
         if self.overview() { return None }
         self.list_click(x,y)
@@ -1315,7 +1445,7 @@ fn run_action(action:Action) {
                 b.refresh();
             });
         }
-        Action::Roots=>{ let _=menu::roots(); }
+
         Action::Editors=>{ let _=menu::editors(); }
         Action::DefaultEditor(editor)=>{
             if access(|b|{
@@ -1342,10 +1472,7 @@ fn run_action(action:Action) {
         }
         Action::Open(dir)=>open_in(dir,None),
         Action::OpenIn(dir,i)=>open_in(dir,Some(i)),
-        Action::Toggle=>{
-            access(|b|if b.narrow { b.overlay=!b.overlay; } else { b.collapsed=!b.collapsed; });
-            let _=screens::resize();
-        }
+        Action::Toggle=>fold(),
         Action::Diagnostics=>{
             use crate::language::tr;
             let recent=access(|b|b.feed.log.iter().find(|r|r.kind.priority()==1).map(|r|r.kind)).flatten();
@@ -1426,7 +1553,9 @@ pub(super) fn key_down(msg:&MSG,ctrl:bool) -> bool {
     true
 }
 
-extern "system" fn side_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM) -> LRESULT {
+extern "system" fn side_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT { shield(hwnd,msg,wp,lp,side_event) }
+
+fn side_event(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM) -> LRESULT {
     unsafe {
         // 拖动结束后再替换列表，避免拖动中的索引指向另一项目。
         if msg==WM_CAPTURECHANGED && access(|b|b.loading.is_some())==Some(true) {
@@ -1439,7 +1568,7 @@ extern "system" fn side_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM) -> LRESULT {
             WM_PAINT=>{
                 let mut ps=PAINTSTRUCT::default();
                 BeginPaint(hwnd,&mut ps);
-                access(|b| { let _=b.draw(); });
+                if access(|b|b.draw().is_err())==Some(true) { revive::request(); }
                 let _=EndPaint(hwnd,&ps);
             }
             WM_SIZE=>{
@@ -1491,6 +1620,7 @@ extern "system" fn side_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM) -> LRESULT {
                 redraw();
             }
             WM_COMMAND if matches!(wp.0>>16,0x100|0x200)=>redraw(),
+            desktop::UPDATE=>desktop::update(false),
             heat::READY=>{ access(|b|b.heat.receive()); redraw(); }
             usage::READY=>{
                 access(|b|b.usage.receive());

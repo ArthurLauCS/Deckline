@@ -236,7 +236,6 @@ impl Panel {
         }
         self.column=self.column.min(self.max_column());
         let source=if self.source.is_some() { crate::language::tr("任务改动","Task diff") } else { crate::language::tr("工作区改动","Workspace") };
-        let side=if self.side==0 { crate::language::tr("左栏","Left") } else { crate::language::tr("右栏","Right") };
         let zen=self.zen();
         let split=self.is_split();
         let left=self.code_x();
@@ -248,7 +247,7 @@ impl Panel {
         if let Some([x,y,width,_])=self.source_button() {
             let n=self.visible_files();
             let source=if width>=145. { source } else if self.source.is_some() { tr("任务","Task") } else { tr("工作区","Worktree") };
-            let title=if width>=208. { format!("⇄ {source} · {side} · {n}") } else { format!("⇄ {source} · {n}") };
+            let title=if width>=208. { format!("⇄ {source} · {}{n}",screens::seat(self.side," · ")) } else { format!("⇄ {source} · {n}") };
             p.label(x,y+5.,width,&title,&f.project,PAL.link);
         }
         if let Some(([x,y,width,height],keys,counter))=&find {
@@ -281,7 +280,7 @@ impl Panel {
             let label=match tool {
                 Tree=>if self.flat { tr("树形","Tree") } else { tr("平铺","Flat") },
                 Unified=>tr("统一","Unified"),Split=>tr("并排","Split"),
-                Zen=>if zen { tr("退出禅模式","Exit Zen") } else { tr("禅模式","Zen") },
+                Zen=>if zen { tr("退出全屏","Exit full") } else { tr("全屏看","Full view") },
                 Refresh=>tr("刷新","Sync"),Close=>tr("关闭","Close"),_=>"›",
             };
             p.paragraph(rect(x,y,width,height),label,&f.caption,if selected { PAL.text } else { PAL.muted });
@@ -450,7 +449,9 @@ impl Panel {
         p.field(left+6.,bottom+30.,w-left-18.,64.,unsafe { GetFocus()==self.edit.hwnd });
         let editing=unsafe { GetWindowTextLengthW(self.edit.hwnd) }>0;
         let count=self.notes.len()+usize::from(editing && self.editing.is_none());
-        let all=format!("{} ({count})",tr("全部入草稿","Draft all"));
+        // 会话正开着 CLI 时评论进 CLI 的输入框，按钮上写明去处。
+        let cli=with_app(self.parent,|a|a.chat.key==self.key && a.cli_visible())==Some(true);
+        let all=format!("{} ({count})",if cli { tr("全部放进 CLI","Send to CLI") } else { tr("全部入草稿","Draft all") });
         for (i,[x,y,width,height]) in self.buttons().into_iter().enumerate() {
             let main=i==1 && count>0;
             if main { p.round(x,y,width,height,5.,PAL.accent); }

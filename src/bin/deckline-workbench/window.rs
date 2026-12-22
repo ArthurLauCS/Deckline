@@ -68,6 +68,9 @@ const RELAY_MENU:u32=WM_APP+13;
 const RECEIPT:u32=WM_APP+87;
 const SKILLS:u32=WM_APP+14;
 const COMMAND_KEY:u32=WM_APP+15;
+const PERMISSIONS:u32=WM_APP+175;
+/// 打开单人和团队的选择菜单。
+const TEAM:u32=WM_APP+176;
 const CHANGES:u32=WM_APP+16;
 const COPY_DRAFT:u32=WM_APP+17;
 /// 原生多行输入框被鼠标按下（不论是否已有焦点）。父窗口据此收起覆盖式抽屉，输入框照常定位光标。
@@ -75,6 +78,7 @@ pub(super) const EDIT_PRESS:u32=WM_APP+18;
 /// BTW 输入框按 Enter：只发给 BTW 的只读通道，与主输入框的 SUBMIT 分开。
 const BTW_SUBMIT:u32=WM_APP+19;
 const HEADER_INFO:usize=20;
+const PRIME_MODELS:usize=184;
 const PULSE:usize=87;
 const NEW_NOTICE:u32=WM_APP+93;
 mod commands;
@@ -125,6 +129,10 @@ mod chat;
 mod sessions;
 mod tasks;
 mod meter;
+mod updates;
+mod terminal;
+mod team;
+mod health;
 mod resources;
 mod workspace;
 pub use workspace::run;
@@ -139,6 +147,9 @@ struct ComposerState {
     session:u64,turn:u64,live:bool,menu:bool,running:bool,stopping:bool,queued:bool,swap:bool,
     question:Option<u64>,pending:bool,relay:bool,top:f32,
 }
+
+#[derive(Clone,Copy)]
+enum Seek { Chat, Inputs, Panel, Question(u64,usize) }
 
 struct App {
     card_stamp:std::cell::Cell<Option<workspace::relay::Stamp>>,
@@ -193,7 +204,7 @@ struct App {
     link_press:Option<links::Press>,
     link_tip:Option<links::Item>,
     closing_panel:Option<(meter::Tab,usize,u64)>,
-    seeking: bool,
+    seeking: Option<Seek>,
     loading: Option<Receiver<std::result::Result<(History,String),String>>>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     details: Option<Receiver<std::result::Result<Detail,String>>>,
@@ -204,6 +215,17 @@ impl App {
     fn device() -> Result<Rc<Gfx>> {
         let d2d = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
         Ok(Rc::new(Gfx::new(&d2d)?))
+    }
+
+    /// 换到新的绘图设备。图片和整帧缓存属于旧设备，下次绘制时再解码。
+    fn revive(&mut self,gfx:&Rc<Gfx>,fonts:&Rc<Fonts>)->Result<()> {
+        gfx.adopt(&mut self.gfx,&mut self.surface,self.hwnd)?;
+        self.fonts=fonts.clone();
+        (self.size,self.buffer_width)=((1,1),1);
+        self.pulse=Default::default();
+        self.reader.release_images();
+        self.files.release_images();
+        Ok(())
     }
 
     #[cfg(test)]
@@ -219,7 +241,7 @@ impl App {
     }
 
     fn pane(hwnd:HWND,side:usize,gfx:Rc<Gfx>,fonts:Rc<Fonts>,directory:PathBuf) -> Result<Self> {
-        let surface = gfx.surface_at(hwnd, 1, 1, false)?;
+        let surface = gfx.pane_surface(hwnd)?;
         let draft=edit::Edit::new(hwnd,true)?;
         attachments::clipboard::hook(hwnd,draft.hwnd)?;
         // 草稿框的占位提示由 clipboard::hook 绘制，它会避开输入法组字。
@@ -232,14 +254,31 @@ impl App {
         Ok(Self {
             commands:Default::default(),motion:Default::default(),painted:None,shown_request:Default::default(),work_shown:Default::default(),pulse:Default::default(),starter_compact:Default::default(),card_stamp:Default::default(),bar_cache:Default::default(),drawer:None,
             btw:Default::default(),btw_edit,btw_bound:0,btw_focus:false,
-            chat:chat::Chat::new(&directory,side),git:crate::projects::repository(&directory),space:directory.clone(),directory,sessions:Default::default(),
+            chat:chat::Chat::new(&directory),git:crate::projects::repository(&directory),space:directory.clone(),directory,sessions:Default::default(),
             hwnd, side, gfx, surface, fonts, size: (1,1), buffer_width:1, scale: 1.,
             reader:Reader::new(History::default()),name:String::new(),info:String::new(),header_info:None,
             search, draft, files:Default::default(), replay: None, follow: false,
             answer,
             drop_hover:false,selecting:false,nav_drag:false,link_press:None,link_tip:None,closing_panel:None,
-            seeking:false,loading:None,details:None,reopening:None,cancel:Default::default(),
+            seeking:None,loading:None,details:None,reopening:None,cancel:Default::default(),
         })
+    }
+
+    // 鼠标抬起、系统取消和切换页面都要收尾。失去捕获后不释放其他窗口新接手的拖动。
+    fn end_drag(&mut self,lost:bool)->bool {
+        self.motion.release();
+        let active=self.selecting || self.nav_drag || self.seeking.is_some() || self.chat.meter.dragging();
+        if !active { return false }
+        self.link_press=None;
+        self.nav_drag=false;
+        self.seeking=None;
+        self.chat.meter.release();
+        if std::mem::take(&mut self.selecting) {
+            if let Some(r)=self.reading() { r.release_selection(); }
+            unsafe { let _=KillTimer(Some(self.hwnd),93); }
+        }
+        unsafe { if !lost && GetCapture()==self.hwnd { let _=ReleaseCapture(); } }
+        true
     }
 
     fn reading(&mut self) -> Option<&mut Reader> {
@@ -277,12 +316,11 @@ impl App {
             Ok((h, name)) => {
                 self.name = name;
                 self.info.clear();
+                self.end_drag(false);
                 self.reader = Reader::new(h);
                 self.details = None;
                 self.search.clear();
                 self.replay = None;
-                self.selecting = false;
-                self.seeking = false;
             }
             Err(e) => self.info = e,
         }
@@ -345,7 +383,7 @@ impl App {
     }
 
     fn shows_reply(&self)->bool {
-        self.chat.active && !self.chat.cold && !self.chat.loading && !self.chat.menu && !self.chat.meter.open()
+        self.chat.active && !self.chat.shows_cli() && !self.chat.cold && !self.chat.loading && !self.chat.menu && !self.chat.meter.open()
             && !self.chat.tasks.open() && !self.files.open() && !self.reader.overlay_open()
     }
 
@@ -370,7 +408,8 @@ impl App {
         // 先定位到第一条未读，不把末屏当作看过。
         if self.shows_reply() && self.skipped_unread() { self.revisit(); return false }
         let start=self.chat.unread_from.is_some_and(|r|r<self.reader.history.rows.len());
-        if !self.chat.unread || !self.shows_reply() || start && !self.reader.sees_end() { return false }
+        // CLI 画面停在最新处，看到就算读过。
+        if !self.chat.unread || !self.cli_visible() && (!self.shows_reply() || start && !self.reader.sees_end()) { return false }
         self.chat.unread=false;
         self.chat.unread_seen=false;
         workspace::seen(self.chat.key);
@@ -448,7 +487,11 @@ impl App {
         workspace::relay::release_archived(self);
         self.prime_settings();
         // 阶段 1 规则 7：只有真实在看（前台、正文可见）时才记录读到哪一行；视口到了新内容才算已读。未读分割线随会话画出。
-        if self.shows_reply() && workspace::reading(hwnd,&self.chat) && !self.chat.replaying && self.chat.pending_unread.is_none() {
+        let reading=self.shows_reply() && workspace::reading(hwnd,&self.chat) && !self.chat.replaying && self.chat.pending_unread.is_none();
+        let scrolling=self.reader.scrolling();
+        if self.cli_visible() && workspace::reading(hwnd,&self.chat) { self.acknowledge(); }
+        // 滚动事件刚改变位置，可见行还是上一帧的。等排版完成后再判断未读。
+        if reading && !scrolling {
             self.acknowledge();
             self.note_seen();
         }
@@ -471,21 +514,40 @@ impl App {
         self.size=size;
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(1) as f32;
         self.scale = dpi/96.;
-        let (w,h) = (size.0 as f32/self.scale,size.1 as f32/self.scale);
+        let (w,h)=(size.0 as f32/self.scale,size.1 as f32/self.scale);
+        if self.board() || self.cli_visible() {
+            let focus=unsafe { GetFocus() };
+            for e in [&mut self.draft,&mut self.answer] { e.hide(); }
+            if [self.draft.hwnd,self.answer.hwnd].contains(&focus) { unsafe { let _=SetFocus(Some(hwnd)); } }
+            self.place_header(w,dpi as u32)?;
+            self.place_btw(dpi as u32,None)?;
+            self.pulse=Default::default();
+            self.gfx.bind(&swap,dpi)?;
+            let (gfx,fonts)=(self.gfx.clone(),self.fonts.clone());
+            unsafe { gfx.dc.BeginDraw(); gfx.dc.Clear(Some(&color(PAL.bg))); }
+            let p=Paint { gfx:&gfx,fonts:&fonts,press:self.motion.depth() };
+            let result=if self.board() { self.draw_board(&p,w,h); Ok(()) } else { self.draw_cli(&p,w,h) };
+            self.toolbar(&p,w);
+            if self.board() { self.motion.paint_hover(&p); }
+            if !self.draw_header_info(&p,w) { if self.board() { self.control_tip(&p,w,h); } self.tab_tip(&p,w); }
+            workspace::drag::draw(&p,self,w,h);
+            unsafe { gfx.dc.EndDraw(None,None)?; }
+            result?;
+            return gfx.present(&swap)
+        }
         self.reader.nav_preference=workspace::questions(self.side).or(self.reader.nav_preference);
         let left=self.input_left(w);
         self.place_header(w,dpi as u32)?;
         // 集中确认条展开时正文让出同样高度，说明与按钮不压在正文上。
         self.reader.header=self.header_height()+self.pending_height();
-        if self.chat.active && !self.chat.menu && !self.chat.stopping && !self.files.open() && !self.chat.meter.open() {
-            if !commands::composing(self.draft.hwnd) && !commands::composing(unsafe { GetFocus() }) {
-                self.chat.tasks.present_question(&self.answer);
-            }
+        if self.chat.active && !self.chat.menu && !self.chat.stopping && !self.files.open() && !self.chat.meter.open()
+            && !commands::composing(self.draft.hwnd) && !commands::composing(unsafe { GetFocus() }) {
+            self.chat.tasks.present_question(&self.answer);
         }
         let strip=self.file_bar();
         let bar=self.task_bar()+strip;
         let composer=self.composer(h);
-        let question=self.chat.tasks.question_height(h);
+        let question=self.chat.tasks.fit_question(&self.fonts,w,h)?;
         let answering=self.chat.tasks.answering();
         let input=self.input_layout(w,h-composer-FOOT);
         if answering {
@@ -501,8 +563,9 @@ impl App {
         let dc = &gfx.dc;
         let reveal=if self.chat.meter.open() { 0. } else { self.motion.page_offset() };
         // 规则 22：脉冲触发的这一帧只重画会动的位置，其余沿用上一帧。
-        let dirty=self.pulse.take(size,self.buffer_width,self.scale,dragging || reveal>0.);
-        let partial=match &dirty { Some((clip,_))=>gfx.begin_dirty(&self.pulse.frame,clip)?, None=>false };
+        let mut dirty=self.pulse.take(size,self.buffer_width,self.scale,dragging || reveal>0.);
+        let batch=if dirty.is_some() { gfx.begin_dirty(&self.pulse.frame)? } else { None };
+        let partial=batch.is_some();
         if !partial { unsafe { dc.BeginDraw(); dc.Clear(Some(&color(PAL.bg))); } }
         let p = Paint { gfx:&gfx,fonts:&fonts,press:self.motion.depth() };
         if partial { p.fill(0.,0.,w,h,PAL.bg); }
@@ -524,8 +587,8 @@ impl App {
             reader.draw_rows(&p,w,h-composer-bar)
         } else if question>0. {
             self.reader.single=single_column(self.hwnd);
-            self.reader.draw(&p,w,h-composer-bar-question)?;
-            self.chat.tasks.draw_question(&p,w,h-composer-bar-FOOT-question,question)
+            self.reader.draw(&p,w,h-composer-bar-question)
+                .and_then(|_|self.chat.tasks.draw_question(&p,w,h-composer-bar-FOOT-question,question))
         } else if let Some(bounds)=self.starter(w,h) {
             self.draw_starter(&p,bounds);
             Ok(())
@@ -559,21 +622,33 @@ impl App {
             unsafe { dc.SetTransform(&windows_numerics::Matrix3x2::identity()); }
             p.veil(0.,self.header_height(),w,h-self.header_height()-composer-FOOT,0.,PAL.bg,0.62*reveal);
         }
-        if result.is_ok() && !self.files.open() && !self.chat.menu && !self.chat.tasks.open() && !self.chat.meter.open() { self.follow = self.reader.following(); }
+        if result.is_ok() && !self.files.open() && !self.chat.menu && (!self.chat.tasks.open() || self.chat.tasks.inline()) && !self.chat.meter.open() {
+            self.follow=self.reader.following();
+            if reading && scrolling {
+                self.note_seen();
+                // 手动滚到最新内容与按 End 相同。生成期间下次离开应从新的阅读位置记录未读。
+                if self.follow && self.unread_start().is_some() {
+                    if self.chat.busy { self.chat.unread_from=None; self.chat.unread_seen=false; }
+                    else { self.chat.unread_seen=true; }
+                }
+                self.acknowledge();
+            }
+        }
         let f = &fonts;
         let focus=unsafe { GetFocus() };
         let live=self.chat.active;
         let pending=if self.chat.stopping { None } else { self.chat.tasks.pending() };
         let searching=focus==self.search.hwnd;
         self.toolbar(&p,w);
-        if let Some(frame)=self.drawer_frame(w,h-composer-FOOT-bar-self.feedback_height()) {
-            let hover=self.motion.hovered();
-            if let Some(d)=&mut self.drawer {
-                d.draw(&p,&frame,hover)?;
+        // 即使抽屉排版或原生输入框定位失败，也要结束这一帧并恢复绘制目标。
+        let result=result.and_then(|_|{
+            let frame=self.drawer_frame(w,h-composer-FOOT-bar-self.feedback_height());
+            if let Some(view)=&frame && let Some(d)=&mut self.drawer {
+                d.draw(&p,view,self.motion.hovered())?;
                 if d.sliding() { self.motion.start(hwnd); }
             }
-            self.place_btw(dpi as u32,Some(frame))?;
-        } else { self.place_btw(dpi as u32,None)?; }
+            self.place_btw(dpi as u32,frame)
+        });
         self.draw_pending(&p,w);
         let y = h-composer-FOOT;
         if self.feedback_height()>0. {
@@ -626,7 +701,8 @@ impl App {
         } else if !live && !self.info.is_empty() && w<900. {
             p.line(16.,h-28.,w-32.,&self.info,&f.single,PAL.text);
         } else if live {
-            self.meter_footer(&p,w,h,&tip,color,"");
+            let tip=self.chat.terminal.as_ref().and_then(|t|t.note()).unwrap_or(&tip);
+            self.meter_footer(&p,w,h,tip,color);
             // 规则 22：运行中底栏的计时按秒变化，记为会动的位置，跨秒时只重画这一条。
             if self.chat.busy { areas.push([0.,h-FOOT,w,FOOT]); }
         } else if w<590. {
@@ -656,22 +732,19 @@ impl App {
             self.control_tip(&p,w,h);
             self.tab_tip(&p,w);
         }
-        if self.side==1 && workspace::splitter::paired() {
-            let dragging=workspace::splitter::active(workspace::splitter::Handle::Middle);
-            p.fill(0.,0.,if dragging { 2. } else { 1. },h,if dragging { PAL.link } else { PAL.line });
-            p.fill(1.,h*0.5-22.,2.,44.,if dragging { PAL.link } else { PAL.track });
-        }
-        if partial { unsafe { dc.PopLayer(); } }
-        let ended=unsafe { dc.EndDraw(None,None) };
-        if ended.is_err() || result.is_err() || !self.keeps_frame() { self.pulse.frame=None; }
+        workspace::drag::draw(&p,self,w,h);
+        let ended=if let (Some(batch),Some((clip,_)))=(batch,&dirty) { gfx.end_dirty(batch,clip) }
+            else { unsafe { dc.EndDraw(None,None) } };
+        let keep=ended.is_ok() && result.is_ok() && self.keeps_frame();
+        if !keep { self.pulse.frame=None; }
         ended?;
         result?;
-        if self.pulse.frame.is_some() || self.keeps_frame() { self.gfx.keep_frame(&mut self.pulse.frame)?; }
+        if keep { self.gfx.keep_frame(&mut self.pulse.frame)?; }
         areas.extend(self.reader.live.iter().copied());
         // 第一块是标签行，只随动效相位变化；其余位置都带按秒变化的文字。
         self.pulse.seconds=areas[1..].to_vec();
         self.pulse.areas=areas;
-        match &dirty { Some((_,rects)) if partial=>self.gfx.present_dirty(&swap,rects)?, _=>self.gfx.present(&swap)? }
+        match &mut dirty { Some((_,rects)) if partial=>self.gfx.present_dirty(&swap,rects)?, _=>self.gfx.present(&swap)? }
         self.painted=Some(self.controls_state(y));
         Ok(())
     }
@@ -720,7 +793,7 @@ impl App {
             if let Some(hit)=[[l,42.,32.,24.],[r-32.,42.,32.,24.]].into_iter().find(contains) { return Some(hit) }
         }
         if self.chat.active && !self.chat.menu && y>=h-FOOT {
-            return [[12.,h-28.,meter::model_end(w)-12.,24.],[w-meter::usage_width(w),h-28.,meter::usage_width(w)-12.,24.],
+            return [[12.,h-28.,meter::model_end(w)-12.,24.],[w-meter::usage_width(w),h-28.,meter::usage_width(w)-12.,24.],toolbar::access_area(w,h),team::area(w,h),
                 [meter::model_end(w),h-FOOT,w-meter::usage_width(w)-meter::model_end(w),FOOT]].into_iter().find(contains)
         }
         if self.chat.meter.open() { return self.meter_control(w,h,x,y) }
@@ -759,6 +832,7 @@ impl App {
         let y = ((lp.0 >> 16) as i16) as f32/self.scale;
         let (w,h) = (self.size.0 as f32/self.scale,self.size.1 as f32/self.scale);
         let composer=self.composer(h);
+        let question_top=h-FOOT-composer-self.file_bar()-self.task_bar()-self.chat.tasks.question_height();
         let ctrl = || unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
         if matches!(msg,WM_MOUSEWHEEL|WM_KEYDOWN|WM_SIZE|WM_KILLFOCUS|0x02a3) { self.link_tip=None; }
         if matches!(msg,WM_LBUTTONDOWN|WM_CAPTURECHANGED|WM_CANCELMODE|WM_MOUSEWHEEL|WM_SIZE) { self.link_press=None; }
@@ -821,7 +895,7 @@ impl App {
                 self.sessions.confirm=None;
                 return true
             }
-            commands::READY=>self.found_files(),
+            commands::READY=>{ self.found_files(); self.natives_ready(); }
             ATTACHED => self.poll_files(),
             CLAUDE_HISTORY=>self.saved_ready(),
             REOPENED=>self.reopened(),
@@ -850,6 +924,7 @@ impl App {
             SUBMIT if self.commands_visible()=>self.command_key(13),
             // 顺便问草稿只发往 BTW，与主任务当前的审批、排队或停止状态无关。
             SUBMIT if self.chat.active && !self.chat.menu && self.chat.compose.btw=>self.send_btw_draft(),
+            SUBMIT if self.local_query()=>{}
             SUBMIT if self.compose_on()=>self.send_compose(),
             SUBMIT if self.chat.active && self.chat.busy=>self.send_busy(false),
             SUBMIT if !self.chat.active && self.replay.is_some() => {
@@ -877,6 +952,7 @@ impl App {
             WM_COMMAND if lp.0==self.draft.hwnd.0 as isize && wp.0>>16==0x300 => {
                 if self.chat.active && !self.chat.temporary { workspace::restore::changed(); }
                 self.sync_draft_badge();
+                self.chat.send_later=None;
                 return self.command_changed()
             }
             WM_COMMAND if lp.0==self.answer.hwnd.0 as isize && wp.0>>16==0x300 => {
@@ -884,6 +960,12 @@ impl App {
                 let changed=self.chat.tasks.edit_changed() || !self.info.is_empty();
                 self.info.clear();
                 return changed
+            }
+            WM_TIMER if wp.0==PRIME_MODELS=>{
+                unsafe { let _=KillTimer(Some(hwnd),PRIME_MODELS); }
+                if !self.chat.meter.waiting { return false }
+                self.prime_settings();
+                return !self.chat.meter.waiting
             }
             WM_TIMER if wp.0==HEADER_INFO => {
                 unsafe { let _=KillTimer(Some(hwnd),HEADER_INFO); }
@@ -971,7 +1053,7 @@ impl App {
                     self.scroll_sessions(h,(-ticks*3.).round() as isize);
                 } else if self.chat.meter.open() {
                     self.chat.meter.scroll(self.meter_panel(w,h).viewport(),(-ticks*3.).round() as isize,self.chat.busy);
-                } else if self.chat.tasks.inline() && pos.y as f32/self.scale>=h-FOOT-composer-self.task_bar()-self.chat.tasks.question_height(h) {
+                } else if self.chat.tasks.inline() && !self.files.open() && (question_top..question_top+self.chat.tasks.question_height()).contains(&(pos.y as f32/self.scale)) {
                     self.chat.tasks.scroll_question(-ticks*78.);
                 } else if let Some(r)=self.files.panel(&mut self.chat.tasks) {
                     r.scroll(-ticks*78.);
@@ -1038,7 +1120,10 @@ impl App {
                         self.search.focus(false);
                         return true
                     }
-                    match self.header_hit(w,x,y) {
+                    let hit=self.header_hit(w,x,y);
+                    // 查找和「⋯」是聊天的功能，在 CLI 里点就先切回聊天。
+                    if matches!(hit,Some(Hit::Search|Hit::More)) && self.cli_visible() { self.toggle_cli(); }
+                    match hit {
                         Some(Hit::Tab(i))=>{
                             if !self.chat.active { self.switch(true); }
                             self.select_slot(i);
@@ -1046,11 +1131,16 @@ impl App {
                         Some(Hit::Close(i))=>{ self.close_slot(i); self.show_header_info(); }
                         Some(Hit::Prev)=>self.scroll_tabs(w,-1),
                         Some(Hit::Next)=>self.scroll_tabs(w,1),
+                        // 点的是当前这一半就不动，等着切换时再点一次是取消。
+                        Some(Hit::View)=>{
+                            let [left,_,width,_]=self.header_layout(w).area(Hit::View);
+                            if (x>=left+width/2.)!=self.cli_visible() || self.chat.cli_wait { self.toggle_cli(); }
+                        }
                         Some(Hit::Search)=>self.show_search(),
                         Some(Hit::Clear)=>self.hide_search(),
                         Some(Hit::More)=>{
                             if self.chat.menu { self.browse(hwnd,None); }
-                            self.commands.set(self.chat.key,"",true,self.chat.redirect());
+                            self.commands=commands::Menu::more(self.chat.key,self.chat.redirect());
                             self.draft.focus(false);
                         }
                         _=>{}
@@ -1061,14 +1151,20 @@ impl App {
                     self.file_action(x,y-(h-FOOT-composer-self.file_bar()),w);
                 } else if (h-FOOT-composer-self.file_bar()-self.task_bar() ..h-FOOT-composer).contains(&y) {
                     self.click_bar(x,w);
-                } else if self.chat.tasks.inline() && y<status && y>=status-self.chat.tasks.question_height(h) {
-                    let local=HEADER+y-status+self.chat.tasks.question_height(h);
-                    self.choose_answer(x,local);
+                } else if self.chat.tasks.inline() && !self.files.open() && (question_top..status).contains(&y) {
+                    let local=HEADER+y-question_top;
+                    if x>=w-14. {
+                        if let Some((key,index,r))=self.chat.tasks.question_reader() {
+                            r.begin_seek(local);
+                            self.seeking=Some(Seek::Question(key,index));
+                            unsafe { SetCapture(hwnd); }
+                        }
+                    } else { self.choose_answer(x,local); }
                 } else if y<h-FOOT-composer && (self.chat.tasks.open() && !self.chat.tasks.inline() || self.files.open()) {
                     if !self.choose_answer(x,y) && let Some(r)=self.files.panel(&mut self.chat.tasks) {
-                        self.seeking=x>=w-14.;
-                        if self.seeking { r.begin_seek(y); } else { self.selecting=r.down(x,y); }
-                        if self.selecting || self.seeking { unsafe { SetCapture(hwnd); if self.selecting { SetTimer(Some(hwnd),93,40,None); } } }
+                        self.seeking=(x>=w-14.).then_some(Seek::Panel);
+                        if self.seeking.is_some() { r.begin_seek(y); } else { self.selecting=r.down(x,y); }
+                        if self.selecting || self.seeking.is_some() { unsafe { SetCapture(hwnd); if self.selecting { SetTimer(Some(hwnd),93,40,None); } } }
                     }
                 } else if y < h-FOOT-composer && !self.chat.tasks.inline() && self.starter(w,h).is_some() {
                     if let Some((i,_))=self.example_at(w,h,x,y) { self.insert_example(i); }
@@ -1087,6 +1183,12 @@ impl App {
                         return true
                     }
                     if self.reader.hint_at(x,y) && self.back_to_unread() { return true }
+                    if x>=w-14. && let Some(inputs)=self.reader.input_list() && inputs.in_view(y) {
+                        inputs.begin_seek(y);
+                        self.seeking=Some(Seek::Inputs);
+                        unsafe { SetCapture(hwnd); }
+                        return true
+                    }
                     if self.reader.click_overlay(x,y) { self.follow=self.reader.following(); workspace::restore::changed(); return true }
                     if let Some((index,action))=self.reader.relay_action_at(x,y) {
                         self.relay_action(index,action);
@@ -1105,8 +1207,8 @@ impl App {
                         return true
                     }
                     self.follow = false;
-                    self.seeking = x>=w-14.;
-                    if self.seeking { self.reader.begin_seek(y); }
+                    self.seeking=(x>=w-14.).then_some(Seek::Chat);
+                    if self.seeking.is_some() { self.reader.begin_seek(y); }
                     else {
                         self.arm_link(x,y);
                         self.selecting = self.reader.down(x,y);
@@ -1114,7 +1216,7 @@ impl App {
                             self.read_detail(hwnd,index,self.reader.copying,false);
                         }
                     }
-                    if self.selecting || self.seeking { unsafe { SetCapture(hwnd); if self.selecting { SetTimer(Some(hwnd),93,40,None); } } }
+                    if self.selecting || self.seeking.is_some() { unsafe { SetCapture(hwnd); if self.selecting { SetTimer(Some(hwnd),93,40,None); } } }
                 } else if y<h-FOOT {
                     use composer::Input::*;
                     match self.input_layout(w,top).hit(x,y).map(|v|v.0) {
@@ -1125,12 +1227,13 @@ impl App {
                         Some(Main) if self.chat.menu=>self.browse(hwnd,None),
                         Some(Main) if self.chat.active && self.chat.tasks.pending().is_some()=>self.click_bar(32.,w),
                         Some(Main) if self.chat.active && !self.chat.menu && self.chat.compose.btw=>self.send_btw_draft(),
+                        Some(Main) if self.local_query()=>{}
                         Some(Main) if self.compose_on()=>self.send_compose(),
                         Some(Main) if self.chat.active && self.chat.busy=>self.send_busy(true),
                         Some(Main)=>self.submit(hwnd),
                         Some(Stop)=>if !self.chat.stopping { self.submit(hwnd); },
                         Some(Swap)=>self.swap_draft(),
-                        Some(Extras)=>{ self.commands.extras(self.chat.key,self.draft.text()); self.draft.focus(false); }
+                        Some(Extras)=>{ self.commands=commands::Menu::extras(self.chat.key,self.draft.text()); self.draft.focus(false); }
                         Some(hit @ (Skills|Attach))=>unsafe {
                             let _=PostMessageW(Some(hwnd),if hit==Skills { SKILLS } else { ADD },WPARAM(0),LPARAM(self.chat.key as isize));
                         }
@@ -1139,6 +1242,11 @@ impl App {
                     }
                 } else if self.chat.active && !self.chat.menu {
                     let (model_end,usage)=(meter::model_end(w),meter::usage_width(w));
+                    if tabs::inside(toolbar::access_area(w,h),x,y) {
+                        if !self.chat.temporary { unsafe { let _=PostMessageW(Some(hwnd),PERMISSIONS,WPARAM(0),LPARAM(self.chat.key as isize)); } }
+                        return true
+                    }
+                    if tabs::inside(team::area(w,h),x,y) { unsafe { let _=PostMessageW(Some(hwnd),TEAM,WPARAM(0),LPARAM(self.chat.key as isize)); } return true }
                     if (12. ..model_end).contains(&x) { self.open_meter(hwnd,meter::Tab::Models,false); }
                     if (w-usage ..w-12.).contains(&x) { self.open_meter(hwnd,meter::Tab::Usage,false); }
                 }
@@ -1157,7 +1265,14 @@ impl App {
                 self.drag_link(x,y);
                 if let Some(r)=self.reading() { r.drag(x,y); }
             }
-            WM_MOUSEMOVE if self.seeking => if let Some(r)=self.reading() { r.seek(y); }
+            // 拖动中可能收到下一题、关闭面板或切换会话，后续移动不能落到另一份内容。
+            WM_MOUSEMOVE if self.seeking.is_some() => match self.seeking {
+                Some(Seek::Chat) if self.body_visible()=>self.reader.seek(y),
+                Some(Seek::Inputs)=>if let Some(inputs)=self.reader.input_list() { inputs.seek(y); },
+                Some(Seek::Panel)=>if let Some(r)=self.files.panel(&mut self.chat.tasks) { r.seek(y); },
+                Some(Seek::Question(key,index))=>if let Some((k,i,r))=self.chat.tasks.question_reader() && (key,index)==(k,i) { r.seek(HEADER+y-question_top); },
+                _=>{},
+            }
             WM_MOUSEMOVE=>{
                 if self.drawer_pointer(hwnd,msg,lp) { return true }
                 if self.command_mouse(w,h,x,y,false) { return true }
@@ -1174,23 +1289,11 @@ impl App {
             }
             0x02a3=>{ self.commands.hover=None; self.reader.scroll_hot=false; self.motion.hover(hwnd,None); }
             WM_SIZE=>{ self.motion.hover(hwnd,None); self.chat.meter.close(); self.closing_panel=None; }
-            WM_LBUTTONUP | WM_CAPTURECHANGED | WM_CANCELMODE => {
-                self.motion.release();
-                if std::mem::take(&mut self.nav_drag) {
-                    if msg!=WM_CAPTURECHANGED { unsafe { let _=ReleaseCapture(); } }
-                    return true
-                }
-                if self.chat.meter.release() { if msg==WM_LBUTTONUP { unsafe { let _=ReleaseCapture(); } } return true }
-                if !self.selecting && !self.seeking { return false }
-                if self.selecting { self.reader.release_selection(); }
-                self.selecting = false;
-                self.seeking = false;
-                if msg == WM_LBUTTONUP { unsafe { let _ = ReleaseCapture(); } }
-            }
+            WM_LBUTTONUP | WM_CAPTURECHANGED | WM_CANCELMODE => return self.end_drag(msg==WM_CAPTURECHANGED),
             WM_KEYDOWN if wp.0==9 && ctrl()=>self.cycle(unsafe { GetKeyState(VK_SHIFT.0 as i32)<0 }),
             WM_KEYDOWN => {
                 self.info.clear();
-                let page = (h-self.header_height()-FOOT-composer-self.chat.tasks.question_height(h)-self.task_bar()-self.file_bar()-40.).max(24.);
+                let page = (h-self.header_height()-FOOT-composer-self.chat.tasks.question_height()-self.task_bar()-self.file_bar()-40.).max(24.);
                 if self.chat.meter.open() && (wp.0==0x72 || wp.0==0x46 && ctrl()) { self.chat.meter.close(); }
                 if self.chat.meter.open() {
                     match wp.0 as u16 {
@@ -1233,7 +1336,7 @@ impl App {
                     }
                     0x24 => reader.jump(0),
                     // 用户自己按 End 跳到底：视为有意跳过，不再被拉回第一条未读。
-                    0x23 => { reader.tail(); if !panel { self.follow=true; self.chat.unread_seen=true; } }
+                    0x23 => { reader.manual_tail(); if !panel { self.follow=true; } }
                     0x21 => reader.scroll(-page),
                     0x22 => reader.scroll(page),
                     0x26|0x28 if ctrl() && !panel && !self.chat.menu=>reader.step_question(wp.0==0x28),
@@ -1313,11 +1416,34 @@ fn choose(hwnd: HWND) -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf16_lossy(&data[..data.iter().position(|&c| c==0)?])))
 }
 
+/// 窗口过程的外壳。里面出 panic 时只作废这条消息，改由系统默认处理，窗口和会话继续用。
+fn shield(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM,run:fn(HWND,u32,WPARAM,LPARAM)->LRESULT)->LRESULT {
+    if cfg!(test) { return run(hwnd,msg,wp,lp) }
+    crate::fault::caught(||run(hwnd,msg,wp,lp)).unwrap_or_else(||{
+        workspace::revive::broken();
+        unsafe { DefWindowProcW(hwnd,msg,wp,lp) }
+    })
+}
 
-extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+extern "system" fn proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT { shield(hwnd,msg,wp,lp,pane_event) }
+
+fn pane_event(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg==WM_DESTROY && !cfg!(test) { unsafe { let _=windows::Win32::System::Ole::RevokeDragDrop(hwnd); } }
+    // 边线先于 CLI：CLI 会收走整块区域的鼠标，不先问一遍就拖不动侧边栏。
+    if workspace::splitter::event(hwnd,msg,lp) { return LRESULT(1) }
+    if workspace::drag::event(hwnd,msg,wp,lp) { return LRESULT(0) }
+    if let Some(result)=team::board_event(hwnd,msg,wp,lp) { return result }
+    if let Some(result)=with_app(hwnd,|a|a.cli_message(msg,wp,lp)).flatten() { return result }
     if msg==RECEIPT {
         workspace::relay::visit_history(hwnd,wp.0 as u64,lp.0 as usize/4,lp.0 as usize%4);
+        return LRESULT(0)
+    }
+    if msg==PERMISSIONS {
+        if with_app(hwnd,|a|a.chat.active && a.chat.key==lp.0 as u64 && workspace::displayed(hwnd))==Some(true) { workspace::panes::permission_menu(hwnd); }
+        return LRESULT(0)
+    }
+    if msg==TEAM {
+        if with_app(hwnd,|a|a.chat.active && !a.chat.temporary && a.chat.key==lp.0 as u64 && workspace::displayed(hwnd))==Some(true) { let _=workspace::team_menu(hwnd); }
         return LRESULT(0)
     }
     if msg==RELAY_MENU || msg==COPY_DRAFT {
@@ -1334,7 +1460,6 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
         workspace::relay::tick(hwnd);
         return LRESULT(0)
     }
-    if workspace::splitter::event(hwnd,msg,lp) { return LRESULT(1) }
     // 顶部提示盖住的区域截住按键，只收起提示，绝不把这次点击传给下面的确认条、标签或正文。
     if matches!(msg,WM_LBUTTONDOWN|WM_LBUTTONDBLCLK|WM_RBUTTONDOWN|WM_RBUTTONUP|WM_MBUTTONDOWN) && with_app(hwnd,|a|{
         let covered=a.header_info_hit(lp.0 as i16 as f32/a.scale,(lp.0>>16) as i16 as f32/a.scale);
@@ -1342,12 +1467,6 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
         covered
     })==Some(true) { return LRESULT(0) }
     if let Some(handled)=with_app(hwnd,|a|a.drawer_pointer(hwnd,msg,lp)) && handled { return LRESULT(0) }
-    if msg==WM_RBUTTONUP && let Some(key)=with_app(hwnd,|a|{
-        (a.header_hit(a.size.0 as f32/a.scale,lp.0 as i16 as f32/a.scale,(lp.0>>16) as i16 as f32/a.scale)==Some(tabs::Hit::Changes)).then_some(a.chat.key)
-    }).flatten() {
-        let _=workspace::source_menu(hwnd,key);
-        return LRESULT(0)
-    }
     if msg==WM_RBUTTONUP && let Some(key)=with_app(hwnd,|a|{
         let hit=a.header_hit(a.size.0 as f32/a.scale,lp.0 as i16 as f32/a.scale,(lp.0>>16) as i16 as f32/a.scale)?;
         let (tabs::Hit::Tab(i)|tabs::Hit::Close(i))=hit else { return None };
@@ -1467,9 +1586,7 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 BeginPaint(hwnd,&mut ps);
                 with_app(hwnd,|a| {
                     a.pulse.dirty=Some(dirty);
-                    if a.draw(hwnd).is_err() {
-                        a.info = "绘图失败，请重新打开工作台".into();
-                    }
+                    if a.draw(hwnd).is_err() { workspace::revive::request(); }
                 });
                 let _ = EndPaint(hwnd,&ps);
                 return LRESULT(0)
@@ -1485,8 +1602,12 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
             let state=(a.chat.active,a.chat.key,a.chat.menu,a.chat.meter.open(),a.files.open(),a.chat.tasks.open());
             let replaying=a.replay.is_some();
             let before=workspace::activity(a);
-            let changed=a.event(hwnd,msg,wp,lp);
+            let changed=a.event(hwnd,msg,wp,lp) | a.cli_pending();
             if msg==WM_LBUTTONDOWN { a.link_tip=None; }
+            if a.chat.active && !a.chat.menu && !a.chat.meter.open() &&
+                (msg==WM_LBUTTONDOWN || msg==WM_KEYDOWN && (state.1!=a.chat.key || state.5!=a.chat.tasks.open())) {
+                workspace::visited(a.chat.key,a.chat.tasks.current_key());
+            }
             if matches!(msg,SUBMIT|ATTACHED|PASTE|SYNC_BLOCKS|WM_LBUTTONDOWN|WM_MBUTTONDOWN|WM_KEYDOWN) && a.chat.active {
                 workspace::restore::changed();
             }

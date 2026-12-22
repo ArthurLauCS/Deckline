@@ -17,6 +17,7 @@ struct Track {
     overlap:bool,
     done:bool,
     partial:bool,
+    used:bool,
     result:Option<Arc<str>>,
 }
 
@@ -164,7 +165,7 @@ impl Task {
             return None
         }
         if s.partial || !git { return None }
-        let Some(root)=dir.ancestors().find(|p|p.join(".git").exists()) else { s.partial=true; return None };
+        let root=dir.ancestors().find(|p|p.join(".git").exists())?;
         let dir=dir.to_owned();
         let initial=Arc::new(OnceLock::new());
         let (tx,rx)=mpsc::channel();
@@ -279,7 +280,9 @@ impl Task {
         s.others.clear();
     }
 
-    pub(in crate::window) fn incomplete(&self)->bool { self.state.borrow().partial }
+    /// AI 动用了工具。只聊天的一轮没对比全，不必提示。
+    pub(in crate::window) fn used_tool(&self) { self.state.borrow_mut().used=true; }
+    pub(in crate::window) fn incomplete(&self)->bool { let s=self.state.borrow(); s.partial && (s.used || s.result.is_some()) }
     pub(in crate::window) fn done(&self)->bool { self.state.borrow().done }
     pub(in crate::window) fn patch(&self)->Option<Arc<str>> { self.state.borrow().result.clone() }
 }

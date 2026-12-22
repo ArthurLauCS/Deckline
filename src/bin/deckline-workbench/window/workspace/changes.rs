@@ -20,6 +20,8 @@ use std::sync::{Arc,mpsc::Sender};
 const READY:u32=WM_APP+60;
 const MIN:f32=324.;
 const RAIL:f32=36.;
+/// 窗口至少这么宽才自动打开改动栏，否则会话太挤。
+const ROOMY:f32=1180.;
 
 thread_local! { static WIDTHS:Cell<(f32,f32)>=const { Cell::new((448.,280.)) }; }
 pub(super) fn widths()->String {
@@ -59,6 +61,10 @@ struct Panel {
     scale:f32,
     preferred:f32,
     collapsed:bool,
+    /// 自动打开的，用户还没用过。窗口放不下时直接让位。
+    loose:bool,
+    /// 是窗口太窄自己折起的，放得下就自己展开。用户点折起的不算。
+    squeezed:bool,
     motion:motion::Motion,
     drag:Option<Drag>,
     serial:u64,
@@ -116,6 +122,15 @@ pub(super) fn restyle(fonts:&Rc<Fonts>) {
     access(|m|m.fonts=fonts.clone());
 }
 
+pub(super) fn revive(gfx:&Rc<Gfx>,fonts:&Rc<Fonts>)->Result<()> {
+    access(|m|{
+        gfx.adopt(&mut m.gfx,&mut m.surface,m.hwnd)?;
+        m.fonts=fonts.clone();
+        m.size=(1,1);
+        Ok(())
+    }).unwrap_or(Ok(()))
+}
+
 pub(in crate::window) fn detach(key:u64) {
     if access(|m|m.key==key)==Some(true) { dismiss(); }
 }
@@ -141,6 +156,7 @@ pub(super) fn dismiss() {
         drop(m);
         screens::diff_zoom(false);
         let _=screens::resize();
+        chrome::refresh();
     }
 }
 
@@ -149,27 +165,102 @@ thread_local! { static EXIT_ALLOWED:std::cell::Cell<bool>=const { std::cell::Cel
 /// 用户在自绘确认弹层里选了「仍要退出」，下一次关闭消息直接放行。
 pub(super) fn allow_exit() { EXIT_ALLOWED.set(true); }
 
-/// 还有评论未入草稿时不直接退出：弹出工作台自绘的主题确认层并先拦下这次关闭，
-/// 用户确认后由弹层按原消息重新关闭。
+/// 还有评论未入草稿，或 CLI 还在回答时不直接退出：弹出工作台自绘的主题确认层并先拦下这次关闭，
+/// 用户确认后由弹层按原消息重新关闭；确认以后的重试（`wp` 为 1）不再问。
 pub(super) fn confirm_exit(frame:HWND,msg:u32,wp:WPARAM)->bool {
     access(|m|m.checkpoint());
-    if EXIT_ALLOWED.take() { return true }
-    let pending=DESKS.with_borrow(|ds|ds.iter().any(|d|d.apps.iter().any(|cell|{
+    if EXIT_ALLOWED.take() || wp.0==1 { return true }
+    let any=|test:fn(&chat::Chat)->bool|DESKS.with_borrow(|ds|ds.iter().any(|d|d.apps.iter().any(|cell|{
         let a=cell.borrow();
-        (0..=a.sessions.others.len()).any(|i|a.slot(i).reviews.pending())
+        (0..=a.sessions.others.len()).any(|i|test(a.slot(i)))
     })));
-    if !pending { return true }
-    if sidebar::menu::exit_menu(frame,msg,wp.0).is_err() { sidebar::error(crate::language::tr("还有评论未入草稿","Some comments are not in a draft")); }
+    let reason=if any(|c|c.reviews.pending()) { crate::language::tr("还有评论未入草稿，退出吗？","Some comments are not in a draft. Exit?") }
+        else if any(|c|c.terminal.as_ref().is_some_and(|t|t.busy())) { crate::language::tr("CLI 还在回答，退出会打断它","The CLI is still working. Exit?") }
+        else if any(|c|c.terminal.as_ref().is_some_and(|t|t.interrupts().is_some())) { crate::language::tr("CLI 里还有后台任务，退出会中断它们","The CLI still has background tasks. Exit?") }
+        else { return true };
+    if sidebar::menu::exit_menu(frame,msg,wp.0,reason).is_err() { sidebar::error(reason); }
     false
 }
 
 pub(super) fn zen()->bool { access(|m|m.mode==Display::Zen).unwrap_or(false) }
 
-fn present(mode:Display)->Result<()> {
+/// 标题栏上「± 改动」的样子。
+#[derive(Clone,Copy,Default,PartialEq)]
+pub(super) struct Button { pub open:bool,pub turn:bool,pub unseen:bool,pub ready:bool }
+
+/// 一个窗口只有一个「± 改动」，管的是正在用的那条会话。左右分窗时每个窗口管自己那一栏。
+pub(super) fn button(frame:HWND)->Option<(HWND,Button)> {
+    let hwnd=if screens::mode()==screens::Mode::Chats { panes::visible()?[usize::from(screens::host(0)!=frame)].hwnd } else { panes::focus()?.0.hwnd };
+    with_app(hwnd,|a|{
+        let (c,diff)=(&a.chat,a.chat.has_diff());
+        (hwnd,Button { open:access(|m|m.mode==Display::Drawer && !m.collapsed && screens::host(m.side)==frame)==Some(true),turn:a.prefers_turn(),unseen:diff && c.review_len()!=c.patch_seen,ready:a.git || !c.busy && diff })
+    })
+}
+
+/// 点「± 改动」。有还没看过的任务改动时先打开它，否则再点一次就是收起。
+pub(super) fn toggle(frame:HWND) {
+    let Some((hwnd,state))=button(frame) else { return };
+    let Some((key,git))=with_app(hwnd,|a|(a.chat.key,a.git)) else { return };
+    if state.open && !state.turn { hide(); }
+    else if state.turn { unsafe { let _=PostMessageW(Some(hwnd),CHANGES,WPARAM(1),LPARAM(key as isize)); } }
+    else if !git { feedback(hwnd,crate::language::tr("当前目录不是 Git 仓库","This folder is not a Git repository")); }
+    else if open(hwnd,None).is_err() { feedback(hwnd,crate::language::tr("暂时无法打开工作区改动","Unable to open changes")); }
+    chrome::refresh();
+}
+
+/// 会话换到 CLI 或换回聊天后重画，评论按钮要写明去处。
+pub(in crate::window) fn repaint() { access(|m|unsafe { let _=InvalidateRect(Some(m.hwnd),None,false); }); }
+
+/// 收起右侧改动栏，以后不再自动打开，直到再点「± 改动」。没加入草稿的评论留着。
+pub(super) fn hide() {
+    sidebar::save_review(false);
+    let Some((parent,keep))=access(|m|(m.parent,!m.notes.is_empty() || !m.edit.text().trim().is_empty())) else { return };
+    if keep { let _=present(Display::Hidden); } else { dismiss(); }
+    if foreground(parent) { with_app(parent,|a|a.focus_input()); }
+}
+
+/// 改动栏常开时跟着正在看的会话走，不抢输入焦点。窗口放不下时不自动占地方。
+pub(super) fn follow() {
+    if !sidebar::review() || zen() || screens::minimized() { return }
+    let Some((pane,_))=panes::focus() else { return };
+    let Some((key,side,dir,git,reviews))=with_app(pane.hwnd,|a|(a.chat.active && !a.chat.menu && foreground(pane.hwnd))
+        .then(||(a.chat.key,a.side,a.directory.clone(),a.git,a.chat.reviews.clone()))).flatten() else { return };
+    let host=screens::host(side);
+    let mut area=RECT::default();
+    if unsafe { GetClientRect(host,&mut area) }.is_err() { return }
+    let scale=unsafe { GetDpiForWindow(host) }.max(1) as f32/96.;
+    let narrow=(area.right as f32)<ROOMY.max(keep_width()+MIN+sidebar::WIDTH)*scale;
+    if narrow && access(|m|m.loose && m.mode==Display::Drawer && m.popup.is_none() && m.drag.is_none() && screens::host(m.side)==host)==Some(true) { return dismiss() }
+    let state=access(|m|(m.parent==pane.hwnd && m.key==key,m.mode,m.popup.is_some() || m.drag.is_some(),screens::host(m.side)==host));
+    match state {
+        Some((true,Display::Drawer,..))|Some((_,_,true,_))=>return,
+        // 左右分窗时改动栏留在原来那个窗口，不跟着跑。
+        Some((_,Display::Drawer,_,false))=>return,
+        _=>{}
+    }
+    if !git {
+        if state.is_some_and(|s|s.1==Display::Drawer) { dismiss(); }
+        return
+    }
+    // 用户打开或用过的一直跟着当前会话，没开的只在够宽时才自动打开。
+    if narrow && !state.is_some_and(|s|s.1==Display::Drawer) { return }
+    let same=access(|m|{
+        if m.dir!=dir || m.source.is_some() { return false }
+        m.rebind(pane.hwnd,side,key,reviews.clone());
+        true
+    })==Some(true);
+    let _=if same { arrange(Display::Drawer,false) } else { open_at(pane.hwnd,None,false,false) };
+}
+
+fn present(mode:Display)->Result<()> { arrange(mode,true) }
+
+/// 换一种摆法。`focus` 为假时只摆好，光标留在原处。
+fn arrange(mode:Display,focus:bool)->Result<()> {
     let Some((hwnd,side))=access(|m|{
         let split=m.is_split();
         m.mode=mode;
         m.collapsed=false;
+        m.loose&=!focus;
         m.drag=None;
         m.motion.hover(m.hwnd,None);
         m.remap_top(split);
@@ -186,18 +277,25 @@ fn present(mode:Display)->Result<()> {
     screens::diff_zoom(mode==Display::Zen);
     screens::resize()?;
     if mode!=Display::Hidden {
-        screens::show_target(hwnd);
-        unsafe { let _=SetFocus(Some(hwnd)); }
+        if focus {
+            screens::show_target(hwnd);
+            unsafe { let _=SetFocus(Some(hwnd)); }
+        } else { unsafe { let _=InvalidateRect(Some(hwnd),None,false); } }
     }
+    chrome::refresh();
     Ok(())
 }
 
 fn back(drafted:bool) {
-    let Some((parent,keep))=access(|m|(m.parent,!m.notes.is_empty() || !m.edit.text().trim().is_empty())) else { return };
-    if keep { let _=present(Display::Hidden); } else { dismiss(); }
+    let Some((parent,keep,side))=access(|m|(m.parent,!m.notes.is_empty() || !m.edit.text().trim().is_empty(),m.side)) else { return };
+    let mut area=RECT::default();
+    let host=screens::host(side);
+    // 改动栏常开而且放得下时留在右边，只把光标交回会话。
+    if sidebar::review() && unsafe { GetClientRect(host,&mut area) }.is_ok() && fits(host,area.right) { let _=arrange(Display::Drawer,false); }
+    else if keep { let _=present(Display::Hidden); } else { dismiss(); }
     if foreground(parent) {
         if drafted { screens::show_target(parent); }
-        with_app(parent,|a|a.draft.focus(false));
+        with_app(parent,|a|a.focus_input());
     }
 }
 
@@ -218,7 +316,9 @@ pub(super) fn from_layout()->Result<()> {
 }
 
 pub(in crate::window) fn open(parent:HWND,patch:Option<Arc<str>>)->Result<()> {
-    open_view(parent,patch,false)
+    open_view(parent,patch,false)?;
+    if access(|m|m.mode==Display::Drawer)==Some(true) { sidebar::save_review(true); }
+    Ok(())
 }
 
 pub(in crate::window) fn select_source(parent:HWND,key:u64,turn:bool,zen:bool) {
@@ -247,9 +347,12 @@ fn mark_read(parent:HWND) {
         a.chat.patch_seen=a.chat.review_len();
         unsafe { let _=InvalidateRect(Some(parent),None,false); }
     });
+    chrome::refresh();
 }
 
-fn open_view(parent:HWND,patch:Option<Arc<str>>,force:bool)->Result<()> {
+fn open_view(parent:HWND,patch:Option<Arc<str>>,force:bool)->Result<()> { open_at(parent,patch,force,true) }
+
+fn open_at(parent:HWND,patch:Option<Arc<str>>,force:bool,focus:bool)->Result<()> {
     use std::hash::{DefaultHasher,Hash,Hasher};
     let Some((gfx,fonts,dir,side,key,scale,reviews))=with_app(parent,|a|
         (foreground(parent) && a.chat.active).then(||(a.gfx.clone(),a.fonts.clone(),a.directory.clone(),a.side,a.chat.key,a.scale,a.chat.reviews.clone()))
@@ -260,8 +363,8 @@ fn open_view(parent:HWND,patch:Option<Arc<str>>,force:bool)->Result<()> {
     unsafe { GetClientRect(host,&mut area)?; }
     let mode=if force || !fits(host,area.right) { Display::Zen } else { Display::Drawer };
     if access(|m|m.key==key && m.parent==parent && m.source==source)==Some(true) {
-        present(mode)?;
-        mark_read(parent);
+        arrange(mode,focus)?;
+        if focus { mark_read(parent); }
         return Ok(())
     }
     dismiss();
@@ -273,7 +376,7 @@ fn open_view(parent:HWND,patch:Option<Arc<str>>,force:bool)->Result<()> {
         RegisterClassW(&wc);
         let hwnd=CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP,wc.lpszClassName,w!("代码改动"),WS_CHILD|WS_CLIPSIBLINGS|WS_CLIPCHILDREN,
             0,0,1,1,Some(screens::host(side)),None,Some(wc.hInstance),None)?;
-        let init=||->Result<_>{ Ok((gfx.surface_at(hwnd,1,1,false)?,edit::Edit::new(hwnd,true)?,edit::Edit::new(hwnd,false)?)) };
+        let init=||->Result<_>{ Ok((gfx.pane_surface(hwnd)?,edit::Edit::new(hwnd,true)?,edit::Edit::new(hwnd,false)?)) };
         let (surface,edit,query)=match init() { Ok(v)=>v,Err(e)=>{ let _=DestroyWindow(hwnd); return Err(e) } };
         let (requests,rx)=mpsc::channel();
         let (tx,replies)=mpsc::channel();
@@ -283,7 +386,7 @@ fn open_view(parent:HWND,patch:Option<Arc<str>>,force:bool)->Result<()> {
             if tx.send(reply).is_err() { return false }
             PostMessageW(Some(HWND(handle as _)),READY,WPARAM(0),LPARAM(0)).is_ok()
         }));
-        let mut panel=Panel { hwnd,parent,side,key,root:dir.clone(),dir,source,gfx,fonts,surface,edit,query,find_open:false,find_files:false,filtered:None,match_row:None,refreshing:false,size:(1,1),scale,preferred:WIDTHS.get().0,collapsed:false,drag:None,requests,replies,
+        let mut panel=Panel { hwnd,parent,side,key,root:dir.clone(),dir,source,gfx,fonts,surface,edit,query,find_open:false,find_files:false,filtered:None,match_row:None,refreshing:false,size:(1,1),scale,preferred:WIDTHS.get().0,collapsed:false,loose:!focus,squeezed:false,drag:None,requests,replies,
             mode:Display::Hidden,split:!saved.unified,file_width:WIDTHS.get().1,pairs:vec![],counterparts:vec![],lane:Lane::Both,
             tree:Vec::new(),closed:saved.closed,flat:saved.flat,counts:vec![],states:vec![],confirm_after_read:false,
             reviews,patch:original,positions:saved.positions,editing:None,jump:None,
@@ -291,10 +394,12 @@ fn open_view(parent:HWND,patch:Option<Arc<str>>,force:bool)->Result<()> {
             popup:None,composing:false,cells:Default::default(),measure:Default::default() };
         panel.reload();
         PANEL_STATE.with_borrow_mut(|s|*s=Some(panel));
-        if let Err(e)=present(mode) { dismiss(); return Err(e) }
+        if let Err(e)=arrange(mode,focus) { dismiss(); return Err(e) }
         access(|m|m.motion.start(hwnd));
-        mark_read(parent);
-        let _=SetFocus(Some(hwnd));
+        if focus {
+            mark_read(parent);
+            let _=SetFocus(Some(hwnd));
+        }
     }
     Ok(())
 }
@@ -369,8 +474,7 @@ pub(super) fn input(msg:&MSG)->bool {
 pub(super) fn window()->Option<(HWND,usize)> { access(|m|(m.hwnd,m.side)) }
 
 fn keep_width()->f32 {
-    if screens::mode()==screens::Mode::Chats { 456.+sidebar::RAIL }
-    else { 2.*splitter::MIN_PANE+sidebar::RAIL }
+    if splitter::paired() { 2.*splitter::MIN_PANE+sidebar::RAIL } else { 456.+sidebar::RAIL }
 }
 
 fn fits(host:HWND,total:i32)->bool {
@@ -383,9 +487,10 @@ pub(super) fn width(host:HWND,total:i32)->i32 {
         if m.mode!=Display::Drawer || screens::host(m.side)!=host { return 0 }
         let dpi=unsafe { GetDpiForWindow(host) }.max(1) as f32/96.;
         if total>0 && !fits(host,total) {
+            m.squeezed|=!m.collapsed;
             m.collapsed=true;
             m.drag=None;
-        }
+        } else if total>0 && std::mem::take(&mut m.squeezed) { m.collapsed=false; }
         let keep=keep_width();
         let space=(total as f32/dpi-keep).max(0.);
         let width=if m.collapsed { RAIL.min(total as f32/dpi) } else { m.preferred.clamp(MIN,space.max(MIN)) };
@@ -409,6 +514,17 @@ pub(super) fn position(host:HWND,area:RECT)->Result<i32> {
 }
 
 impl Panel {
+    /// 同一目录的另一条会话：文件和改动不用重读，只换成那条会话的评论和上次看到的位置。
+    fn rebind(&mut self,parent:HWND,side:usize,key:u64,reviews:Reviews) {
+        self.park_edit();
+        let saved=reviews.page(false);
+        (self.parent,self.side,self.key,self.reviews)=(parent,side,key,reviews);
+        (self.notes,self.positions)=(saved.notes,saved.positions);
+        self.hint.clear();
+        self.refresh_markers();
+        self.resume_file();
+    }
+
     fn request(&mut self,request:Request) {
         self.match_row=None;
         self.refreshing=false;
@@ -548,15 +664,26 @@ impl Panel {
         } else { self.editing.unwrap_or(notes.len().saturating_sub(1)) };
         if notes.is_empty() { return Err(crate::language::tr("请先写评论","Write a comment first")) }
         let entries=notes.iter().enumerate().filter(|(i,_)|all || *i==one).map(|(_,n)|n.render()).collect::<std::result::Result<Vec<_>,_>>()?;
-        let text=format!("请结合下面的代码评论逐条讨论。\r\n\r\n{}",entries.join("\r\n\r\n"));
+        let text=format!("{}\r\n\r\n{}",crate::language::tr("请结合下面的代码评论逐条讨论。","Please go through the code comments below one by one."),entries.join("\r\n\r\n"));
         let blocked=crate::language::tr("请回到原会话再加入草稿","Return to the original chat first");
-        with_app(self.parent,|a|{
+        let cli=with_app(self.parent,|a|{
             if a.directory!=self.dir || !foreground(self.parent) { return Err(blocked) }
             if a.chat.key!=self.key {
                 let slot=(0..=a.sessions.others.len()).find(|&i|a.slot(i).key==self.key).ok_or(blocked)?;
                 a.select_slot(slot);
             }
-            if a.chat.key!=self.key || !handoff::conversation(a) { return Err(blocked) }
+            if a.chat.key!=self.key { return Err(blocked) }
+            // 正开着 CLI 就直接放进它的输入框，不替用户提交。放不进去时切回聊天，写进聊天草稿。
+            if a.cli_visible() {
+                if a.type_into_cli(&text) {
+                    a.info=crate::language::tr("评论已放进 CLI 输入框，核对后按回车发送","Comments are in the CLI input. Review, then press Enter.").into();
+                    a.show_header_info();
+                    unsafe { let _=InvalidateRect(Some(a.hwnd),None,false); }
+                    return Ok(true)
+                }
+                a.toggle_cli();
+            }
+            if !handoff::conversation(a) { return Err(crate::language::tr("请先关掉会话里打开的面板，再加入草稿","Close the open panel in the chat first")) }
             let end=unsafe { GetWindowTextLengthW(a.draft.hwnd) } as u32;
             let value=if end>0 { format!("\r\n\r\n{text}") } else { text };
             let previous=a.draft.text();
@@ -572,7 +699,7 @@ impl Panel {
             restore::changed();
             a.info=crate::language::tr("评论已入草稿","Comments added to draft").into();
             unsafe { let _=InvalidateRect(Some(a.hwnd),None,false); }
-            Ok(())
+            Ok(false)
         }).ok_or(blocked)??;
         if all { self.notes.clear(); }
         else if one<self.notes.len() { self.notes.remove(one); }
@@ -580,13 +707,15 @@ impl Panel {
         self.edit.clear();
         self.selection=None;
         self.refresh_markers();
-        self.hint=crate::language::tr("已加入草稿","Added to draft").into();
+        self.hint=if cli { crate::language::tr("已放进 CLI 输入框","Sent to the CLI input") } else { crate::language::tr("已加入草稿","Added to draft") }.into();
         self.checkpoint();
         Ok(())
     }
 }
 
-extern "system" fn panel_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
+extern "system" fn panel_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT { shield(hwnd,msg,wp,lp,panel_event) }
+
+fn panel_event(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
     unsafe {
         match msg {
             WM_CTLCOLOREDIT=>return edit::background(HDC(wp.0 as _)),
@@ -594,7 +723,7 @@ extern "system" fn panel_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
             WM_PAINT=>{
                 let mut ps=PAINTSTRUCT::default();
                 BeginPaint(hwnd,&mut ps);
-                access(|m|{ let _=m.draw(); });
+                if access(|m|m.draw().is_err())==Some(true) { revive::request(); }
                 let _=EndPaint(hwnd,&ps);
             }
             WM_DESTROY=>{ PANEL_STATE.with(|s|if let Ok(mut panel)=s.try_borrow_mut() && panel.as_ref().is_some_and(|m|m.hwnd==hwnd) { *panel=None; }); }
@@ -624,6 +753,7 @@ extern "system" fn panel_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
             READY|WM_SIZE|WM_RBUTTONUP|WM_LBUTTONDOWN|WM_LBUTTONUP|WM_MOUSEMOVE|0x02a3|WM_CAPTURECHANGED|WM_MOUSEWHEEL|WM_KEYDOWN|WM_SETFOCUS|WM_KILLFOCUS|WM_COMMAND=>{
                 let action=access(|m|m.event(msg,wp,lp)).flatten();
                 if matches!(msg,WM_COMMAND|WM_LBUTTONDOWN|WM_LBUTTONUP|WM_MOUSEWHEEL|WM_KEYDOWN) { restore::changed(); }
+                if matches!(msg,WM_LBUTTONDOWN|WM_MOUSEWHEEL|WM_KEYDOWN) { access(|m|m.loose=false); }
                 match action {
                     Some(view::Action::Confirm)=>{ index::confirm(hwnd); let _=InvalidateRect(Some(hwnd),None,false); }
                     Some(view::Action::Source)=>{
@@ -631,7 +761,7 @@ extern "system" fn panel_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
                             select_source(parent,key,turn,zen);
                         }
                     }
-                    Some(view::Action::Close)=>dismiss(),
+                    Some(view::Action::Close)=>{ sidebar::save_review(false); dismiss(); }
                     Some(view::Action::Toggle)=>{
                         if present(if zen() {Display::Drawer} else {Display::Zen}).is_err() { sidebar::error(crate::language::tr("无法切换改动视图","Cannot switch diff view")); }
                     }

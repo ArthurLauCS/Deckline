@@ -168,7 +168,7 @@ fn missing_editors_leave_no_dead_buttons_and_non_git_folders_explain_changes() {
     let pane=current().unwrap().panes[0];
     pane.draw();
     pane.inspect(|a|assert!(!a.git));
-    pane.header_click(tabs::Hit::Changes);
+    super::super::tests::click_changes(frame,false);
     assert!(changes::window().is_none());
     pane.inspect(|a|assert!(a.header_info.as_ref().is_some_and(|(_,s)|s.contains("Git"))));
 }

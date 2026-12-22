@@ -27,6 +27,7 @@ pub struct Edit {
     font: HFONT,
     dpi: u32,
     font_px:i32,
+    prose:bool,
     line_px:i32,
     multi:bool,
     theme:Theme,
@@ -114,7 +115,7 @@ impl Edit {
             if multi { SetWindowSubclass(hwnd,Some(multiline),2,parent.0 as usize).ok()?; }
             // EM_SETLIMITTEXT，允许粘贴长代码。
             SendMessageW(hwnd,0x00c5,Some(WPARAM(if multi { 0 } else { 4096 })),None);
-            Ok(Self { hwnd,font: HFONT::default(),dpi:0,font_px:0,line_px:1,multi,theme:PAL.theme(),bounds:[0;4] })
+            Ok(Self { hwnd,font: HFONT::default(),dpi:0,font_px:0,prose:false,line_px:1,multi,theme:PAL.theme(),bounds:[0;4] })
         }
     }
 
@@ -125,7 +126,8 @@ impl Edit {
         let bounds = [px(x),px(y-extra/2.),px(width),px(height+extra)];
         unsafe {
             let size=px(SIZE.get().project);
-            let changed=self.dpi!=dpi || self.font_px!=size;
+            let prose=crate::style::PROSE.get();
+            let changed=self.dpi!=dpi || self.font_px!=size || self.prose!=prose;
             // 重排前记下首行的字符位置，保留原生控件的选区和撤销栈。
             let anchor=if changed && self.dpi!=0 && GetWindowLongW(self.hwnd,GWL_STYLE)&ES_MULTILINE!=0 {
                 let line=SendMessageW(self.hwnd,0xce,None,None);
@@ -133,11 +135,12 @@ impl Edit {
             } else { None };
             if changed {
                 let font = CreateFontW(-size,0,0,0,FW_NORMAL.0 as i32,0,0,0,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,
-                    CLEARTYPE_QUALITY,DEFAULT_PITCH.0 as u32,crate::fonts::FAMILY);
+                    CLEARTYPE_QUALITY,DEFAULT_PITCH.0 as u32,if prose { w!("Microsoft YaHei UI") } else { crate::fonts::FAMILY });
                 SendMessageW(self.hwnd,WM_SETFONT,Some(WPARAM(font.0 as usize)),Some(LPARAM(1)));
                 if !self.font.is_invalid() { let _ = DeleteObject(self.font.into()); }
                 self.font = font;
                 self.font_px=size;
+                self.prose=prose;
                 let dc=GetDC(Some(self.hwnd));
                 let previous=SelectObject(dc,self.font.into());
                 let mut tm=TEXTMETRICW::default();

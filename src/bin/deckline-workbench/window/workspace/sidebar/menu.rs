@@ -23,7 +23,9 @@ fn text_width(fonts:&Fonts,fmt:&windows::Win32::Graphics::DirectWrite::IDWriteTe
 fn fit_width(fonts:&Fonts,caption:&str,entries:&[Entry],width:f32)->f32 {
     let base=width*fonts.metrics.body/METRICS.body;
     let mut need=text_width(fonts,&fonts.bold,caption)+31.;
-    for e in entries.iter().chain(entries.iter().flat_map(|e|&e.children)) {
+    let mut rest:Vec<&Entry>=entries.iter().collect();
+    while let Some(e)=rest.pop() {
+        rest.extend(&e.children);
         if root_path(e).is_some() { continue }
         let left=if e.swatch.is_some() || e.bitmap.is_some() { 41. } else { 18. };
         need=need.max(text_width(fonts,&fonts.project,&e.title)+left+38.);
@@ -57,6 +59,51 @@ fn shrinking_frame_dismisses_menu_and_outside_click_is_consumed() {
 }
 
 #[test]
+fn nested_root_confirmation_keeps_settings_and_requires_explicit_choice() {
+    let (frame,_)=build().unwrap();
+    let _window=super::super::tests::TestWindow(frame);
+    install(frame).unwrap();
+    access(|b|b.shelf.roots=vec![PathBuf::from(r"C:\example")]);
+    settings().unwrap();
+    MENU.with_borrow_mut(|slot|{
+        let m=slot.as_mut().unwrap();
+        m.page(Some(3)).unwrap();
+        m.selected=4;
+        assert!(m.rows()[4].title.contains("example"));
+        m.event(WM_KEYDOWN,WPARAM(39),LPARAM(0));
+        assert_eq!(m.page,Some(3));
+        assert_eq!(m.trail,vec![4]);
+        assert!(matches!(m.rows()[0].command,Some(Selection::Settings(Action::Forget(_)))));
+        m.draw().unwrap();
+        m.event(WM_KEYDOWN,WPARAM(37),LPARAM(0));
+        assert!(m.page==Some(3) && m.trail.is_empty() && m.selected==4);
+    });
+    dismiss();
+}
+
+#[test]
+fn parent_stays_clickable_and_can_change_or_collapse_submenu() {
+    let (frame,_)=build().unwrap();
+    let _window=super::super::tests::TestWindow(frame);
+    let desk=current().unwrap();
+    let (gfx,fonts)={ let a=desk.apps[0].borrow(); (a.gfx.clone(),a.fonts.clone()) };
+    let entries=["主题","阅读字体"].map(|name|Entry::page(name,vec![Entry::action(name.into(),Command::Cancel)]));
+    show(frame,gfx,fonts,"设置".into(),entries.into(),(1080.,600.),1.,280.).unwrap();
+    MENU.with_borrow_mut(|slot|{
+        let m=slot.as_mut().unwrap();
+        let click=|m:&mut Menu,row:isize|m.event(WM_LBUTTONDOWN,WPARAM(0),LPARAM(((60+row*32)<<16)|38));
+        assert!(click(m,0).is_none() && m.page==Some(0));
+        assert!(click(m,1).is_none() && m.page==Some(1));
+        assert_eq!(m.rows()[0].title,"阅读字体");
+        assert!(click(m,1).is_none() && m.page.is_none());
+        assert!(click(m,0).is_none() && m.page==Some(0));
+        m.event(WM_KEYDOWN,WPARAM(27),LPARAM(0));
+        assert!(m.page.is_none());
+    });
+    dismiss();
+}
+
+#[test]
 fn wheel_and_pointer_leave_keyboard_selection_alone_in_submenus() {
     let (frame,_)=build().unwrap();
     let _window=super::super::tests::TestWindow(frame);
@@ -67,10 +114,15 @@ fn wheel_and_pointer_leave_keyboard_selection_alone_in_submenus() {
     MENU.with_borrow_mut(|slot|{
         let m=slot.as_mut().unwrap();
         m.page(Some(0)).unwrap();
-        m.event(WM_MOUSEMOVE,WPARAM(0),LPARAM(17<<16));
+        let x=(m.column*m.scale) as isize+12;
+        m.event(WM_MOUSEMOVE,WPARAM(0),LPARAM((55<<16)|12));
+        assert_eq!((m.root_hover,m.hover),(Some(0),None));
+        m.event(WM_MOUSEMOVE,WPARAM(0),LPARAM((17<<16)|x));
         assert_eq!(m.hover,Some(BACK));
-        m.event(WM_MOUSEWHEEL,WPARAM((-120i32<<16) as usize),LPARAM(0));
-        m.event(WM_MOUSEMOVE,WPARAM(0),LPARAM(55<<16));
+        let mut point=POINT { x:x as i32,y:55 };
+        unsafe { MapWindowPoints(Some(m.hwnd),None,std::slice::from_mut(&mut point)); }
+        m.event(WM_MOUSEWHEEL,WPARAM((-120i32<<16) as usize),LPARAM(((point.y as isize)<<16)|point.x as u16 as isize));
+        m.event(WM_MOUSEMOVE,WPARAM(0),LPARAM((55<<16)|x));
         assert_eq!((m.first,m.selected,m.hover),(3,0,Some(3)));
         assert!(m.event(WM_KEYDOWN,WPARAM(13),LPARAM(0)).is_none());
         assert_eq!(m.selected,3);
@@ -86,11 +138,8 @@ fn diagnostics_and_right_click_diff_are_native_menu_actions() {
     install(frame).unwrap();
     screens::resize().unwrap();
     pane.draw();
-    let (point,key)=pane.inspect(|a|{
-        let [x,y,w,h]=a.header_layout(a.size.0 as f32/a.scale).area(tabs::Hit::Changes);
-        (LPARAM((((y+h/2.)*a.scale) as isize)<<16|(((x+w/2.)*a.scale) as isize)),a.chat.key)
-    });
-    unsafe { SendMessageW(pane.hwnd,WM_RBUTTONUP,None,Some(point)); }
+    let key=pane.inspect(|a|a.chat.key);
+    super::super::tests::click_changes(frame,true);
     MENU.with_borrow(|m|{
         let rows=m.as_ref().unwrap().rows();
         assert_eq!(rows.len(),2);
@@ -102,7 +151,10 @@ fn diagnostics_and_right_click_diff_are_native_menu_actions() {
     settings().unwrap();
     MENU.with_borrow(|m|{
         let menu=m.as_ref().unwrap();
-        assert!(menu.rows().iter().any(|e|matches!(e.command,Some(Selection::Settings(Action::Diagnostics)))));
+        let version=menu.rows().iter().find(|e|e.title.contains(env!("CARGO_PKG_VERSION"))).unwrap();
+        assert!(version.children.iter().any(|e|matches!(e.command,Some(Selection::Settings(Action::Diagnostics)))));
+        assert_eq!(version.children.len(),4);
+        assert!(version.children[0].title.contains(crate::language::tr("工作台构建","Workbench build")));
     });
     dismiss();
 }
@@ -112,12 +164,14 @@ fn appearance_menu_keeps_the_other_choice_and_marks_the_active_value() {
     let (frame,_)=build().unwrap();
     let _window=super::super::tests::TestWindow(frame);
     install(frame).unwrap();
-    let choose=|page:usize,index:usize,checked:usize|{
+    // 外观一页里三组选项：主题 0–3、字号 4–5、阅读字体 6–7，各有一个打勾。
+    let choose=|index:usize,checked:[usize;3]|{
         settings().unwrap();
         let action=MENU.with_borrow_mut(|slot|{
             let menu=slot.as_mut().unwrap();
-            menu.page(Some(page)).unwrap();
-            assert_eq!(menu.rows().iter().position(|r|r.checked),Some(checked));
+            menu.page(Some(0)).unwrap();
+            assert_eq!(menu.rows().iter().enumerate().filter(|(_,r)|r.checked).map(|(i,_)|i).collect::<Vec<_>>(),checked);
+            menu.draw().unwrap();
             menu.selected=index;
             let Some(Selection::Settings(action))=menu.event(WM_KEYDOWN,WPARAM(13),LPARAM(0)) else { panic!("菜单无响应") };
             action
@@ -125,17 +179,17 @@ fn appearance_menu_keeps_the_other_choice_and_marks_the_active_value() {
         dismiss();
         run_action(action);
     };
-    choose(6,2,0);
-    choose(7,1,0);
+    choose(2,[0,4,6]);
+    choose(5,[2,4,6]);
     assert_eq!(PAL.theme(),Theme::Paper);
     assert_eq!(SIZE.get().body,17.);
-    choose(6,1,2);
+    choose(1,[2,5,6]);
     access(|b|{
         assert_eq!(b.shelf.reserved["theme"],"ink");
         assert_eq!(b.shelf.reserved["font_size"],"large");
     }).unwrap();
-    choose(7,0,1);
-    choose(6,0,1);
+    choose(4,[1,5,6]);
+    choose(0,[1,4,6]);
 }
 
 #[test]
@@ -200,6 +254,8 @@ enum Selection {
     Source(HWND,u64,bool),
     Settings(Action),
     Close(HWND,u64,sessions::Close),
+    /// 把标签放到右边（真）或左边那一栏。
+    Move(HWND,u64,bool),
     Tab(HWND,u64,TabCommand),
     Link(links::Item,links::Action),
     Rule(HWND,String,open_with::Rule),
@@ -249,6 +305,12 @@ struct Menu {
     surface:Surface,
     scale:f32,
     width:f32,
+    anchor:POINT,
+    column:f32,
+    trail:Vec<usize>,
+    root_first:usize,
+    root_hover:Option<usize>,
+    root_wheel:ListWheel,
     caption:String,
     entries:Vec<Entry>,
     capacity:usize,
@@ -274,6 +336,19 @@ pub(in crate::window::workspace) fn dismiss() {
     }
 }
 
+#[cfg(test)]
+pub(in crate::window::workspace) fn active_y()->f32 {
+    MENU.with_borrow(|s|s.as_ref().unwrap().child_y())
+}
+
+#[cfg(test)]
+pub(in crate::window::workspace) fn active_x()->f32 {
+    MENU.with_borrow(|s|{
+        let m=s.as_ref().unwrap();
+        if m.page.is_some() { m.column*1.5 } else { m.column*0.5 }
+    })
+}
+
 /// 测试用：当前弹出菜单的标题与各行（文字、是否警示红）。
 #[cfg(test)]
 pub(in crate::window::workspace) fn shown()->Option<(String,Vec<(String,bool)>)> {
@@ -284,7 +359,7 @@ pub(in crate::window::workspace) fn input(msg:&MSG)->bool {
     let Some(hwnd)=MENU.with_borrow(|m|m.as_ref().map(|m|m.hwnd)) else { return false };
     if msg.message==WM_MOUSEWHEEL {
         if unsafe { WindowFromPoint(msg.pt) }!=hwnd { return false }
-        unsafe { SendMessageW(hwnd,WM_MOUSEWHEEL,Some(msg.wParam),None); }
+        unsafe { SendMessageW(hwnd,WM_MOUSEWHEEL,Some(msg.wParam),Some(msg.lParam)); }
         return true
     }
     if matches!(msg.message,WM_LBUTTONDOWN|WM_RBUTTONDOWN|WM_NCLBUTTONDOWN) && msg.hwnd!=hwnd {
@@ -477,14 +552,14 @@ pub(super) fn editors()->Result<()> {
     options(crate::language::tr("编辑器","Editor"),list,190.)
 }
 
-pub(super) fn roots()->Result<()> {
+fn roots()->Vec<Entry> {
     use crate::language::tr;
-    let mut rows=vec![entry(tr("＋ 添加根目录","Add root"),Action::AddRoot,false)];
+    let mut rows=vec![entry(tr("＋ 添加项目根目录…","Add project root…"),Action::AddRoot,false).split()];
     for dir in access(|b|b.shelf.roots.clone()).unwrap_or_default() {
         let path=dir.display().to_string();
         rows.push(Entry::page(&path,vec![entry(tr("确认停止扫描此目录","Stop scanning this folder"),Action::Forget(dir),false).warn()]));
     }
-    options(tr("项目根目录","Project folders"),rows,520.)
+    rows
 }
 
 pub(super) fn settings()->Result<()> {
@@ -497,36 +572,42 @@ pub(super) fn settings()->Result<()> {
     access(|b|b.editors=editors.clone());
     if editors.is_empty() { editors.push(Editor::Notepad); }
     let checked=if editors.contains(&preferred) { preferred } else { editors[0] };
-    let entries=vec![entry(tr("打开目录","Open folder"),Action::Pick,false),entry(tr("＋ 添加根目录","Add root"),Action::AddRoot,false),
-        entry(tr("项目根目录 ›","Project folders ›"),Action::Roots,false),
-        entry(tr("复制当前路径","Copy current path"),Action::Copy,false),
-        entry(tr("刷新工作树","Refresh worktrees"),Action::Refresh,false),
-        entry(tr("双屏 / 合屏","Displays"),Action::Displays,false).split(),
-        Entry::page(tr("主题","Theme"),[
-            (Theme::Warm,tr("暖炭橙黑","Warm charcoal")),
-            (Theme::Ink,tr("深墨青蓝","Midnight teal")),
-            (Theme::Paper,tr("暖纸浅色","Warm paper")),
-        ].into_iter().map(|(t,label)|entry(label,Action::Appearance(t,large),!system && theme==t)).chain([entry(tr("跟随系统","System"),Action::SystemTheme,system)]).collect()),
-        Entry::page(tr("字号","Font size"),vec![
-            entry(tr("标准","Standard"),Action::FontSize(false),!large),
-            entry(tr("偏大","Large"),Action::FontSize(true),large)]),
-        Entry::page(tr("阅读字体","Reading font"),vec![
-            entry(tr("阅读双字体（默认）","Prose + mono (default)"),Action::ReadingFont(true),crate::style::PROSE.get()),
-            entry(tr("纯等宽","Mono only"),Action::ReadingFont(false),!crate::style::PROSE.get())]),
+    // 一屏只放分组：外观、窗口、语言管看起来怎样，目录、打开方式、会话管怎么工作，诊断和退出压在最后。
+    let look=[(Theme::Warm,tr("暖炭橙黑","Warm charcoal")),(Theme::Ink,tr("深墨青蓝","Midnight teal")),(Theme::Paper,tr("暖纸浅色","Warm paper"))]
+        .into_iter().map(|(t,label)|entry(label,Action::Appearance(t,large),!system && theme==t)).chain([
+            entry(tr("跟随系统","System"),Action::SystemTheme,system),
+            entry(tr("标准字号","Standard text"),Action::FontSize(false),!large).split(),
+            entry(tr("偏大字号","Large text"),Action::FontSize(true),large),
+            entry(tr("阅读双字体（默认）","Prose + mono (default)"),Action::ReadingFont(true),crate::style::PROSE.get()).split(),
+            entry(tr("纯等宽字体","Mono only"),Action::ReadingFont(false),!crate::style::PROSE.get())]).collect();
+    let mut folders=vec![entry(tr("打开目录…","Open folder…"),Action::Pick,false),entry(tr("复制当前路径","Copy current path"),Action::Copy,false),
+        entry(tr("刷新工作树","Refresh worktrees"),Action::Refresh,false)];
+    folders.extend(roots());
+    let mut apps:Vec<_>=editors.into_iter().map(|ed|entry(ed.label(),Action::DefaultEditor(ed),ed==checked)).collect();
+    apps.push(entry(tr("各类文件的打开方式…","Default apps by file type…"),Action::OpenWith,false).split());
+    // 阶段 1 规则 6：全局统一的自动归档，按最近活动时间对所有项目、所有主会话生效。
+    let period=|days:u8|if days==0 { tr("关闭（仅手动）","Off (manual only)").to_owned() }
+        else if is_en() { format!("After {days} day{} without activity",if days==1 { "" } else { "s" }) }
+        else { format!("{days} 天无活动后") };
+    let chats=vec![entry(tr("AI 忙时，新消息立即调整（关掉则排队）","Steer while the AI works (off: queue)"),Action::DefaultRedirect(!redirect()),redirect()),
+        Entry::page(&format!("{} · {}",tr("自动归档","Auto-archive"),period(archive_days())),
+            restore::catalog::PERIODS.into_iter().map(|days|entry(period(days),Action::AutoArchive(days),archive_days()==days)).collect()).split()];
+    let mut about:Vec<_>=build_info(crate::bridge::online(),crate::bridge::caps()).iter().map(|s|Entry::page(s,vec![])).collect();
+    about.push(entry(tr("复制诊断摘要","Copy diagnostics"),Action::Diagnostics,false).split());
+    let entries=vec![Entry::page(tr("外观","Appearance"),look),
+        entry(tr("窗口布局…","Window layout…"),Action::Displays,false),
         Entry::page("语言 / Language",vec![entry("中文 / Chinese",Action::Language(false),!is_en()),entry("English",Action::Language(true),is_en())]),
-        entry(tr("复制诊断摘要","Copy diagnostics"),Action::Diagnostics,false).split(),
-        Entry::page(tr("默认代码编辑器","Default code editor"),editors.into_iter().map(|ed|entry(ed.label(),Action::DefaultEditor(ed),ed==checked)).collect()),
-        entry(tr("默认打开方式…","Default apps…"),Action::OpenWith,false),
-        entry(tr("默认立即调整","Steer by default"),Action::DefaultRedirect(!redirect()),redirect()),
-        // 阶段 1 规则 6：全局统一的自动归档，按最近活动时间对所有项目、所有主会话生效。
-        Entry::page(tr("自动归档","Auto-archive"),restore::catalog::PERIODS.into_iter().map(|days|{
-            let title=if days==0 { tr("关闭（仅手动）","Off (manual only)").to_owned() }
-                else if crate::language::is_en() { format!("After {days} day{} without activity",if days==1 { "" } else { "s" }) }
-                else { format!("{days} 天无活动后") };
-            entry(title,Action::AutoArchive(days),archive_days()==days)
-        }).collect()),
+        Entry::page(tr("项目目录","Project folders"),folders).split(),
+        Entry::page(tr("编辑器与打开方式","Editor and default apps"),apps),
+        Entry::page(tr("发送与归档","Sending and archiving"),chats),
+        Entry::page(&format!("{} · {}",tr("诊断与版本","Diagnostics and version"),env!("CARGO_PKG_VERSION")),about).split(),
         entry(tr("彻底退出（停止全部后台任务）","Quit and stop all tasks"),Action::Shutdown,false).split().warn()];
-    options(tr("设置","Settings"),entries,310.)
+    let Some((hwnd,gfx,fonts,scale,bottom))=access(|b|(b.hwnd,b.gfx.clone(),b.fonts.clone(),b.scale,b.layout().buttons)) else { return Ok(()) };
+    let parent=unsafe { GetAncestor(hwnd,GA_ROOT) };
+    let mut pos=POINT::default();
+    unsafe { MapWindowPoints(Some(hwnd),Some(parent),std::slice::from_mut(&mut pos)); }
+    let y=bottom-FIRST-STEP*entries.len().min(MAX_ROWS) as f32-MARGIN-6.;
+    show(parent,gfx,fonts,tr("设置","Settings").into(),entries,(pos.x as f32/scale+8.,pos.y as f32/scale+y.max(0.)),scale,310.)
 }
 
 fn root_path(row:&Entry)->Option<&Path> {
@@ -587,11 +668,15 @@ fn root_label(dir:&Path,width:f32,fonts:&Fonts)->String {
     clip(low)
 }
 
-pub(in crate::window) fn source_menu(source:HWND,key:u64)->Result<()> {
+/// 右键标题栏的「± 改动」：选看本次任务还是整个工作区的改动。
+pub(in crate::window::workspace) fn source_menu(source:HWND,key:u64)->Result<()> {
     use crate::language::tr;
+    dismiss();
+    let Some((gfx,fonts,scale))=with_app(source,|a|(a.gfx.clone(),a.fonts.clone(),a.scale)) else { return Ok(()) };
+    let frame=unsafe { GetAncestor(source,GA_ROOT) };
     let entries=[(true,tr("任务改动","Task diff")),(false,tr("工作区改动","Workspace changes"))].into_iter()
         .map(|(turn,label)|Entry { title:label.into(),command:Some(Selection::Source(source,key,turn)),children:vec![],bitmap:None,swatch:None,separator:false,danger:false,checked:false }).collect();
-    pane_menu(source,tr("改动来源","Diff source").into(),entries,226.)
+    show(frame,gfx,fonts,tr("改动来源","Diff source").into(),entries,chrome::changes_corner(frame,scale),scale,226.)
 }
 
 /// 规则 14：正文选区的轻量右键菜单。只有三项，标题写明不影响主任务。
@@ -653,6 +738,12 @@ pub(in crate::window) fn close_menu(source:HWND,key:u64,lp:LPARAM)->Result<()> {
         let mut edits=vec![(tr("重命名","Rename"),library::Edit::Name),
             (if marks.pinned { tr("取消置顶","Unpin") } else { tr("置顶","Pin") },library::Edit::Pin(!marks.pinned))];
         if archive || marks.archived { edits.push((if marks.archived { tr("移出归档","Unarchive") } else { tr("归档","Archive") },library::Edit::Archive(!marks.archived))); }
+        // 团队分栏里两栏各有分工，换边用标题行的按钮。
+        if columns::lead().is_none() && let Some((_,side))=owner(source) {
+            let right=!columns::right(side);
+            let label=if screens::single() { tr("放到右边，分成两栏","Split to the right") } else if right { tr("移到右栏","Move to the right column") } else { tr("移到左栏","Move to the left column") };
+            entries.push(Entry { title:label.into(),command:Some(Selection::Move(source,key,right || screens::single())),children:vec![],bitmap:None,swatch:None,separator:true,danger:false,checked:false });
+        }
         for (label,cmd) in edits {
             entries.push(Entry { title:label.into(),command:Some(Selection::Session(target,cmd)),children:vec![],bitmap:None,swatch:None,separator:entries.len()==first,danger:false,checked:false });
         }
@@ -664,41 +755,74 @@ pub(in crate::window) fn close_menu(source:HWND,key:u64,lp:LPARAM)->Result<()> {
 }
 
 enum TabCommand {
-    Add(&'static str,sessions::Mode),Access(Permission),History,ClaudeHistory,
+    Add(&'static str,sessions::Mode),Access(Permission),History,ClaudeHistory,Team(Option<Flow>),TeamSkill(String,bool),TeamRules,
 }
 
-pub(in crate::window::workspace) fn tab_menu(source:HWND,permission:bool,x:f32)->Result<()> {
+pub(in crate::window::workspace) fn tab_menu(source:HWND,x:f32)->Result<()> {
     use sessions::Mode;
     dismiss();
     use crate::language::tr;
-    let Some((gfx,fonts,scale,key,width,current,agent))=with_app(source,|a|(a.gfx.clone(),a.fonts.clone(),a.scale,a.chat.key,a.size.0,a.chat.mode(),a.chat.agent())) else { return Ok(()) };
-    let entry=|title:String,cmd,checked|Entry { title,command:Some(Selection::Tab(source,key,cmd)),children:Vec::new(),bitmap:None,swatch:None,separator:false,danger:false,checked };
-    let modes=[Permission::Read,Permission::Review,Permission::Full];
+    let Some((gfx,fonts,scale,key,width))=with_app(source,|a|(a.gfx.clone(),a.fonts.clone(),a.scale,a.chat.key,a.size.0)) else { return Ok(()) };
+    let entry=|title:String,cmd|Entry { title,command:Some(Selection::Tab(source,key,cmd)),children:Vec::new(),bitmap:None,swatch:None,separator:false,danger:false,checked:false };
     let label=|p:Permission,agent:&str|format!("{} · {}",p.label(),p.hint(agent));
-    let (caption,entries)=if permission {
-        (tr("当前会话权限","Conversation access").to_owned(),modes.into_iter().map(|p|entry(label(p,agent),TabCommand::Access(p),p.label()==current)).collect())
-    } else {
-        let mut rows=Vec::new();
-        for agent in [Agent::Claude,Agent::Codex,Agent::Gemini].map(Agent::name) {
-            let options=[Mode::Full,Mode::Confirm,Mode::Saved,Mode::Temporary].into_iter().filter(|m|m.supports(agent))
-                .map(|m|{
-                    let text=match m {
-                        Mode::Saved=>label(Permission::Read,agent),Mode::Confirm=>label(Permission::Review,agent),Mode::Full=>label(Permission::Full,agent),
-                        Mode::Temporary=>tr("临时对话 · 不保存历史","Temporary · No history").into(),
-                    };
-                    entry(text,TabCommand::Add(agent,m),false)
-                }).collect();
-            let status=access(|b|b.usage.readiness(agent)).unwrap_or("");
-            rows.push(Entry::page(&format!("{agent} · {status}"),options));
-        }
-        rows.push(entry(crate::language::tr("Codex 工作区历史","Codex history").into(),TabCommand::History,false));
-        rows.push(entry(crate::language::tr("Claude 已保存会话","Claude history").into(),TabCommand::ClaudeHistory,false));
-        (tr("新建对话","New chat").into(),rows)
-    };
+    let mut rows=Vec::new();
+    for agent in [Agent::Claude,Agent::Codex,Agent::Gemini].map(Agent::name) {
+        let options=[Mode::Full,Mode::Confirm,Mode::Saved,Mode::Temporary].into_iter().filter(|m|m.supports(agent))
+            .map(|m|{
+                let text=match m {
+                    Mode::Saved=>label(Permission::Read,agent),Mode::Confirm=>label(Permission::Review,agent),Mode::Full=>label(Permission::Full,agent),
+                    Mode::Temporary=>tr("临时对话 · 不保存历史","Temporary · No history").into(),
+                };
+                entry(text,TabCommand::Add(agent,m))
+            }).collect();
+        let status=access(|b|b.usage.readiness(agent)).unwrap_or("");
+        rows.push(Entry::page(&format!("{agent} · {status}"),options));
+    }
+    rows.push(entry(tr("Codex 工作区历史","Codex history").into(),TabCommand::History).split());
+    rows.push(entry(tr("Claude 已保存会话","Claude history").into(),TabCommand::ClaudeHistory));
     let parent=unsafe { GetAncestor(source,GA_ROOT) };
-    let mut point=POINT { x:(x*scale).min(width as f32-244.*scale).max(0.) as i32,y:(if permission { with_app(source,|a|a.header_height()).unwrap_or(HEADER) } else { tabs::TOP }*scale) as i32 };
+    let mut point=POINT { x:(x*scale).min(width as f32-244.*scale).max(0.) as i32,y:(tabs::TOP*scale) as i32 };
     unsafe { MapWindowPoints(Some(source),Some(parent),std::slice::from_mut(&mut point)); }
-    show(parent,gfx,fonts,caption,entries,(point.x as f32/scale,point.y as f32/scale),scale,if crate::language::is_en() { 462. } else { 350. })
+    show(parent,gfx,fonts,tr("新建对话","New chat").into(),rows,(point.x as f32/scale,point.y as f32/scale),scale,if crate::language::is_en() { 462. } else { 350. })
+}
+
+/// 在底栏按钮正上方弹出菜单，按钮用它的左边界定位。
+fn footer_menu(source:HWND,left:f32,caption:&str,rows:Vec<Entry>,width:f32)->Result<()> {
+    let Some((gfx,fonts,scale,height))=with_app(source,|a|(a.gfx.clone(),a.fonts.clone(),a.scale,a.size.1 as f32/a.scale)) else { return Ok(()) };
+    let parent=unsafe { GetAncestor(source,GA_ROOT) };
+    let top=(height-FOOT-FIRST-STEP*rows.len() as f32-MARGIN-4.).max(0.);
+    let mut point=POINT { x:(left*scale) as i32,y:(top*scale) as i32 };
+    unsafe { MapWindowPoints(Some(source),Some(parent),std::slice::from_mut(&mut point)); }
+    show(parent,gfx,fonts,caption.into(),rows,(point.x as f32/scale,point.y as f32/scale),scale,width)
+}
+
+/// 底栏的权限选择，只改这条会话。
+pub(in crate::window::workspace) fn permission_menu(source:HWND)->Result<()> {
+    dismiss();
+    let Some((key,current,agent,left))=with_app(source,|a|{
+        let (w,h)=(a.size.0 as f32/a.scale,a.size.1 as f32/a.scale);
+        (a.chat.key,a.chat.mode(),a.chat.agent(),toolbar::access_area(w,h)[0])
+    }) else { return Ok(()) };
+    let rows=[Permission::Read,Permission::Review,Permission::Full].into_iter().map(|p|Entry {
+        title:format!("{} · {}",p.label(),p.hint(agent)),command:Some(Selection::Tab(source,key,TabCommand::Access(p))),
+        children:Vec::new(),bitmap:None,swatch:None,separator:false,danger:false,checked:p.label()==current }).collect();
+    footer_menu(source,left,crate::language::tr("当前会话权限","Conversation access"),rows,if crate::language::is_en() { 462. } else { 350. })
+}
+
+/// 底栏的单人和团队选择。团队专用技能在单人会话里不出现，勾选即改。
+pub(in crate::window) fn team_menu(source:HWND)->Result<()> {
+    use crate::language::tr;
+    dismiss();
+    let Some((key,current,left))=with_app(source,|a|(a.chat.key,a.chat.flow,crate::window::team::area(a.size.0 as f32/a.scale,a.size.1 as f32/a.scale)[0])) else { return Ok(()) };
+    let entry=|title:String,cmd,checked|Entry { title,command:Some(Selection::Tab(source,key,cmd)),children:Vec::new(),bitmap:None,swatch:None,separator:false,danger:false,checked };
+    let mut rows=vec![entry(format!("{} · {}",tr("单人","Solo"),tr("原生用法，不带分工约定","Native, no team rules")),TabCommand::Team(None),current.is_none())];
+    rows.extend(Flow::ALL.map(|f|entry(format!("{} {} · {}",tr("团队","Team"),f.label(),f.about()),TabCommand::Team(Some(f)),current==Some(f))));
+    rows[1].separator=true;
+    let only=team_skills();
+    let skills=crate::window::team::skill_names().into_iter().map(|n|{ let on=only.contains(&n); entry(n.clone(),TabCommand::TeamSkill(n,!on),on) }).collect::<Vec<_>>();
+    rows.push(entry(tr("编辑分工约定…","Edit team rules…").into(),TabCommand::TeamRules,false).split());
+    rows.push(Entry::page(tr("只在团队里出现的技能","Team-only skills"),skills));
+    footer_menu(source,left,tr("这条会话怎么工作","How this chat works"),rows,300.)
 }
 
 fn pane_menu(source:HWND,caption:String,entries:Vec<Entry>,menu_width:f32)->Result<()> {
@@ -746,18 +870,17 @@ pub(in crate::window::workspace) fn zone_menu(bar:HWND,common:Vec<ZoneRow>,all:V
     show(parent,gfx,fonts,crate::language::tr("时钟时区","Clock time zone").into(),entries,(pt.x as f32/scale,pt.y as f32/scale),scale,300.)
 }
 
-/// 还有评论未入草稿时的退出确认：工作台自绘的主题弹层，居中在主窗上方三分之一处。
-/// 点外部、Esc 或「返回审阅」都只关闭弹层；选「仍要退出」后按原消息重新关闭。
-pub(in crate::window::workspace) fn exit_menu(frame:HWND,msg:u32,wp:usize)->Result<()> {
+/// 退出确认：工作台自绘的主题弹层，居中在主窗上方三分之一处。
+/// 点外部、Esc 或「先不退出」都只关闭弹层；选「仍要退出」后按原消息重新关闭。
+pub(in crate::window::workspace) fn exit_menu(frame:HWND,msg:u32,wp:usize,caption:&str)->Result<()> {
     use crate::language::tr;
     dismiss();
     let Some((gfx,fonts))=access(|b|(b.gfx.clone(),b.fonts.clone())) else { return Ok(()) };
     let scale=unsafe { GetDpiForWindow(frame) }.max(96) as f32/96.;
     let mut r=RECT::default();
     unsafe { GetClientRect(frame,&mut r)?; }
-    let caption=tr("还有评论未入草稿，退出吗？","Some comments are not in a draft. Exit?");
     let entries=vec![
-        Entry { title:tr("返回继续审阅","Keep reviewing").into(),command:Some(Selection::Exit(frame,msg,wp,false)),children:vec![],bitmap:None,swatch:None,separator:false,danger:false,checked:false },
+        Entry { title:tr("先不退出","Stay").into(),command:Some(Selection::Exit(frame,msg,wp,false)),children:vec![],bitmap:None,swatch:None,separator:false,danger:false,checked:false },
         Entry { title:tr("仍要退出工作台","Exit anyway").into(),command:Some(Selection::Exit(frame,msg,wp,true)),children:vec![],bitmap:None,swatch:None,separator:true,danger:true,checked:false },
     ];
     let width=fit_width(&fonts,caption,&entries,300.);
@@ -787,10 +910,15 @@ fn show(parent:HWND,gfx:Rc<Gfx>,fonts:Rc<Fonts>,caption:String,entries:Vec<Entry
             Err(e)=>{ let _=DestroyWindow(hwnd); return Err(e) }
         };
         let mut entries=entries;
-        for e in &mut entries {
+        for e in entries.iter_mut().flat_map(|e|&mut e.children) {
             if let Some(dir)=root_path(e) { e.title=root_label(dir,width-52.,&fonts); }
         }
-        let m=Menu {hwnd,focus:GetFocus(),gfx,fonts,surface,scale,width,caption,entries,capacity,page:None,selected:0,hover:None,first:0,keyboard:false,wheel:Default::default(),motion:Default::default()};
+        let anchor=POINT { x:x.min(r.right-w-6).max(0),y:y.min(r.bottom-height-6).max(0) };
+        let m=Menu {
+            hwnd,focus:GetFocus(),gfx,fonts,surface,scale,width,caption,entries,capacity,page:None,
+            anchor,column:width,trail:Vec::new(),root_first:0,root_hover:None,root_wheel:Default::default(),
+            selected:0,hover:None,first:0,keyboard:false,wheel:Default::default(),motion:Default::default(),
+        };
         MENU.with_borrow_mut(|slot|*slot=Some(m));
         SetWindowPos(hwnd,Some(HWND_TOP),0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_SHOWWINDOW|SWP_NOACTIVATE)?;
         let _=SetFocus(Some(hwnd));
@@ -801,69 +929,127 @@ fn show(parent:HWND,gfx:Rc<Gfx>,fonts:Rc<Fonts>,caption:String,entries:Vec<Entry
 }
 
 impl Menu {
-    fn rows(&self)->&[Entry] { self.page.map_or(&self.entries,|i|&self.entries[i].children) }
+    fn current_page(&self)->Option<&Entry> {
+        let mut entry=&self.entries[self.page?];
+        for &i in &self.trail { entry=&entry.children[i]; }
+        Some(entry)
+    }
+    fn rows(&self)->&[Entry] { self.current_page().map_or(&self.entries,|e|&e.children) }
+    fn height(&self,count:usize)->f32 { FIRST+STEP*count.min(self.capacity) as f32+MARGIN }
+
+    fn child_y(&self)->f32 {
+        let Some(i)=self.page else { return 0. };
+        let room=(self.height(self.entries.len())-self.height(self.rows().len())).max(0.);
+        (i.saturating_sub(self.root_first) as f32*STEP).min(room)
+    }
+
+    // 两列共用焦点。按各自内容裁出窗口形状，短子菜单下面仍能看到工作台。
+    fn shape(&self,width:i32,height:i32) {
+        use windows::Win32::Graphics::Gdi::*;
+        if self.page.is_none() { round_window(self.hwnd,width,height,self.scale); return }
+        let px=|n:f32|(n*self.scale).round() as i32;
+        let (w,y,d)=(px(self.column),px(self.child_y()),px(16.));
+        unsafe {
+            let root=CreateRoundRectRgn(0,0,w+1,px(self.height(self.entries.len()))+1,d,d);
+            let child=CreateRoundRectRgn(w,y,width+1,y+px(self.height(self.rows().len()))+1,d,d);
+            if !root.is_invalid() {
+                if !child.is_invalid() { let _=CombineRgn(Some(root),Some(root),Some(child),RGN_OR); }
+                if SetWindowRgn(self.hwnd,Some(root),true)==0 { let _=DeleteObject(root.into()); }
+            }
+            if !child.is_invalid() { let _=DeleteObject(child.into()); }
+        }
+    }
     fn page(&mut self,page:Option<usize>)->Result<()> {
+        self.trail.clear();
+        self.resize_page(page)
+    }
+
+    fn resize_page(&mut self,page:Option<usize>)->Result<()> {
+        if self.page.is_none() {
+            self.root_first=self.first;
+            self.root_wheel=std::mem::take(&mut self.wheel);
+        }
+        self.root_hover=None;
         self.selected=if page.is_some() { 0 } else { self.page.unwrap_or(0) };
         self.page=page;
         self.hover=None;
         self.wheel=Default::default();
-        self.first=self.selected.saturating_sub(self.capacity-1);
-        let height=((FIRST+STEP*self.rows().len().min(self.capacity) as f32+MARGIN)*self.scale).round() as i32;
+        self.first=if page.is_some() { 0 } else {
+            self.wheel=std::mem::take(&mut self.root_wheel);
+            visible(self.root_first,self.selected,self.capacity)
+        };
+        let height=(self.height(self.entries.len().max(self.rows().len()))*self.scale).round() as i32;
         unsafe {
             let parent=GetParent(self.hwnd)?;
             let mut r=RECT::default();
             GetClientRect(parent,&mut r)?;
-            self.width=self.width.min((r.right as f32/self.scale-12.).max(1.));
-            let width=(self.width*self.scale).round() as i32;
-            let mut pt=POINT::default();
-            MapWindowPoints(Some(self.hwnd),Some(parent),std::slice::from_mut(&mut pt));
+            let cols=if page.is_some() { 2. } else { 1. };
+            self.column=self.width.min(((r.right as f32/self.scale-12.)/cols).max(1.));
+            let width=(cols*self.column*self.scale).round() as i32;
+            let pt=self.anchor;
             self.gfx.resize(&self.surface.swap,width as u32,height as u32)?;
             SetWindowPos(self.hwnd,None,pt.x.min(r.right-width-6).max(0),pt.y.min(r.bottom-height-6).max(0),width,height,SWP_NOACTIVATE|SWP_NOZORDER)?;
-            round_window(self.hwnd,width,height,self.scale);
+            self.shape(width,height);
         }
         self.motion.hover(self.hwnd,None);
         self.motion.change_page(self.hwnd);
         Ok(())
     }
     fn draw(&self)->Result<()> {
-        let rows=self.rows();
-        let height=FIRST+STEP*rows.len().min(self.capacity) as f32+MARGIN;
+        let height=self.height(self.rows().len());
         self.gfx.bind(&self.surface.swap,self.scale*96.)?;
         let dc=&self.gfx.dc;
         unsafe { dc.BeginDraw(); dc.Clear(Some(&color(PAL.edge))); }
         let p=Paint { gfx:&self.gfx,fonts:&self.fonts,press:None };
-        let t=1.-self.motion.page_offset();
-        let width=self.width;
+        let width=self.column;
+        if self.page.is_some() {
+            p.round(1.,1.,width-2.,self.height(self.entries.len())-2.,8.,PAL.popup);
+            self.draw_column(&p,true);
+            unsafe { dc.SetTransform(&windows_numerics::Matrix3x2::translation(width,self.child_y())); }
+        }
         p.round(1.,1.,width-2.,height-2.,8.,PAL.popup);
-        let back=self.page.is_some() && self.hover==Some(BACK);
+        self.draw_column(&p,false);
+        p.veil(1.,1.,width-2.,height-2.,8.,PAL.popup,self.motion.page_offset()*0.65);
+        unsafe { dc.SetTransform(&windows_numerics::Matrix3x2::identity()); }
+        unsafe { dc.EndDraw(None,None)?; }
+        self.gfx.present(&self.surface.swap)
+    }
+
+    fn draw_column(&self,p:&Paint,root:bool) {
+        let dc=&self.gfx.dc;
+        let width=self.column;
+        let (page,hover,first,rows)=if root { (None,self.root_hover,self.root_first,self.entries.as_slice()) }
+            else { (self.page,self.hover,self.first,self.rows()) };
+        let back=page.is_some() && hover==Some(BACK);
         if back { p.round(7.,4.,width-14.,32.,5.,self.motion.menu_color(false,true)); }
-        if let Some(path)=self.hover.and_then(|n|rows.get(n)).and_then(root_path)
-            .or_else(||self.page.and_then(|i|root_path(&self.entries[i]))) {
-            let indent=if self.page.is_some() { 36. } else { 12. };
+        if let Some(path)=hover.and_then(|n|rows.get(n)).and_then(root_path)
+            .or_else(||page.and_then(|_|self.current_page()).and_then(root_path)) {
+            let indent=if page.is_some() { 36. } else { 12. };
             let room=width-indent-12.;
             p.line(indent,8.,room,&path_head(&path.display().to_string(),room,&self.fonts),&self.fonts.single,PAL.text);
-        } else if let Some(i)=self.page {
-            p.line(36.,10.,width-48.,&self.entries[i].title,&self.fonts.single_bold,PAL.text);
+        } else if let Some(entry)=page.and_then(|_|self.current_page()) {
+            p.line(36.,10.,width-48.,&entry.title,&self.fonts.single_bold,PAL.text);
         } else { p.line(17.,11.,width-31.,&self.caption,&self.fonts.single_bold,PAL.text); }
-        if self.page.is_some() { p.label(16.,9.,19.,"‹",&self.fonts.project,if back { PAL.text } else { PAL.muted }); }
+        if page.is_some() { p.label(16.,9.,19.,"‹",&self.fonts.project,if back { PAL.text } else { PAL.muted }); }
         p.fill(14.,39.,width-28.,1.,PAL.edge);
-        for (slot,e) in rows.iter().skip(self.first).take(self.capacity).enumerate() {
+        for (slot,e) in rows.iter().skip(first).take(self.capacity).enumerate() {
             let y=FIRST+slot as f32*STEP;
-            let active=self.keyboard && self.hover.is_none() && slot+self.first==self.selected;
+            let active=root && Some(slot+first)==self.page || !root && self.keyboard && hover.is_none() && slot+first==self.selected;
             if e.separator && slot>0 { p.fill(14.,y-1.,width-28.,1.,PAL.line); }
-            let hot=self.hover==Some(slot+self.first);
+            let hot=hover==Some(slot+first);
+            let expanded=root && self.page==Some(slot+first);
             if (active || hot) && (e.command.is_some() || !e.children.is_empty()) {
-                p.round(7.,y,width-14.,STEP-1.,5.,self.motion.menu_color(active,hot));
+                p.round(7.,y,width-14.,STEP-1.,5.,if expanded { PAL.accent_soft } else { self.motion.menu_color(active,hot) });
             }
-            let x=if self.page.is_some() { 10.*(1.-t) } else { 0. };
+            let x=0.;
             if let (Some(c),Some(Selection::Organize(Command::Icon(_,name))))=(e.swatch,&e.command) {
-                view::icons::menu_icon(&p,name,c,x+16.,y+STEP/2.,self.scale);
+                view::icons::menu_icon(p,name,c,x+16.,y+STEP/2.,self.scale);
             } else if let Some(c)=e.swatch { p.round(x+17.,y+9.,13.,13.,5.,c); }
             if let Some(icon)=&e.bitmap {
                 unsafe { dc.DrawBitmap(icon,Some(&rect(x+15.,y+7.,18.,18.)),1.,D2D1_INTERPOLATION_MODE_LINEAR,None,None); }
             }
             let left=if e.swatch.is_some() || e.bitmap.is_some() { 41. } else { 18. };
-            let tone=if e.danger || matches!(e.command,Some(Selection::Organize(Command::Split(_)))) { PAL.neg } else if e.checked { PAL.text }
+            let tone=if expanded { PAL.accent } else if e.danger || matches!(e.command,Some(Selection::Organize(Command::Split(_)))) { PAL.neg } else if e.checked { PAL.text }
                 else if e.children.is_empty() && e.command.is_none() { PAL.muted } else { PAL.text };
             if root_path(e).is_some() {
                 p.paragraph(rect(x+left,y,width-left-34.,STEP),&e.title,&self.fonts.single,tone);
@@ -871,21 +1057,50 @@ impl Menu {
             if !e.children.is_empty() { p.chevron(width-24.,y+16.,0.,if hot { blend(PAL.muted,PAL.text,self.motion.hover_ease()) } else { PAL.muted }); }
             if e.checked { p.line(width-33.,y+5.,24.,"✓",&self.fonts.single_bold,PAL.text); }
         }
-        view::scrollbar(&p,width+1.,FIRST,STEP,self.first,self.capacity,rows.len());
-        p.veil(1.,1.,width-2.,height-2.,8.,PAL.popup,(1.-t)*0.65);
-        unsafe { dc.EndDraw(None,None)?; }
-        self.gfx.present(&self.surface.swap)
+        view::scrollbar(p,width+1.,FIRST,STEP,first,self.capacity,rows.len());
     }
     fn event(&mut self,msg:u32,wp:WPARAM,lp:LPARAM)->Option<Selection> {
         let key=wp.0;
-        let y=(lp.0>>16) as i16 as f32/self.scale;
+        let mut y=(lp.0>>16) as i16 as f32/self.scale;
         let n=self.rows().len();
+        self.root_hover=None;
+        let mut pt=POINT { x:lp.0 as i16 as i32,y:(lp.0>>16) as i16 as i32 };
+        if msg==WM_MOUSEWHEEL { unsafe { MapWindowPoints(None,Some(self.hwnd),std::slice::from_mut(&mut pt)); } }
+        let x=pt.x as f32/self.scale;
+        if self.page.is_some() && (0. ..self.column).contains(&x) {
+            let hit=row_at(y,self.root_first,self.capacity,self.entries.len());
+            match msg {
+                WM_MOUSEWHEEL=>{
+                    self.root_first=self.root_wheel.scroll((key>>16) as i16,self.root_first,self.entries.len(),self.capacity);
+                    self.hover=None;
+                    if self.page.is_some_and(|i|!(self.root_first..self.root_first+self.capacity).contains(&i)) {
+                        let first=self.root_first;
+                        let _=self.page(None);
+                        self.first=first;
+                        self.selected=first;
+                    } else {
+                        self.shape((2.*self.column*self.scale).round() as i32,(self.height(self.entries.len().max(n))*self.scale).round() as i32);
+                    }
+                    return None
+                }
+                WM_LBUTTONDOWN=>{
+                    let i=hit?;
+                    if self.entries[i].children.is_empty() { return self.entries[i].command.take() }
+                    self.keyboard=false;
+                    let _=self.page((self.page!=Some(i)).then_some(i));
+                    return None
+                }
+                WM_MOUSEMOVE=>self.root_hover=hit,
+                _=>{}
+            }
+        }
+        if x>=self.column { y-=self.child_y(); }
         self.hover=None;
         match msg {
             WM_MOUSEMOVE=>{
                 let mut track=TRACKMOUSEEVENT { cbSize:std::mem::size_of::<TRACKMOUSEEVENT>() as u32,dwFlags:TME_LEAVE,hwndTrack:self.hwnd,..Default::default() };
                 unsafe { let _=TrackMouseEvent(&mut track); }
-                self.hover=if self.page.is_some() && (0. ..FIRST).contains(&y) { Some(BACK) } else { row_at(y,self.first,self.capacity,n) };
+                self.hover=if self.page.is_some() && x<self.column { None } else if self.page.is_some() && (0. ..FIRST).contains(&y) { Some(BACK) } else { row_at(y,self.first,self.capacity,n) };
                 return None
             }
             WM_LBUTTONDOWN if y>=FIRST=>self.selected=row_at(y,self.first,self.capacity,n)?,
@@ -909,28 +1124,38 @@ impl Menu {
                 self.first=visible(self.first,self.selected,self.capacity);
                 return None
             }
-            // 退出确认要先明确选中一项，避免回车直接触发未高亮的首行。
-            WM_KEYDOWN if key==13 && !self.keyboard && matches!(self.rows()[self.selected].command,Some(Selection::Exit(..)))=>return None,
+            // 退出或停止扫描前要先选中，避免回车误操作。
+            WM_KEYDOWN if key==13 && !self.keyboard && matches!(self.rows()[self.selected].command,Some(Selection::Exit(..)|Selection::Settings(Action::Forget(_))))=>return None,
             WM_KEYDOWN if matches!(key,13|39)=>{}
             WM_LBUTTONDOWN|WM_KEYDOWN if self.page.is_some() && (msg==WM_LBUTTONDOWN || matches!(key,27|37))=>{
                 self.keyboard=msg==WM_KEYDOWN;
-                let _=self.page(None);
+                if let Some(parent)=self.trail.pop() {
+                    let _=self.resize_page(self.page);
+                    self.selected=parent;
+                    self.first=visible(0,parent,self.capacity);
+                } else { let _=self.page(None); }
                 return None
             }
             _=>return None,
         }
         if !self.rows()[self.selected].children.is_empty() {
             self.keyboard=msg==WM_KEYDOWN;
-            let _=self.page(Some(self.selected));
+            if self.page.is_some() {
+                self.trail.push(self.selected);
+                let _=self.resize_page(self.page);
+            } else { let _=self.page(Some(self.selected)); }
             return None
         }
         if msg==WM_KEYDOWN && key==39 { return None }
-        let entries=if let Some(i)=self.page { &mut self.entries[i].children } else { &mut self.entries };
+        let mut entries=&mut self.entries;
+        for i in self.page.into_iter().chain(self.trail.iter().copied()) { entries=&mut entries[i].children; }
         entries[self.selected].command.take()
     }
 }
 
-extern "system" fn proc_menu(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
+extern "system" fn proc_menu(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT { shield(hwnd,msg,wp,lp,menu_event) }
+
+fn menu_event(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
     unsafe {
         match msg {
             WM_PAINT=>{
@@ -948,14 +1173,15 @@ extern "system" fn proc_menu(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
             WM_KEYDOWN|WM_MOUSEMOVE|WM_LBUTTONDOWN|WM_MOUSEWHEEL|0x02a3=>{
                 let cmd=MENU.with_borrow_mut(|slot|{
                     let m=slot.as_mut()?;
-                    let before=(m.page,m.first,m.selected,m.hover,m.keyboard);
+                    let before=(m.page,m.first,m.selected,m.hover,m.keyboard,m.root_first,m.root_hover,m.trail.len());
                     let cmd=m.event(msg,wp,lp);
                     if m.hover!=before.3 {
-                        let area=m.hover.map(|i|if i==BACK { [7.,4.,m.width-14.,32.] }
-                            else { [7.,FIRST+(i-m.first) as f32*STEP,m.width-14.,STEP-1.] });
+                        let x=if m.page.is_some() { m.column+7. } else { 7. };
+                        let area=m.hover.map(|i|if i==BACK { [x,m.child_y()+4.,m.column-14.,32.] }
+                            else { [x,m.child_y()+FIRST+(i-m.first) as f32*STEP,m.column-14.,STEP-1.] });
                         m.motion.hover(hwnd,area);
                     }
-                    if before!=(m.page,m.first,m.selected,m.hover,m.keyboard) { let _=InvalidateRect(Some(hwnd),None,false); }
+                    if before!=(m.page,m.first,m.selected,m.hover,m.keyboard,m.root_first,m.root_hover,m.trail.len()) { let _=InvalidateRect(Some(hwnd),None,false); }
                     cmd
                 });
                 if let Some(cmd)=cmd {
@@ -967,6 +1193,7 @@ extern "system" fn proc_menu(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
                             notify();
                             let _=InvalidateRect(Some(source),None,false);
                         }
+                        Selection::Move(source,key,right)=>columns::drop_tab(source,key,right),
                         Selection::Source(source,key,turn)=>changes::select_source(source,key,turn,false),
                         Selection::Settings(action)=>run_action(action),
                         Selection::Tab(source,key,action)=>{
@@ -981,6 +1208,12 @@ extern "system" fn proc_menu(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
                                 match action {
                                     TabCommand::Add(agent,mode)=>a.add_agent(agent,mode),
                                     TabCommand::Access(access)=>a.switch_permission(access),
+                                    TabCommand::Team(flow)=>a.set_flow(flow),
+                                    TabCommand::TeamSkill(name,team)=>{
+                                        set_team_skill(&name,team);
+                                        a.info=format!("{name} · {}",if team { crate::language::tr("只在团队会话里出现","Team chats only") } else { crate::language::tr("所有会话都能用","All chats") });
+                                    }
+                                    TabCommand::TeamRules=>a.info=crate::window::team::edit_rules(),
                                     TabCommand::History=>{
                                         if a.chat.claude.is_some() || a.chat.gemini.is_some() {
                                             let codex=(0..=a.sessions.others.len()).find(|&i|a.slot(i).agent()=="Codex");
@@ -1082,12 +1315,12 @@ fn file_submenus_distinguish_once_default_reset_and_restricted() {
             m.draw().unwrap();
             eprintln!("{} {:?}",name,m.rows().iter().map(|e|(&e.title,e.checked,e.bitmap.is_some())).collect::<Vec<_>>());
         });
-        click(menu,WM_LBUTTONDOWN,40,50);
+        click(menu,WM_LBUTTONDOWN,active_x() as i32,50+active_y() as i32);
         assert!(matches!(CLICKED.take(),Some((_,LinkAction::Once(Program::Editor(_)),_))));
         assert!(file_preferences(Path::new(name)).1.is_none());
         let (menu,_)=open();
         click(menu,WM_LBUTTONDOWN,40,50+3*32);
-        click(menu,WM_LBUTTONDOWN,40,50);
+        click(menu,WM_LBUTTONDOWN,active_x() as i32,50+active_y() as i32);
         assert!(matches!(file_preferences(Path::new(name)).1,Some(Program::Editor(_))));
         assert!(!Shelf::load_from(Some(file.clone())).extensions.is_empty());
         let (menu,count)=open();

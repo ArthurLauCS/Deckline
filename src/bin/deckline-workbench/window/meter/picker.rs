@@ -23,25 +23,16 @@ fn tick_label(w:f32,x:f32,step:f32,width:f32,active:bool)->Option<std::ops::Rang
     Some(start..start+width)
 }
 
-/// 右侧「刷新 / 收起」。窄面板从右往左按字宽排开；连同左侧撤销仍放不下时，刷新收成图标，
-/// 两组按钮的热区永不相交。第三项是刷新按钮在读取中时的文字。
-pub(super) fn right_buttons(w:f32,undo:bool)->[(std::ops::Range<f32>,&'static str);3] {
+/// 优先给撤销留足位置，宽度不够时将刷新收成图标。
+pub(super) fn refresh_button(w:f32,undo:bool)->(std::ops::Range<f32>,&'static str,&'static str) {
     use crate::language::tr;
     let (sync,loading)=(tr("刷新","Sync"),tr("读取中","Loading"));
-    if w<462. {
-        let [_,(usage,_),(reset,_)]=tabs(w);
-        let left=if undo { reset.end } else { usage.end }+6.;
-        let hide=label_width(&[tr("收起","Hide")]).max(46.);
-        let back=w-10.-hide..w-10.;
-        let full=label_width(&[sync,loading]).max(56.);
-        let end=back.start-6.;
-        let (width,sync,loading)=if end-full>=left { (full,sync,loading) } else { (30.,"↻","⋯") };
-        let start=(end-width).max(left);
-        [(start..end,sync),(back,tr("收起","Hide")),(start..end,loading)]
-    } else {
-        let full=label_width(&[sync,loading]).max(68.);
-        [(w-104.-full..w-104.,sync),(w-96. ..w-16.,tr("收起 ↓","Hide ↓")),(w-104.-full..w-104.,loading)]
-    }
+    let [_,(usage,_),(reset,_)]=tabs(w);
+    let left=if undo { reset.end } else { usage.end }+6.;
+    let end=w-12.;
+    let width=label_width(&[sync,loading]).max(60.);
+    if end-width>=left { (end-width..end,sync,loading) }
+    else { ((end-32.).max(left)..end,"↻","⋯") }
 }
 
 #[test]
@@ -96,7 +87,7 @@ impl Meter {
     }
 
     fn refreshable(&self)->bool {
-        self.tab==Tab::Usage || self.claude.is_none() && (self.gemini.is_none() || self.locked.is_none())
+        self.tab==Tab::Usage || self.locked.is_none()
     }
 
     pub fn scroll(&mut self,h:f32,by:isize,_busy:bool) {
@@ -133,8 +124,11 @@ impl Meter {
         let step=length/(levels.len()-1) as f32;
         let chosen=levels.iter().position(|s|s==value);
         let width=levels.iter().map(|e|mono_width(effort(e),f.metrics.small)).fold(0.,f32::max).ceil()+4.;
-        if chosen.is_none() {
-            p.paragraph(rect(left-12.,y+28.,(w-left-8.).max(1.),22.),shown,&f.caption,tone);
+        // 还没选过的型号也要看得出每个刻度是什么档位。
+        let compact=chosen.is_none() && tick_label(w,left,step,width,false).is_none();
+        if compact {
+            let choices=levels.iter().map(|v|effort(v)).collect::<Vec<_>>().join(" / ");
+            p.paragraph(rect(left-12.,y+28.,(w-left-8.).max(1.),22.),&choices,&f.caption,tone);
         }
         p.round(left,y+17.,length,4.,2.,PAL.track);
         if let Some(i)=chosen { p.round(left,y+17.,i as f32*step,4.,2.,if selected { tone } else { PAL.muted }); }
@@ -145,7 +139,7 @@ impl Meter {
             let r=if active { 7. } else { 3. };
             p.round(x-r,y+19.-r,2.*r,2.*r,r,color);
             if active { p.round(x-3.,y+16.,6.,6.,3.,PAL.panel); }
-            if chosen.is_none() { continue }
+            if compact { continue }
             if let Some(r)=tick_label(w,x,step,width,active) {
                 p.paragraph(rect(r.start,y+28.,r.end-r.start,22.),effort(e),&f.caption,color);
             }
@@ -156,7 +150,7 @@ impl Meter {
         let f=p.fonts;
         let [(model,models),(usage,stats),(undo,cancel)]=tabs(w);
         let undo_shown=self.undo_shown(busy);
-        let [(refresh,reload),(back,close),(_,loading)]=right_buttons(w,undo_shown);
+        let (refresh,reload,loading)=refresh_button(w,undo_shown);
         let reading=self.loading || self.catalog.is_some();
         let usage_tab=self.tab==Tab::Usage;
         let button=|r:std::ops::Range<f32>,label:&str,active:bool| {
@@ -166,7 +160,7 @@ impl Meter {
         button(model,models,!usage_tab);
         button(usage,stats,usage_tab);
         if self.refreshable() { button(refresh.clone(),if reading { loading } else { reload },false); }
-        button(back,close,false);
+
         if undo_shown { button(undo,cancel,false); }
         else if !usage_tab && w>=630. && self.locked.is_none() {
             let note=if busy { crate::language::tr("本轮结束后可切换","Switch after this turn") }
@@ -222,8 +216,9 @@ impl Panel {
 impl App {
     pub(in crate::window) fn meter_panel(&self,w:f32,h:f32)->Panel {
         let bottom=h-FOOT-self.composer(h)-8.;
-        let width=(w-24.).min(768.).max(1.);
         let usage=self.chat.meter.tab==Tab::Usage;
+        let max=if usage { 504. } else if self.chat.meter.gemini.is_some() { 704. } else { 640. };
+        let width=(w-24.).clamp(1.,max);
         let x=if usage { w-12.-width } else { 12. };
         // 按实际顶栏高度计算，紧凑单行顶栏时面板可以多占 36 的高度。
         let room=(bottom-self.header_height()-8.).max(1.);
@@ -242,7 +237,8 @@ impl App {
         let [model,usage,undo]=tabs(panel.width);
         let m=&self.chat.meter;
         let undo_shown=m.undo_shown(self.chat.busy);
-        let [refresh,back,_]=right_buttons(panel.width,undo_shown);
+        let (range,label,_)=refresh_button(panel.width,undo_shown);
+        let refresh=(range,label);
         if !(panel.y+8. ..panel.y+39.).contains(&y) {
             // 模型行的悬停反馈：只在可选档的模型列表里给出整行。
             if m.tab!=Tab::Models || m.locked.is_some() || self.chat.busy { return None }
@@ -252,7 +248,7 @@ impl App {
             if i>=capacity(panel.viewport(),ROW) || m.top+i>=m.models.len() { return None }
             return Some([panel.x+16.,panel.y+TOP-HEADER+i as f32*ROW+1.,panel.width-32.,ROW-2.])
         }
-        [model,usage,undo,refresh,back].into_iter().enumerate().find_map(|(i,(r,_))|{
+        [model,usage,undo,refresh].into_iter().enumerate().find_map(|(i,(r,_))|{
             if i==2 && !undo_shown || i==3 && !m.refreshable() { return None }
             r.contains(&(x-panel.x)).then_some([panel.x+r.start,panel.y+8.,r.end-r.start,31.])
         })
@@ -280,12 +276,12 @@ impl App {
         if (HEADER+8. ..HEADER+39.).contains(&y) {
             let [(model,_),(usage,_),(undo,_)]=tabs(w);
             let undo_shown=self.chat.meter.undo_shown(self.chat.busy);
-            let [(refresh,_),(back,_),_]=right_buttons(w,undo_shown);
+            let (refresh,_,_)=refresh_button(w,undo_shown);
             if model.contains(&x) { self.open_meter(hwnd,Tab::Models,false); }
             else if usage.contains(&x) { self.open_meter(hwnd,Tab::Usage,false); }
             else if undo_shown && undo.contains(&x) { self.chat.meter.next=None; }
             else if refresh.contains(&x) && self.chat.meter.refreshable() { self.open_meter(hwnd,tab,true); }
-            else if back.contains(&x) { self.chat.meter.close(); self.draft.focus(false); }
+
             return
         }
         if tab==Tab::Usage && (TOP..TOP+STAT).contains(&y) && self.chat.meter.top==0 {

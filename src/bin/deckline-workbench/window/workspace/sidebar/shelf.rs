@@ -102,11 +102,16 @@ impl Shelf {
         true
     }
 
+    /// 没改过名单时用默认名单，清空后就是没有团队专用技能。
+    pub(super) fn team_skills(&self)->Vec<String> {
+        self.reserved.get("team_skills").map_or(crate::profile::TEAM_SKILLS,|s|s).split(',').filter_map(crate::profile::skill_name).collect()
+    }
+
     fn read(&mut self,text:&str) {
         let mut group=None;
         for (tag,value) in text.lines().filter_map(|s|s.split_once('|')) {
             // reading_font：规则 5 的「纯等宽 / 阅读双字体」开关，写入时随保留项保存，读回也必须认。
-            if matches!(tag,"theme"|"density"|"clock_tz2"|"font_size"|"reading_font"|"heat_single"|"heat_dual"|"monitor_all") { self.reserved.insert(tag.into(),value.into()); }
+            if matches!(tag,"theme"|"density"|"clock_tz2"|"font_size"|"reading_font"|"heat_single"|"heat_dual"|"monitor_all"|"team_flow"|"team_skills"|"columns"|"main_side"|"review") { self.reserved.insert(tag.into(),value.into()); }
             else if tag=="worktree-root" {
                 if Path::new(value).is_absolute() && !value.contains('|') { self.worktree_root=Some(value.into()); }
             }

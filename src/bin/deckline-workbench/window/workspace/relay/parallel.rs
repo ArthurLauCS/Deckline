@@ -1,6 +1,8 @@
 //! 两个会话各自确认接收，只把最终回答按选择顺序交回原会话。
 use super::*;
 
+pub(super) const PARTIAL_NOTICE:&str="\n\n〔工作台〕并行任务只交接了 1/2 份回复。请说明本次汇总仅依据下方这一份，不推断另一份的结论。";
+
 pub(super) enum Branch {
     Ready,
     Pending { since:Instant,accepted:bool,warned:bool },
@@ -15,7 +17,7 @@ impl Branch {
             Self::Pending { warned:true,.. }=>"等待响应",
             Self::Pending { accepted:true,.. }=>"处理中",
             Self::Pending { .. }=>"待接收",
-            Self::Done(text) if text.len()>chat::MAX_HANDOFF=>"回复超过 64 KB",
+            Self::Done(text) if text.len()>MAX_REPLY=>"回复超过 128 KB",
             Self::Done(_)=>"已回复",
             Self::Failed(EMPTY_REPLY)=>"回复为空",
             Self::Failed(_)=>"未交付",
@@ -32,9 +34,9 @@ impl Branch {
         if !matches!(self,Self::Pending { .. }) { return false }
         // 分支只按已确认结束的轮次和最终正文交付，不再用过程中的命令退出码判定。
         if success && let Some(text)=reply.filter(|s|!s.trim().is_empty()) {
-            // 超过 64 KB 的回复留着可查，但没有交接，不能算本步已交接。
+            // 超过 128 KB 的回复留着可查，但没有交接，不能算本步已交接。
             *self=Self::Done(text.into());
-            text.len()<=chat::MAX_HANDOFF
+            text.len()<=MAX_REPLY
         } else {
             *self=Self::Failed(if success || reply.is_some_and(|s|s.trim().is_empty()) { EMPTY_REPLY } else { "本轮未完成" });
             false
@@ -83,7 +85,7 @@ impl Job {
     pub(super) fn held(&self,i:usize)->Option<&'static str> {
         if i==0 || self.parallel.is_none() { return None }
         let text=self.reply_at(i)?;
-        if text.len()>chat::MAX_HANDOFF || self.handed(i) { return None }
+        if text.len()>MAX_REPLY || self.handed(i) { return None }
         let picked=self.collected(i);
         Some(match self.state {
             State::Parallel=>"已收到",
@@ -104,16 +106,23 @@ impl Job {
         if self.state!=State::Parallel { return None }
         let [first,second]=self.parallel.as_ref()?;
         let prefix=if self.awake() { "" } else { crate::language::tr("已暂停 · ","Paused · ") };
-        Some(format!("{prefix}{} {} · {} {}",self.people[1].display_seat(),first.display_label(),self.people[2].display_seat(),second.display_label()))
+        Some(format!("{prefix}{} {} · {} {}",self.people[1].seat(),first.display_label(),self.people[2].seat(),second.display_label()))
+    }
+
+    pub(super) fn replaceable(&self,source:Address,old:Address)->bool {
+        // 旧手动协作快照只保存回传用的答卷，没有发起人的第一份原文，不能拼出原任务。
+        self.state==State::Partial && self.direct && self.people[0]==source && self.awake()
+            && (self.ordered || self.answers.first().is_some_and(|(_,reply)|!reply.is_empty()))
+            && matches!(self.branch(old.key),Some(Branch::Failed(_)))
     }
 
     pub(super) fn decision_hint(&self)->&'static str {
         use crate::language::tr;
-        if self.parallel.as_ref().is_some_and(|pair|pair.iter().any(|b|matches!(b,Branch::Done(s) if s.len()>chat::MAX_HANDOFF))) {
-            return tr("有回复超过 64 KB，请查看原文或选择可回传的回复","Reply over 64 KB. View or select replies")
+        if self.parallel.as_ref().is_some_and(|pair|pair.iter().any(|b|matches!(b,Branch::Done(s) if s.len()>MAX_REPLY))) {
+            return tr("有回复超过 128 KB，请查看原文或选择可回传的回复","Reply over 128 KB. View or select replies")
         }
         if self.parallel.as_ref().is_some_and(|pair|pair.iter().all(|b|matches!(b,Branch::Done(_)))) {
-            tr("合并后过长 · 点协作进度选择回传内容","Combined replies too long. Choose a reply")
+            tr("已收到 2 份 · 合并后过长，请查看原文或选择一份回传","Both received · Too long to combine. View or select one")
         } else { tr("仅收到 1 份回复 · 点协作进度核对","One reply received. Check progress") }
     }
 
@@ -121,16 +130,21 @@ impl Job {
     pub(super) fn fits(&self,only:Option<usize>)->bool {
         let Some(pair)=&self.parallel else { return false };
         let mut text=self.expanded.as_ref().map_or(&self.question,|p|&p.0).clone();
+        if only.is_some() { text.push_str(PARTIAL_NOTICE); }
         let mut included=false;
         for (i,branch) in pair.iter().enumerate() {
             if only.is_some_and(|n|n!=i) { continue }
             let Branch::Done(reply)=branch else { return false };
+            if reply.len()>MAX_REPLY { return false }
             append_reply(&mut text,&source_label(self.people[i+1],i),reply);
             included=true;
         }
-        // 送回汇总时无论是否正文派单都附上汇总约束，按实际发送长度核对。
+        // 汇总带上排队给发起人的补充，和真正发送时使用同一份格式。
+        for note in &self.notes {
+            if note.applies(Step::Report,self.people[0].key,self.sends) { text.push_str(&note.section()); }
+        }
         text.push_str(super::REPORT_RULE);
-        included && !too_long(self.people[0],&text)
+        included && text.len()<=MAX_REPORT
     }
 
     fn collect_replies(&mut self,only:Option<usize>) {
@@ -156,12 +170,91 @@ impl Ticket {
         let peers=j.parallel.as_ref()?;
         Some([0,1].map(|i|{
             let addr=j.people[i+1];
-            (format!("{}{} #{}",if addr.side==0 { "左" } else { "右" },addr.agent,addr.number),peers[i].label(),addr.key)
+            (addr.seat(),peers[i].label(),addr.key)
         }))
     }
 }
 
 pub(super) fn source_label(addr:Address,i:usize)->String { format!("{} · 第 {} 份",addr.seat(),i+1) }
+
+// 只由发起页确认。旧成员不再持有推进权，成功分支、原始顺序和回传目标保持不变。
+pub(super) fn replace(job:&Shared,source:Address,old:Address,agent:&str,epoch:u64)->Check<()> {
+    use crate::language::tr;
+    let changed=tr("协作或成员已变化，请重新查看","Task or participants changed. Check again.");
+    let (desk,side)=owner(source.pane).ok_or(changed)?;
+    if epoch!=POWER_EPOCH.get() || !panes::visible().is_some_and(|p|p[side].hwnd==source.pane)
+        || !desk.panes.iter().any(|p|p.hwnd==old.pane) || !menu::peers(old.agent).contains(&agent) { return Err(changed) }
+    let mut src=desk.apps[side].try_borrow_mut().map_err(|_|changed)?;
+    let mut other=desk.apps[1-side].try_borrow_mut().map_err(|_|changed)?;
+    let bound=|c:&chat::Chat|c.relay.job.as_ref().is_some_and(|p|Rc::ptr_eq(p,job));
+    if Address::at(&src,&src.chat)!=source || !bound(&src.chat) || !src.directory.is_dir() || src.chat.busy || src.chat.disconnected { return Err(changed) }
+    let i={
+        let j=job.borrow();
+        if !j.replaceable(source,old) { return Err(changed) }
+        j.people[1..].iter().position(|a|*a==old).ok_or(changed)?
+    };
+    let dst=if source.pane==old.pane { &mut *src } else { &mut *other };
+    let slot=old.locate(dst).ok_or(changed)?;
+    let prior=dst.slot(slot);
+    if !bound(prior) || prior.busy || prior.awaiting() || prior.temporary || prior.stopping { return Err(changed) }
+    let access=old.access().capped(source.access());
+    let mut fresh=menu::prepare(dst,agent,access)?;
+    let addr=Address::at(dst,&fresh);
+    if addr.access()!=access { return Err(changed) }
+    arm(source.pane)?;
+    fresh.relay.bind(job,tr("协作","Team"));
+    fresh.relay.dedicated=true;
+    fresh.relay.latest=job.borrow().id.clone();
+    let prior=dst.slot_mut(slot);
+    prior.relay.past=job.borrow().lines();
+    prior.relay.job=None;
+    prior.relay.ended=now_ms();
+    dst.sessions.others.push(fresh);
+
+    let mut j=job.borrow_mut();
+    // 绑定原成员的补充不能转交替补，未确认收到的内容退还写入者。
+    let notes=std::mem::take(&mut j.branch_notes[i]);
+    if !j.branch_received[i] { j.returned.extend(notes.into_iter().map(|n|(n.from,n.text))); }
+    j.branch_received[i]=false;
+    let (held,rest):(Vec<_>,Vec<_>)=std::mem::take(&mut j.notes).into_iter().partition(|n|n.key==old.key);
+    j.notes=rest;
+    j.returned.extend(held.into_iter().map(|n|(n.from,n.text)));
+    let (mine,rest):(Vec<_>,Vec<_>)=std::mem::take(&mut j.returned).into_iter().partition(|(from,_)|*from==old.key);
+    j.returned=rest;
+    for (_,text) in mine { dst.slot_mut(slot).spare.push_back((text,Default::default())); }
+    drop(j);
+    // 已有会话发起的手动讨论可能尚无回执。先登记旧名单，再换掉失败的位置。
+    if job.borrow().entry.is_none() { src.chat.relay.track(job); }
+    let mut j=job.borrow_mut();
+    j.carry.retain(|(key,_)|*key!=old.key);
+    j.defaults.retain(|&key|key!=old.key);
+    j.pending[i+1]=None;
+    j.people[i+1]=addr;
+    j.parallel.as_mut().unwrap()[i]=Branch::Ready;
+    let n=j.redo.map_or(1,|(_,_,n)|n.saturating_add(1));
+    j.redo=Some((j.step,i+1,n));
+    j.state=State::Parallel;
+    j.since=Instant::now();
+    j.warned=false;
+    j.log.push(format!("{} → {} · {}",old.seat(),addr.seat(),tr("已确认替换，仅补发失败项","Replacement confirmed for failed task only")));
+    let entry=j.entry.as_ref().unwrap().clone();
+    {
+        let mut record=entry.borrow_mut();
+        let previous=std::mem::replace(&mut record.answers[i],archive::Answer {side:addr.side,number:addr.number,agent:agent.into(),text:String::new()});
+        record.answers.push(previous);
+        if let Some(Branch::Done(text))=j.branch(j.people[2-i].key) && record.answers[1-i].text.is_empty() {
+            record.answers[1-i].text=text.clone();
+        }
+    }
+    drop(j);
+    let a=&mut *src;
+    a.chat.relay.refresh_member(&mut a.reader,&entry,i);
+    drop(src);
+    drop(other);
+    sidebar::seen(source.key);
+    repaint(job);
+    Ok(())
+}
 
 pub(super) fn use_one(job:&Shared,index:usize)->Check<()> {
     let mut j=job.borrow_mut();

@@ -268,8 +268,11 @@ pub(super) fn menu(id:Key,point:(f32,f32)) {
                 items.push((pin.into(),Command::Pin(path.clone())));
                 items.push((crate::language::tr("设置项目简称","Set short name").into(),Command::Rename(id.clone())));
                 if let Some(&i)=s.by_id.get(path) && let Some(tree)=b.chosen_tree(i) {
-                    for (side,label) in [crate::language::tr("打开工作树并定位左栏","Open worktree on left"),crate::language::tr("打开工作树并定位右栏","Open worktree on right")].iter().enumerate() {
-                        items.push((label.to_string(),Command::Open(tree.dir.clone(),side)));
+                    if screens::single() { items.push((crate::language::tr("打开工作树","Open worktree").into(),Command::Open(tree.dir.clone(),panes::side()))); }
+                    else {
+                        for (side,label) in [crate::language::tr("打开工作树并定位左栏","Open worktree on left"),crate::language::tr("打开工作树并定位右栏","Open worktree on right")].iter().enumerate() {
+                            items.push((label.to_string(),Command::Open(tree.dir.clone(),side)));
+                        }
                     }
                 }
                 if let Some(t)=s.by_id.get(path).and_then(|i|b.feed.shortcuts.get(i)) {

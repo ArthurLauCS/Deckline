@@ -17,6 +17,7 @@ impl File {
     }
 }
 
+#[cfg_attr(test,derive(Default))]
 pub(super) struct Line {
     pub old:Option<u32>,
     pub new:Option<u32>,
@@ -59,8 +60,7 @@ impl Line {
     }
 
     pub(super) fn chars_from(&self,column:usize)->std::iter::Skip<std::str::Chars<'_>> {
-        if column>=self.columns { return "".chars().skip(0) }
-        let offset=if column<256 { 0 } else { self.offsets[column/256-1].0 };
+        let offset=if column>=self.columns { self.text.len() } else if column<256 { 0 } else { self.offsets[column/256-1].0 };
         self.text[offset..].chars().skip(column%256)
     }
 }
@@ -382,7 +382,7 @@ mod tests {
     fn horizontal_windows_match_unicode_across_boundaries() {
         let text="目录🍀a".repeat(500);
         let rows=lines(&text).unwrap();
-        for column in [0,255,256,257,1024,1999,2000] {
+        for column in [0,255,256,257,1024,1999,2000,2048,usize::MAX] {
             assert_eq!(rows[0].slice(column,32),text.chars().skip(column).take(32).collect::<String>());
         }
     }

@@ -22,7 +22,7 @@ fn permissions_match(c:&chat::Chat,row:&Json)->bool {
 #[test]
 fn a_saved_recipient_must_keep_the_same_permissions_and_scope() {
     use crate::gemini::{Session,Access};
-    let mut c=chat::Chat::new(Path::new("."),0);
+    let mut c=chat::Chat::new(Path::new("."));
     let old=Json::parse(r#"{"native":true}"#).unwrap();
     let v=Json::parse(r#"{"transport":"acp","access":"read","scope":"10000000-0000-0000-0000-000000000001"}"#).unwrap();
     c.gemini=Session::load(&v);

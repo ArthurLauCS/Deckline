@@ -118,7 +118,7 @@ fn input_and_header_hits_match_visible_controls() {
             assert_eq!(layout.buttons().any(|(k,_)|k==Input::Extras),w-a.input_left(w)<530.);
             let l=a.header_layout(w);
             use tabs::Hit::*;
-            for key in [Add,Permission,Changes,Search,More] {
+            for key in [Add,View,Search,More] {
                 let area @ [x,y,width,height]=l.area(key);
                 let (cx,cy)=(x+width/2.,y+height/2.);
                 assert_eq!(a.header_hit(w,cx,cy),Some(key));

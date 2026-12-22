@@ -17,7 +17,7 @@ fn setup()->(TestWindow,Pane,Pane) {
 fn start(source:Pane)->Start {
     source.inspect(|a|{
         a.draft.replace("只核对代号");
-        Start { source:Address::at(a,&a.chat),target:HWND::default(),draft:Rc::new(a.draft.text()),expanded:None,epoch:POWER_EPOCH.get() }
+        Start { scope:crate::guard::Scope::stamp(&a.directory),source:Address::at(a,&a.chat),target:HWND::default(),draft:Rc::new(a.draft.text()),expanded:None,epoch:POWER_EPOCH.get() }
     })
 }
 
@@ -696,7 +696,7 @@ fn btw_stop_is_only_a_question(pane:Pane) {
     // 切换前已打开的旧菜单也不能在顺便问里确认。
     pane.inspect(|a|{
         a.draft.replace("/stop");
-        a.commands.set(a.chat.key,"/stop",false,false);
+        a.commands=crate::window::commands::Menu::extras(a.chat.key,"/stop".into());
         assert!(!a.commands_visible());
         a.command_key(13);
         assert!(!a.chat.stopping && a.draft.text()=="/stop");

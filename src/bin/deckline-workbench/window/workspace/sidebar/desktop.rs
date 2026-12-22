@@ -6,15 +6,35 @@ const MERGE:Duration=Duration::from_millis(2500);
 
 #[derive(Default)]
 pub(super) struct Notices {
+    // 延迟弹窗会到期，任务栏标记只在用户点到对应目标或请求失效时撤下。
+    marks:Vec<(Target,Change)>,
+    showing:bool,
+    scheduled:bool,
     pending:Vec<(Target,Change)>,
     start:Option<Instant>,
     last_sound:Option<Instant>,
 }
 // 后台接力超时与审批、失败同属需要人看的事件，进入桌面延迟提醒口径。
-fn urgent(c:Change)->bool { matches!(c,Change::Request(..)|Change::RelayDecision|Change::Failed|Change::Closed|Change::Partial|Change::Delayed) }
+pub(super) fn urgent(c:Change)->bool { matches!(c,Change::Request(..)|Change::RelayDecision|Change::Asking|Change::Failed|Change::Closed|Change::Partial|Change::Delayed) }
 impl Notices {
     pub(super) fn clear(&mut self) { self.pending.clear(); self.start=None; }
     pub(super) fn seen(&mut self,key:u64) { self.pending.retain(|(t,_)|t.session!=key || t.request.is_some()); }
+    fn mark(&mut self,t:Target,c:Change) {
+        self.marks.retain(|(old,_)|old.session!=t.session || old.turn==t.turn && old.request!=t.request);
+        self.marks.push((t,c));
+    }
+
+    pub(super) fn schedule(&mut self,hwnd:HWND) {
+        if !self.scheduled && (self.showing || !self.marks.is_empty()) {
+            self.scheduled=unsafe { PostMessageW(Some(hwnd),UPDATE,WPARAM(0),LPARAM(0)).is_ok() };
+        }
+    }
+
+    pub(super) fn visit(&mut self,key:u64,request:Option<u64>) {
+        self.marks.retain(|(t,_)|t.session!=key || t.request!=request);
+        self.pending.retain(|(t,_)|t.session!=key || t.request!=request);
+    }
+
     fn push(&mut self,now:Instant,t:Target,c:Change) {
         self.pending.retain(|(old,_)|old.session!=t.session || old.turn==t.turn && old.request!=t.request && t.request.is_some());
         self.start.get_or_insert(now);
@@ -42,13 +62,69 @@ pub(in crate::window) fn deliverable()->Vec<(Change,String)> {
     pending.into_iter().filter(|&(t,c)|valid(t,c)).map(|(t,c)|(c,headline(&[(t,c)]))).collect()
 }
 
+pub(super) const UPDATE:u32=WM_APP+44;
+
+fn keep_mark(t:Target,kind:Change)->bool {
+    let Some((desk,index))=owner(t.pane) else { return false };
+    let Ok(a)=desk.apps[index].try_borrow() else { return true };
+    let Some(c)=std::iter::once(&a.chat).chain(&a.sessions.others).find(|c|c.key==t.session && c.turn==t.turn) else { return false };
+    match kind {
+        Change::Request(id,_)=>!c.stopping && (c.git_request().is_some_and(|(k,_)|k==id) || c.tasks.items().any(|(k,..)|k==id)),
+        Change::RelayDecision|Change::Asking=>c.display(false)==kind,
+        Change::Delayed=>c.relay.overdue(c.key,c.turn),
+        _=>true,
+    }
+}
+
+// 处理完本轮窗口消息再查待办，避免在请求移除前读取旧状态。窗口和 Shell 调用都放在借用之外。
+pub(super) fn update(force:bool) {
+    let Some((frame,on))=access(|b|{
+        let q=&mut b.feed.notices;
+        q.scheduled=false;
+        q.marks.retain(|&(t,k)|keep_mark(t,k) && match b.shelf.reminders {
+            Reminders::All=>true,Reminders::Important=>urgent(k),Reminders::Mute=>false,
+        });
+        let on=!q.marks.is_empty();
+        let changed=std::mem::replace(&mut q.showing,on)!=on;
+        (changed || force).then_some((b.frame,on))
+    }).flatten() else { return };
+    unsafe {
+        use windows::Win32::UI::Shell::{ITaskbarList3,TaskbarList};
+        let Ok(module)=GetModuleHandleW(None) else { return };
+        let icon=|id:usize,size|LoadImageW(Some(module.into()),windows::core::PCWSTR(id as *const u16),IMAGE_ICON,size,size,LR_SHARED).map(|h|HICON(h.0));
+        for (kind,size) in [(ICON_SMALL,16),(ICON_BIG,32)] {
+            if let Ok(i)=icon(if on { 2 } else { 1 },size) {
+                SendMessageW(frame,WM_SETICON,Some(WPARAM(kind as _)),Some(LPARAM(i.0 as _)));
+            }
+        }
+        if cfg!(test) { return }
+        if let Ok(shell)=CoCreateInstance::<_,ITaskbarList3>(&TaskbarList,None,CLSCTX_INPROC_SERVER)
+            && shell.HrInit().is_ok() {
+            let badge=if on { icon(3,16).unwrap_or_default() } else { HICON::default() };
+            let description=windows::core::HSTRING::from(if on { crate::language::tr("有未查看的通知","Unread notifications") } else { "" });
+            let _=shell.SetOverlayIcon(frame,badge,&description);
+        }
+        if !on || GetForegroundWindow()!=frame {
+            let flash=FLASHWINFO { cbSize:std::mem::size_of::<FLASHWINFO>() as u32,hwnd:frame,
+                dwFlags:if on { FLASHW_TRAY } else { FLASHW_STOP },uCount:2,dwTimeout:0 };
+            let _=FlashWindowEx(&flash);
+        }
+    }
+}
+
 pub(super) fn record(b:&mut Sidebar,c:&chat::Chat,t:Target,kind:Change) {
     let q=&mut b.feed.notices;
-    if matches!(kind,Change::Running|Change::Stopped) { q.pending.retain(|(k,_)|k.session!=c.key); }
+    if matches!(kind,Change::Running|Change::Stopped) {
+        q.pending.retain(|(k,_)|k.session!=c.key);
+        q.marks.retain(|(k,_)|k.session!=c.key);
+    }
     // 只通知需要人处理的分支和最终汇总。归档、换新、分支回执均不产生桌面事件。
     if !urgent(kind) && kind!=Change::Done || b.shelf.reminders==Reminders::Mute ||
-        !urgent(kind) && b.shelf.reminders==Reminders::Important || reading(t.pane,c) { return }
+        !urgent(kind) && b.shelf.reminders==Reminders::Important { return }
     if matches!(kind,Change::Done|Change::Closed|Change::Failed|Change::Partial) && c.relay.worker(c.key) { return }
+    let reading=reading(t.pane,c);
+    if urgent(kind) || !reading { q.mark(t,kind); }
+    if reading { return }
     let arm=q.start.is_none();
     q.push(Instant::now(),t,kind);
     if arm && unsafe { SetTimer(Some(b.hwnd),TIMER,MERGE.as_millis() as u32,None) }==0 { q.clear(); }
@@ -60,7 +136,7 @@ fn valid(t:Target,kind:Change)->bool {
         if reading(t.pane,c) { return false }
         match kind {
             Change::Done=>c.unread,
-            Change::Request(..)|Change::RelayDecision=>{
+            Change::Request(..)|Change::RelayDecision|Change::Asking=>{
                 let mut pending=false;
                 task_states(c,|k,_|pending|=k==kind);
                 pending
@@ -149,7 +225,7 @@ fn headline(events:&[(Target,Change)])->String {
     use crate::language::tr;
     let [(_,c)]=events else { return format!("{} {}",events.len(),tr("条更新","updates")) };
     match c {
-        Change::Request(..)|Change::RelayDecision=>tr("待确认","Review needed"),
+        Change::Request(..)|Change::RelayDecision|Change::Asking=>tr("待确认","Review needed"),
         Change::Done=>tr("已完成","Done"),
         Change::Closed=>tr("连接断开","Disconnected"),
         Change::Delayed=>tr("仍在等待回复","Still waiting for a reply"),
@@ -211,7 +287,9 @@ fn show(target:Option<Target>,title:&str,summary:&str,tone:u32)->Result<()> {
     Ok(())
 }
 
-extern "system" fn proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
+extern "system" fn proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT { shield(hwnd,msg,wp,lp,card_event) }
+
+fn card_event(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
     unsafe {
         let dismiss=|c:&Card|tabs::inside(DISMISS,lp.0 as i16 as f32/c.scale,(lp.0>>16) as i16 as f32/c.scale);
         match msg {
@@ -285,8 +363,12 @@ fn reading_and_resolved_requests_do_not_emit_desktop_alerts() {
         (Target::at(a.hwnd,c,Some(id)),kind)
     });
     assert!(valid(t,kind));
+    update(false);
+    assert_eq!(access(|b|b.feed.notices.showing),Some(true));
     left.inspect(|a|a.slot_mut(0).tasks.finish());
     assert!(!valid(t,kind));
+    update(false);
+    assert_eq!(access(|b|b.feed.notices.showing),Some(false));
     access(|b|{
         let q=&mut b.feed.notices;
         assert_eq!(q.pending,[(t,kind)]);
@@ -333,6 +415,23 @@ fn native_popup_click_routes_single_to_chat_and_group_to_inbox() {
         if target.is_some() { left.inspect(|a|assert_eq!(a.chat.key,t.session)); }
         else { assert_eq!(page(),1); }
     }
+}
+
+#[test]
+fn taskbar_retains_other_requests_after_timeouts_and_focus() {
+    let mut q=Notices::default();
+    let a=Target { pane:HWND::default(),session:8,turn:1,request:Some(12) };
+    let b=Target { request:Some(13),..a };
+    let c=Target { session:9,request:None,..a };
+    for t in [a,b,c,c] { q.mark(t,t.request.map_or(Change::Done,|k|Change::Request(k,"确认"))); }
+    q.clear();
+    q.seen(9);
+    assert_eq!(q.marks.len(),3);
+    q.visit(8,Some(12));
+    q.visit(9,None);
+    assert_eq!(q.marks[0].0,b);
+    q.visit(8,Some(13));
+    assert!(q.marks.is_empty());
 }
 
 #[test]

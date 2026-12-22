@@ -34,7 +34,10 @@ pub(in crate::window) const TIMER:usize=86;
 type Shared=Rc<RefCell<Job>>;
 type Check<T>=std::result::Result<T,&'static str>;
 const RELAY_BROKE:&str="接力中断，后续未发送，请核对本步结果";
-const LONG_REPLY:&str="回复超过 64 KB，未自动回传。请查看原文，选中部分内容再复制到草稿";
+// 回传包含原任务、来源和多份原文，避免共用单条草稿的上限。
+const MAX_REPLY:usize=128*1024;
+const MAX_REPORT:usize=256*1024;
+const LONG_REPLY:&str="回复超过 128 KB，未自动回传。请查看原文，选中部分内容再复制到草稿";
 const EMPTY_REPLY:&str="最终回复为空，未发送给下一位";
 use crate::relay_text::REPORT_RULE;
 
@@ -52,17 +55,20 @@ struct Address {
 impl Address {
     // mode 存稳定权限值：切换界面语言后仍能对上原会话，权限真的变了才拒绝。
     fn at(a:&App,c:&chat::Chat)->Self { Self {number:c.number,side:a.side,pane:a.hwnd,key:c.key,turn:c.turn,agent:c.agent(),mode:c.mode_key()} }
+    fn access(self)->Permission {
+        match self.mode {
+            "完整权限"=>Permission::Full,
+            "改动前询问"=>Permission::Review,
+            _=>Permission::Read,
+        }
+    }
+
     fn mode_label(self)->&'static str {
         use crate::language::tr;
         match self.mode { "只读"=>tr("只读","Read only"),"改动前询问"=>tr("改动前询问","Ask first"),"完整权限"=>tr("完整权限","Full access"),"临时"=>tr("临时","Temporary"),other=>other }
     }
-    fn seat(self)->String { format!("{}栏 {} #{}",if self.side==0 { "左" } else { "右" },self.agent,self.number) }
-    // seat 也用于模型收到的来源标记，只有界面才切换语言。
-    fn display_seat(self)->String {
-        if !crate::language::is_en() { return self.seat() }
-        format!("{} {} #{}",if self.side==0 { "Left" } else { "Right" },self.agent,self.number)
-    }
-    fn short(self)->String { format!("{}#{}",if self.side==0 { "左" } else { "右" },self.number) }
+    /// 编号在整棵工作树里不重复，会话搬到另一栏、两栏对调以后名字照旧。也用于模型收到的来源标记。
+    fn seat(self)->String { format!("{} #{}",self.agent,self.number) }
     fn locate(self,a:&App)->Option<usize> {
         (0..=a.sessions.others.len()).find(|&i|Self::at(a,a.slot(i))==self)
     }
@@ -72,6 +78,7 @@ impl Address {
 enum State { Ready, Sent, Received, Parallel, Partial, Waiting(u64), Writing, Ended }
 
 struct Job {
+    scope:u64,
     task:changes::Task,
     token:u64,
     ended:u64,
@@ -157,6 +164,19 @@ impl Target {
 /// key 是选定接收对象时绑定的具体会话；交接时只附给这个会话，换了人就不附（协作结束时退回写入者）。
 struct Note { to:Target, role:usize, key:u64, step:Step, sends:usize, from:u64, text:String }
 
+impl Note {
+    fn applies(&self,step:Step,key:u64,sends:usize)->bool {
+        match self.to {
+            Target::Owner=>step==Step::Report,
+            // 只附给选定时绑定的那个会话；同一角色换了人就不附，留到结束时退回写入者。
+            Target::Next=>step.role()==self.role && self.key==key && (sends>self.sends || step!=self.step),
+            Target::Current=>false,
+        }
+    }
+
+    fn section(&self)->String { format!("\n\n〔用户补充 · 协作中追加〕\n{}",self.text) }
+}
+
 /// 协作期接收对象对应的会话。step 是这位对象将要接收的任务步骤：当前执行人是本步，后续执行人是下一步，发起人是汇总。
 /// 用户选定对象时连同会话与步骤一起记下，之后换人或换步都要重选，不按角色改投他人。
 #[derive(Clone,Debug)]
@@ -164,7 +184,8 @@ pub(in crate::window) struct Seat { pub key:u64, pub turn:u64, pub pane:HWND, pu
 
 impl Job {
     fn new(id:String,people:Vec<Address>,question:String)->Self {
-        Self { task:Default::default(),token:next_key(),id,people,question,ended:0,entry:None,renewal:None,carry:Vec::new(),pending:[None;3],direct:false,ordered:false,followup:false,delivered:false,parallel:None,expanded:None,development:None,step:Step::Plan,state:State::Ready,paused:false,git_pause:None,epoch:POWER_EPOCH.get(),
+        let scope=people.first().and_then(|a|owner(a.pane)).map_or(0,|(d,_)|crate::guard::Scope::stamp(crate::projects::real(&d.dir)));
+        Self { scope,task:Default::default(),token:next_key(),id,people,question,ended:0,entry:None,renewal:None,carry:Vec::new(),pending:[None;3],direct:false,ordered:false,followup:false,delivered:false,parallel:None,expanded:None,development:None,step:Step::Plan,state:State::Ready,paused:false,git_pause:None,epoch:POWER_EPOCH.get(),
             since:Instant::now(),begun:Instant::now(),started:Some(now_ms()),warned:false,unsettled:Vec::new(),handed:None,answers:Vec::new(),log:Vec::new(),failure:None,questions:Default::default(),confirming:None,loading:None,
             notes:Vec::new(),attached:Vec::new(),attached_received:false,sends:0,prepared:None,redirect:None,resend:None,redo:None,returned:Vec::new(),branch_notes:Default::default(),branch_received:[false;2],defaults:Vec::new(),release:None }
     }
@@ -241,7 +262,7 @@ impl Job {
             State::Received=>tr("已接收","Received"),State::Ended=>tr("已结束","Ended"),
             State::Waiting(_)=>self.wait_label(),State::Writing=>tr("正在写入","Writing"),
         }};
-        format!("{} · {action} · {state}",self.current().display_seat())
+        format!("{} · {action} · {state}",self.current().seat())
     }
 
     fn summary(&self)->String {
@@ -257,7 +278,7 @@ impl Job {
 
     /// 本步附上的用户补充原文。
     fn extra(&self)->String {
-        self.attached.iter().map(|n|format!("\n\n〔用户补充 · 协作中追加〕\n{}",n.text)).collect()
+        self.attached.iter().map(Note::section).collect()
     }
 
     /// 规则 12：这一步该带上的用户补充。发起人的补充在汇总那一步，后续执行人的补充在预计的下一步。
@@ -266,12 +287,7 @@ impl Job {
         self.prepared=Some(self.sends);
         let (role,step,sends)=(self.step.role(),self.step,self.sends);
         let key=self.people[role].key;
-        let (now,later):(Vec<_>,Vec<_>)=std::mem::take(&mut self.notes).into_iter().partition(|n|match n.to {
-            Target::Owner=>step==Step::Report,
-            // 只附给选定时绑定的那个会话；同一角色换了人就不附，留到结束时退回写入者。
-            Target::Next=>role==n.role && n.key==key && (sends>n.sends || step!=n.step),
-            Target::Current=>false,
-        });
+        let (now,later):(Vec<_>,Vec<_>)=std::mem::take(&mut self.notes).into_iter().partition(|n|n.applies(step,key,sends));
         self.notes=later;
         // 上一次附上但尚未确认接收的补充（例如等待重试）仍在 attached 里，不会丢；已确认接收的这时才清掉。
         if std::mem::take(&mut self.attached_received) { self.attached.clear(); }
@@ -311,6 +327,9 @@ impl Job {
             let mut text=prompt.clone();
             // 回到原会话时只附上其他人的答复。
             let skip=usize::from(self.step==Step::Report && !self.followup && !self.ordered);
+            if self.step==Step::Report && self.parallel.is_some() && self.answers.len()==skip+1 {
+                text.push_str(parallel::PARTIAL_NOTICE);
+            }
             for (seat,reply) in self.answers.iter().skip(skip) { append_reply(&mut text,seat,reply); }
             // 07：用户补充放在工作台固定尾文之前，尾文仍在末尾，重开历史时照样能识别并折叠。
             text.push_str(&self.extra());
@@ -457,7 +476,7 @@ impl Job {
             Some(text) if text.trim().is_empty()=>Some(EMPTY_REPLY),
             _ if !success=>Some(RELAY_BROKE),
             None=>Some(EMPTY_REPLY),
-            Some(text) if self.step!=Step::Report && text.len()>chat::MAX_HANDOFF=>{
+            Some(text) if self.step!=Step::Report && text.len()>MAX_REPLY=>{
                 if self.ordered { self.answers.push((addr.seat(),text.into())); }
                 Some(LONG_REPLY)
             }
@@ -508,16 +527,16 @@ impl Job {
     }
 
     fn lines(&self)->Vec<String> {
-        let owner=self.people[0].display_seat();
+        let owner=self.people[0].seat();
         let mut rows=if self.direct {
-            let order=self.people[1..].iter().map(|a|a.display_seat()).collect::<Vec<_>>().join(if self.parallel.is_some() { " + " } else { " → " });
+            let order=self.people[1..].iter().map(|a|a.seat()).collect::<Vec<_>>().join(if self.parallel.is_some() { " + " } else { " → " });
             let start=if crate::language::is_en() { format!("Team {} · Owner: {owner}",self.id) } else { format!("协作 {} {owner} 发起",self.id) };
             vec![start,format!("{order} → {}",crate::language::tr("原会话","Original chat"))]
         } else {
-            let worker=self.people[1].display_seat();
+            let worker=self.people[1].seat();
             let mut route=vec![if crate::language::is_en() { format!("Task {} · Owner: {owner} · Worker: {worker}",self.id) }
                 else { format!("任务 {} {owner} 发起 · {worker} 执行",self.id) }];
-            if let Some(third)=self.people.get(2) { route.push(format!("{} {}",crate::language::tr("独立复核","Independent review by"),third.display_seat())); }
+            if let Some(third)=self.people.get(2) { route.push(format!("{} {}",crate::language::tr("独立复核","Independent review by"),third.seat())); }
             route
         };
         if let Some(dev)=&self.development { rows.push(format!("{} {}",crate::language::tr("修改范围","Edit scope"),dev.target.name())); }
@@ -533,7 +552,7 @@ impl Job {
         for (i,notes) in self.branch_notes.iter().enumerate().filter(|(i,_)|!self.branch_received[*i]) {
             for n in notes {
                 let first=n.text.lines().next().unwrap_or("").chars().take(40).collect::<String>();
-                rows.push(format!("{} · {} · {first}",crate::language::tr("已附上，待对方接收","Attached, awaiting receipt"),self.people[i+1].display_seat()));
+                rows.push(format!("{} · {} · {first}",crate::language::tr("已附上，待对方接收","Attached, awaiting receipt"),self.people[i+1].seat()));
             }
         }
         if self.state!=State::Ended { rows.push(self.summary()); }
@@ -682,13 +701,13 @@ impl Ticket {
         j.warned && (j.current().key,j.current().turn)==(key,turn) && matches!(j.state,State::Sent|State::Received)
     }
 
-    /// 下游这一步没有交接成功的原因：并行分支超过 64 KB、合并后超限待选择或分支未交付。
+    /// 下游这一步没有交接成功的原因：并行分支超过 128 KB、合并后超限待选择或分支未交付。
     pub(in crate::window) fn undelivered(&self,key:u64)->Option<&'static str> {
         let j=self.job.as_ref()?.try_borrow().ok()?;
-        if j.state==State::Partial { return Some("合并后超过 64 KB，待发起人选择回传内容") }
         match j.branch(key)? {
-            Branch::Done(text) if text.len()>chat::MAX_HANDOFF=>Some(LONG_REPLY),
+            Branch::Done(text) if text.len()>MAX_REPLY=>Some(LONG_REPLY),
             Branch::Failed(reason)=>Some(reason),
+            Branch::Done(_) if j.state==State::Partial=>Some(j.decision_hint()),
             _=>None,
         }
     }
@@ -706,7 +725,7 @@ impl Ticket {
     pub(in crate::window) fn seat(&self,viewer:u64,target:Target)->std::result::Result<Seat,&'static str> {
         use crate::language::tr;
         let j=self.job.as_ref().filter(|_|self.live()).ok_or(tr("协作已结束","The team task has ended"))?.try_borrow().map_err(|_|tr("协作状态正在更新，请稍后再试","Team task is updating. Try again."))?;
-        let pick=|a:Address,step:Step|Seat { key:a.key,turn:a.turn,pane:a.pane,agent:a.agent,label:a.display_seat(),step };
+        let pick=|a:Address,step:Step|Seat { key:a.key,turn:a.turn,pane:a.pane,agent:a.agent,label:a.seat(),step };
         match target {
             Target::Owner=>Ok(pick(j.people[0],Step::Report)),
             Target::Current=>{
@@ -784,6 +803,12 @@ impl Ticket {
         let (mine,rest):(Vec<_>,Vec<_>)=std::mem::take(&mut j.returned).into_iter().partition(|(from,_)|*from==key);
         j.returned=rest;
         mine.into_iter().map(|v|v.1).collect()
+    }
+
+    /// 这条后台会话是不是它派出去的队友。编号在整棵工作树里不重复。
+    pub(in crate::window) fn leads(&self,c:&chat::Chat)->bool {
+        self.job.as_ref().is_some_and(|j|j.borrow().people[1..].iter().any(|p|p.key==c.key))
+            || self.history.iter().any(|h|h.borrow().answers.iter().any(|a|a.number==c.number && a.agent==c.agent()))
     }
 
     pub(in crate::window) fn present(&self)->bool { self.job.is_some() || !self.past.is_empty() || !self.history.is_empty() || self.dedicated }
@@ -1043,11 +1068,26 @@ pub(in crate::window) fn reason_label(reason:&'static str)->&'static str {
     let short=reason.split_once('。').map_or(reason,|v|v.0);
     if !crate::language::is_en() { return short }
     match reason {
-        LONG_REPLY=>"Reply exceeds 64 KB, not returned",
+        LONG_REPLY=>"Reply exceeds 128 KB, not returned",
         EMPTY_REPLY=>"Empty reply, not sent on",
-        "合并后超过 64 KB，待发起人选择回传内容"=>"Combined replies exceed 64 KB · owner picks one",
         "回复未交接"=>"Reply not handed off",
         _=>"Not delivered",
+    }
+}
+
+/// 会话换栏后，协作记录里的位置和编号跟着改，回执照样能打开原来的队友。`lead` 是主对话换到的那一栏。
+pub(super) fn rehome(c:&mut chat::Chat,moved:&[columns::Moved],lead:usize) {
+    if let Some(job)=&c.relay.job {
+        for p in &mut job.borrow_mut().people {
+            if let Some(m)=moved.iter().find(|m|m.key==p.key) { (p.side,p.pane,p.number)=(m.side,m.pane,m.number); }
+        }
+    }
+    for entry in &c.relay.history {
+        for a in &mut entry.borrow_mut().answers {
+            if a.side!=lead { continue }
+            a.side=1-lead;
+            if let Some(m)=moved.iter().find(|m|m.old==a.number && m.agent==a.agent) { a.number=m.number; }
+        }
     }
 }
 
@@ -1082,6 +1122,7 @@ fn blocker(c:&chat::Chat,archive_blocks:bool)->Option<&'static str> {
     else if c.disconnected { Some(tr("连接不可用","Disconnected")) }
     else if c.tasks.pending().is_some() { Some(tr("待你处理","Needs your attention")) }
     else if c.busy || c.stopping || c.queued() { Some(tr("工作中","Busy")) }
+    else if c.terminal.as_ref().is_some_and(|t|t.in_use()) { Some(tr("正在 CLI 里使用","Open in the CLI")) }
     else if c.cold || c.loading { Some(tr("请先打开","Open first")) }
     else if c.unread { Some(tr("有未读回复","Unread reply")) }
     else if c.has_spare() { Some(tr("有暂存草稿","Saved draft")) }
@@ -1237,7 +1278,7 @@ fn send_step(job:&Shared,addr:Address)->Check<Option<u64>> {
     let a=&mut *app;
     let n=addr.locate(a).ok_or("原会话或轮次已更换，未改投其他会话")?;
     if job.borrow().ordered && job.borrow().step==Step::Report && a.slot(n).busy { return Ok(None) }
-    if a.slot(n).loading { return Ok(None) }
+    if a.slot(n).loading || a.slot(n).terminal.as_ref().is_some_and(|t|t.in_use()) { return Ok(None) }
     if a.slot(n).cold && !a.slot(n).disconnected {
         if job.borrow().state==State::Parallel { return Err("会话已休眠，未发送") }
         let mut j=job.borrow_mut();
@@ -1263,6 +1304,9 @@ fn send_step(job:&Shared,addr:Address)->Check<Option<u64>> {
         return Err("原接力会话已不可用，后续未发送")
     }
     if !a.directory.is_dir() { return Err("项目目录不存在，后续未发送") }
+    if job.borrow().scope!=crate::guard::Scope::stamp(&a.directory) {
+        return Err("仓库、分支或远端配置已变化，后续步骤未发送，请核对实际结果")
+    }
     if let Some(dev)=&job.borrow().development { dev.target.verify()?; }
     let (mut text,summary,first)={
         let j=job.borrow();
@@ -1273,12 +1317,14 @@ fn send_step(job:&Shared,addr:Address)->Check<Option<u64>> {
     }
     // 规则 13：中断后改发的是用户的调整，不重发整份任务；原任务仍在该会话上下文里。
     let resend=job.borrow().resend.clone();
+    let with_answers=resend.is_none() && !job.borrow().answers.is_empty();
     let (text,summary)=match resend {
         Some((adjust,_))=>(resend_text(&adjust)+&job.borrow().extra(),adjust),
         None=>(text,summary),
     };
-    // 最终要发出的正文（含改发的调整）统一核对 64 KB。
-    if too_long(addr,&text) {
+    // 只有带有既有答复的后续步骤才使用较大的预算。新任务和用户改发仍按原限制。
+    let limit=if with_answers { MAX_REPORT } else { chat::MAX_HANDOFF };
+    if text.len()>limit {
         return Err("交接内容过长，请在原会话核对，未截断发送")
     }
     let original=first.then(||job.borrow().question.clone());
@@ -1287,9 +1333,10 @@ fn send_step(job:&Shared,addr:Address)->Check<Option<u64>> {
     // 阶段 1 规则 8：用户主动发起的主会话首发已在发起前确认过；这里是协作自动派到的成员会话，读不到准确默认档位时不中途拦截，
     // 沿用服务端默认，并在协作卡片与详情注明「服务端默认」。
     // 只算协作自动新建的专用成员页；用户直接指派的已有成员已在发起前核对，不混算进「服务端默认」。
-    let server_default=a.chat.relay.dedicated && a.chat.key!=job.borrow().people[0].key && a.first_turn() && a.first_settings().is_err();
+    let problem=a.first_problem();
+    let server_default=a.chat.relay.dedicated && a.chat.key!=job.borrow().people[0].key && problem.is_some();
     // 用户自己的会话（发起会话与直接指派的已有成员）首发时仍确认不了配置的，不以空配置代发，如实停在这一步。
-    let unconfirmed=(!a.chat.relay.dedicated && a.first_turn()).then(||a.first_settings().err()).flatten();
+    let unconfirmed=if a.chat.relay.dedicated { None } else { problem };
     let sent=match unconfirmed { Some(reason)=>Err(reason.to_owned()), None=>a.send_relay(text,&summary,original) };
     if sent.is_ok() && server_default { job.borrow_mut().defaults.push(a.chat.key); }
     let turn=a.chat.turn;
@@ -1301,7 +1348,8 @@ fn send_step(job:&Shared,addr:Address)->Check<Option<u64>> {
         return Err(RELAY_REFUSED)
     }
     if job.borrow().ordered && job.borrow().step==Step::Review && job.borrow().parallel.is_none() {
-        a.preview_orders(&[Address {turn,..addr}]);
+        let owner=job.borrow().people[0].key;
+        a.preview_orders(&[Address {turn,..addr}],other_pane(a.hwnd,|o|o.chat.key==owner)!=Some(false));
     }
     Ok(Some(turn))
 }
@@ -1376,7 +1424,7 @@ pub(in crate::window) fn quiet_member(a:&App,now:Instant)->Option<(String,u64)> 
     job.people.iter().filter(|p|p.key!=a.chat.key).find_map(|p|{
         let quiet=if p.pane==a.hwnd { gap(a,p.key) }
             else { owner(p.pane).and_then(|(desk,i)|desk.apps[i].try_borrow().ok().and_then(|other|gap(&other,p.key))) };
-        quiet.map(|g|(p.display_seat(),g))
+        quiet.map(|g|(p.seat(),g))
     })
 }
 

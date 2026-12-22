@@ -31,7 +31,7 @@ impl App {
     fn link_item(&self,x:f32,y:f32)->Option<Item> {
         if !self.body_visible() || self.commands_visible() { return None }
         let (w,h)=(self.size.0 as f32/self.scale,self.size.1 as f32/self.scale);
-        if self.starter(w,h).is_some() || y>=h-self.composer(h)-FOOT-self.task_bar()-self.file_bar()-self.feedback_height()-self.chat.tasks.question_height(h) { return None }
+        if self.starter(w,h).is_some() || y>=h-self.composer(h)-FOOT-self.task_bar()-self.file_bar()-self.feedback_height()-self.chat.tasks.question_height() { return None }
         let link=self.reader.link_at(x,y)?.clone();
         if let Some(item)=&self.link_tip && item.link==link && item.key==self.chat.key && item.root==self.directory {
             return Some(item.clone())

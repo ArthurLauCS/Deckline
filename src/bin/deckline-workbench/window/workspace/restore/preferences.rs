@@ -33,10 +33,10 @@ pub(super) fn load(c:&mut chat::Chat,j:&Json) {
 #[test]
 fn usage_and_pending_model_round_trip() {
     let dir=std::env::current_dir().unwrap();
-    let mut c=chat::Chat::new(&dir,0);
+    let mut c=chat::Chat::new(&dir);
     c.meter.next=Some(Settings { model:"sample".into(),effort:"high".into() });
     c.meter.last.tokens=Some(Usage { context:Some(0),window:Some(200000),..Default::default() });
-    let mut other=chat::Chat::new(&dir,1);
+    let mut other=chat::Chat::new(&dir);
     load(&mut other,&Json::parse(&meter(&c)).unwrap());
     assert_eq!(c.meter.next,other.meter.next);
     assert_eq!(c.meter.last.tokens,other.meter.last.tokens);

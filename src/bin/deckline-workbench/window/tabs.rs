@@ -18,10 +18,12 @@ fn only_running_tabs_pulse() {
     assert_ne!(status_dot(Running,true,0),status_dot(Running,true,6));
 }
 #[derive(Clone,Copy,PartialEq,Debug)]
-pub(super) enum Hit { Tab(usize),Close(usize),Add,Prev,Next,Back,Permission,Changes,Search,Clear,More }
+pub(super) enum Hit { Tab(usize),Close(usize),Add,Peer,Prev,Next,Back,View,Swap,Fold,Search,Clear,More }
 
-/// 紧凑单行顶栏在 760 以下把「± 工作区」收成「±」，常见 600–700 的双栏也能合成一行。
-fn compact_extra(w:f32)->f32 { if w>=760. { 94. } else { 0. } }
+/// 「聊天 | CLI」的宽度。
+const VIEW:f32=92.;
+/// 只放一栏时，标签后面「另有 2 条」这个按钮连同间隔的宽度。
+const PEER:f32=88.;
 
 pub(super) fn inside([l,t,w,h]:Area,x:f32,y:f32)->bool { (l..l+w).contains(&x) && (t..t+h).contains(&y) }
 
@@ -33,11 +35,15 @@ pub(super) struct Layout {
     width:f32,
     pub overflow:bool,
     pub add:f32,
+    pub peer:bool,
     pub back:bool,
-    pub permission:f32,
+    pub view:f32,
+    /// 团队分栏里「换到右边」或「收起队友」的左边界和宽度，没有时宽度为 0。
+    pub seat:[f32;2],
+    /// 队友栏的标签行不能新建会话。
+    pub member:bool,
     pub tools:f32,
     pub compact:bool,
-    pub extra:f32,
     pub search:bool,
 }
 
@@ -77,9 +83,11 @@ impl Layout {
         let (left,width)=match hit {
             Tab(i)=>return self.tab(i),Close(i)=>return self.close(i),
             Add=>return [self.add,4.,28.,28.],
+            Peer=>return [self.add+if self.member { 0. } else { 32. },6.,PEER-8.,24.],
+            Swap|Fold=>return [self.seat[0],if self.compact { 6. } else { 42. },self.seat[1],24.],
             Prev=>return [self.add-54.,4.,25.,28.],Next=>return [self.add-28.,4.,25.,28.],
-            Back=>(if self.compact { self.permission-34. } else { 6. },28.),Permission=>(self.permission,(self.tools-self.extra-self.permission-14.).min(106.)),
-            Changes=>(self.tools-self.extra,28.+self.extra),Search=>(self.tools+32.,28.),More=>(self.tools+64.,28.),
+            Back=>(if self.compact { self.seat[0].min(self.view)-34. } else { 6. },28.),View=>return [self.view,if self.compact { 6. } else { 42. },VIEW,24.],
+            Search=>(self.tools,28.),More=>(self.tools+32.,28.),
             Clear=>(self.tools-42.,26.),
         };
         [left,if self.compact { 4. } else { 40. },width,28.]
@@ -91,7 +99,9 @@ impl App {
 
     pub(super) fn tab_text(&self,c:&chat::Chat,width:f32)->String {
         let title=self.slot_title(c);
+        let part=c.relay.part(c.key).filter(|_|c.relay.background());
         let id=format!("{}{} #{}",if c.relay.background() { "↳ " } else { "" },c.agent(),c.number);
+        if let Some(part)=part && c.marks.name.is_empty() { return if width>=136. { format!("{id} · {part}") } else { id } }
         let label=if !c.marks.name.is_empty() { format!("{} · {id}",c.marks.name) }
             else if title!=crate::language::tr("新对话","New chat") && width>=136. { format!("{id} · {title}") } else { id };
         if c.marks.pinned { format!("★ {label}") } else { label }
@@ -99,11 +109,14 @@ impl App {
 
     fn fit_header(&mut self,w:f32) {
         let l=self.header_layout(w);
-        // 切到附件或任务视图时保持当前顶栏高度，不在 36 与 72 之间来回跳。
-        if w<600. || l.search || self.chat.menu || l.overflow {
-            self.sessions.compact=false;
-            return
-        }
+        let fits=w>=600. && !l.overflow && self.one_row(w,&l);
+        if std::mem::replace(&mut self.sessions.fits,fits)!=fits && workspace::splitter::paired() { workspace::panes::redraw_peer(self.hwnd); }
+        // 两栏并排时标题行一样高：两边都放得下才合成一行。查找和历史列表只在自己这栏临时占第二行。
+        self.sessions.compact=fits && !l.search && !self.chat.menu && (!workspace::splitter::paired() || workspace::other_pane(self.hwnd,|a|a.sessions.fits)!=Some(false));
+    }
+
+    /// 标签和按钮能不能放进一行。已经是一行时多留一点余量才换回两行，不来回跳。
+    fn one_row(&mut self,w:f32,l:&Layout)->bool {
         let mut width=118f32;
         let mut cache=std::mem::take(&mut self.sessions.measured);
         if cache.len()>128 { cache.clear(); }
@@ -119,13 +132,25 @@ impl App {
         }
         self.sessions.measured=cache;
         self.sessions.tab_width=width;
-        let need=width*l.slots.len() as f32+54.+120.+100.+compact_extra(w)+if l.back { 34. } else { 0. };
-        let margin=if self.sessions.compact { 0. } else { 20. };
-        self.sessions.compact=w>=need.max(600.)+margin;
+        let need=width*l.slots.len() as f32+54.+VIEW+28.+68.+if l.back { 34. } else { 0. }+if self.sessions.peer.is_some() { PEER } else { 0. }+if l.seat[1]>0. { l.seat[1]+8. } else { 0. };
+        w>=need.max(600.)+if self.sessions.fits { 0. } else { 20. }
+    }
+
+    /// 这条会话在不在标签行上。队友栏只放这位主对话的队友，主对话栏只放用户自己开的会话。
+    pub(super) fn on_strip(&self,i:usize)->bool {
+        use workspace::columns::Role::*;
+        let c=self.slot(i);
+        match self.sessions.role {
+            Member=>self.sessions.team.contains(&c.key),
+            _ if i==self.sessions.active=>true,
+            Main if c.relay.background()=>false,
+            _ if c.relay.background()=>self.sessions.previews.contains(&c.key),
+            _=>!c.marks.archived,
+        }
     }
 
     pub(super) fn header_layout(&self,w:f32)->Layout {
-        let mut slots=(0..=self.sessions.others.len()).filter(|&i|i==self.sessions.active || if self.slot(i).relay.background() { self.sessions.previews.contains(&self.slot(i).key) } else { !self.slot(i).marks.archived }).collect::<Vec<_>>();
+        let mut slots=(0..=self.sessions.others.len()).filter(|&i|self.on_strip(i)).collect::<Vec<_>>();
         slots.sort_by_key(|&i|!self.slot(i).marks.pinned);
         let len=slots.len();
         let overflow=(w-46.)<108.*len as f32;
@@ -134,23 +159,30 @@ impl App {
         // 标签少时放宽单个标签，整行有空就多显示标题。
         let width=(available/count.max(1) as f32).min(match count { 0..=2=>280.,3=>220.,_=>180. });
         let first=self.sessions.first_tab.min(len-count);
-        let tools=w-100.;
-        let back=workspace::panes::has_back();
+        let tools=w-68.;
+        // 返回上一棵工作树是整个窗口的事，只放在最左边一栏。
+        let back=workspace::panes::has_back() && (!workspace::splitter::paired() || !workspace::columns::right(self.side));
         let compact=self.sessions.compact && !self.sessions.search_open && !overflow && w>=600.;
-        let extra=if self.sessions.search_open || w<520. { 0. } else if compact { compact_extra(w) } else { 94. };
-        let permission=if compact { tools-extra-120. } else if back { 40. } else { 16. };
+        let view=if compact { tools-VIEW-14. } else if back { 40. } else { 16. };
         let width=if compact { self.sessions.tab_width } else { width };
+        // 团队分栏展开时，主对话能换边，队友栏能收起。只放一栏时两边都用「队友 / 主对话」来回切。
+        let member=self.sessions.role==workspace::columns::Role::Member;
+        let long=crate::language::is_en();
+        let span=if self.sessions.role==workspace::columns::Role::Plain || self.sessions.search_open || self.sessions.peer.is_some() { 0. } else if member { if long { 78. } else { 82. } } else if long { 104. } else { 92. };
+        let seat=[if compact { view-span-8. } else if self.view_switch() && !self.board() { view+VIEW+8. } else { view-12. },span];
         let confirm=slots.iter().copied().find(|&i|self.confirming(self.slot(i).key));
-        Layout { confirm,slots,first,count,width,overflow,add:if overflow { w-36. } else { 10.+width*count as f32 },
-            back,permission,tools,compact,extra,search:self.sessions.search_open }
+        let add=if overflow { w-36. } else { 10.+width*count as f32 }.max(if member && count==0 { 64. } else { 0. });
+        let peer=self.sessions.peer.is_some() && add+32.+PEER<=if compact { view-if back { 34. } else { 0. } } else { w };
+        Layout { confirm,slots,first,count,width,overflow,add,peer,back,view,seat,member,tools,compact,search:self.sessions.search_open }
     }
 
     pub(super) fn header_hit(&self,w:f32,x:f32,y:f32)->Option<Hit> {
         use Hit::*;
         let layout=self.header_layout(w);
         let has=|hit|inside(layout.area(hit),x,y);
+        if layout.peer && has(Peer) { return Some(Peer) }
         if y<TOP && (!layout.compact || x<layout.add+30.) {
-            if has(Add) { return Some(Add) }
+            if !layout.member && has(Add) { return Some(Add) }
             if layout.overflow { for hit in [Prev,Next] { if has(hit) { return Some(hit) } } }
             return layout.visible().find(|&i|has(Tab(i))).map(|i|{
                 if has(Close(i)) && (layout.confirm==Some(i) || i==self.sessions.active || self.tab_hovered(&layout,i)) { Close(i) } else { Tab(i) }
@@ -160,9 +192,11 @@ impl App {
             if has(Clear) { return Some(Clear) }
         } else {
             if layout.back && has(Back) { return Some(Back) }
-            if self.permission_visible() && has(Permission) { return Some(Permission) }
+            if self.view_switch() && !self.board() && has(View) { return Some(View) }
+            if layout.seat[1]>0. && has(Swap) { return Some(if layout.member { Fold } else { Swap }) }
         }
-        [Changes,Search,More].into_iter().find(|&h|has(h))
+        if self.board() { return None }
+        [Search,More].into_iter().find(|&h|has(h))
     }
 
     /// 竖线只分隔两个都处于静止态的相邻标签，最后一个标签后和选中、悬停的标签旁不画。
@@ -193,6 +227,7 @@ impl App {
     }
 
     pub(super) fn place_header(&mut self,w:f32,dpi:u32)->Result<()> {
+        self.sessions.peer=workspace::panes::other_chats(self.hwnd);
         self.fit_header(w);
         let l=self.header_layout(w);
         if self.sessions.visible_key!=self.chat.key || self.sessions.visible_count!=l.count {
@@ -308,7 +343,26 @@ impl App {
                 }
             }
         }
-        icon(Hit::Add,"＋",true);
+        if l.member { if l.count==0 { p.line(16.,7.,48.,crate::language::tr("队友","Team"),&f.single_bold,PAL.muted); } } else { icon(Hit::Add,"＋",true); }
+        if l.peer && let Some((n,state))=self.sessions.peer {
+            let [x,y,w,h]=l.area(Hit::Peer);
+            if self.motion.hovered()==Some([x,y,w,h]) { p.round(x,y,w,h,4.,PAL.hover); }
+            if state.priority()<5 { p.round(x+4.,y+9.,6.,6.,3.,status_dot(state,false,0)); }
+            p.paragraph(rect(x+8.,y,w-8.,h),&self.peer_text(n),&f.caption,PAL.muted);
+        }
+    }
+
+    /// 只放一栏时，标签后面那个按钮上的字。
+    fn peer_text(&self,n:usize)->String {
+        use crate::language::tr;
+        use workspace::columns::Role::*;
+        match self.sessions.role {
+            Main if n==0=>format!("{} ›",tr("队友","Team")),
+            Main=>format!("{} {n} ›",tr("队友","Team")),
+            Member=>format!("‹ {}",tr("主对话","Lead")),
+            Plain if crate::language::is_en()=>format!("{n} more"),
+            Plain=>format!("另有 {n} 条"),
+        }
     }
 
     pub(super) fn tab_tip(&self,p:&Paint,w:f32) {

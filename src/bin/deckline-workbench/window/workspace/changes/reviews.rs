@@ -44,7 +44,7 @@ impl Note {
         if self.body.trim().is_empty() { return Err(crate::language::tr("先写一句评论","Write a comment first")) }
         if self.anchor.is_empty() { return Err(crate::language::tr("请先选择代码行","Select code first")) }
         if self.anchor.len()>100 || self.code.len().saturating_sub(2*self.anchor.len().saturating_sub(1))>16_384 { return Err(crate::language::tr("请分段评论","Comment on smaller sections")) }
-        let note=format!("{} · {} {}\r\n```diff\r\n{}\r\n```\r\n{}",self.file.path,self.file.kind,self.range,self.code,self.body.trim());
+        let note=format!("{} · {} {}\r\n```diff\r\n{}\r\n```\r\n{}",self.file.path,self.file.label(),self.range,self.code,self.body.trim());
         if note.contains('\0') || note.contains(attachments::PREFIX) { return Err(crate::language::tr("选区含特殊字符","Selection contains special characters")) }
         Ok(note)
     }

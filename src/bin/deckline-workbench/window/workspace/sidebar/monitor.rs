@@ -70,7 +70,9 @@ impl Sidebar {
     }
 
     pub(super) fn runner(&self,p:&Paint,x:f32,y:f32,width:f32) {
-        if self.animation.is_none() || width<12. { return }
+        if width<12. { return }
+        // 关了动画也要看得出在跑：留一条不动的亮线。
+        if self.animation.is_none() { return p.round(x,y,width,3.,1.5,blend(PAL.line,PAL.link,0.6)) }
         let span=(width*0.34).clamp(10.,88.);
         let offset=(width-span)*(0.5-0.5*(self.phase()*3.8).cos());
         p.round(x,y,width,3.,1.5,blend(PAL.line,PAL.link,0.25));
@@ -90,7 +92,7 @@ pub(super) struct List {
     remainder:i32,
     /// 上次绘制时的实际逻辑宽度；尚未绘制时按默认宽度命中。
     width:f32,
-    floating:bool,
+
     head:Head,
 }
 
@@ -234,7 +236,7 @@ impl Task {
             let Ok(app)=desk.apps[self.side].try_borrow() else { return };
             let chat=app.slot(self.slot);
             let (state,color)=self.state.label();
-            let role=if self.side==0 { crate::language::tr("左","L") } else { crate::language::tr("右","R") };
+            let role=screens::seat(self.side," · ");
             let fallback=projects::name(&desk.dir);
             let project=b.labels.get(&desk.dir).map_or(fallback.as_str(),|s|s.split(" · ").next().unwrap_or(s));
             p.round(x+12.,y,width-24.,height-5.,6.,PAL.bg);
@@ -262,11 +264,12 @@ impl Task {
                 p.label(x+left,y+5.,(sx-gap-x-left).max(0.),project,&p.fonts.project,PAL.text);
             }
             let extra=row()-79.;
-            p.line(x+24.,y+45.+extra,130.,&format!("{role} · {} #{}",chat.agent(),chat.number),&p.fonts.single,chat.provider().tone());
+            p.line(x+24.,y+45.+extra,130.,&format!("{role}{} #{}",chat.agent(),chat.number),&p.fonts.single,chat.provider().tone());
             if self.state==Change::Unread { b.marquee(p,x+12.,y,width-24.,height-5.); }
             let detail=if let Some(id)=self.target.request {
                 chat.tasks.items().find(|r|r.0==id).map_or("",|r|r.2)
-            } else if self.state==Change::Unread { &chat.subject } else { &chat.status };
+            } else if self.state==Change::Unread || running && !chat.busy && chat.terminal.is_some() { &chat.subject }
+                else if self.state==Change::Asking { chat.cli_note() } else { &chat.status };
             let summary=if running && !chat.stopping && let Some((n,total,current))=chat.tasks.progress() {
                 let bar=(width-184.).max(0.);
                 p.fill(x+160.,y+56.,bar,3.,super::usage::track());
@@ -296,8 +299,8 @@ fn initial(name:&str)->String {
 
 impl List {
     fn span(&self)->f32 { if self.width>0. { self.width } else { WIDTH } }
-    fn hide(&self)->Option<[f32;4]> { self.floating.then(||[self.span()-50.,7.,42.,28.]) }
-    fn bell_rect(&self)->[f32;4] { [self.span()-if self.floating { 96. } else { 50. },7.,42.,28.] }
+
+    fn bell_rect(&self)->[f32;4] { [self.span()-50.,7.,42.,28.] }
     // 切换按钮贴着铃铛靠右，标题只用左侧剩余宽度，大字号和英文都不会互相盖住。
     fn segments(&self)->[[f32;4];2] {
         let [a,b]=if self.head.key.0==0 { [74.,49.] } else { self.head.seg };
@@ -320,7 +323,7 @@ impl List {
     pub(super) fn control(&self,x:f32,y:f32,left:f32)->Option<[f32;4]> {
         let x=x-left;
         let shift=|[a,b,c,d]:[f32;4]|[a+left,b,c,d];
-        if let Some(r)=self.hide().filter(|&r|tabs::inside(r,x,y)) { return Some(shift(r)) }
+
         if tabs::inside(self.bell_rect(),x,y) { return Some(shift(self.bell_rect())) }
         if self.refresh_at(x,y) { return Some(shift(self.refresh_rect())) }
         if let Some(r)=self.segments().into_iter().find(|&r|tabs::inside(r,x,y)) { return Some(shift(r)) }
@@ -343,7 +346,7 @@ impl List {
     fn draw(&mut self,b:&Sidebar,p:&Paint,x:f32,w:f32,h:f32,docked:bool) {
         let f=p.fonts;
         self.width=w;
-        self.floating=!docked;
+
         if self.head.key!=(f.metrics.body.to_bits(),crate::language::is_en()) { self.head=Head::measure(f); }
         if self.selected!=b.selected { self.selected=b.selected.clone(); self.top=0; }
         let tasks=tasks(&b.selected,self.all);
@@ -359,9 +362,9 @@ impl List {
         let bell=self.bell_rect();
         if docked { DOCK_BELL.set(bell); }
         draw_bell(p,[x+bell[0],bell[1],bell[2],bell[3]],bell_look(b.shelf.reminders,b.shelf.silent));
-        if let Some([l,y,bw,bh])=self.hide() { p.paragraph(rect(x+l,y,bw,bh),crate::language::tr("收起","Hide"),&f.caption,PAL.text); }
+
         let running=tasks.iter().filter(|t|t.state==Change::Running).count();
-        let pending=tasks.iter().filter(|r|matches!(r.state,Change::Request(..)|Change::RelayDecision)).count();
+        let pending=tasks.iter().filter(|r|matches!(r.state,Change::Request(..)|Change::RelayDecision|Change::Asking)).count();
         let unread=tasks.iter().filter(|r|r.state==Change::Unread).count();
         let failed=tasks.len()-pending-running-unread;
         let labels=stat_labels();
@@ -462,9 +465,24 @@ pub(in crate::window::workspace) fn invalidate() {
 
 pub(in crate::window::workspace) fn window() -> Option<HWND> { panel(|p|p.hwnd) }
 
+/// 同一按钮的第二次点击交给 show_panel 处理，不能先按外部点击关闭再重开。
+pub(in crate::window::workspace) fn outside(msg:&MSG) {
+    if !matches!(msg.message,WM_LBUTTONDOWN|WM_RBUTTONDOWN|WM_NCLBUTTONDOWN)
+        || !window().is_some_and(|h|h!=msg.hwnd) { return }
+    if msg.message==WM_LBUTTONDOWN && access(|b|{
+        let x=msg.lParam.0 as i16 as f32/b.scale;
+        let y=(msg.lParam.0>>16) as i16 as f32/b.scale;
+        msg.hwnd==b.hwnd && matches!(b.footer_at(x,y),Some(Action::Monitor|Action::Quota))
+    })==Some(true) { return }
+    close();
+}
+
+pub(super) fn selected(quota:bool)->bool { panel(|p|p.quota)==Some(quota) }
+
 pub(in crate::window::workspace) fn close() {
     if let Some(p)=FLOATING.with_borrow_mut(Option::take) {
         unsafe { let _=DestroyWindow(p.hwnd); }
+        redraw();
     }
 }
 
@@ -505,6 +523,7 @@ pub(super) fn show_panel(quota:bool)->Result<()> {
         let all=access(|b|b.monitor.all).unwrap_or(false);
         FLOATING.with_borrow_mut(|slot|*slot=Some(Panel { quota,hwnd,gfx,fonts,surface,size:(1,1),scale:1.,list:List { all,..Default::default() },dragging:None,hover:None }));
         place(hwnd,None);
+        redraw();
     }
     Ok(())
 }
@@ -529,7 +548,7 @@ fn place(hwnd:HWND,at:Option<POINT>) {
         let quota=panel(|p|p.quota).unwrap_or_default();
         let top=chrome::height(parent).min(r.bottom-1);
         let tall=if quota { QUOTA_TOP+access(|b|b.usage.full_height()).unwrap_or(264.)+8. } else { 693. };
-        let h=((tall*scale).round() as i32).min(r.bottom-top);
+        let h=((tall*scale).round() as i32).min((r.bottom-top-(84.*scale) as i32).max(1));
         // 子窗口不受 DWM 圆角属性影响，直接按区域收角，内容另画抗锯齿描边。
         {
             use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn,SetWindowRgn,DeleteObject};
@@ -538,7 +557,7 @@ fn place(hwnd:HWND,at:Option<POINT>) {
             if !region.is_invalid() && SetWindowRgn(hwnd,Some(region),true)==0 { let _=DeleteObject(region.into()); }
         }
         let margin=(4.*scale) as i32;
-        let pos=at.unwrap_or(POINT { x:margin,y:r.bottom-h-(56.*scale) as i32 });
+        let pos=at.unwrap_or(POINT { x:margin,y:r.bottom-h-(84.*scale) as i32 });
         let _=SetWindowPos(hwnd,Some(HWND_TOP),pos.x.clamp(0,r.right-w),pos.y.clamp(top,r.bottom-h),w,h,SWP_NOACTIVATE|SWP_SHOWWINDOW);
     }
 }
@@ -565,9 +584,9 @@ impl Panel {
             if self.quota {
                 frame(&p,0.,w,h,false);
                 self.list.width=w;
-                self.list.floating=true;
+
                 p.label(16.,9.,(w-74.).max(0.),crate::language::tr("AI 额度","AI quota"),&p.fonts.project,PAL.text);
-                if let Some([l,y,bw,bh])=self.list.hide() { p.paragraph(rect(l,y,bw,bh),crate::language::tr("收起","Hide"),&p.fonts.caption,PAL.text); }
+
                 self.list.usage_top=QUOTA_TOP;
                 let full=b.usage.full_height();
                 b.usage.draw(&p,0.,w,QUOTA_TOP,if h-QUOTA_TOP>=full { full } else { full.min(super::usage::COMPACT) });
@@ -580,13 +599,15 @@ impl Panel {
 
     fn hovered(&self,x:f32,y:f32)->Option<[f32;4]> {
         if self.quota {
-            return self.list.hide().filter(|&r|tabs::inside(r,x,y)).or_else(||self.list.refresh_at(x,y).then(||self.list.refresh_rect()))
+            return self.list.refresh_at(x,y).then(||self.list.refresh_rect())
         }
         self.list.control(x,y,0.)
     }
 }
 
-extern "system" fn proc_monitor(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM) -> LRESULT {
+extern "system" fn proc_monitor(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT { shield(hwnd,msg,wp,lp,monitor_event) }
+
+fn monitor_event(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
     unsafe {
         let mut point=POINT { x:lp.0 as i16 as i32,y:(lp.0>>16) as i16 as i32 };
         match msg {
@@ -608,8 +629,7 @@ extern "system" fn proc_monitor(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM) -> LRESUL
                     invalidate();
                 }
                 else if y<BAR {
-                    if panel(|p|p.list.hide().is_some_and(|r|tabs::inside(r,x,y)))==Some(true) { close(); }
-                    else if panel(|p|!p.quota && tabs::inside(p.list.bell_rect(),x,y))==Some(true) { let _=menu::bell(); }
+                    if panel(|p|!p.quota && tabs::inside(p.list.bell_rect(),x,y))==Some(true) { let _=menu::bell(); }
                     else {
                         let _=ClientToScreen(hwnd,&mut point);
                         panel(|p|p.dragging=Some((point,position(hwnd))));
@@ -705,13 +725,13 @@ fn header_and_stats_fit_large_english_and_chinese_at_real_widths() {
         crate::language::set(en);
         for large in [false,true] {
             let fonts=Fonts::from_metrics(Metrics::for_size(large)).unwrap();
-            for (width,floating) in [(WIDTH,false),(WIDTH,true),(300.,true),(480.,false)] {
-                let list=List { width,floating,head:Head::measure(&fonts),..Default::default() };
+            for width in [WIDTH,300.,480.] {
+                let list=List { width,head:Head::measure(&fonts),..Default::default() };
                 let [current,all]=list.segments();
                 let bell=list.bell_rect();
-                // 切换按钮、铃铛、收起互不重叠，也都在窗口内。
+                // 切换按钮和铃铛互不重叠。
                 assert!(current[0]+current[2]<=all[0]+0.01 && all[0]+all[2]<bell[0]);
-                if let Some(hide)=list.hide() { assert!(bell[0]+bell[2]<=hide[0] && hide[0]+hide[2]<=width); }
+
                 assert!(bell[0]+bell[2]<=width);
                 // 标题宽度不足时省略，不会压到切换按钮。
                 assert!(current[0]-24.>=0.,"{en} {large} {width}");

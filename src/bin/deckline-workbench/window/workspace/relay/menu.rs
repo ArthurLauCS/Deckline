@@ -51,11 +51,11 @@ impl Job {
         }
         for addr in &self.people {
             let seat=addr.seat();
-            if source==seat { return Some(format!("{} · {state}",addr.display_seat())) }
+            if source==seat { return Some(format!("{} · {state}",addr.seat())) }
             if let Some(title)=source.strip_suffix(&seat).and_then(|s|s.strip_suffix(' ')) {
                 let step=steps.into_iter().find(|s|s.title()==title)?;
                 if self.people.get(step.role())!=Some(addr) { return None }
-                return Some(format!("{} {} · {state}",step.display_title(),addr.display_seat()))
+                return Some(format!("{} {} · {state}",step.display_title(),addr.seat()))
             }
         }
         None
@@ -73,17 +73,17 @@ impl Job {
         }
         if let Some(n)=line.strip_prefix("已确认只回传第 ").and_then(|s|s.strip_suffix(" 份，未重新请求")) { return format!("Returning reply {n} only. Not requested again") }
         if let Some((seat,cause))=line.split_once(" · 未交付原因：") && let Some(addr)=self.people.iter().find(|p|p.seat()==seat) {
-            return format!("{} · Not delivered: {cause}",addr.display_seat())
+            return format!("{} · Not delivered: {cause}",addr.seat())
         }
         if let Some(scope)=line.strip_prefix("修改范围 ") { return format!("Edit scope {scope}") }
         // 并行分支：「序号 · 座位 · 状态」。
         if let [index,seat,state]=line.splitn(3," · ").collect::<Vec<_>>()[..] && let Some(addr)=self.people.iter().find(|p|p.seat()==seat) {
-            return format!("{index} · {} · {}",addr.display_seat(),english_reason(state).unwrap_or(state))
+            return format!("{index} · {} · {}",addr.seat(),english_reason(state).unwrap_or(state))
         }
         english_reason(line).map_or_else(||line.into(),Into::into)
     }
 
-    // 直连协作的步骤名：「第 2 步 左栏 Codex #3 · 已发出，等待接收」。
+    // 直连协作的步骤名：「第 2 步 Codex #3 · 已发出，等待接收」。
     fn direct_event(&self,line:&str)->Option<String> {
         let (source,state)=line.rsplit_once(" · ")?;
         let state=english_reason(state)?;
@@ -95,7 +95,7 @@ impl Job {
                 t if t.is_ascii()=>t,
                 _=>return None,
             };
-            return Some(if title.is_empty() { format!("{} · {state}",addr.display_seat()) } else { format!("{title} {} · {state}",addr.display_seat()) })
+            return Some(if title.is_empty() { format!("{} · {state}",addr.seat()) } else { format!("{title} {} · {state}",addr.seat()) })
         }
         None
     }
@@ -118,13 +118,14 @@ pub(super) fn restored_log(line:&str)->String {
 /// 工作台写进过程记录的固定状态和结束原因。
 pub(super) fn english_reason(text:&str)->Option<&'static str> {
     Some(match text {
+        "Git 目标已变化，已暂停交给下一步"=>"Git target changed · Handoff paused",
         "第 1 步 Git 操作被拒绝，已暂停交给下一步"=>"Step 1 Git denied · Handoff paused",
         "第 1 步 Git 确认超时，已暂停交给下一步"=>"Step 1 Git timed out · Handoff paused",
         "第 1 步 Git 弹窗创建失败，已暂停交给下一步"=>"Step 1 Git dialog failed · Handoff paused",
         "Git 操作未通过，已暂停"=>"Git action blocked. Paused.",
         "已发出，等待接收"=>"Awaiting receipt","已接收，处理中"=>"Working","已回复"=>"Replied","未交付"=>"Not delivered",
         "待发送"=>"Ready to send","等待响应"=>"Waiting for response","处理中"=>"Working","待接收"=>"Awaiting receipt",
-        "回复超过 64 KB"=>"Reply exceeds 64 KB","回复为空"=>"Empty reply","本轮未完成"=>"Turn not finished","上次未交付"=>"Not delivered",
+        "回复超过 128 KB"=>"Reply exceeds 128 KB","回复为空"=>"Empty reply","本轮未完成"=>"Turn not finished","上次未交付"=>"Not delivered",
         "回复已送回原会话"=>"Reply returned to the original chat",
         "已回到发起会话，汇总已交付"=>"Back in the original chat. Summary delivered",
         "已取消后续接力，当前操作请在原会话核对"=>"Next steps cancelled. Check the current step in its chat",
@@ -134,7 +135,7 @@ pub(super) fn english_reason(text:&str)->Option<&'static str> {
         "发起轮已中断，不再自动回传"=>"Owner turn interrupted. No automatic return",
         "接力中断，后续未发送，请核对本步结果"=>"Relay interrupted. Next step not sent. Check this step",
         "文件已改，复核未完成，请检查失败或被拒绝的操作"=>"Files changed but review incomplete. Check failed or denied actions",
-        "回复超过 64 KB，未自动回传。请查看原文，选中部分内容再复制到草稿"=>"Reply exceeds 64 KB and was not returned. Open it and copy the parts you need",
+        "回复超过 128 KB，未自动回传。请查看原文，选中部分内容再复制到草稿"=>"Reply exceeds 128 KB and was not returned. Open it and copy the parts you need",
         "最终回复为空，未发送给下一位"=>"Final reply was empty. Not sent on",
         "接力会话已关闭，后续未发送"=>"Relay chat closed. Next step not sent",
         "窗口正在切换，未发送"=>"Window was switching. Not sent",
@@ -157,23 +158,37 @@ impl Branch {
         match self {
             Self::Ready=>"Ready to send",Self::Pending { warned:true,.. }=>"Waiting for response",
             Self::Pending { accepted:true,.. }=>"Working",Self::Pending { .. }=>"Awaiting receipt",
-            Self::Done(text) if text.len()>chat::MAX_HANDOFF=>"Reply exceeds 64 KB",
+            Self::Done(text) if text.len()>MAX_REPLY=>"Reply exceeds 128 KB",
             Self::Done(_)=>"Replied",Self::Failed(EMPTY_REPLY)=>"Empty reply",Self::Failed(_)=>"Not delivered",
         }
     }
 }
 
-fn peers(owner:&str)->[&'static str;2] {
+pub(super) fn peers(owner:&str)->[&'static str;2] {
     match owner { "Claude"=>["Codex","Gemini"],"Codex"=>["Claude","Gemini"],_=>["Codex","Claude"] }
 }
 
 #[derive(Clone)]
 pub(super) struct Start {
+    pub scope:u64,
     pub source:Address,
     pub target:HWND,
     pub draft:Rc<String>,
     pub expanded:Option<Rc<(String,String)>>,
     pub epoch:u64,
+}
+
+impl Start {
+    fn limit(&self,agent:&str)->Permission {
+        let mask=crate::dispatch::read_only(&self.draft) | self.expanded.as_ref().map_or(0,|p|crate::dispatch::read_only(&p.0));
+        if mask & crate::dispatch::agent_bit(agent)!=0 { Permission::Read } else { self.source.access() }
+    }
+
+    fn member_label(&self,addr:Address)->String {
+        let mode=addr.access().capped(self.limit(addr.agent));
+        if mode==addr.access() { return mode.label().into() }
+        format!("{} · {}",crate::language::tr("另开","New"),mode.label())
+    }
 }
 
 pub(in crate::window::workspace) struct Action(HWND,Command);
@@ -188,6 +203,7 @@ enum Command {
     Chain(Start,Address,Address),
     Parallel(Start,Address,Address),
     UseOne(Shared,usize),
+    Replace(Shared,Address,Address,&'static str,u64),
     Presets(Start),
     Develop(Start,&'static str),
     Pause(Shared,State,bool),
@@ -224,7 +240,7 @@ pub(super) fn choices(a:&App,start:&Start)->Vec<Row> {
     let mut discuss=Row::label(tr("多方讨论","Group discussion"));
     let mut develop=Row::label(tr("研发协作","Development"));
     let [first,second]=peers(start.source.agent);
-    discuss.children.push(Row::label(format!("{} · {first} + {second}",tr("新建两位参与者 · 完整权限","Two new chats · Full access"))));
+    discuss.children.push(Row::label(format!("{} · {first} {} + {second} {}",tr("新建两位参与者","Two new chats"),start.limit(first).label(),start.limit(second).label())));
     discuss.children.push(Row::action(tr("同时回答，收齐后回传","Ask both in parallel"),from,Command::Invite(start.clone(),Invite::Parallel)));
     discuss.children.push(Row::action(format!("{} · {first} → {second}",tr("依次接力","In order")),from,Command::Invite(start.clone(),Invite::Chain)));
     help.children.push(Row::label(if start.expanded.is_some() { tr("共享问题、粘贴内容和技能","Shares the prompt, pasted text and skills") }
@@ -237,17 +253,17 @@ pub(super) fn choices(a:&App,start:&Start)->Vec<Row> {
         let target=Address::at(a,c);
         let title=a.slot_title(c).lines().next().unwrap_or("");
         if let Some(reason)=occupied(a,c) {
-            blocked.push(Row::label(format!("{} · {reason} · {title}",target.display_seat())));
+            blocked.push(Row::label(format!("{} · {reason} · {title}",target.seat())));
             continue
         }
         let current=if c.active { tr("当前 ","Current ") } else { "" };
-        let label=format!("{current}{} {} · {title}",target.display_seat(),c.mode());
+        let label=format!("{current}{} {} · {title}",target.seat(),start.member_label(target));
         help.children.push(Row::action(format!("{} {label}",tr("发给","Send to")),from,Command::Pair(start.clone(),target)));
         if let Some(header)=manual.take() { discuss.children.push(header); }
         discuss.children.push(Row::action(label,from,Command::ChooseThird(start.clone(),target)));
     }
     for agent in ["Codex","Claude","Gemini"] {
-        help.children.push(Row::action(format!("＋ {} {agent} · {}",tr("新建","New"),Permission::Full.label()),from,Command::Invite(start.clone(),Invite::One(agent))));
+        help.children.push(Row::action(format!("＋ {} {agent} · {}",tr("新建","New"),start.limit(agent).label()),from,Command::Invite(start.clone(),Invite::One(agent))));
     }
     help.children.extend(blocked);
     if start.expanded.is_some() {
@@ -272,12 +288,13 @@ fn can_follow(a:&App,c:&chat::Chat,prior:&Shared)->bool {
 pub(super) fn follow(start:Start,prior:&Shared,peer:Address)->Check<Shared> {
     let from=start.source;
     let Some((d,side))=owner(from.pane) else { return Err("原会话已关闭") };
+    if start.scope!=crate::guard::Scope::stamp(crate::projects::real(&d.dir)) { return Err("仓库、分支或远端配置已变化，未追问") }
     if start.epoch!=POWER_EPOCH.get() || panes::visible().is_none_or(|p|p[side].hwnd!=from.pane || p[1-side].hwnd!=start.target)
         || d.panes[peer.side].hwnd!=peer.pane { return Err("项目或窗口已切换，请重新选择") }
     let index={
         let old=prior.borrow();
         let Some(i)=old.people[1..].iter().position(|a|*a==peer) else { return Err("找不到原答复者") };
-        if !old.delivered || old.state!=State::Ended || old.people[0]!=from ||
+        if old.scope!=start.scope || !old.delivered || old.state!=State::Ended || old.people[0]!=from ||
             old.parallel.as_ref().is_some_and(|p|!matches!(p[i],Branch::Done(_))) { return Err("原协作已变化，请重新选择") }
         i
     };
@@ -297,6 +314,7 @@ pub(super) fn follow(start:Start,prior:&Shared,peer:Address)->Check<Shared> {
     j.direct=true;
     j.followup=true;
     j.step=Step::Work;
+    let limit=start.limit(peer.agent);
     j.expanded=start.expanded;
     j.log.push(format!("追问 {} 的第 {} 份回复",prior.borrow().id,index+1));
     let (peer,dedicated,old_archive,old_count,fresh)={
@@ -307,10 +325,11 @@ pub(super) fn follow(start:Start,prior:&Shared,peer:Address)->Check<Shared> {
         let clean=crate::dispatch::independent(j.expanded.as_ref().map_or(&j.question,|p|&p.0));
         let reason=archive::rollover(c.meter.context(),c.relay.followups,combined.len());
         arm(from.pane)?;
-        if clean || reason.is_some() {
+        if clean || reason.is_some() || peer.access().capped(limit)!=peer.access() {
             let previous=if clean {None} else {c.last_reply.clone()};
             // 换页接替原答复者：沿用原页权限与模型档位（#2）。
-            let heir=heir(&mut a,peer)?;
+            let mut heir=heir(&mut a,peer)?;
+            heir.access=heir.access.capped(limit);
             let next=succeed(&mut a,heir)?;
             let addr=Address::at(&a,&next);
             j.people[1]=addr;
@@ -390,7 +409,7 @@ fn third_choices(start:&Start,second:Address)->Check<Vec<Row>> {
         let i=second.locate(a)?;
         let c=a.slot(i);
         if occupied(a,c).is_some() { return None }
-        Some(format!("{} {} · {}",second.display_seat(),second.mode_label(),a.slot_title(c).lines().next().unwrap_or("")))
+        Some(format!("{} {} · {}",second.seat(),start.member_label(second),a.slot_title(c).lines().next().unwrap_or("")))
     }).flatten().ok_or(crate::language::tr("所选会话已变化，请重新选择","The selected chat changed. Choose again."))?;
     for pane in [start.target,from] {
         with_app(pane,|a|{
@@ -399,10 +418,10 @@ fn third_choices(start:&Start,second:Address)->Check<Vec<Row>> {
                 if c.key==start.source.key || c.key==second.key || !a.listed(c) || occupied(a,c).is_some() { continue }
                 let third=Address::at(a,c);
                 let title=a.slot_title(c).lines().next().unwrap_or("");
-                let mut row=Row::label(format!("{} {} · {title}",third.display_seat(),third.mode_label()));
+                let mut row=Row::label(format!("{} {} · {title}",third.seat(),start.member_label(third)));
                 row.children.push(Row::label(format!("1 · {chosen}")));
                 row.children.push(Row::label(format!("2 · {}",row.title)));
-                row.children.push(Row::label(format!("{} {} {}",start.source.display_seat(),start.source.mode_label(),crate::language::tr("发起并接收结果","starts and receives the results"))));
+                row.children.push(Row::label(format!("{} {} {}",start.source.seat(),start.source.mode_label(),crate::language::tr("发起并接收结果","starts and receives the results"))));
                 row.children.push(Row::action(crate::language::tr("依次处理 · 先 1 再 2","In turn · 1 then 2"),from,Command::Chain(start.clone(),second,third)));
                 row.children.push(Row::action(crate::language::tr("同时请两位回答 · 收齐后回传","Ask both at once · return when both reply"),from,Command::Parallel(start.clone(),second,third)));
                 row.children.push(Row::label(crate::language::tr("共享提示词和技能，避免同时改同一文件","Shares prompt and skills. Avoid editing the same file at once.")));
@@ -420,22 +439,21 @@ fn presets(a:&App,start:&Start)->Vec<Row> {
         let mut row=Row::label(title);
         let from=start.source.pane;
         let owner=start.source.agent;
+        // 两边是同一家 AI 时，用「主对话」分清谁是谁。
+        let main=crate::language::tr("主对话","This chat");
         let route=if owner==name {
-            let (source,target)=if a.side==0 { (crate::language::tr("右栏","Right"),crate::language::tr("左栏","Left")) } else { (crate::language::tr("左栏","Left"),crate::language::tr("右栏","Right")) };
-            if crate::language::is_en() { format!("Start · {source} plans → {target} {name} works → {source} sums up") } else { format!("开始 · {source}分析 → {target} {name} 执行 → {source}汇总") }
+            if crate::language::is_en() { format!("Start · {main} plans → {name} works → {main} sums up") } else { format!("开始 · {main}分析 → {name} 执行 → {main}汇总") }
         } else if crate::language::is_en() { format!("Start · {owner} plans → {name} works → {owner} sums up") } else { format!("开始 · {owner} 分析 → {name} 执行 → {owner} 汇总") };
         row.children.push(Row::action(route,from,Command::Begin(start.clone(),worker,false)));
         if owner!="Claude" && name=="Codex" {
-            let label=if owner=="Codex" {
-                if a.side==0 { crate::language::tr("开始 · 右栏发起 → 左栏执行 → Claude 复核","Start · Right starts → Left works → Claude reviews").into() }
-                else { crate::language::tr("开始 · 左栏发起 → 右栏执行 → Claude 复核","Start · Left starts → Right works → Claude reviews").into() }
-            } else if crate::language::is_en() { format!("Start · {owner} starts → Codex works → Claude reviews") } else { format!("开始 · {owner} 发起 → Codex 执行 → Claude 复核") };
+            let label=if owner=="Codex" { crate::language::tr("开始 · 主对话发起 → Codex 执行 → Claude 复核","Start · This chat starts → Codex works → Claude reviews").into() }
+            else if crate::language::is_en() { format!("Start · {owner} starts → Codex works → Claude reviews") } else { format!("开始 · {owner} 发起 → Codex 执行 → Claude 复核") };
             row.children.push(Row::action(label,from,Command::Begin(start.clone(),worker,true)));
         }
         rows.push(row);
     };
     for agent in ["Codex","Claude","Gemini"] {
-        add(format!("＋ {} {agent} · {}",crate::language::tr("新建","New"),crate::language::tr("完整权限","Full access")),Worker::New(agent),agent);
+        add(format!("＋ {} {agent} · {}",crate::language::tr("新建","New"),start.limit(agent).label()),Worker::New(agent),agent);
     }
     for n in 0..=a.sessions.others.len() {
         let c=a.slot(n);
@@ -443,7 +461,7 @@ fn presets(a:&App,start:&Start)->Vec<Row> {
         let title=a.slot_title(c).chars().take(17).collect::<String>();
         let current=if n==a.sessions.active { crate::language::tr("当前 ","Current ") } else { "" };
         let addr=Address::at(a,c);
-        add(format!("{current}{} {} · {title}",addr.display_seat(),c.mode()),Worker::Existing(addr),c.agent());
+        add(format!("{current}{} {} · {title}",addr.seat(),start.member_label(addr)),Worker::Existing(addr),c.agent());
     }
     rows
 }
@@ -485,7 +503,8 @@ pub(super) fn takeover(a:&mut App,from:Address,agent:&str)->Check<()> {
         if draft.len()+note.len()<=chat::MAX_HANDOFF { draft.push_str(&note); }
     }
     if draft.len()>chat::MAX_HANDOFF { return Err(tr("接手草稿超过 64 KB，请手动选取原文","Draft exceeds 64 KB. Select the text manually.")) }
-    let mode=match a.chat.access { Permission::Read=>Mode::Saved,Permission::Review=>Mode::Confirm,Permission::Full=>Mode::Full };
+    let limit=if a.chat.tasks.read_only_order & crate::dispatch::agent_bit(agent)!=0 { Permission::Read } else { from.access() };
+    let mode=match limit { Permission::Read=>Mode::Saved,Permission::Review=>Mode::Confirm,Permission::Full=>Mode::Full };
     if !a.open_agent(agent,mode,false) { return Err(tr("无法新建接手会话，原任务已保留","Cannot open chat. Original task kept.")) }
     a.chat.explicit=true;
     a.reset_saved();
@@ -521,7 +540,7 @@ pub(in crate::window) fn open(from:HWND) {
             let j=job.borrow();
             for (i,&addr) in j.people.iter().enumerate() {
                 if let Some((key,label))=j.request_at(i) {
-                    rows.push(Row::action(format!("{} · {} · {label}",crate::language::tr("处理","Handle"),addr.display_seat()),from,Command::Handle(job.clone(),addr,key)));
+                    rows.push(Row::action(format!("{} · {} · {label}",crate::language::tr("处理","Handle"),addr.seat()),from,Command::Handle(job.clone(),addr,key)));
                 }
             }
         }
@@ -529,8 +548,19 @@ pub(in crate::window) fn open(from:HWND) {
             let j=job.borrow();
             rows.push(Row::label(j.decision_hint()));
             for (i,&addr) in j.people[1..].iter().enumerate() {
+                if j.replaceable(source,addr) {
+                    let tr=crate::language::tr;
+                    for agent in peers(addr.agent) {
+                        let mut item=Row::label(format!("{} → {agent} · {}",addr.seat(),tr("替换失败成员","Replace failed member")));
+                        item.children.push(Row::label(format!("{} · {}",tr("新建会话","New chat"),addr.mode_label())));
+                        item.children.push(Row::label(tr("保留另一份回复，请先核对已有改动","Other reply kept. Check previous changes first.")));
+                        item.children.push(Row::action(format!("{} {agent}",tr("确认仅补发失败项给","Confirm sending failed task only to")),from,
+                            Command::Replace(job.clone(),source,addr,agent,j.epoch)));
+                        rows.push(item);
+                    }
+                }
                 if j.fits(Some(i)) {
-                    rows.push(Row::action(if crate::language::is_en() { format!("Return reply {} only · {}",i+1,addr.display_seat()) } else { format!("只回传第 {} 份 · {}",i+1,addr.display_seat()) },from,Command::UseOne(job.clone(),i)));
+                    rows.push(Row::action(if crate::language::is_en() { format!("Return reply {} only · {}",i+1,addr.seat()) } else { format!("只回传第 {} 份 · {}",i+1,addr.seat()) },from,Command::UseOne(job.clone(),i)));
                 } else if matches!(j.branch(addr.key),Some(Branch::Done(_))) {
                     rows.push(Row::label(if crate::language::is_en() { format!("Reply {} is too long. View it and copy by hand.",i+1) } else { format!("第 {} 份过长，请查看原文后手动选取",i+1) }));
                 }
@@ -552,17 +582,17 @@ pub(in crate::window) fn open(from:HWND) {
         if matches!(state,State::Parallel|State::Partial) {
             for (i,&addr) in j.people[1..].iter().enumerate() {
                 let status=j.request_at(i+1).map_or_else(||j.branch(addr.key).unwrap().display_label(),|v|v.1);
-                rows.push(Row::action(format!("{} {} · {} · {status}",crate::language::tr("查看","View"),i+1,addr.display_seat()),from,Command::Inspect(job.clone(),addr)));
+                rows.push(Row::action(format!("{} {} · {} · {status}",crate::language::tr("查看","View"),i+1,addr.seat()),from,Command::Inspect(job.clone(),addr)));
             }
         } else {
             let addr=j.current();
-            rows.push(Row::action(format!("{} · {} {}",crate::language::tr("查看当前步骤","View current step"),addr.display_seat(),j.display_action()),from,Command::Visit(job.clone(),addr)));
+            rows.push(Row::action(format!("{} · {} {}",crate::language::tr("查看当前步骤","View current step"),addr.seat(),j.display_action()),from,Command::Visit(job.clone(),addr)));
         }
     } else if can {
         let Some((d,side))=owner(from) else { return };
         let target=d.panes[1-side].hwnd;
         if panes::visible().is_some_and(|pair|pair[side].hwnd==from && pair[1-side].hwnd==target) {
-            let start=Start {source,target,draft:Rc::new(draft),expanded,epoch:POWER_EPOCH.get()};
+            let start=Start {scope:crate::guard::Scope::stamp(crate::projects::real(&d.dir)),source,target,draft:Rc::new(draft),expanded,epoch:POWER_EPOCH.get()};
             rows=with_app(target,|a|choices(a,&start)).unwrap_or_default();
             if let Some(prior)=&job {
                 let j=prior.borrow();
@@ -577,7 +607,7 @@ pub(in crate::window) fn open(from:HWND) {
                             Some(a.slot_title(c).lines().next().unwrap_or("").to_owned())
                         }).flatten();
                         if let Some(title)=title {
-                            group.children.push(Row::action(if crate::language::is_en() { format!("Reply {} · {} {} · {title}",i+1,peer.display_seat(),peer.mode_label()) } else { format!("第 {} 份 · {} {} · {title}",i+1,peer.display_seat(),peer.mode_label()) },from,Command::Follow(start.clone(),prior.clone(),peer)));
+                            group.children.push(Row::action(if crate::language::is_en() { format!("Reply {} · {} {} · {title}",i+1,peer.seat(),peer.mode_label()) } else { format!("第 {} 份 · {} {} · {title}",i+1,peer.seat(),peer.mode_label()) },from,Command::Follow(start.clone(),prior.clone(),peer)));
                         }
                     }
                 if group.children.len()>1 { rows.push(group); }
@@ -597,21 +627,21 @@ pub(in crate::window) fn open(from:HWND) {
         if j.both_failed() {
             for &addr in &j.people[1..] {
                 if source.key!=addr.key {
-                    rows.push(Row::action(format!("{} · {}",crate::language::tr("查看中断位置","View where it stopped"),addr.display_seat()),from,Command::Inspect(job.clone(),addr)));
+                    rows.push(Row::action(format!("{} · {}",crate::language::tr("查看中断位置","View where it stopped"),addr.seat()),from,Command::Inspect(job.clone(),addr)));
                 }
             }
         } else if j.failure.is_some() && source.key!=j.current().key {
             let addr=j.current();
             let label=if j.failure==Some(LONG_REPLY) { crate::language::tr("查看超长回复原文","View the long reply") } else { crate::language::tr("查看未交付的会话","View the undelivered chat") };
-            rows.push(Row::action(format!("{label} · {}",addr.display_seat()),from,Command::Inspect(job.clone(),addr)));
+            rows.push(Row::action(format!("{label} · {}",addr.seat()),from,Command::Inspect(job.clone(),addr)));
         }
         if source.key!=origin.key {
-            rows.push(Row::action(format!("{} · {}",crate::language::tr("回到发起会话","Back to the starting chat"),origin.display_seat()),from,Command::Inspect(job.clone(),origin)));
+            rows.push(Row::action(format!("{} · {}",crate::language::tr("回到发起会话","Back to the starting chat"),origin.seat()),from,Command::Inspect(job.clone(),origin)));
         }
         if j.delivered && source.key==origin.key {
             for (i,&addr) in j.people[1..].iter().enumerate() {
                 let title=if j.parallel.as_ref().is_some_and(|p|matches!(p[i],Branch::Failed(_))) { crate::language::tr("查看中断的会话","View the stopped chat").into() } else if crate::language::is_en() { format!("View reply {}",i+1) } else { format!("查看第 {} 份原文",i+1) };
-                rows.push(Row::action(format!("{title} · {}",addr.display_seat()),from,Command::Inspect(job.clone(),addr)));
+                rows.push(Row::action(format!("{title} · {}",addr.seat()),from,Command::Inspect(job.clone(),addr)));
             }
         }
     }
@@ -620,7 +650,18 @@ pub(in crate::window) fn open(from:HWND) {
             let h=entry.borrow();
             let mut group=Row::label(format!("{} {} · {}",crate::language::tr("任务","Task"),h.id,h.task.lines().next().unwrap_or("").chars().take(30).collect::<String>()));
             for (i,ans) in h.answers.iter().enumerate() {
-                group.children.push(Row::action(format!("{} · {}",ans.agent,crate::language::tr("查看原文","View reply")),from,Command::History(source.key,index,i,false)));
+                if i>=2 {
+                    group.children.push(Row::action(format!("{} {} #{}",crate::language::tr("查看被替换的会话","View replaced chat"),ans.agent,ans.number),from,Command::History(source.key,index,i,true)));
+                    continue
+                }
+                let state=if h.parallel && !ans.text.is_empty() {
+                    match h.handed(i) {
+                        Some(true)=>crate::language::tr("已交接 · ","Handed off · "),
+                        Some(false)=>crate::language::tr("未交接 · ","Not handed off · "),
+                        None=>"",
+                    }
+                } else { "" };
+                group.children.push(Row::action(format!("{} · {state}{}",ans.agent,crate::language::tr("查看原文","View reply")),from,Command::History(source.key,index,i,false)));
                 group.children.push(Row::action(format!("{} {} #{}",crate::language::tr("打开","Open"),ans.agent,ans.number),from,Command::History(source.key,index,i,true)));
             }
             rows.push(group);
@@ -715,12 +756,13 @@ impl Action {
             Command::Invite(start,invite)=>launch(start,Worker::Invite(invite),false,None,true).map(|_|()),
             Command::Follow(start,prior,target)=>follow(start,&prior,target).map(|_|()),
             Command::ChooseThird(start,second)=>third_choices(&start,second).and_then(|rows|{
-                let caption=format!("{} {} · {}",crate::language::tr("已选","Selected"),second.display_seat(),crate::language::tr("选择第三个会话","Choose a third chat"));
+                let caption=format!("{} {} · {}",crate::language::tr("已选","Selected"),second.seat(),crate::language::tr("选择第三个会话","Choose a third chat"));
                 sidebar::menu::relay_menu(self.0,caption,rows).map_err(|_|crate::language::tr("无法打开协作菜单","Could not open the team menu"))
             }),
             Command::Chain(start,second,third)=>launch(start,Worker::Chain(second,third),false,None,true).map(|_|()),
             Command::Parallel(start,second,third)=>launch(start,Worker::Parallel(second,third),false,None,true).map(|_|()),
             Command::UseOne(job,index)=>parallel::use_one(&job,index),
+            Command::Replace(job,source,old,agent,epoch)=>parallel::replace(&job,source,old,agent,epoch),
             Command::Presets(start)=>{
                 let entries=with_app(start.target,|a|presets(a,&start)).unwrap_or_default();
                 if entries.is_empty() { return feedback(self.0,"会话已变化，请重新选择") }
@@ -739,14 +781,14 @@ impl Action {
 }
 
 /// 阶段 1 规则 8（#2）：需另开一页接替用户选定的已有成员时（独立评审、追问换页），记下原页的 AI、权限和下一条将实发的模型与档位。
-pub(super) struct Heir { agent:&'static str, access:Permission, settings:crate::codex::usage::Settings, models:Vec<crate::codex::usage::Model>, strict:bool }
+pub(super) struct Heir { agent:&'static str, pub(super) access:Permission, settings:crate::codex::usage::Settings, models:Vec<crate::codex::usage::Model>, strict:bool }
 
 pub(super) fn heir(a:&mut App,addr:Address)->Check<Heir> {
     let n=addr.locate(a).ok_or(crate::language::tr("指定会话已切换或关闭，未发送","The selected chat changed or closed. Not sent."))?;
     let settings=a.slot_send_settings(n);
     let c=a.slot(n);
     // 协作自动新建的专用成员原本就按服务端默认规则处理；用户自己的会话一律要确认配置。
-    Ok(Heir { agent:addr.agent, access:c.access, settings, models:c.meter.models.clone(), strict:!c.relay.dedicated })
+    Ok(Heir { agent:addr.agent, access:addr.access(), settings, models:c.meter.models.clone(), strict:!c.relay.dedicated })
 }
 
 /// 新页沿用原成员的权限，并原样带上它的模型与档位，再按新页重新核对；用户自己的会话确认不了就不发起。
@@ -758,7 +800,7 @@ pub(super) fn succeed(dst:&mut App,heir:Heir)->Check<chat::Chat> {
     if c.meter.models.is_empty() { c.meter.models=heir.models; }
     if heir.strict {
         std::mem::swap(&mut dst.chat,&mut c);
-        let reason=if dst.first_turn() { dst.first_settings().err() } else { None };
+        let reason=dst.first_problem();
         std::mem::swap(&mut dst.chat,&mut c);
         if let Some(reason)=reason { return Err(reason) }
     }
@@ -779,11 +821,14 @@ pub(super) fn prepare(a:&mut App,agent:&str,access:Permission)->Check<chat::Chat
         std::mem::swap(&mut a.reader,&mut a.chat.parked);
         std::mem::swap(&mut a.chat,&mut c);
     } else if agent=="Gemini" {
-        let session=crate::gemini::Session::with_access(if access==Permission::Full { crate::gemini::Access::Full } else { crate::gemini::Access::Read });
+        let session=crate::gemini::Session::with_access(match access {
+            Permission::Read=>crate::gemini::Access::Read,Permission::Review=>crate::gemini::Access::Review,Permission::Full=>crate::gemini::Access::Full,
+        });
         c.meter.gemini=Some(session.usage());
         c.parked=Reader::new(History::gemini(&session,&a.directory));
         c.gemini=Some(session);
     } else if agent!="Codex" { return Err("无法识别协作对象") }
+    else if access==Permission::Review { c.parked=Reader::new(History::review()); }
     else if access==Permission::Full { c.parked=Reader::new(History::full()); }
     Ok(c)
 }
@@ -834,9 +879,8 @@ fn first_gate(start:&Start,worker:&Worker)->Check<()> {
         if a.slot(n).relay.background() { return None }
         let reason=a.slot_first_gate(n)?;
         if n==a.sessions.active {
-            a.info=reason.into();
+            a.explain_first_problem(reason);
             let hwnd=a.hwnd;
-            a.open_meter(hwnd,crate::window::meter::Tab::Models,false);
             unsafe { let _=InvalidateRect(Some(hwnd),None,false); }
             return Some(reason)
         }
@@ -876,6 +920,7 @@ pub(super) fn reserve(start:Start,worker:Worker,review:bool,file:Option<PathBuf>
     let from=start.source.pane;
     let Some((desk,side))=owner(from) else { return Err("发起会话已关闭") };
     let Some(pair)=panes::visible() else { return Err("窗口已关闭") };
+    if start.scope!=crate::guard::Scope::stamp(crate::projects::real(&desk.dir)) { return Err("仓库、分支或远端配置已变化，未派单") }
     if start.epoch!=POWER_EPOCH.get() || pair[side].hwnd!=from || pair[1-side].hwnd!=start.target || desk.panes[1-side].hwnd!=start.target {
         return Err("工作树或系统状态已变，请重新选择")
     }
@@ -890,7 +935,8 @@ pub(super) fn reserve(start:Start,worker:Worker,review:bool,file:Option<PathBuf>
     if !direct && matches!(worker,Worker::Invite(_)) { return Err("请重新选择协作方式") }
     let parallel=matches!(worker,Worker::Parallel(..)|Worker::Invite(Invite::Parallel));
     let mut fresh=Vec::new();
-    let access=if file.is_some() { Permission::Read } else { Permission::Full };
+    let single=file.is_some();
+    let access=|agent:&str|if single { Permission::Read } else { start.limit(agent) };
     let (addr,third)=match worker {
         Worker::Chain(second,third)|Worker::Parallel(second,third)=>{
             if !direct || third.key==second.key || third.key==start.source.key { return Err("请选择三个不同的会话") }
@@ -898,28 +944,18 @@ pub(super) fn reserve(start:Start,worker:Worker,review:bool,file:Option<PathBuf>
         }
         Worker::Existing(addr)=>(addr,None),
         Worker::New(agent)|Worker::Invite(Invite::One(agent))=>{
-            fresh.push(prepare(&mut dst,agent,access)?);
+            fresh.push(prepare(&mut dst,agent,access(agent))?);
             (Address::at(&dst,&fresh[0]),None)
         }
         Worker::Invite(Invite::Chain|Invite::Parallel)=>{
             let [one,two]=peers(start.source.agent);
-            fresh.push(prepare(&mut dst,one,Permission::Full)?);
-            fresh.push(prepare(&mut dst,two,Permission::Full)?);
+            fresh.push(prepare(&mut dst,one,access(one))?);
+            fresh.push(prepare(&mut dst,two,access(two))?);
             (Address::at(&dst,&fresh[0]),Some(Address::at(&dst,&fresh[1])))
         }
     };
     let clean=crate::dispatch::independent(start.expanded.as_ref().map_or(&*start.draft,|p|&p.0));
     // 独立评审换成没有上下文的新页时，新页沿用所选成员的权限与模型档位（#2），不放宽为完整权限。
-    let (addr,third)=if clean && fresh.is_empty() {
-        let mut new=|p:Address|->Check<Address>{
-            let heir=heir(if p.pane==from { &mut src } else { &mut dst },p)?;
-            let c=succeed(&mut dst,heir)?;
-            let addr=Address::at(&dst,&c);
-            fresh.push(c);
-            Ok(addr)
-        };
-        (new(addr)?,third.map(new).transpose()?)
-    } else { (addr,third) };
     let check=|a:&App,addr:Address|->Check<()> {
         let n=addr.locate(a).ok_or(crate::language::tr("指定会话已切换或关闭，未发送","The selected chat changed or closed. Not sent."))?;
         let c=a.slot(n);
@@ -927,10 +963,21 @@ pub(super) fn reserve(start:Start,worker:Worker,review:bool,file:Option<PathBuf>
         if occupied(a,c).is_some() { return Err("指定会话已被占用，未发送") }
         Ok(())
     };
-    if fresh.is_empty() {
+    let (addr,third)=if fresh.is_empty() {
         check(&dst,addr)?;
         if let Some(last)=third { check(if last.pane==from { &src } else { &dst },last)?; }
-    }
+        let mut member=|p:Address|->Check<Address>{
+            let mode=p.access().capped(access(p.agent));
+            if !clean && mode==p.access() { return Ok(p) }
+            let mut heir=heir(if p.pane==from { &mut src } else { &mut dst },p)?;
+            heir.access=mode;
+            let c=succeed(&mut dst,heir)?;
+            let addr=Address::at(&dst,&c);
+            fresh.push(c);
+            Ok(addr)
+        };
+        (member(addr)?,third.map(member).transpose()?)
+    } else { (addr,third) };
     if direct {
         // 至少要放得下每位参与者的一字回复。实际交接仍对完整内容逐次核对。
         let prompt=start.expanded.as_ref().map_or(start.draft.as_str(),|p|p.0.as_str());
@@ -955,7 +1002,7 @@ pub(super) fn reserve(start:Start,worker:Worker,review:bool,file:Option<PathBuf>
     if let Some(last)=third { people.push(last); }
     if review {
         let reviewer=if dev.is_some() && addr.agent=="Claude" { "Codex" } else { "Claude" };
-        let c=prepare(&mut dst,reviewer,access)?;
+        let c=prepare(&mut dst,reviewer,access(reviewer))?;
         people.push(Address::at(&dst,&c));
         fresh.push(c);
     }
@@ -967,7 +1014,7 @@ pub(super) fn reserve(start:Start,worker:Worker,review:bool,file:Option<PathBuf>
         c.meter.next=Some(src.send_settings());
         if c.meter.models.is_empty() { c.meter.models=src.chat.meter.models.clone(); }
         std::mem::swap(&mut src.chat,&mut c);
-        let reason=if src.first_turn() { src.first_settings().err() } else { None };
+        let reason=src.first_problem();
         std::mem::swap(&mut src.chat,&mut c);
         if let Some(reason)=reason { return Err(reason) }
         Some(c)

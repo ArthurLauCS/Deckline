@@ -164,6 +164,9 @@ impl Attachments {
     pub(super) fn count(&self)->usize { self.items.len() }
     pub fn empty(&self) -> bool { self.items.is_empty() && self.incoming.is_none() }
 
+    /// 还有文件在后台读。
+    pub(super) fn reading(&self)->bool { self.incoming.is_some() }
+
     pub(super) fn relay_text_only(&self)->bool {
         self.incoming.is_none() && self.items.iter().all(|i|matches!(i,Item::Skill(..)|Item::Paste(..)))
             && self.items.iter().map(Item::bytes).sum::<usize>()<=chat::MAX_HANDOFF
@@ -269,7 +272,7 @@ impl App {
     }
 
     fn can_attach(&self) -> Checked<()> {
-        if self.chat.menu || self.chat.tasks.answering() || self.chat.loading { return Err(crate::language::tr("请先返回对话再添加附件","Return to the chat to add files").into()) }
+        if self.cli_visible() || self.chat.menu || self.chat.tasks.answering() || self.chat.loading { return Err(crate::language::tr("请先返回对话再添加附件","Return to the chat to add files").into()) }
         Ok(())
     }
 

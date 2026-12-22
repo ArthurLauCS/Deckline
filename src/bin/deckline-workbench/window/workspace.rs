@@ -5,7 +5,7 @@ mod tests;
 
 mod sidebar;
 pub(super) use sidebar::{quota_summary,refresh_usage};
-pub(super) use sidebar::menu::{link_menu,close_menu,source_menu,text_menu};
+pub(super) use sidebar::menu::{link_menu,close_menu,text_menu,team_menu};
 #[cfg(test)]
 pub(super) use sidebar::menu::text_menu_rows;
 mod handoff;
@@ -15,7 +15,10 @@ pub(super) mod changes;
 pub(super) mod skills;
 pub(super) mod relay;
 pub(super) mod restore;
+pub(super) mod revive;
 mod screens;
+pub(super) mod columns;
+pub(super) mod drag;
 pub(super) mod panes;
 pub(super) mod splitter;
 
@@ -36,12 +39,13 @@ pub(super) fn pick_layout(hwnd:HWND) {
 pub(super) fn join(hwnd:HWND) {
     unsafe { let _=PostMessageW(Some(GetAncestor(hwnd,GA_ROOT)),screens::JOIN,WPARAM(0),LPARAM(0)); }
 }
-pub(super) use sidebar::{record,Change,seen};
+pub(super) use sidebar::{record,Change,seen,visited};
+
 #[cfg(test)]
 pub(super) use sidebar::main_frame;
 pub(super) use sidebar::{branch,redirect};
 pub(super) use sidebar::shelf::extension;
-pub(super) use sidebar::{file_preferences,new_permission,remember_permission,questions,set_questions};
+pub(super) use sidebar::{file_preferences,new_permission,remember_permission,questions,set_questions,flow,remember_flow,team_skills};
 use std::{cell::Cell,path::Path};
 use crate::projects::{self,key};
 
@@ -50,6 +54,8 @@ struct Desk {
     panes:[Pane;2],
     apps:[RefCell<App>;2],
     last:[Cell<HWND>;2],
+    /// 只放一栏时，上次在这棵工作树里看的是哪一栏。
+    side:Cell<Option<usize>>,
 }
 
 thread_local! {
@@ -62,7 +68,7 @@ fn current() -> Option<Rc<Desk>> {
 }
 
 pub(super) fn foreground(hwnd:HWND) -> bool {
-    panes::visible().is_none_or(|pair|pair.iter().any(|p|p.hwnd==hwnd)) &&
+    panes::visible().is_none_or(|pair|pair.iter().any(|p|p.hwnd==hwnd)) && !screens::hidden(hwnd) &&
         !screens::minimized() && !unsafe { IsIconic(GetAncestor(hwnd,GA_ROOT)).as_bool() }
 }
 
@@ -85,7 +91,7 @@ pub(super) fn shown(hwnd:HWND) -> bool {
 }
 
 pub(super) fn reading(hwnd:HWND,chat:&chat::Chat)->bool {
-    !screens::covered(hwnd) && chat.active && !chat.cold && !chat.loading && !chat.menu && !chat.meter.open() && !chat.tasks.open() && foreground(hwnd)
+    !screens::covered(hwnd) && chat.active && (!chat.cold || chat.shows_cli()) && !chat.loading && !chat.menu && !chat.meter.open() && !chat.tasks.open() && foreground(hwnd)
         && unsafe { !IsWindowVisible(hwnd).as_bool() || GetForegroundWindow()==GetAncestor(hwnd,GA_ROOT) }
 }
 
@@ -100,7 +106,8 @@ fn task_states(c:&chat::Chat,mut emit:impl FnMut(Change,&str)) {
         return
     }
     if state==Change::RelayDecision { emit(state,&c.relay.status().unwrap_or_default()); }
-    else if state.priority()<=2 || state==Change::Running && (c.busy || c.agents>0) {
+    else if state==Change::Asking { emit(state,c.cli_note()); }
+    else if state.priority()<=2 || state==Change::Running && c.working() {
         emit(state,if state.priority()==1 || c.subject.is_empty() { &c.status } else { &c.subject });
     }
 }
@@ -109,11 +116,28 @@ pub(super) fn activity(app:&App) -> [usize;3] {
     let mut counts=[0;3];
     for c in std::iter::once(&app.chat).chain(&app.sessions.others) {
         task_states(c,|state,_|if let Some(n)=counts.get_mut(state.rank()) { *n+=1; });
+        // 上一条回复还没看、又在跑新的一轮：两样都要看得到。
+        if c.working() && c.display(false)==Change::Unread { counts[2]+=1; }
     }
     counts
 }
 
-pub(super) fn progress() { sidebar::redraw(); sidebar::monitor::invalidate(); }
+pub(super) fn progress() {
+    sidebar::redraw();
+    sidebar::monitor::invalidate();
+    settle_soon();
+}
+
+/// 正在借用会话时也会走到这里，分栏、改动栏和「另一栏」等这条消息处理完再更新。
+/// 窗口还没建好时不发，免得消息落空后再也不更新。
+pub(super) fn settle_soon() {
+    let frame=screens::frame();
+    if frame.is_invalid() { return }
+    if !SETTLING.replace(true) && unsafe { PostMessageW(Some(frame),SETTLED,WPARAM(0),LPARAM(0)) }.is_err() { SETTLING.set(false); }
+}
+
+const SETTLED:u32=WM_APP+53;
+thread_local! { static SETTLING:Cell<bool>=const { Cell::new(false) }; }
 
 /// 阶段 1 规则 6：按设置的期限，对所有项目、所有主会话（已打开的页签与已关闭留在列表里的）统一自动归档。
 /// 运行中、待审批、有未发草稿或已置顶的不收。返回本次归档条数。
@@ -191,8 +215,7 @@ pub(super) fn edit_warning(a:&App,op:&crate::operation::Operation)->Option<Strin
             .or_else(||other_pane(a.hwnd,|b|std::iter::once(&b.chat).chain(&b.sessions.others).find_map(|c|find(b,c))).flatten());
         if let Some((agent,number,side))=peer {
             let tr=crate::language::tr;
-            let seat=|i|if i==0 { tr("左栏","Left") } else { tr("右栏","Right") };
-            let warning=format!("{} {} #{} {} {} {agent} #{number} {} {file}",seat(a.side),a.chat.agent(),a.chat.number,tr("与","and"),seat(side),tr("正在同时修改","are both editing"));
+            let warning=format!("{}{} #{} {} {}{agent} #{number} {} {file}",screens::seat(a.side," "),a.chat.agent(),a.chat.number,tr("与","and"),screens::seat(side," "),tr("正在同时修改","are both editing"));
             sidebar::note(&warning,sidebar::Tone::Warn);
             return Some(warning)
         }
@@ -218,7 +241,9 @@ fn open_desk(dir:&Path,gfx:Rc<Gfx>) -> Result<usize> {
     let (mut a,mut b)=(a,b);
     a.space=dir.into();
     b.space=dir.into();
-    let desk=Desk { dir:dir.into(),panes:[left,right],apps:[RefCell::new(a),RefCell::new(b)],last:[Cell::new(left.draft),Cell::new(right.draft)] };
+    b.sessions.highest=a.sessions.highest.clone();
+    b.chat.number=a.next_number();
+    let desk=Desk { dir:dir.into(),panes:[left,right],apps:[RefCell::new(a),RefCell::new(b)],last:[Cell::new(left.draft),Cell::new(right.draft)],side:Cell::new(None) };
     Ok(DESKS.with_borrow_mut(|list| { list.push(Rc::new(desk)); list.len()-1 }))
 }
 
@@ -397,6 +422,7 @@ fn sleep_background(now:Instant) {
             let app=&mut *a;
             let shown=foreground(app.hwnd);
             for c in std::iter::once(&mut app.chat).chain(&mut app.sessions.others) {
+                c.rest_cli(now,shown);
                 if c.active && shown { if c.finished.is_some() { c.finished=Some(now); } continue }
                 if c.finished.is_some_and(|t|now.saturating_duration_since(t).as_secs()>=900) && c.sleep_if_idle() {
                     changed=true;
@@ -408,6 +434,18 @@ fn sleep_background(now:Instant) {
     if changed { notify(); }
 }
 
+/// 更新前放开闲着的会话，下次发送时自动接回。只要有一条在忙就都不动，这次先不更新。
+fn release_clients(codex:bool) {
+    DESKS.with_borrow(|ds|{
+        let apps=ds.iter().flat_map(|d|&d.apps).map(|a|a.try_borrow_mut()).collect::<std::result::Result<Vec<_>,_>>();
+        let Ok(mut apps)=apps else { return };
+        let mine=|c:&&mut chat::Chat|if codex { c.claude.is_none() && c.gemini.is_none() } else { c.claude.is_some() };
+        let mut all=apps.iter_mut().flat_map(|a|{ let a=&mut **a; std::iter::once(&mut a.chat).chain(&mut a.sessions.others) }).filter(mine).collect::<Vec<_>>();
+        if all.iter().any(|c|c.busy || c.stopping || c.loading || c.queued() || c.relay.live() || c.tasks.pending().is_some() || c.terminal.as_ref().is_some_and(|t|t.in_use())) { return }
+        for c in &mut all { if let Some(t)=&mut c.terminal { t.close(); } if codex { c.client=None; } else { c.sleep_if_idle(); } }
+    });
+}
+
 fn in_flight()->(usize,bool) {
     DESKS.with_borrow(|ds|{
         let mut count=0;
@@ -416,8 +454,8 @@ fn in_flight()->(usize,bool) {
             for cell in &d.apps {
                 let Ok(a)=cell.try_borrow() else { return (count,true) };
                 for c in std::iter::once(&a.chat).chain(&a.sessions.others) {
-                    if c.busy || c.stopping || c.local_request().is_some() { count+=1; }
-                    hold|=c.relay.live() || c.loading || c.listing;
+                    if c.busy || c.agents>0 || c.stopping || c.local_request().is_some() { count+=1; }
+                    hold|=c.relay.live() || c.loading || c.listing || c.terminal.is_some();
                 }
             }
         }
@@ -425,20 +463,66 @@ fn in_flight()->(usize,bool) {
     })
 }
 
+/// 这一栏收在后面看不见。
+pub(super) fn covered(hwnd:HWND)->bool { screens::covered(hwnd) }
+
+/// 正在退出，不再打开新的 CLI。
+pub(super) fn leaving()->bool { unsafe { !GetPropW(sidebar::main_frame(),w!("Deckline.Closing")).is_invalid() } }
+
+/// 让所有打开的 CLI 收尾，返回是否还要再等。最多等 5 秒，之后照常退出。停在 CLI 那一面的，重开工作台时回到 CLI。
+fn hand_back()->bool {
+    thread_local! { static SINCE:Cell<Option<Instant>>=const { Cell::new(None) }; }
+    let open=DESKS.with_borrow(|ds|{
+        let mut open=false;
+        for cell in ds.iter().flat_map(|d|&d.apps) {
+            let Ok(mut a)=cell.try_borrow_mut() else { return true };
+            let a=&mut *a;
+            for c in std::iter::once(&mut a.chat).chain(&mut a.sessions.others) {
+                c.cli_wait|=c.shows_cli();
+                if let Some(t)=&mut c.terminal { t.close(); open=true; }
+            }
+        }
+        open
+    });
+    let since=SINCE.get().unwrap_or_else(Instant::now);
+    let wait=open && since.elapsed().as_secs()<5;
+    SINCE.set(wait.then_some(since));
+    wait
+}
+
 const CLOSE_HINT:usize=494;
 const CLOSE_WAIT:usize=495;
+const QUIT_HINT:usize=496;
 
-extern "system" fn frame_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM) -> LRESULT {
+extern "system" fn frame_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT { shield(hwnd,msg,wp,lp,frame_event) }
+
+fn frame_event(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM) -> LRESULT {
+    if msg>=0xc000 && msg==unsafe { RegisterWindowMessageW(w!("TaskbarButtonCreated")) } {
+        sidebar::taskbar_ready();
+        return LRESULT(0)
+    }
     if msg==WM_NCDESTROY { screens::release_backdrop(hwnd); }
     if let Some(r)=chrome::event(hwnd,msg,wp,lp) { return r }
     unsafe {
         if let Some(result)=screens::dock::event(hwnd,msg,wp,lp) { return result }
         match msg {
+            SETTLED=>{
+                SETTLING.set(false);
+                columns::follow();
+                panes::refresh_peer();
+                changes::follow();
+                chrome::refresh();
+                return LRESULT(0)
+            }
             crate::bridge::NOTICE=>{
                 use crate::language::tr;
                 match wp.0 {
                     0=>{
                         crate::bridge::restore(relay::resume_parked);
+                        // 首屏或断线期间跳过的模型预读在握手后补上，不发送草稿。
+                        if let Some(pair)=panes::visible() {
+                            for pane in pair { let _=InvalidateRect(Some(pane.hwnd),None,false); }
+                        }
                     }
                     1=>{
                         let message=crate::bridge::unavailable();
@@ -475,6 +559,10 @@ extern "system" fn frame_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM) -> LRESULT 
                 let _=KillTimer(Some(hwnd),CLOSE_HINT);
                 let _=PostMessageW(Some(hwnd),WM_CLOSE,WPARAM(1),LPARAM(0));
             }
+            WM_TIMER if wp.0==QUIT_HINT=>{
+                let _=KillTimer(Some(hwnd),QUIT_HINT);
+                let _=PostMessageW(Some(hwnd),crate::bridge::QUIT,WPARAM(1),LPARAM(0));
+            }
             WM_TIMER if wp.0==CLOSE_WAIT=>{ let _=DestroyWindow(hwnd); }
             WM_CLOSE|crate::bridge::QUIT=>{
                 use crate::{bridge,language::tr,wire::Action};
@@ -483,7 +571,7 @@ extern "system" fn frame_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM) -> LRESULT 
                     let _=RemovePropW(hwnd,w!("Deckline.Closing"));
                     return LRESULT(0)
                 }
-                if msg==WM_CLOSE { let _=SetPropW(hwnd,w!("Deckline.Closing"),Some(HANDLE(1 as _))); }
+                let _=SetPropW(hwnd,w!("Deckline.Closing"),Some(HANDLE(1 as _)));
                 let (count,hold)=in_flight();
                 if !cfg!(test) && msg==WM_CLOSE && relay::writing() {
                     // 已经由用户确认的本地写入要先收到回读结果，不能把写线程当成可重放消息。
@@ -496,6 +584,12 @@ extern "system" fn frame_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM) -> LRESULT 
                     if let Some(panes)=panes::visible() { feedback(panes[0].hwnd,&hint); }
                     let _=SetWindowTextW(hwnd,&windows::core::HSTRING::from(hint));
                     if SetTimer(Some(hwnd),CLOSE_HINT,1200,None)!=0 { return LRESULT(0) }
+                }
+                // 开着的 CLI 先交还会话，刚说过的话才会留在聊天记录里。
+                if !cfg!(test) && hand_back() {
+                    if let Some(panes)=panes::visible() { feedback(panes[0].hwnd,tr("正在从 CLI 接回会话，随后退出","Resuming from the CLI, then closing.")); }
+                    SetTimer(Some(hwnd),if msg==WM_CLOSE { CLOSE_HINT } else { QUIT_HINT },150,None);
+                    return LRESULT(0)
                 }
                 if !cfg!(test) && let Err(e)=restore::save() {
                     let detail=match e.kind() {
@@ -513,10 +607,10 @@ extern "system" fn frame_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM) -> LRESULT 
                 let _=KillTimer(Some(hwnd),CLOSE_HINT);
                 if msg==bridge::QUIT {
                     if !bridge::control(Action::ShutdownAll) {
+                        let _=RemovePropW(hwnd,w!("Deckline.Closing"));
                         sidebar::error(tr("后台未连接，无法确认任务已停止","Host unavailable. Shutdown unconfirmed."));
                         return LRESULT(0)
                     }
-                    let _=SetPropW(hwnd,w!("Deckline.Closing"),Some(HANDLE(1 as _)));
                     bridge::quitting();
                     sidebar::error(tr("正在停止全部后台任务…","Stopping all background tasks…"));
                 } else {
@@ -533,7 +627,12 @@ extern "system" fn frame_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM) -> LRESULT 
             WM_QUERYENDSESSION=>{ if !cfg!(test) { let _=restore::save(); } return LRESULT(1) }
             WM_DESTROY => { screens::finish(); PostQuitMessage(0); }
             WM_TIMER if wp.0==IDLE=>{ sleep_background(Instant::now()); auto_archive(); }
+            updates::RELEASE=>release_clients(wp.0==1),
+            updates::DONE=>for pane in DESKS.with_borrow(|ds|ds.iter().flat_map(|d|d.panes).collect::<Vec<_>>()) { with_app(pane.hwnd,App::cli_pending); },
             WM_TIMER if wp.0==restore::CHECKPOINT=>restore::tick(),
+            WM_TIMER if wp.0==revive::RETRY=>revive::tick(),
+            revive::REVIVE if wp.0==1=>if let Some(text)=health::warning() { sidebar::note(&text,sidebar::Tone::Warn); },
+            revive::REVIVE | WM_DWMCOMPOSITIONCHANGED=>revive::request(),
             WM_SIZE => screens::size_changed(hwnd,wp.0==SIZE_MINIMIZED as usize),
             WM_SETFOCUS => screens::focus(hwnd),
             WM_POWERBROADCAST=>{
@@ -544,6 +643,7 @@ extern "system" fn frame_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM) -> LRESULT 
             WM_ACTIVATEAPP if wp.0==0=>{ sidebar::monitor::close(); return DefWindowProcW(hwnd,msg,wp,lp) }
             WM_ACTIVATE if wp.0&0xffff!=0=>{
                 crate::bridge::window(hwnd);
+                revive::check();
                 sidebar::activated();
                 screens::activated(hwnd);
                 sidebar::redraw();
@@ -580,7 +680,8 @@ fn build() -> Result<(HWND,[Pane;2])> {
         SystemParametersInfoW(SPI_GETWORKAREA,0,Some((&mut area as *mut RECT).cast()),SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))?;
         let width=((1440.*scale) as i32).min(area.right-area.left);
         let height=((900.*scale) as i32).min(area.bottom-area.top);
-        let frame=CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP,w!("DecklineWorkbench"),w!("Deckline / AI 工作台"),WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,
+        // 不裁掉子窗口所在的区域：几栏同时挪动时位置和大小不是同一瞬间生效，缝隙里要露出窗口自己的底色，不能是后面的软件。
+        let frame=CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP,w!("DecklineWorkbench"),w!("Deckline / AI 工作台"),WS_OVERLAPPEDWINDOW,
             area.left+(area.right-area.left-width)/2,area.top+(area.bottom-area.top-height)/2,width,height,None,None,Some(instance),None)?;
         if let Some(id)=crate::isolation()? {
             SetPropW(frame,w!("Deckline.Isolated"),Some(HANDLE(1 as _)))?;
@@ -588,6 +689,7 @@ fn build() -> Result<(HWND,[Pane;2])> {
         }
         screens::caption(frame);
         screens::start(frame);
+        splitter::install(frame);
         let gfx=App::device()?;
         screens::backdrop(frame,&gfx);
         let dir=crate::codex::workspace().map_err(|_|windows::core::Error::from_thread())?;
@@ -601,7 +703,7 @@ fn build() -> Result<(HWND,[Pane;2])> {
 fn wheel(panes:&[Pane;2],lp:LPARAM) -> Option<HWND> {
     let point=POINT { x:lp.0 as i16 as i32,y:(lp.0>>16) as i16 as i32 };
     unsafe {
-        for pane in panes {
+        for pane in panes.iter().filter(|p|!screens::hidden(p.hwnd)) {
             for target in [pane.draft,pane.answer,pane.hwnd] {
                 let mut rect=RECT::default();
                 if GetWindowLongW(target,GWL_STYLE) as u32 & WS_VISIBLE.0!=0 && GetWindowRect(target,&mut rect).is_ok() && PtInRect(&rect,point).as_bool() {
@@ -675,6 +777,84 @@ fn full_draft(text:&str)->Option<usize> {
     })?
 }
 
+/// 取一条消息并处理。收到退出消息时返回 false。
+fn step(msg:&mut MSG)->bool {
+    unsafe {
+        let panes=panes::visible().unwrap();
+        if !PeekMessageW(msg,None,0,0,PM_NOREMOVE).as_bool() {
+            let search=[panes[0].search_idle(),panes[1].search_idle()];
+            if search.contains(&SearchState::Scanning) { return true }
+            if search.contains(&SearchState::Waiting) {
+                // 两栏都没有可继续扫描的正文。等待期间仍可随时处理按键、滚动和窗口消息。
+                let _=MsgWaitForMultipleObjectsEx(None,8,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+                return true
+            }
+        }
+        if GetMessageW(msg,None,0,0).0<=0 { return false }
+        health::MESSAGE.store(msg.message,std::sync::atomic::Ordering::Relaxed);
+        // 组字时由原生编辑框和输入法处理所有按键，包括切栏、待办和工作树快捷键。
+        if matches!(msg.message,WM_KEYDOWN|WM_SYSKEYDOWN) && commands::composing(msg.hwnd) {
+            let _=TranslateMessage(msg);
+            DispatchMessageW(msg);
+            return true
+        }
+        if msg.message==WM_KEYDOWN && msg.wParam.0==27 && (splitter::cancel() || drag::cancel()) { return true }
+        if sidebar::open_with::input(msg) || skills::input(msg) || changes::input(msg) || sidebar::menu::input(msg) || screens::menu_input(msg) { return true }
+        sidebar::monitor::outside(msg);
+        if msg.message==WM_KEYDOWN && msg.wParam.0==27 && sidebar::monitor::escape() { return true }
+        if msg.message==WM_SYSKEYDOWN && msg.wParam.0==VK_DOWN.0 as usize && msg.lParam.0&(1<<29)!=0 {
+            sidebar::next_item();
+            return true
+        }
+        let ctrl=GetKeyState(VK_CONTROL.0 as i32)<0;
+        let shift=GetKeyState(VK_SHIFT.0 as i32)<0;
+        // CLI 在前面时按键归它。弹出的菜单、Alt+↓、Ctrl+1/2 和 Ctrl+Shift 加字母除外，后几组 CLI 本来就收不到或分不清。
+        if matches!(msg.message,WM_KEYDOWN|WM_SYSKEYDOWN|WM_CHAR) && panes.iter().any(|p|p.hwnd==msg.hwnd)
+            && !(msg.message==WM_KEYDOWN && ctrl && match msg.wParam.0 { 0x31|0x32=>!shift,0x43|0x56=>false,0x41..=0x5a=>shift,_=>false })
+            && with_app(msg.hwnd,|a|a.cli_visible()).unwrap_or(false) {
+            let _=TranslateMessage(msg);
+            DispatchMessageW(msg);
+            return true
+        }
+        if msg.message==WM_KEYDOWN {
+            if ctrl && !shift && matches!(msg.wParam.0,0x31|0x32) {
+                panes::locate(columns::at(msg.wParam.0-0x31));
+                return true
+            }
+            if ctrl && msg.wParam.0==0xc0 && let Some(pane)=panes.iter().find(|p|[p.hwnd,p.draft].contains(&msg.hwnd)) {
+                if msg.lParam.0&(1<<30)==0 { with_app(pane.hwnd,App::toggle_cli); }
+                let _=InvalidateRect(Some(pane.hwnd),None,false);
+                return true
+            }
+            if ctrl && matches!(msg.wParam.0,78|84|87)
+                && let Some(pane)=panes.iter().find(|p|[p.hwnd,p.draft,p.search,p.answer,p.btw].contains(&msg.hwnd)) {
+                let hwnd=if msg.wParam.0==87 { pane.hwnd } else { columns::home(pane.hwnd) };
+                if msg.lParam.0&(1<<30)==0 {
+                    with_app(hwnd,|a|{
+                        match msg.wParam.0 {
+                            87=>a.close_slot(a.sessions.active),
+                            84 if shift=>a.reopen_tab(),
+                            _=>a.add_agent(a.chat.agent(),a.sessions.mode),
+                        }
+                        restore::changed();
+                    });
+                    let _=InvalidateRect(Some(hwnd),None,false);
+                }
+                return true
+            }
+            if sidebar::key_down(msg,ctrl) || panes.iter().any(|pane|pane.key(msg,ctrl,shift)) { return true }
+        }
+        if msg.message==WM_MOUSEWHEEL {
+            let Some(target)=wheel_target(&panes,msg.lParam) else { return true };
+            msg.hwnd=panes.iter().find(|p|p.draft==target && with_app(p.hwnd,|a|!a.draft.overflow()).unwrap_or(false)).map_or(target,|p|p.hwnd);
+        }
+        if msg.message==WM_CHAR && msg.wParam.0==127 { return true }
+        let _=TranslateMessage(msg);
+        DispatchMessageW(msg);
+        true
+    }
+}
+
 pub fn run() -> Result<()> {
     unsafe {
         let _=SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -682,9 +862,11 @@ pub fn run() -> Result<()> {
         let (frame,_)=build()?;
         SetTimer(Some(frame),IDLE,60000,None);
         sidebar::install(frame)?;
+        health::watch(frame);
         let mut side=restore::start(frame);
         auto_archive();
         crate::bridge::start(frame);
+        updates::start(frame);
         let mut args=std::env::args_os().skip(1);
         let mut path=args.next();
         if path.as_deref()==Some(std::ffi::OsStr::new("--codex-full-draft")) {
@@ -693,72 +875,18 @@ pub fn run() -> Result<()> {
             else { sidebar::error("未能创建交接草稿，请核对当前项目"); }
         }
         let panes=panes::visible().unwrap();
+        panes::show(side,false);
+        columns::settle();
         screens::resize()?;
         sidebar::refresh();
         if let Some(path)=path { with_app(panes[0].hwnd,|a|a.open(a.hwnd,PathBuf::from(path))); }
         let _=ShowWindow(frame,SW_SHOWNORMAL);
         if let Err(e)=screens::placement::reopen() { sidebar::error(&e.to_string()); }
         let _=SetFocus(Some(panes[side].draft));
+        for p in panes { with_app(p.hwnd,App::cli_pending); }
         let mut msg=MSG::default();
-        loop {
-            let panes=panes::visible().unwrap();
-            if !PeekMessageW(&mut msg,None,0,0,PM_NOREMOVE).as_bool() {
-                let search=[panes[0].search_idle(),panes[1].search_idle()];
-                if search.contains(&SearchState::Scanning) { continue }
-                if search.contains(&SearchState::Waiting) {
-                    // 两栏都没有可继续扫描的正文。等待期间仍可随时处理按键、滚动和窗口消息。
-                    let _=MsgWaitForMultipleObjectsEx(None,8,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
-                    continue
-                }
-            }
-            if GetMessageW(&mut msg,None,0,0).0<=0 { break }
-            // 组字时由原生编辑框和输入法处理所有按键，包括切栏、待办和工作树快捷键。
-            if matches!(msg.message,WM_KEYDOWN|WM_SYSKEYDOWN) && commands::composing(msg.hwnd) {
-                let _=TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-                continue
-            }
-            if msg.message==WM_KEYDOWN && msg.wParam.0==27 && splitter::cancel() { continue }
-            if sidebar::open_with::input(&msg) || skills::input(&msg) || changes::input(&msg) || sidebar::menu::input(&msg) || screens::menu_input(&msg) { continue }
-            if matches!(msg.message,WM_LBUTTONDOWN|WM_RBUTTONDOWN|WM_NCLBUTTONDOWN) &&
-                sidebar::monitor::window().is_some_and(|h|msg.hwnd!=h) { sidebar::monitor::close(); }
-            if msg.message==WM_KEYDOWN && msg.wParam.0==27 && sidebar::monitor::escape() { continue }
-            if msg.message==WM_SYSKEYDOWN && msg.wParam.0==VK_DOWN.0 as usize && msg.lParam.0&(1<<29)!=0 {
-                sidebar::next_item();
-                continue
-            }
-            if msg.message==WM_KEYDOWN {
-                let ctrl=GetKeyState(VK_CONTROL.0 as i32)<0;
-                let shift=GetKeyState(VK_SHIFT.0 as i32)<0;
-                if ctrl && !shift && matches!(msg.wParam.0,0x31|0x32) {
-                    panes::locate(msg.wParam.0-0x31);
-                    continue
-                }
-                if ctrl && matches!(msg.wParam.0,78|84|87)
-                    && let Some(pane)=panes.iter().find(|p|[p.hwnd,p.draft,p.search,p.answer,p.btw].contains(&msg.hwnd)) {
-                    if msg.lParam.0&(1<<30)==0 {
-                        with_app(pane.hwnd,|a|{
-                            match msg.wParam.0 {
-                                87=>a.close_slot(a.sessions.active),
-                                84 if shift=>a.reopen_tab(),
-                                _=>a.add_agent(a.chat.agent(),a.sessions.mode),
-                            }
-                            restore::changed();
-                        });
-                        let _=InvalidateRect(Some(pane.hwnd),None,false);
-                    }
-                    continue
-                }
-                if sidebar::key_down(&msg,ctrl) || panes.iter().any(|pane|pane.key(&mut msg,ctrl,shift)) { continue }
-            }
-            if msg.message==WM_MOUSEWHEEL {
-                let Some(target)=wheel_target(&panes,msg.lParam) else { continue };
-                msg.hwnd=panes.iter().find(|p|p.draft==target && with_app(p.hwnd,|a|!a.draft.overflow()).unwrap_or(false)).map_or(target,|p|p.hwnd);
-            }
-            if msg.message==WM_CHAR && msg.wParam.0==127 { continue }
-            let _=TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
+        // 单条消息出错只丢这一条，循环继续。
+        while crate::fault::caught(||step(&mut msg)).unwrap_or_else(||{ revive::broken(); true }) {}
         shutdown();
         windows::Win32::System::Ole::OleUninitialize();
         Ok(())

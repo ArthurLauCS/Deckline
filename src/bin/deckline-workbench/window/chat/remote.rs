@@ -16,8 +16,10 @@ impl Resume {
 impl Chat {
     pub(in crate::window) fn subscription(&self)->String {
         let Some(c)=self.client.as_ref().filter(|c|self.busy && c.turn==self.turn) else { return "null".into() };
-        format!(r#"{{"host":{},"session":{},"turn":{},"base":{},"temp":{},"stopping":{}}}"#,
-            quote(&c.host()),c.id,c.turn,self.remote.base,self.temporary,self.stopping)
+        // 仅存本轮派单限制。客户端没确认的追加不会写进重放正文，不能只靠正文还原。
+        let targets=self.tasks.order_targets.map_or_else(||"null".into(),|m|m.to_string());
+        format!(r#"{{"host":{},"session":{},"turn":{},"base":{},"temp":{},"stopping":{},"orderTargets":{},"readOnlyOrder":{}}}"#,
+            quote(&c.host()),c.id,c.turn,self.remote.base,self.temporary,self.stopping,targets,self.tasks.read_only_order)
     }
     pub(in crate::window) fn subscribe(&mut self,v:&Json,dir:&std::path::Path,pane:HWND) {
         let (id,turn)=(v.get("session").u64(),v.get("turn").u64());
@@ -25,6 +27,13 @@ impl Chat {
         self.temporary=v.get("temp").bool();
         self.client=Some(Client::resume(id,turn,pane.0 as u64,host.into()));
         self.turn=turn;
+        let mask=|key,invalid|match v.get(key) {
+            Json::Null=>None,
+            Json::Num(n) if (0. ..=7.).contains(n) && n.fract()==0.=>Some(*n as u8),
+            _=>Some(invalid),
+        };
+        self.tasks.order_targets=mask("orderTargets",0);
+        self.tasks.read_only_order=mask("readOnlyOrder",7).unwrap_or_default();
         self.remote.awaiting_replay=true;
         if let Some(s)=&mut self.claude { s.hosted=true; }
         self.busy=true;
@@ -57,7 +66,7 @@ impl App {
         let first=self.first_turn().then(||self.first_settings().ok()).flatten();
         let c=&self.chat;
         let start=Start {
-            agent:c.agent().into(),dir:self.directory.clone(),id:workspace::relay::start_id(c),space:crate::projects::key(&self.space),profile:crate::profile::Profile { team:true,..Default::default() },
+            agent:c.agent().into(),dir:self.directory.clone(),id:workspace::relay::start_id(c),space:crate::projects::key(&self.space),profile:c.profile(),
             resume:c.project().is_some_and(|p|p.resume),temporary:c.temporary,access:c.access,
             settings:first.clone().or_else(||c.meter.next.clone()).or_else(||c.claude.as_ref().map(|s|s.settings.clone()).filter(|s|!s.model.is_empty())),
             archive:c.gemini.as_ref().map_or_else(String::new,|g|g.save_with_budget(&mut [12*1024*1024;2])),
@@ -117,7 +126,7 @@ impl App {
                     c.remote.reset=true;
                     c.remote.deadlines.clear();
                     c.last_reply=Some(String::new());
-                    c.tasks=Default::default();
+                    c.tasks.replay();
                     c.patch=Default::default();
                     c.patch_large=false;
                     c.outcome=None;
@@ -155,7 +164,8 @@ impl App {
                 let reader=if c.active { &mut self.reader } else { &mut c.parked };
                 // 重放的是实际发送的追加，可能含展开后的附件正文。无法还原用户可见原文时不跨会话复制。
                 if text.contains("〔请按技能 ") || text.contains("〔文件 · ") { c.tasks.brief=None; }
-                else { c.tasks.remember_input(&text,true); }
+                // 即使不能交接附件原文，也要保留用户写在附件前面的权限限制和撤回要求。
+                c.tasks.remember_input(&text,true);
                 reader.steered_with_images(&text,agent,images);
                 c.last_reply=Some(String::new());
                 c.tasks.final_received=false;
@@ -190,7 +200,7 @@ impl App {
                 if let Some(s)=&mut c.claude { s.hosted=false; }
                 c.loading=false;
                 c.listing=false;
-                c.meter.loading=false;
+                c.meter.cancel_inspection();
                 c.woken=false;
                 if c.busy {
                     c.remote.lost=true;

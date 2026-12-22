@@ -41,13 +41,15 @@ pub struct Gfx {
     pub brush: ID2D1SolidColorBrush,
     /// 叫整理线程过一会儿整理进程堆（见 `compactor`）
     compact: Sender<()>,
+    /// 纯色底：4×4 的一小块，窗口和各栏共用，由合成器放大铺满
+    fill: std::cell::OnceCell<IDXGISwapChain1>,
 }
 
 /// 窗口的绘制表面：画主画面的交换链，把它挂到窗口上的合成目标（只需要持有），和显示这条交换链的图层（动效的容器挂在它下面）
 #[derive(Clone)]
 pub struct Surface {
     pub swap: IDXGISwapChain1,
-    _target: IDCompositionTarget,
+    target: Option<IDCompositionTarget>,
     visual: IDCompositionVisual,
 }
 
@@ -272,7 +274,7 @@ impl Gfx {
             let dxgi_dev: IDXGIDevice = d3d.cast()?;
             let dc = factory.CreateDevice(&dxgi_dev)?.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             let brush = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None)?;
-            Ok(Gfx { dxgi: CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?, dcomp: DCompositionCreateDevice(&dxgi_dev)?, d3d, dc, brush, compact: compactor() })
+            Ok(Gfx { dxgi: CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?, dcomp: DCompositionCreateDevice(&dxgi_dev)?, d3d, dc, brush, compact: compactor(), fill: std::cell::OnceCell::new() })
         }
     }
 
@@ -317,28 +319,96 @@ impl Gfx {
             visual.SetContent(&swap)?;
             target.SetRoot(&visual)?;
             self.dcomp.Commit()?;
-            Ok(Surface { swap, _target: target, visual })
+            Ok(Surface { swap, target: Some(target), visual })
         }
     }
 
-    /// 无重定向位图的父窗在子窗口重新布局时也要遮住桌面。只放大纯色底，不缩放文字。
+    /// 设备是否已经不能用：显存或内存耗尽、桌面合成器重启之后，继续画只会停在旧画面。
     #[allow(dead_code)]
-    pub fn backdrop(&self, hwnd: HWND, color: D2D1_COLOR_F) -> Result<Surface> {
-        let s = self.surface_at(hwnd, 4, 4, false)?;
-        self.bind(&s.swap, 96.)?;
+    pub fn lost(&self) -> bool {
+        unsafe { self.d3d.GetDeviceRemovedReason().is_err() || !self.dcomp.CheckDeviceState().is_ok_and(|valid| valid.as_bool()) }
+    }
+
+    /// 放开窗口上的旧合成目标。同一窗口只能挂一个，换设备前必须先放开。
+    #[allow(dead_code)]
+    pub fn detach(&self, s: &mut Surface) {
+        if let Some(target) = s.target.take() {
+            unsafe {
+                let _ = target.SetRoot(None);
+                drop(target);
+                let _ = self.dcomp.Commit();
+            }
+        }
+    }
+
+    /// 把窗口从旧设备 `old` 换到这台设备上。先建 1×1 的表面，下次绘制再按窗口大小调整。
+    #[allow(dead_code)]
+    pub fn adopt(self: &std::rc::Rc<Self>, old: &mut std::rc::Rc<Self>, s: &mut Surface, hwnd: HWND) -> Result<()> {
+        old.detach(s);
+        *s = self.pane_surface(hwnd)?;
+        *old = self.clone();
+        Ok(())
+    }
+
+    /// 涂好共用的纯色底，换主题时再涂一次
+    #[allow(dead_code)]
+    pub fn paint_fill(&self, color: D2D1_COLOR_F) -> Result<()> {
+        if self.fill.get().is_none() {
+            let _ = self.fill.set(self.swap_chain(4, 4)?);
+        }
+        let swap = &self.fill.get().unwrap();
+        self.bind(swap, 96.)?;
         unsafe {
             self.dc.BeginDraw();
             self.dc.Clear(Some(&color));
             self.dc.EndDraw(None, None)?;
-            self.present(&s.swap)?;
-            // 每边留一个采样像素，中间两个覆盖 Win32 窗口坐标范围。合成器按客户区裁剪。
+        }
+        self.present(swap)
+    }
+
+    /// 显示纯色底的图层。每边留一个采样像素，中间两个覆盖 Win32 窗口坐标范围，合成器按客户区裁剪
+    #[allow(dead_code)]
+    fn fill_visual(&self) -> Result<IDCompositionVisual> {
+        unsafe {
+            let visual = self.dcomp.CreateVisual()?;
+            if let Some(swap) = self.fill.get() {
+                visual.SetContent(swap)?;
+            }
             let mut m = windows_numerics::Matrix3x2::scale(16384., 16384.);
             m.M31 = -16384.;
             m.M32 = -16384.;
-            s.visual.SetTransform2(&m)?;
-            self.dcomp.Commit()?;
+            visual.SetTransform2(&m)?;
+            Ok(visual)
         }
-        Ok(s)
+    }
+
+    /// 无重定向位图的父窗在子窗口重新布局时也要遮住桌面。只铺纯色底，不缩放文字。
+    #[allow(dead_code)]
+    pub fn backdrop(&self, hwnd: HWND) -> Result<Surface> {
+        unsafe {
+            let target = self.dcomp.CreateTargetForHwnd(hwnd, false)?;
+            let visual = self.fill_visual()?;
+            target.SetRoot(&visual)?;
+            self.dcomp.Commit()?;
+            Ok(Surface { swap: self.fill.get().ok_or_else(|| Error::from(E_POINTER))?.clone(), target: Some(target), visual })
+        }
+    }
+
+    /// 一栏的表面，下面垫着纯色底。拖动时这一栏先变大、新画面随后才画好，中间那一瞬露出的是底色，不是后面的软件。
+    /// 父窗口的底透不过子窗口，所以每一栏都要自己垫。
+    #[allow(dead_code)]
+    pub fn pane_surface(&self, hwnd: HWND) -> Result<Surface> {
+        unsafe {
+            let swap = self.swap_chain(1, 1)?;
+            let target = self.dcomp.CreateTargetForHwnd(hwnd, false)?;
+            let (root, back, visual) = (self.dcomp.CreateVisual()?, self.fill_visual()?, self.dcomp.CreateVisual()?);
+            visual.SetContent(&swap)?;
+            root.AddVisual(&back, false, None)?;
+            root.AddVisual(&visual, true, &back)?;
+            target.SetRoot(&root)?;
+            self.dcomp.Commit()?;
+            Ok(Surface { swap, target: Some(target), visual })
+        }
     }
 
     /// 把绘制目标切到交换链 `swap` 的后台缓冲，按 `dpi` 换算 DIP；之后正常 BeginDraw
@@ -356,65 +426,6 @@ impl Gfx {
             self.dc.SetTarget(&bmp);
             self.dc.SetDpi(dpi, dpi);
             Ok(())
-        }
-    }
-
-    /// 局部重绘用：EndDraw 之后、呈现之前，把这一帧整幅存进 `last`（尺寸或 DPI 变了就重建）。
-    /// 下一帧只重画脏区时先用它铺底，脏区以外与上一帧逐像素一致。
-    pub fn keep_frame(&self, last: &mut Option<(ID2D1Bitmap1, f32)>) -> Result<()> {
-        unsafe {
-            let target: ID2D1Bitmap1 = self.dc.GetTarget()?.cast()?;
-            let size = target.GetPixelSize();
-            let (dpi, _) = { let (mut x, mut y) = (0., 0.); self.dc.GetDpi(&mut x, &mut y); (x, y) };
-            if !last.as_ref().is_some_and(|(b, d)| b.GetPixelSize() == size && *d == dpi) {
-                let props = D2D1_BITMAP_PROPERTIES1 {
-                    pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-                    dpiX: dpi,
-                    dpiY: dpi,
-                    ..Default::default()
-                };
-                *last = Some((self.dc.CreateBitmap(size, None, 0, &props)?, dpi));
-            }
-            last.as_ref().unwrap().0.CopyFromBitmap(None, &target, None)
-        }
-    }
-
-    /// 局部重绘：在 BeginDraw 之前调用。用上一帧铺满当前后台缓冲，再把之后的绘制限制在 `dirty`（DIP）以内。
-    /// 上一帧尺寸或 DPI 与当前目标不符时返回 false，调用方改画整帧。成功时须在 EndDraw 前调用 `PopLayer`。
-    pub fn begin_dirty(&self, last: &Option<(ID2D1Bitmap1, f32)>, dirty: &[D2D_RECT_F]) -> Result<bool> {
-        unsafe {
-            let Some((frame, dpi)) = last else { return Ok(false) };
-            let target: ID2D1Bitmap1 = self.dc.GetTarget()?.cast()?;
-            let (mut x, mut y) = (0., 0.);
-            self.dc.GetDpi(&mut x, &mut y);
-            if frame.GetPixelSize() != target.GetPixelSize() || *dpi != x || dirty.is_empty() { return Ok(false) }
-            target.CopyFromBitmap(None, frame, None)?;
-            let factory = self.dc.GetFactory()?;
-            let rects = dirty.iter().map(|r| factory.CreateRectangleGeometry(r).and_then(|g| g.cast::<ID2D1Geometry>()).map(Some)).collect::<Result<Vec<_>>>()?;
-            let group: ID2D1Geometry = factory.CreateGeometryGroup(D2D1_FILL_MODE_WINDING, &rects)?.cast()?;
-            self.dc.BeginDraw();
-            let layer = D2D1_LAYER_PARAMETERS1 {
-                contentBounds: D2D_RECT_F { left: -f32::MAX, top: -f32::MAX, right: f32::MAX, bottom: f32::MAX },
-                geometricMask: std::mem::ManuallyDrop::new(Some(group)),
-                maskAntialiasMode: D2D1_ANTIALIAS_MODE_ALIASED,
-                maskTransform: windows_numerics::Matrix3x2::identity(),
-                opacity: 1.,
-                opacityBrush: std::mem::ManuallyDrop::new(None),
-                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
-            };
-            self.dc.PushLayer(&layer, None::<&ID2D1Layer>);
-            drop(std::mem::ManuallyDrop::into_inner(layer.geometricMask));
-            Ok(true)
-        }
-    }
-
-    /// 局部重绘的呈现：只把 `dirty`（像素）交给合成器更新，其余沿用上一帧。
-    pub fn present_dirty(&self, swap: &IDXGISwapChain1, dirty: &[RECT]) -> Result<()> {
-        unsafe {
-            self.dc.SetTarget(None);
-            let mut rects = dirty.to_vec();
-            let params = DXGI_PRESENT_PARAMETERS { DirtyRectsCount: rects.len() as u32, pDirtyRects: rects.as_mut_ptr(), pScrollRect: std::ptr::null_mut(), pScrollOffset: std::ptr::null_mut() };
-            swap.Present1(0, DXGI_PRESENT(0), &params).ok()
         }
     }
 

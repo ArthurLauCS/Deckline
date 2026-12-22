@@ -1,4 +1,11 @@
 use super::*;
+
+/// 底栏权限按钮的宽度，窄栏只写两个字。
+pub(super) fn access_width(w:f32)->f32 { if w>=640. { 92. } else { 42. } }
+
+/// 底栏权限按钮，紧跟在模型后面：两者都决定下一条消息怎么执行。
+pub(super) fn access_area(w:f32,h:f32)->[f32;4] { [meter::model_end(w)+6.,h-FOOT+4.,access_width(w),24.] }
+
 /// 中断影响说明每行的行高（DIP）。
 pub(super) const NOTICE_LINE:f32=22.;
 
@@ -169,14 +176,19 @@ impl App {
         true
     }
 
-    pub(super) fn permission_visible(&self)->bool {
-        let c=&self.chat;
-        c.active && !c.menu && !c.temporary && c.tasks.pending().is_none()
-    }
+    /// 临时会话没有可续接的记录，只有聊天一种看法。
+    pub(super) fn view_switch(&self)->bool { self.chat.active && !self.chat.menu && !self.chat.temporary }
 
-    #[cfg(test)]
-    pub(super) fn permission_rect(&self,w:f32)->Option<[f32;4]> {
-        self.permission_visible().then(||self.header_layout(w).area(tabs::Hit::Permission))
+    pub(super) fn draw_access(&self,p:&Paint,w:f32,h:f32) {
+        let [x,y,width,height]=access_area(w,h);
+        let c=&self.chat;
+        let short=match c.access {
+            crate::codex::Access::Review=>crate::language::tr("询问","Ask"),crate::codex::Access::Full=>crate::language::tr("完整","Full"),crate::codex::Access::Read=>crate::language::tr("只读","Read"),
+        };
+        if c.temporary { p.paragraph(rect(x,y,width,height),crate::language::tr("临时","Temp"),&p.fonts.action,PAL.muted); return }
+        p.button(x,y,width,height,false);
+        let name=if width>=80. { format!("{} ▾",c.mode()) } else { short.into() };
+        p.paragraph(rect(x,y,width,height),&name,&p.fonts.action,PAL.text);
     }
 
     pub(super) fn control_tip(&self,p:&Paint,w:f32,h:f32) {
@@ -186,9 +198,16 @@ impl App {
         if self.commands_visible() { return }
         let (cx,cy)=(x+width*0.5,y+height*0.5);
         if cy>=h-FOOT && x>=meter::model_end(w) && x<w-meter::usage_width(w) {
-            let branch=workspace::branch(&self.directory);
-            let branch=if branch.is_empty() { tr("分支未知","Branch unknown") } else { &branch };
-            let text=format!("{} #{} · {} · {branch}\n{}",self.chat.agent(),self.chat.number,self.chat.mode(),self.directory.display());
+            let text=if [x,y,width,height]==access_area(w,h) {
+                let hint=self.chat.access.hint(self.chat.agent());
+                format!("{} · {hint}{}",self.chat.mode(),self.rules_notice().map(|n|format!("\n{n}")).unwrap_or_default())
+            } else if [x,y,width,height]==team::area(w,h) {
+                match self.chat.flow { None=>tr("单人：原生用法，不带分工约定","Solo: native, no team rules").into(),Some(f)=>format!("{} {} · {}",tr("团队","Team"),f.label(),f.about()) }
+            } else {
+                let branch=workspace::branch(&self.directory);
+                let branch=if branch.is_empty() { tr("分支未知","Branch unknown") } else { &branch };
+                format!("{} #{} · {} · {branch}\n{}",self.chat.agent(),self.chat.number,self.chat.mode(),self.directory.display())
+            };
             let mut metrics=Default::default();
             unsafe {
                 let bottom=h-FOOT-self.composer(h)-self.file_bar()-self.task_bar()-self.feedback_height()-4.;
@@ -242,18 +261,17 @@ impl App {
             }
             return
         }
-        let owned;
         let tip=if y<self.header_height() {
             match self.header_hit(w,cx,cy) {
-                Some(Permission)=>{
-                    let hint=self.chat.access.hint(self.chat.agent());
-                    match self.rules_notice() { Some(n)=>{ owned=format!("{hint}\n{n}"); owned.as_str() } None=>hint }
-                }
+                Some(View)=>tr("聊天和 CLI 是同一条会话的两种看法 · Ctrl+` 切换","Chat and CLI show the same session · Ctrl+`"),
+                Some(Swap)=>tr("主对话放哪一边由你定，下次也这样分","Pick the side for the lead chat; remembered"),
+                Some(Fold)=>tr("收起队友栏，队友照常干活","Hide this column. Teammates keep working."),
+                Some(Peer) if self.sessions.role==workspace::columns::Role::Main=>tr("打开队友栏 · Ctrl+1 / Ctrl+2","Open the team column · Ctrl+1 / Ctrl+2"),
+                Some(Peer) if self.sessions.role==workspace::columns::Role::Member=>tr("回到主对话 · Ctrl+1 / Ctrl+2","Back to the lead chat · Ctrl+1 / Ctrl+2"),
+                Some(Peer)=>tr("这个项目还有一组会话，点击切过去 · Ctrl+1 / Ctrl+2","Another group of chats in this project · Ctrl+1 / Ctrl+2"),
                 Some(Add)=>tr("新建或恢复会话 · Ctrl+Tab 切换","Add or resume · Ctrl+Tab to switch"),
                 Some(Back)=>tr("上一工作树","Previous worktree"),
                 Some(More)=>tr("协作、复制到草稿和更多操作","Collaboration, drafts and more"),
-                Some(Changes) if self.prefers_turn()=>tr("任务改动 · 右键切换来源","Task diff · Right-click for source"),
-                Some(Changes)=>if self.git { tr("工作区改动 · 右键切换来源","Workspace changes · Right-click for source") } else { tr("当前目录不是 Git 仓库","Not a Git repository") },
                 Some(Search)=>tr("查找 · Ctrl+F · 回车下一处","Find · Ctrl+F · Enter for next"),
                 Some(Clear)=>tr("结束搜索 · Esc","Close search · Esc"),
                 _=>return,
@@ -320,19 +338,14 @@ impl App {
             let (left,right,line)=search_underline(l.area(Clear)[0],f.metrics.project);
             p.fill(left,line,right-left,1.,PAL.muted);
             icon(Clear,"\u{e711}");
-        } else if self.permission_visible() {
-            let [x,y,width,height]=l.area(Permission);
-            let mode=self.chat.mode();
-            let short=if width<89. && !self.chat.temporary { match self.chat.access {
-                crate::codex::Access::Review=>crate::language::tr("询问","Ask"),crate::codex::Access::Full=>crate::language::tr("完整","Full"),crate::codex::Access::Read=>crate::language::tr("只读","Read")
-            } } else { mode };
-            p.paragraph(rect(x,y,width-16.,height),short,&f.caption,PAL.muted);
-            p.chevron(x+width-10.,y+14.,1.,PAL.muted);
+        } else if self.view_switch() && !self.board() { terminal::draw_switch(p,l.area(View),self.cli_visible()); }
+        if l.seat[1]>0. {
+            use crate::language::tr;
+            let [x,y,width,height]=l.area(Swap);
+            let text=if l.member { tr("收起队友","Hide team") } else if workspace::columns::right(self.side) { tr("⇄ 换到左边","⇄ Move left") } else { tr("⇄ 换到右边","⇄ Move right") };
+            p.paragraph(rect(x,y,width,height),text,&f.action,PAL.muted);
         }
-        let [x,y,width,height]=l.area(Changes);
-        let label=if l.extra==0. { "±" } else if self.prefers_turn() { crate::language::tr("± 任务","± Task") } else { crate::language::tr("± 工作区","± Workspace") };
-        p.paragraph(rect(x,y,width,height),label,&f.action,if self.git || !self.chat.busy && self.chat.has_diff() { PAL.text } else { PAL.track });
-        if self.chat.review_len()!=self.chat.patch_seen && self.chat.has_diff() { p.round(x+width-8.,y+3.,5.,5.,2.5,PAL.neg); }
+        if self.board() { return }
         icon(Search,"\u{e721}");
         icon(More,"\u{e712}");
     }
@@ -398,6 +411,8 @@ impl App {
                 (text,PAL.gold,tr("去处理 ›","Review ›"))
             } else if state==Change::RelayDecision {
                 (c.relay.status().unwrap_or_default(),PAL.gold,tr("选择 ›","Choose ›"))
+            } else if state==Change::Asking {
+                (c.cli_note().into(),PAL.gold,"")
             } else if state==Change::Failed && let Some(reason)=c.relay.dispatch_error() {
                 (reason.into(),PAL.neg,if c.relay.can_resend() { tr("补发派单","Resend") } else { "" })
             } else if state==Change::Failed && let Some((_,text))=c.relay.interruption(c.key) { (text,PAL.neg,tr("去查看 ›","View ›")) }
