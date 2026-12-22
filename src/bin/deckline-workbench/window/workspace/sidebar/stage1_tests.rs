@@ -1357,7 +1357,7 @@ fn welcome_and_history_notes_have_no_chinese_in_english_mode() {
     let cjk=|s:&str|s.chars().any(|c|('\u{4e00}'..='\u{9fff}').contains(&c));
     crate::language::set(true);
     let dir=std::env::temp_dir();
-    for h in [History::full(),History::review(),History::welcome_at(false,&dir,0),History::welcome_at(true,&dir,1)] {
+    for h in [History::full(),History::review(),History::welcome_at(false,&dir),History::welcome_at(true,&dir)] {
         for r in &h.rows { assert!(!cjk(&r.text),"{}",r.text); }
     }
     crate::language::set(false);

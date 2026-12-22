@@ -99,6 +99,9 @@ impl Reader {
     pub(super) fn bar(&self)->(f32,f32,f32) {
         let estimate=(self.font_size+12.).max(24.);
         let mut total=self.order.len() as f32*estimate;
+        if let Some(i)=self.order.len().checked_sub(1) {
+            total+=self.work_tail(i,self.cache.get(&i).map_or(estimate,|line|line.height));
+        }
         let mut before=self.first as f32*estimate+self.offset;
         for (&i,line) in &self.cache {
             total+=line.height-estimate;
@@ -109,16 +112,20 @@ impl Reader {
         (self.header+(self.height-size)*(before/span).clamp(0.,1.),size,span)
     }
 
+    pub fn in_view(&self,y:f32)->bool { (self.header..self.header+self.height).contains(&y) }
+
     pub fn begin_seek(&mut self,y:f32) {
+        if self.order.is_empty() { return }
         let (top,h,_)=self.bar();
         self.grab=if (top..top+h).contains(&y) { y-top } else { h/2. };
         self.seek(y);
     }
 
     pub fn seek(&mut self,y:f32) {
+        if self.order.is_empty() { return }
         let (_,h,span)=self.bar();
         let f=((y-self.header-self.grab)/(self.height-h).max(1.)).clamp(0.,1.);
-        if f>=1. { self.tail(); return }
+        if f>=1. { self.manual_tail(); return }
         let mut left=f*span;
         let estimate=(self.font_size+12.).max(24.);
         let mut row=(left/estimate) as usize;
@@ -131,6 +138,7 @@ impl Reader {
             row=(left/estimate) as usize;
         }
         self.jump_visible(row.min(self.order.len().saturating_sub(1)));
+        self.anchor=Some(Anchor::Scroll);
         self.offset=(left-row as f32*estimate).max(0.);
     }
 
@@ -145,7 +153,7 @@ impl Reader {
         let block=self.code_start(row);
         let mut end=row+1;
         while end<self.order.len() && self.row(end).number!=Some(1) && matches!(self.row(end).kind,Kind::Code|Kind::Add|Kind::Remove) { end+=1; }
-        let cells=self.cache.iter().filter(|(i,_)|(block..end).contains(i)).map(|(_,line)|line);
+        let cells=self.cache.iter().filter(|(i,_)|(block..end).contains(*i)).map(|(_,line)|line);
         let max=cells.clone().map(|l|l.overflow).fold(0.,f32::max);
         let pan=self.code_pan.entry(block).or_default();
         *pan=(*pan+delta).clamp(0.,max);

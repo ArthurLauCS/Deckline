@@ -146,6 +146,8 @@ impl Reader {
         self.select=None;
     }
 
+    pub fn input_list(&mut self)->Option<&mut Reader> { self.navigation.inputs.as_deref_mut() }
+
     pub fn overlay_open(&self)->bool {
         self.navigation.zoom.is_some() || self.navigation.inputs.is_some()
     }
@@ -272,7 +274,7 @@ impl Reader {
         if bottom-self.header>=BAR+24. && y>=bottom-BAR {
             if (bottom-BAR+8. ..bottom-8.).contains(&y) {
                 let layout=self.bar_layout();
-                if (w-48. ..w-16.).contains(&x) || layout.fresh.is_some_and(|r|(r[0]..r[0]+r[2]).contains(&x)) { self.tail(); }
+                if (w-48. ..w-16.).contains(&x) || layout.fresh.is_some_and(|r|(r[0]..r[0]+r[2]).contains(&x)) { self.manual_tail(); }
                 else if layout.inputs.is_some_and(|r|(r[0]..r[0]+r[2]).contains(&x)) && !self.history.questions.is_empty() && !self.close_overlay() {
                     let current=self.reading_question();
                     let mut inputs=Self::new(self.history.inputs());
@@ -284,8 +286,7 @@ impl Reader {
             return true
         }
         if let Some(inputs)=&mut self.navigation.inputs {
-            if x>=w-14. { inputs.seek(y); }
-            else if (20. ..w-28.).contains(&x) && let Some((i,dy))=inputs.index_at(y)
+            if (20. ..w-28.).contains(&x) && let Some((i,dy))=inputs.index_at(y)
                 && inputs.cache.get(&i).is_some_and(|line|dy<line.height) {
                 let n=inputs.history.questions.partition_point(|&(row,_)|row<=i);
                 if n>0 { self.locate(n-1); }

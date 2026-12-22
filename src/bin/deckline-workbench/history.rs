@@ -48,6 +48,8 @@ pub struct Row {
 
 #[derive(Default)]
 pub struct History {
+    // 每张表只保存一份列宽，已压缩的行和屏幕外的行不用重复解压测量。
+    tables:Vec<Table>,
     pub claude_stats:crate::claude::usage::Stats,
     pub welcome:bool,
     pub last: crate::codex::usage::LastTurn,
@@ -76,8 +78,8 @@ pub struct History {
     protocol: Option<Protocol>,
     /// 内容在展开后又有变化的派单折叠块（主题收齐或结束定稿），阅读器据此刷新已展开的明细。
     pub stale: Vec<usize>,
-    /// 04：已封存、又被并入派单折叠块而读作空行的续行。阅读器据此丢掉这些行已绘制的排版，不留旧字。
-    pub cleared: Vec<usize>,
+    /// 文字或类型发生变化的旧行（折叠续行、流式表头），阅读器需重排。
+    pub reflow: Vec<usize>,
     /// 07：已开始的收到任务轮数（含汇总回传）。现场与重开同样计数，用来把成员的交接标记放回原轮次。
     pub received_turns: usize,
     /// 07：重开时要补回的成员轮次标记（收到任务轮的序号 → 标记文字），在该轮结束、下一轮开始前写入。
@@ -325,6 +327,7 @@ impl History {
         }
         self.pages=Default::default();
         self.rows.truncate(end);
+        self.tables.retain(|t|t.first<end);
         self.questions.truncate(count);
         self.input_ends.truncate(count);
         self.outputs.retain(|i,_|*i<end);
@@ -387,17 +390,15 @@ impl History {
     pub fn gemini(session:&crate::gemini::Session,dir:&Path)->History {
         use crate::gemini::Access;
         let mut h=History::default();
-        {
-            let access=session.access();
-            h.line(Kind::Heading,&format!("Gemini / {}",access.label()));
-            // 阶段 1 #16：正文与欢迎页搜索看到的权限说明随界面语言显示。
-            use crate::language::tr;
-            h.line(Kind::Text,match access {
-                Access::Read=>tr("允许 Gemini 读取项目文件。工具钩子会阻止写入和命令。点顶部权限可切换为改动前询问。","Gemini can read project files. Tool hooks block writes and commands. Use the access button above to switch to ask-first."),
-                Access::Review=>tr("读取项目文件沿用本机检查。修改文件或运行命令前逐次确认，命令可能访问项目外的文件和网络。","Reading project files follows local checks. Each file change or command asks first; commands may reach files outside the project or the network."),
-                Access::Full=>tr("仅此会话可直接执行命令、联网和修改项目内外文件。点顶部权限可切回只读或改动前询问。","This chat can run commands, use the network and change files inside and outside the project. Use the access button above to switch back to read-only or ask-first."),
-            });
-        }
+        let access=session.access();
+        h.line(Kind::Heading,&format!("Gemini / {}",access.label()));
+        // 阶段 1 #16：正文与欢迎页搜索看到的权限说明随界面语言显示。
+        use crate::language::tr;
+        h.line(Kind::Text,match access {
+            Access::Read=>tr("允许 Gemini 读取项目文件。工具钩子会阻止写入和命令。点底栏权限可切换为改动前询问。","Gemini can read project files. Tool hooks block writes and commands. Use the access button below to switch to ask-first."),
+            Access::Review=>tr("读取项目文件沿用本机检查。修改文件或运行命令前逐次确认，命令可能访问项目外的文件和网络。","Reading project files follows local checks. Each file change or command asks first; commands may reach files outside the project or the network."),
+            Access::Full=>tr("仅此会话可直接执行命令、联网和修改项目内外文件。点底栏权限可切回只读或改动前询问。","This chat can run commands, use the network and change files inside and outside the project. Use the access button below to switch back to read-only or ask-first."),
+        });
         h.line(Kind::Label,&format!("{} · {}",crate::language::tr("工作目录","Folder"),dir.display()));
         h.welcome=session.usage().0==0 && session.id().is_empty();
         session.replay(|record|h.replay(record));
@@ -413,7 +414,7 @@ impl History {
         let mut h=Self::default();
         // 阶段 1 #16：开始页文字随界面语言显示，英文界面不残留中文。
         h.line(Kind::Heading,crate::language::tr("Codex / 完整权限","Codex / Full access"));
-        h.line(Kind::Text,crate::language::tr("仅此会话可直接运行命令、联网和修改项目内外的文件。点顶部权限可切回只读或改动前询问。","This chat can run commands, use the network and change files inside and outside the project. Use the access button above to switch back to read-only or ask-first."));
+        h.line(Kind::Text,crate::language::tr("仅此会话可直接运行命令、联网和修改项目内外的文件。点底栏权限可切回只读或改动前询问。","This chat can run commands, use the network and change files inside and outside the project. Use the access button below to switch back to read-only or ask-first."));
         h.welcome=true;
         h
     }
@@ -442,7 +443,7 @@ impl History {
     }
 
     #[cfg(test)]
-    pub fn welcome(temporary: bool) -> Self { Self::welcome_at(temporary,&crate::codex::workspace().unwrap(),0) }
+    pub fn welcome(temporary: bool) -> Self { Self::welcome_at(temporary,&crate::codex::workspace().unwrap()) }
 
     pub fn claude_project(dir:&Path,access:crate::codex::Access)->Self {
         let mut h=Self::default();
@@ -470,11 +471,10 @@ impl History {
         h
     }
 
-    pub fn welcome_at(temporary:bool,path:&std::path::Path,side:usize) -> Self {
+    pub fn welcome_at(temporary:bool,path:&std::path::Path) -> Self {
         let mut h = Self::default();
         use crate::language::tr;
-        let role=if side==0 { tr("左栏","Left") } else { tr("右栏","Right") };
-        h.push(Kind::Heading,format!("{role} / {}",if temporary { tr("临时会话 · 只读","Temporary chat · Read-only") } else { tr("新会话 · 只读","New chat · Read-only") }));
+        h.push(Kind::Heading,if temporary { tr("临时会话 · 只读","Temporary chat · Read-only") } else { tr("新会话 · 只读","New chat · Read-only") });
         if temporary { h.push(Kind::Label,tr("临时会话不保存","Temporary chats aren't saved")); }
         h.push(Kind::Label,format!("{} · {}",crate::language::tr("工作目录","Folder"),path.display()));
         h.welcome=true;
@@ -637,19 +637,15 @@ impl History {
                     continue
                 }
                 if c == '\n' {
-                    if self.fence.is_none() && self.rows.last().is_some_and(|r|!r.continued && table_rule(&r.text))
-                        && let Some(head)=self.rows.iter_mut().rev().nth(1).filter(|r|matches!(r.kind,Kind::Text|Kind::Table) && r.text.contains('|')) {
-                        head.kind=Kind::Table;
-                        head.text=head.text.trim().trim_matches('|').into();
-                        self.rows.last_mut().unwrap().text.clear();
-                        continue
-                    }
+                    if self.table_header() { continue }
                     self.format_tail();
                     if self.rows.last().is_some_and(|r|r.kind==Kind::Label && r.text.is_empty()) {
                         self.rows.last_mut().unwrap().kind=Kind::Text;
                         continue
                     }
-                    self.pages.seal(&mut self.rows);
+                    // 下一行可能是分隔线。跨压缩页的表头也要留到下一行才能定稿。
+                    let end=self.rows.len()-usize::from(self.rows.last().is_some_and(|r|r.kind==Kind::Text && r.text.contains('|')));
+                    self.pages.seal(&mut self.rows[..end]);
                     self.push(Kind::Text,"");
                 } else {
                     if self.rows.last().unwrap().text.len()+c.len_utf8()>4096 {
@@ -708,7 +704,7 @@ impl History {
         let mut first=last;
         while first>0 && self.rows[first].continued && self.rows[first-1].kind==Kind::Text { first-=1; }
         let sealed=self.pages.sealed();
-        for i in first..sealed.min(last+1) { self.pages.clear(i); self.cleared.push(i); }
+        for i in first..sealed.min(last+1) { self.pages.clear(i); self.reflow.push(i); }
         let row=first.max(sealed).min(last);
         self.rows.truncate(row+1);
         let r=&mut self.rows[row];
@@ -749,6 +745,40 @@ impl History {
         self.protocol=None;
     }
 
+    pub(crate) fn table(&self,row:usize)->Option<(&[usize],usize)> {
+        let n=self.tables.partition_point(|t|t.first<=row);
+        let table=self.tables.get(n.checked_sub(1)?)?;
+        (row<table.end).then_some((&table.widths,table.end))
+    }
+
+    fn table_row(&mut self,i:usize,live:bool) {
+        let cells=columns(&self.rows[i].text);
+        let first=self.tables.last().is_none_or(|t|t.end!=i);
+        if first { self.tables.push(Table { first:i,end:i,widths:vec![4;cells.len()] }); }
+        let table=self.tables.last_mut().unwrap();
+        table.end=i+1;
+        let mut changed=first;
+        for (part,width) in cells.into_iter().zip(&mut table.widths) {
+            if *width>=48 { continue }
+            let units=part.chars().take(48).map(|c|if c.is_ascii() {1} else {2}).sum::<usize>().min(48);
+            if units>*width { *width=units; changed=true; }
+        }
+        if live && changed && self.reflow.last()!=Some(&table.first) { self.reflow.push(table.first); }
+    }
+
+    fn table_header(&mut self)->bool {
+        let Some(i)=self.rows.len().checked_sub(2) else { return false };
+        if self.fence.is_some() || self.rows[i+1].kind!=Kind::Text || self.rows[i+1].continued || !table_rule(&self.rows[i].text,&self.rows[i+1].text) { return false }
+        let head=&mut self.rows[i];
+        if head.kind!=Kind::Text || head.continued { return false }
+        let text=table_body(&head.text);
+        head.kind=Kind::Table;
+        head.text=text.into();
+        self.rows[i+1].text.clear();
+        self.table_row(i,true);
+        true
+    }
+
     fn format_tail(&mut self) {
         let in_table=self.rows.iter().rev().nth(1).is_some_and(|r|r.kind==Kind::Table);
         let Some(row) = self.rows.last_mut() else { return };
@@ -772,9 +802,10 @@ impl History {
             } else if t.starts_with('#') && t.trim_start_matches('#').starts_with(' ') {
                 row.kind=Kind::Markdown((t.len()-t.trim_start_matches('#').len()).min(6) as u8);
                 row.text=t.trim_start_matches('#').trim_start().into();
-            } else if in_table && t.contains('|') && columns(t.trim_matches('|')).len()<=12 {
+            } else if in_table && t.contains('|') && columns(table_body(t)).len()<=12 {
                 row.kind=Kind::Table;
-                row.text=t.trim_matches('|').into();
+                row.text=table_body(t).into();
+                self.table_row(self.rows.len()-1,true);
             } else if let Some(body) = t.strip_prefix("- ").or_else(||t.strip_prefix("* ")) {
                 row.text=format!("{}•  {body}",&line[..line.len()-line.trim_start().len()]);
             }
@@ -793,6 +824,7 @@ impl History {
         self.welcome=false;
         let index = self.rows.len();
         self.rows.push(Row { kind, state:State::Unknown, number:None, continued: false, text: text.into(), details: None });
+        if kind==Kind::Table { self.table_row(index,false); }
         index
     }
 
@@ -902,7 +934,7 @@ impl History {
             self.open_protocol(row,String::from_utf8_lossy(TOKEN).into(),'\n');
         }
         self.close_protocol();
-        self.format_tail();
+        if !self.table_header() { self.format_tail(); }
         self.fence=None;
         self.scan=LineScan::default();
         // 没有末尾换行时也消费结束围栏，原行留作下一段文字的插入点。
@@ -991,12 +1023,12 @@ impl History {
                 continue
             }
             if !trim.contains('|') { table = false }
-            if trim.contains('|') && lines.peek().is_some_and(|s|table_rule(s)) {
+            if !table && lines.peek().is_some_and(|s|table_rule(trim,s)) {
                 table = true;
                 lines.next();
             }
-            if table && columns(trim.trim_matches('|')).len()<=12 {
-                self.line(Kind::Table, trim.trim_matches('|'));
+            if table && columns(table_body(trim)).len()<=12 {
+                self.line(Kind::Table,table_body(trim));
             } else if trim.starts_with('#') && trim.trim_start_matches('#').starts_with(' ') {
                 self.line(Kind::Markdown((trim.len()-trim.trim_start_matches('#').len()).min(6) as u8), trim.trim_start_matches('#').trim_start());
             } else if kind == Kind::User {
@@ -1046,6 +1078,17 @@ impl History {
     }
 }
 
+struct Table { first:usize,end:usize,widths:Vec<usize> }
+
+fn escaped(s:&[u8])->bool { s.iter().rev().take_while(|&&c|c==b'\\').count()%2==1 }
+
+// 外框各剥一根竖线。连续两根中间是空单元格，行末的转义竖线仍是正文。
+fn table_body(line:&str)->&str {
+    let t=line.trim();
+    let t=t.strip_prefix('|').unwrap_or(t);
+    t.strip_suffix('|').filter(|s|!escaped(s.as_bytes())).unwrap_or(t)
+}
+
 pub(crate) fn columns(s:&str)->Vec<&str> {
     let (mut start,mut ticks,mut i)=(0,0,0);
     let mut parts=Vec::new();
@@ -1057,7 +1100,7 @@ pub(crate) fn columns(s:&str)->Vec<&str> {
             i+=n;
             continue
         }
-        if b[i]==124 && ticks==0 && (i==0 || b[i-1]!=92) { parts.push(&s[start..i]); start=i+1; }
+        if b[i]==124 && ticks==0 && !escaped(&b[..i]) { parts.push(&s[start..i]); start=i+1; }
         i+=1;
     }
     parts.push(&s[start..]);
@@ -1069,8 +1112,16 @@ fn pipes_in_code_and_escaped_pipes_stay_in_cells() {
     assert_eq!(columns(r"a|\| b|`x|y`"),["a",r"\| b","`x|y`"]);
 }
 
-fn table_rule(line: &str) -> bool {
-    line.contains('|') && line.contains("---") && line.trim().chars().all(|c| "|-: \t".contains(c))
+fn table_rule(header:&str,line:&str)->bool {
+    if !line.contains('-') || !line.contains('|') || !header.contains('|') { return false }
+    let n=columns(table_body(header)).len();
+    let rule=table_body(line);
+    n<=12 && rule.split('|').count()==n && rule.split('|').all(|cell|{
+        let s=cell.trim();
+        let s=s.strip_prefix(':').unwrap_or(s);
+        let s=s.strip_suffix(':').unwrap_or(s);
+        !s.is_empty() && s.bytes().all(|b|b==b'-')
+    })
 }
 
 fn code_kind(diff: bool,line: &str) -> Kind {
@@ -1088,7 +1139,8 @@ fn embedded(url:&str)->bool {
 }
 
 /// 阶段 1 规则 5（#5）：这条 Codex 用户消息去掉环境说明、AGENTS 说明和空内容后仍有可读内容（重开时会显示成一条提问）。
-pub fn readable_user(message: &Json) -> bool { !content(message.get("content"), true).trim().is_empty() }
+pub fn readable_user(message: &Json) -> bool { !user_text(message).trim().is_empty() }
+pub fn user_text(message: &Json) -> String { content(message.get("content"), true) }
 
 fn content(value: &Json, user: bool) -> String {
     if let Some(s) = value.str() { return s.to_owned() }
@@ -1341,6 +1393,49 @@ mod tests {
         assert!(h.outputs[&1].load().unwrap().iter().any(|r|r.text=="cat b.rs"));
         assert!(h.rows[2].text.contains("搜索 hello foo.rs"));
         assert!(h.rows[3..].iter().all(|r|!r.text.contains("测试通过")));
+    }
+
+    #[test]
+    fn table_delimiters_and_outer_empty_cells_match_on_reopen() {
+        for rule in ["|:-|-:|:-:|","|--|--|--|","---|---|---"] {
+            let body=format!("|a|b|c|\r\n{rule}\r\n||内容||\r\n|x|y|末尾\\|\r\n");
+            let mut live=History::default();
+            for c in body.chars() { live.append(&c.to_string()); }
+            live.finish(false);
+            let mut saved=History::default();
+            saved.message(Kind::Answer,&body);
+            for (i,expected) in ["a|b|c","|内容|",r"x|y|末尾\|"].iter().enumerate() {
+                assert_eq!(live.rows[i].kind,Kind::Table,"{rule}: {i}");
+                assert_eq!(live.text(i),*expected);
+                assert_eq!(saved.rows[i+1].kind,Kind::Table);
+                assert_eq!(saved.text(i+1),*expected);
+            }
+        }
+        for rule in ["|---|","|---|::|","|---||","|---|:--::|","|---|:-- --|"] {
+            let body=format!("名称|结果\n{rule}\n");
+            let mut live=History::default();
+            live.append(&body);
+            assert_eq!(live.rows[0].kind,Kind::Text,"{rule}");
+            assert_eq!(live.text(1),rule);
+            let mut saved=History::default();
+            saved.message(Kind::Answer,&body);
+            assert_eq!(saved.text(2),rule);
+        }
+        assert_eq!(columns(r"路径\\|结果"),[r"路径\\","结果"]);
+    }
+
+    #[test]
+    fn table_across_compressed_page_keeps_header_and_escaped_cells() {
+        let mut live=History::default();
+        live.append(&"正文\n".repeat(255));
+        let body="| **列** | `x|y` |\r\n|:---|---:|\r\n| a | b |\n";
+        for c in body.chars() { live.append(&c.to_string()); }
+        let mut saved=History::default();
+        saved.message(Kind::Answer,body);
+        for i in 0..2 {
+            assert_eq!(live.rows[255+i].kind,Kind::Table);
+            assert_eq!(live.text(255+i),saved.text(1+i));
+        }
     }
 
     #[test]
@@ -1748,7 +1843,7 @@ mod dispatch_display {
                 while left>0 { let k=left.min(1000); r.append(&"\u{3000}".repeat(k),true); left-=k; }
                 r.append(&format!("DECKLINE_DISPATCH {nonce} one Codex\n检查 E\n"),true);
                 r.finish(false);
-                assert!(r.history.cleared.is_empty(),"已交给阅读器处理");
+                assert!(r.history.reflow.is_empty(),"已交给阅读器处理");
                 for &row in &r.dropped {
                     assert_eq!(r.history.text(row),"","{pad} {n} 被清的续行读作空行");
                     hit=true;

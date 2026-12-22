@@ -442,7 +442,7 @@ impl Chat {
             queued:None,redirect:None,
             active:false, busy:false, stopping:false, status:"等待发送".into(), meter:initial_meter(), client:None,
             access:Permission::Read,tasks:Default::default(),claude:None,gemini:None,agents:0,last_reply:None,complete:false,
-            unsent:None,spare:Default::default(),btw_draft:String::new(),files:Default::default(),parked:Reader::new(History::welcome_at(false,dir,side)), edits:Default::default(),draft:String::new(), selection:(0,0),query:String::new(), follow:false,
+            unsent:None,spare:Default::default(),btw_draft:String::new(),files:Default::default(),parked:Reader::new(History::welcome_at(false,dir)), edits:Default::default(),draft:String::new(), selection:(0,0),query:String::new(), follow:false,
             listing:false,unread:false,temporary:false,menu:false,loading:false,rollout:None,woken:false,entries:Vec::new(),top:0,id:String::new(),notes:HashMap::new(),disconnected:false,
             activity:std::cell::Cell::new(0),seen_rows:0,unread_from:None,pending_unread:None,position:None,closed_file:String::new(),local_id:String::new(),unread_seen:false,unarchive_pending:false,
         }
@@ -530,7 +530,7 @@ impl App {
     pub(super) fn fresh(&mut self, temporary: bool) {
         if self.chat.loading || self.chat.busy { return }
         if let Some(c) = &self.chat.client { c.new_thread(); }
-        self.change_thread(String::new(),String::new(),History::welcome_at(temporary,&self.directory,self.side),temporary);
+        self.change_thread(String::new(),String::new(),History::welcome_at(temporary,&self.directory),temporary);
     }
 
     pub(super) fn review_thread(&mut self) {

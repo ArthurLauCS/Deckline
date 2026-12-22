@@ -34,8 +34,8 @@ thread_local! { pub static SIZE:std::cell::Cell<Metrics>=const {std::cell::Cell:
 // 规则 5：正文阅读字体。true 为「阅读双字体」（默认）：自然语言正文与标题用系统比例字体，代码仍用等宽；false 为纯等宽（旧版外观）。
 thread_local! { pub static PROSE:std::cell::Cell<bool>=const {std::cell::Cell::new(true)}; }
 
-/// 阅读双字体的正文行距倍数（中文长文约 1.75 倍）。纯等宽沿用 1.55。
-pub const PROSE_LINE:f32=1.75;
+/// 中文正文约 1.65 倍，代码和纯等宽保留原行距。
+pub const PROSE_LINE:f32=1.65;
 /// 比例字体首选族名，Windows 10 等缺少可变字体时退回 Segoe UI。
 pub const PROSE_FACE:PCWSTR=w!("Segoe UI Variable Text");
 pub const PROSE_FALLBACK_FACE:PCWSTR=w!("Segoe UI");
@@ -61,9 +61,9 @@ pub fn round_window(hwnd:windows::Win32::Foundation::HWND,w:i32,h:i32,scale:f32)
     }
 }
 
-/// Maple Mono 的半角字宽约 0.6 em，中日韩全角字占两格。用于预估固定宽控件是否放得下。
+/// 预估一行文字的宽度，用于固定宽控件留位。等宽字体半角约 0.6 em、全角两格；比例字体里大写字母和 m、w 更宽，按 0.78 em 留足。
 pub fn mono_width(text:&str,size:f32)->f32 {
-    text.chars().map(|c|if (c as u32)<0x1100 { 0.6 } else { 1.2 }).sum::<f32>()*size
+    text.chars().map(|c|match c { 'A'..='Z'|'m'|'w' if PROSE.get()=>0.78,c if (c as u32)<0x1100=>0.6,_=>1.2 }).sum::<f32>()*size
 }
 
 pub fn color(rgb: u32) -> D2D1_COLOR_F {
@@ -71,6 +71,8 @@ pub fn color(rgb: u32) -> D2D1_COLOR_F {
 }
 
 pub struct Fonts {
+    /// 每套字体一个编号。字号、阅读样式或绘图设备变化都会换一套，排好的文字据此判断要不要重排。
+    pub id:u32,
     pub metrics:Metrics,
     pub dw: IDWriteFactory,
     pub body: IDWriteTextFormat,
@@ -135,10 +137,26 @@ impl Fonts {
                 Ok(fmt)
             };
             let family=if custom.is_some() { crate::fonts::FAMILY } else { w!("Microsoft YaHei UI") };
+            let prose_on=PROSE.get();
+            let face=if system_has(&dw,PROSE_FACE) { PROSE_FACE } else { PROSE_FALLBACK_FACE };
+            let fallback=cjk_fallback(&dw);
+            let natural=|fmt:&IDWriteTextFormat|->Result<()> {
+                if let Some(fb)=&fallback && let Ok(one)=windows::core::Interface::cast::<IDWriteTextFormat1>(fmt) { one.SetFontFallback(fb)?; }
+                Ok(())
+            };
+            // 界面文字：双字体时用比例字体，中文不再按等宽格子拉开；纯等宽时与正文一致。行高相同，布局不变。
+            let ui=|size:f32,bold:bool|->Result<IDWriteTextFormat> {
+                if !prose_on { return make(family,size,bold) }
+                let weight=if bold { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
+                let fmt=dw.CreateTextFormat(face,None,weight,DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,size,w!("zh-CN"))?;
+                fmt.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM,(size*1.55).ceil(),(size*1.14).ceil())?;
+                natural(&fmt)?;
+                Ok(fmt)
+            };
             let diff=make(family,m.project,false)?;
             diff.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-            let small=make(family,m.small,false)?;
-            let project=make(family,m.project,true)?;
+            let small=ui(m.small,false)?;
+            let project=ui(m.project,true)?;
             project.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
             let trim=DWRITE_TRIMMING { granularity:DWRITE_TRIMMING_GRANULARITY_CHARACTER,delimiter:0,delimiterCount:0 };
             let sign=dw.CreateEllipsisTrimmingSign(&project)?;
@@ -152,14 +170,14 @@ impl Fonts {
                 fmt.SetTrimming(&trim,&sign)?;
                 Ok(fmt)
             };
-            let single=centered(make(family,m.small,false)?)?;
+            let single=centered(ui(m.small,false)?)?;
             single.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
-            let single_body=centered(make(family,m.body,false)?)?;
+            let single_body=centered(ui(m.body,false)?)?;
             single_body.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
-            let single_bold=centered(make(family,m.action,true)?)?;
+            let single_bold=centered(ui(m.action,true)?)?;
             single_bold.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
-            let caption=centered(make(family,m.small,false)?)?;
-            let action=centered(make(family,m.action,true)?)?;
+            let caption=centered(ui(m.small,false)?)?;
+            let action=centered(ui(m.action,true)?)?;
             let icons=centered(make(icon_face(&dw),15.,false)?)?;
             let names=[crate::language::tr("复制","Copy"),crate::language::tr("展开","Expand"),crate::language::tr("收起","Fold")];
             let mut tool_width=43f32;
@@ -170,15 +188,12 @@ impl Fonts {
             }
             let button = |s: &str| dw.CreateTextLayout(&s.encode_utf16().collect::<Vec<_>>(),&caption,tool_width,24.);
             let tools=[button(names[0])?,button(names[1])?,button(names[2])?];
-            let prose_on=PROSE.get();
             let (prose,h1,h2,h3)=if prose_on {
-                let face=if system_has(&dw,PROSE_FACE) { PROSE_FACE } else { PROSE_FALLBACK_FACE };
-                let fallback=cjk_fallback(&dw);
                 let make=|size:f32,weight:DWRITE_FONT_WEIGHT,line:f32|->Result<IDWriteTextFormat> {
                     let fmt=dw.CreateTextFormat(face,None,weight,DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,size,w!("zh-CN"))?;
                     // 统一行距：基线取行高的 0.8，中英文混排时行与行等距。
                     fmt.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM,(size*line).ceil(),(size*line*0.8).ceil())?;
-                    if let Some(fb)=&fallback && let Ok(one)=windows::core::Interface::cast::<IDWriteTextFormat1>(&fmt) { one.SetFontFallback(fb)?; }
+                    natural(&fmt)?;
                     Ok(fmt)
                 };
                 // 一 / 二 / 三级标题：字号与字重逐级拉开，标题行距收紧到 1.4。
@@ -186,9 +201,10 @@ impl Fonts {
                     make(m.body+5.,DWRITE_FONT_WEIGHT_SEMI_BOLD,1.4)?,make(m.body+2.,DWRITE_FONT_WEIGHT_SEMI_BOLD,1.5)?)
             } else { (make(family,m.body,false)?,make(family,m.body+3.,true)?,make(family,m.body+1.,true)?,make(family,m.body,false)?) };
             Ok(Self {
+                id:{ static NEXT:std::sync::atomic::AtomicU32=std::sync::atomic::AtomicU32::new(1); NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed) },
                 prose_on,prose,h1,h2,h3,
                 metrics:m,project,mono_face:if custom.is_some() { family } else { w!("Consolas") },
-                body: make(family, m.body, false)?, bold: make(family, m.action, true)?,
+                body: ui(m.body, false)?, bold: ui(m.action, true)?,
                 caption,action,icons,single,single_body,single_bold,
                 small,diff,tools,tool_width,mono: make(if custom.is_some() { family } else { w!("Consolas") }, m.project, false)?, dw,
             })
@@ -413,7 +429,7 @@ fn control_text_stays_centered_on_one_line_without_moving_body_text() {
 }
 
 // 规则 1、5：三套主题 × 两档字号 × 阅读双字体 / 纯等宽下，正文文字对正文各类底色 ≥ 7:1，次要文字 ≥ 4.5:1；
-// 正文与标题实际用比例字体，代码仍用内嵌等宽，标题字号逐级拉开，行距约 1.75 倍。
+// 正文与标题实际用比例字体，代码仍用内嵌等宽，标题字号逐级拉开，行距约 1.65 倍。
 #[test]
 fn reading_fonts_keep_contrast_scale_and_line_height_in_every_theme_and_size() {
     for theme in [Theme::Warm,Theme::Ink,Theme::Paper] {

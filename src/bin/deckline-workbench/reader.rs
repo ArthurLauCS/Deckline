@@ -104,6 +104,8 @@ pub(crate) fn excerpt(text:&str)->String {
 
 #[derive(Clone,Copy)]
 enum Anchor {
+    // 只保留到下一次排版。滚轮和滑块已指定新位置，不能再从上一帧推算跟随或文字锚点。
+    Scroll,
     Tail,
     Text(Position,f32),
 }
@@ -195,9 +197,8 @@ const ANSWER_DOT:f32=14.;
 // 代码块内上下边距与块下方留白。
 const BLOCK_PAD:f32=6.;
 const BLOCK_GAP:f32=8.;
-// 规则 6：单栏且窗宽不小于 920 时正文最宽 820 并居中，代码块与宽表格最宽 960。
-pub(crate) const WIDE_WINDOW:f32=920.;
-pub(crate) const READ_MAX:f32=820.;
+// 单栏正文居中，给表格和代码保留更宽的阅读区。
+pub(crate) const READ_MAX:f32=664.;
 pub(crate) const WIDE_MAX:f32=960.;
 // 段落之间的空行只保留一小段间距；阅读双字体下加大段距。
 const PARAGRAPH:f32=10.;
@@ -469,7 +470,10 @@ impl Line {
                 }
             }
             if style && !cell.links.is_empty() && let Ok(brush)=unsafe { p.gfx.dc.CreateSolidColorBrush(&color(PAL.link),None) } {
-                for link in &cell.links { if matches!(link.target,links::Target::File {..}) { continue } unsafe { let _=cell.layout.SetDrawingEffect(&brush,link.range()); } }
+                for link in &cell.links {
+                    if matches!(link.target,links::Target::File {..}) { continue }
+                    unsafe { let _=cell.layout.SetDrawingEffect(&brush,link.range()); }
+                }
             }
             p.layout(tx, ty, &cell.layout, fg);
         }
@@ -513,17 +517,17 @@ pub struct Reader {
     pub nav_preference:Option<i32>,
     pub fresh:bool,
     width: f32,
+    fonts:u32,
     font_size:f32,
     /// 运行中末尾工作提示占用的高度，空闲时为 0。
     work:f32,
-    /// 规则 6：窗口在绘制前告知本栏是否单栏。单栏且宽于 920 时正文限宽居中。
+    /// 窗口在绘制前告知本栏是否单栏，只有单栏限制正文宽度。
     pub single:bool,
     /// 正文内容左缘（原先固定为 nav+20），绘制与命中共用。
     left:f32,
     /// 代码块、差异与表格行比正文多出的宽度（两侧各一半），限宽时最多放到 960。
     spread:f32,
     /// 排版时的阅读字体（双字体 / 纯等宽），切换后重新测量。
-    prose:bool,
     /// 排版时的界面语言：切换语言后按新文字重新测量协作操作等按钮。
     english:bool,
     height: f32,
@@ -724,7 +728,7 @@ impl Reader {
         Some(self.history.text(row).to_owned())
     }
 
-    fn rewrite_label(&mut self,row:usize,text:String)->(String,String) {
+    pub(crate) fn rewrite_label(&mut self,row:usize,text:String)->(String,String) {
         let old=self.history.text(row).to_owned();
         self.history.rewrite(row,text.clone());
         let i=self.order.partition_point(|&(n,_)|n<row);
@@ -774,42 +778,48 @@ impl Reader {
     }
 
     fn include_rows(&mut self,start:usize,follow:bool) {
+        let follow=follow && !self.scrolling();
         self.order.extend((start..self.history.rows.len()).map(|i|(i,0)));
         if follow && !self.searching() && self.select.is_none() { self.end=true; }
         if !follow { self.fresh=true; }
     }
 
+    pub fn scrolling(&self)->bool { matches!(self.anchor,Some(Anchor::Scroll)) }
+
     pub fn following(&self) -> bool {
         if self.navigation.located || self.navigation.inputs.is_some() || self.navigation.zoom.is_some() || self.centered || self.select.is_some() || self.searching() { return false }
         if self.end { return true }
-        if matches!(self.anchor,Some(Anchor::Text(..))) { return false }
+        if matches!(self.anchor,Some(Anchor::Scroll|Anchor::Text(..))) { return false }
         let Some(&(i,y)) = self.visible.last() else { return false };
-        i+1 == self.order.len() && self.cache.get(&i).is_some_and(|line| y+line.height <= self.height+0.5)
+        i+1 == self.order.len() && self.cache.get(&i).is_some_and(|line| y+line.height+self.work_tail(i,line.height) <= self.height+0.5)
     }
 
     pub fn append(&mut self, chunk: &str, follow: bool) -> bool {
+        let follow=follow && !self.scrolling();
         let start = self.history.rows.len();
         let visible = self.visible.last().is_some_and(|(i,_)| *i+1==self.order.len());
         self.invalidate_tail();
         self.history.append(chunk);
-        self.sync_shrunk(start);
+        let reflow=self.sync_shrunk(start);
         self.order.extend((start..self.history.rows.len()).map(|i|(i,0)));
         if follow && !self.searching() { self.end = true; }
         let first_unseen=!follow && !self.fresh;
         if !follow { self.fresh=true; }
-        visible || follow || first_unseen
+        visible || follow || first_unseen || reflow
     }
 
     /// 派单指令头跨在超长空白拆出的续行上时，历史会收掉这些续行。去掉指向已删行的位置，
     /// 并让主题收齐或结束定稿后已展开的派单明细重新读取。
-    fn sync_shrunk(&mut self,before:usize) {
+    fn sync_shrunk(&mut self,before:usize)->bool {
         let len=self.history.rows.len();
+        let mut redraw=len<before;
         if len<before {
             let cut=self.order.partition_point(|&(n,_)|n+1<len);
             self.order.truncate(cut);
             self.order.extend((len.saturating_sub(1)..len).map(|i|(i,0)));
             self.invalidate(cut);
             self.cache.retain(|&i,_|i<cut);
+            if matches!(self.anchor,Some(Anchor::Text((row,_),_)) if row>=cut) { self.anchor=None; }
             self.visible.clear();
             self.first=self.first.min(self.order.len().saturating_sub(1));
             if self.select.is_some_and(|(a,b)|a.0>=self.order.len() || b.0>=self.order.len()) { self.select=None; }
@@ -817,17 +827,25 @@ impl Reader {
         for row in std::mem::take(&mut self.history.stale) {
             if self.expanded.contains(&row) { self.refresh.insert(row); }
         }
-        // 04：前段续行在封存后被清成空行：行数可能不变，按行号直接丢掉它们已绘制的排版（线性，只碰被清的几行）。
-        let cleared=std::mem::take(&mut self.history.cleared);
-        if !cleared.is_empty() { self.visible.clear(); }
-        for row in cleared {
+        // 包括分隔线到达后才确定的表头。只丢弃修改过的行，保留其余布局。
+        let reflow=std::mem::take(&mut self.history.reflow);
+        for row in reflow {
             let i=self.order.partition_point(|&(n,_)|n<row);
             if self.order.get(i).is_some_and(|&(n,_)|n==row) {
+                // 屏幕外新增的单元格也可能撑宽眼前这张表；只重排受影响的表格。
+                let after=if let Some((_,end))=self.history.table(row) {
+                    let after=self.order.partition_point(|&(n,_)|n<end);
+                    self.cache.retain(|&j,_|j<i || j>=after);
+                    after
+                } else { i+1 };
+                redraw|=self.visible.iter().any(|&(j,_)|(i..after).contains(&j));
                 self.invalidate(i);
                 #[cfg(test)]
                 self.dropped.push(row);
             }
         }
+        if redraw { self.visible.clear(); }
+        redraw
     }
 
     fn invalidate_tail(&mut self) {
@@ -855,6 +873,7 @@ impl Reader {
     }
 
     pub fn operation(&mut self, op: Operation, follow: bool) -> &str {
+        let follow=follow && !self.scrolling();
         if !follow { self.fresh=true; }
         self.invalidate_tail();
         let start = self.history.rows.len();
@@ -886,7 +905,7 @@ impl Reader {
     pub fn new(history: History) -> Self {
         let order = (0..history.rows.len()).map(|i| (i,0)).collect();
         let mut reader=Self { header:HEADER,history,double:None,grab:0.,code_pan:Default::default(),tool_width:43.,scroll_hot:false, order, batches:Default::default(), expanded: HashSet::new(), cache: HashMap::new(), fence:Default::default(), nav_labels: HashMap::new(), first: 0, offset: 0., nav_top: 0, nav: 0.,nav_preference:None,fresh:false,
-            width: 0., font_size:0., work:0., single:false, left:20., spread:0., prose:false, english:false, height: 0., end: false, visible: Vec::new(), select: None, requested: None, copying:false, refresh:HashSet::new(), search: None, results:None, centered: false, anchor:None,nav_active:None,navigation:Navigation::default(),patches:Default::default(),receipts:Default::default(),clock:None,durations:HashMap::new(),receipt_states:HashMap::new(),relay_actions:Default::default(),action_states:HashMap::new(),view_key:None,live:Vec::new(),unread_row:None,unread_hint:false,hint_area:None,
+            width: 0., fonts:0, font_size:0., work:0., single:false, left:20., spread:0., english:false, height: 0., end: false, visible: Vec::new(), select: None, requested: None, copying:false, refresh:HashSet::new(), search: None, results:None, centered: false, anchor:None,nav_active:None,navigation:Navigation::default(),patches:Default::default(),receipts:Default::default(),clock:None,durations:HashMap::new(),receipt_states:HashMap::new(),relay_actions:Default::default(),action_states:HashMap::new(),view_key:None,live:Vec::new(),unread_row:None,unread_hint:false,hint_area:None,
             #[cfg(test)]
             dropped:Vec::new() };
         if !reader.history.tools.is_empty() { reader.rebuild_tools(0,reader.history.rows.len(),false); }
@@ -900,7 +919,7 @@ impl Reader {
     fn jump_visible(&mut self,n:usize) {
         self.close_overlay();
         self.clear_search();
-        self.first = n.min(self.order.len()-1);
+        self.first = n.min(self.order.len().saturating_sub(1));
         self.offset = 0.;
         self.end = false;
         // 上一帧的可见行已不在视口：重新排版前不再按它判断看到了哪里（阶段 1 规则 7）。
@@ -1008,7 +1027,7 @@ impl Reader {
         let mut rows=self.visible.iter().filter_map(|&(i,_)|self.order.get(i).map(|r|r.0));
         // 刚跳转、尚未重新排版：跳到的那一行就是视口顶行。
         let Some(first)=rows.next() else { return !self.end && self.order.get(self.first).is_some_and(|r|r.0==row) };
-        let last=rows.last().unwrap_or(first);
+        let last=rows.next_back().unwrap_or(first);
         (first.min(last)..=first.max(last)).contains(&row)
     }
 
@@ -1050,10 +1069,15 @@ impl Reader {
 
     pub fn tail(&mut self) { self.close_overlay(); self.clear_search(); self.select = None; self.end = true; self.fresh=false; self.nav_active=None; }
 
+    pub fn manual_tail(&mut self) {
+        self.tail();
+        self.anchor=Some(Anchor::Scroll);
+    }
+
     pub fn scroll(&mut self, dy: f32) {
         if let Some(inputs)=&mut self.navigation.inputs { inputs.scroll(dy); return }
         if self.navigation.zoom.is_some() { return }
-        self.anchor=None;
+        self.anchor=Some(Anchor::Scroll);
         self.navigation.located=false;
         self.centered=false;
         self.search=None;
@@ -1123,19 +1147,10 @@ impl Reader {
         let (kind,number)=(row.kind,row.number);
         let mut line = Line::new(kind,self.text(i),fonts,w,number)?;
         if kind==Kind::Code { line.tokens=self.code_tokens(i,&line.cells[0].source); }
-        if kind==Kind::Table && line.cells.len()>1 {
-            let mut start=i;
-            while start>0 && i-start<64 && self.row(start-1).kind==Kind::Table { start-=1; }
-            let mut weights=vec![4usize;line.cells.len()];
-            for r in start..(start+64).min(self.order.len()) {
-                if self.row(r).kind!=Kind::Table { break }
-                for (part,weight) in crate::history::columns(self.text(r)).into_iter().zip(&mut weights) {
-                    *weight=(*weight).max(part.chars().map(|c|if c.is_ascii() { 1 } else { 2 }).sum::<usize>().min(48));
-                }
-            }
+        if kind==Kind::Table && self.order[i].1==0 && let Some((weights,_))=self.history.table(self.order[i].0) && line.cells.len()<=weights.len() {
             let mut x=0.;
             line.height=21.+line.pad*2.;
-            for (cell,span) in line.cells.iter_mut().zip(syntax::spans(w,&weights)) {
+            for (cell,span) in line.cells.iter_mut().zip(syntax::spans(w,weights)) {
                 cell.left=x;
                 let mut m=DWRITE_TEXT_METRICS::default();
                 unsafe { cell.layout.SetMaxWidth((span-24.).max(1.))?; cell.layout.GetMetrics(&mut m)?; }
@@ -1287,22 +1302,32 @@ impl Reader {
         (top>=-0.5 && top+self.work<=self.height+0.5).then_some((self.left,self.header+top,self.width))
     }
 
-    fn draw_contents(&mut self,p:&Paint,w:f32,h:f32,main:bool)->Result<()> {
-        self.live.clear();
+    // 提问面板只量到高度上限，复用随后绘制用的行缓存。避免长问题每帧从头排到末尾。
+    pub fn fit_rows(&mut self,fonts:&Fonts,w:f32,limit:f32)->Result<f32> {
+        self.prepare_contents(fonts,w,self.height)?;
+        let mut height=8.;
+        for i in 0..self.order.len() {
+            height+=self.measure(i,fonts)?;
+            if height>=limit { return Ok(limit) }
+        }
+        Ok(height.min(limit))
+    }
+
+    pub fn viewport_height(&self)->f32 { self.height }
+
+    fn prepare_contents(&mut self,fonts:&Fonts,w:f32,height:f32)->Result<()> {
         let avail=(w-self.nav-48.).max(96.);
-        let limit=self.single && w>=WIDE_WINDOW;
-        let width=if limit { avail.min(READ_MAX) } else { avail };
-        let spread=if limit { (avail.min(WIDE_MAX)-width).max(0.) } else { 0. };
+        let width=if self.single { avail.min(READ_MAX) } else { avail };
+        let spread=(avail.min(WIDE_MAX)-width).max(0.);
         self.left=self.nav+20.+((avail-width)/2.).floor();
-        let height=(h-FOOT-self.header).max(1.);
         if self.centered { self.anchor=None; }
         else if self.end { self.anchor=Some(Anchor::Tail); }
-        let reflow=width!=self.width || spread!=self.spread || self.font_size!=p.fonts.metrics.body || self.prose!=p.fonts.prose_on || self.english!=crate::language::is_en();
+        let reflow=width!=self.width || spread!=self.spread || self.fonts!=fonts.id || self.english!=crate::language::is_en();
         if reflow || height!=self.height {
             if self.anchor.is_none() && !self.centered && (self.first>0 || self.offset>0.) && self.following() {
                 self.anchor=Some(Anchor::Tail);
             }
-            if !self.centered && self.anchor.is_none() && let Some(line)=self.cache.get(&self.first) {
+            if !self.centered && self.anchor.is_none() && !self.visible.is_empty() && let Some(line)=self.cache.get(&self.first) {
                 // 表格某一列可能已经结束，取最接近视口上沿的字。
                 let pos=(0..line.cells.len()).map(|i|line.hit(self.width,(i as f32+0.01)*self.width/line.cells.len() as f32,self.offset+1.))
                     .min_by_key(|&pos|(line.glyph_center(pos)-self.offset).abs() as u32).unwrap_or(0);
@@ -1311,20 +1336,27 @@ impl Reader {
             if reflow {
                 self.cache.clear();
                 self.nav_labels.clear();
-                self.font_size=p.fonts.metrics.body;
-                self.prose=p.fonts.prose_on;
+                (self.fonts,self.font_size)=(fonts.id,fonts.metrics.body);
                 self.english=crate::language::is_en();
             }
             self.width = width;
             self.spread = spread;
             if let Some(Anchor::Text((row,pos),y))=self.anchor {
                 self.first=row;
-                self.measure(row,p.fonts)?;
+                self.measure(row,fonts)?;
                 self.offset=(self.cache[&row].glyph_center(pos)-y).max(0.);
             } else if matches!(self.anchor,Some(Anchor::Tail)) { self.end=true; }
         }
         self.height=height;
+        Ok(())
+    }
+
+    fn draw_contents(&mut self,p:&Paint,w:f32,h:f32,main:bool)->Result<()> {
+        self.live.clear();
+        self.prepare_contents(p.fonts,w,(h-FOOT-self.header).max(1.))?;
+        let width=self.width;
         self.layout(p.fonts)?;
+        if self.scrolling() { self.anchor=None; }
         if self.following() { self.fresh=false; }
         if self.nav > 0. {
             let nav=self.nav;
@@ -1513,7 +1545,7 @@ impl Reader {
             p.paragraph(rect(x,self.header+3.,68.,23.),crate::language::tr("复制代码","Copy"),&p.fonts.caption,PAL.link);
         }
         unsafe { p.gfx.dc.PopAxisAlignedClip(); }
-        if self.visible.len()==self.order.len() && self.visible.last().is_none_or(|&(i,y)|y+self.cache[&i].height<=self.height+0.5) && self.offset<=0. { return Ok(()) }
+        if self.visible.len()==self.order.len() && self.visible.last().is_none_or(|&(i,y)|y+self.cache[&i].height+self.work_tail(i,self.cache[&i].height)<=self.height+0.5) && self.offset<=0. { return Ok(()) }
         let (bar,thumb,_)=self.bar();
         let thickness=if self.scroll_hot { 4. } else { 2. };
         p.round(w-4.-thickness,bar,thickness,thumb,thickness/2.,if self.scroll_hot { PAL.muted } else { PAL.edge });
@@ -1582,7 +1614,7 @@ impl Reader {
         if detail==BATCH {
             if (self.left+TOOL_INSET..self.left+self.width-TOOL_INSET).contains(&x) && (3. ..33.).contains(&dy) {
                 let b=self.batches.get_mut(&r).unwrap();
-                b.open=!b.open;
+                b.open = !b.open;
                 let end=b.end;
                 self.rebuild_tools(r,end,false);
                 self.end=false;

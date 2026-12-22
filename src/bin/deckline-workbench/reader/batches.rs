@@ -56,14 +56,14 @@ impl Batch {
         let state=if running>0 { State::Running } else if failed>0 { State::Failed } else if denied>0 { State::Declined }
             else if stopped>0 { State::Stopped } else if unknown>0 { State::Unknown } else { State::Passed };
         use crate::language::tr;
-        let mut text=if crate::language::is_en() { format!("{} steps {}",count-running,if running>0 { "completed" } else { "run" }) }
+        let mut text=if crate::language::is_en() { format!("{} {} {}",count-running,if count-running==1 { "step" } else { "steps" },if running>0 { "completed" } else { "run" }) }
             else if running>0 { format!("已完成 {} 步",count-running) } else { format!("已执行 {count} 步") };
         for (n,s) in [(failed,tr("失败","failed")),(denied,tr("被拒","denied")),(stopped,tr("停止","stopped")),(unknown,tr("结果未知","unknown"))] {
             if n>0 { text+=&format!(" · {n} {}{s}",tr("次","")); }
         }
         if running>0 { text+=&format!(" · {}{last}",tr("正在","Running ")); }
         else if !paths.is_empty() {
-            text+=&format!(" · {}{} {}",tr("改 ",""),paths.len(),tr("个文件","files changed"));
+            text+=&format!(" · {}{} {}",tr("改 ",""),paths.len(),tr("个文件",if paths.len()==1 { "file changed" } else { "files changed" }));
             if known { text+=&format!(" (+{add} -{del})"); }
         }
         let label=Row { kind:Kind::Label,state,number:None,continued:false,details:None,text };

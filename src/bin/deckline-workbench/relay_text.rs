@@ -146,7 +146,9 @@ pub(crate) fn relay_prompt(raw:&str)->Option<RelayPrompt> {
     while let Some(at)=rest.rfind("\n\n〔来自 ") {
         let tail=&rest[at+"\n\n〔来自 ".len()..];
         let Some((seat,reply))=tail.split_once(" 的回复〕\n") else { break };
-        let known=seat=="上次任务，仅供参考" || (seat.starts_with("左栏 ") || seat.starts_with("右栏 ")) && seat.contains(" #") && !seat.contains('\n');
+        // 旧记录的名字前面还带着「左栏 」「右栏 」。
+        let name=seat.trim_start_matches("左栏 ").trim_start_matches("右栏 ");
+        let known=seat=="上次任务，仅供参考" || ["Codex #","Claude #","Gemini #"].iter().any(|s|name.starts_with(s)) && !seat.contains('\n');
         if !known { break }
         replies.push((seat.to_owned(),reply.to_owned()));
         rest=&rest[..at];
@@ -159,10 +161,10 @@ pub(crate) fn relay_prompt(raw:&str)->Option<RelayPrompt> {
 #[test]
 fn relay_prompts_split_task_and_replies_only_for_workbench_rules() {
     let quoted="检查接口\n用户手写：〔来自 左栏 Codex #3 的回复〕 不是工作台附的";
-    let raw=format!("{quoted}\n\n〔来自 右栏 Gemini #3 的回复〕\n第一步完成{CHAIN_LAST}");
+    let raw=format!("{quoted}\n\n〔来自 Gemini #3 的回复〕\n第一步完成{CHAIN_LAST}");
     let r=relay_prompt(&raw).unwrap();
     assert_eq!(r.task.as_deref(),Some(quoted));
-    assert_eq!(r.replies,[("右栏 Gemini #3".to_owned(),"第一步完成".to_owned())]);
+    assert_eq!(r.replies,[("Gemini #3".to_owned(),"第一步完成".to_owned())]);
     let back=relay_prompt(&format!("原题\n\n〔来自 左栏 Codex #2 的回复〕\n结论{REPORT_RULE}")).unwrap();
     assert!(back.task.is_none() && back.replies.len()==1,"汇总轮只留答复");
     // 旧版汇总约束重开时同样折叠；新版汇总约束带「先结论」排版引导。

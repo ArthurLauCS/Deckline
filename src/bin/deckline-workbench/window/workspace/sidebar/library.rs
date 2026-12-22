@@ -181,7 +181,7 @@ pub(super) fn key_down(msg:&MSG,ctrl:bool)->bool {
 
 /// 等宽字体下按字符估算单行宽度：Maple Mono NF CN 的 ASCII 为 0.6em，中文等全角字符为 1.2em。
 pub(super) fn span(text:&str,size:f32)->f32 {
-    text.chars().map(|c|if c.is_ascii() { 0.6 } else { 1.2 }).sum::<f32>()*size
+    crate::style::mono_width(text,size)
 }
 
 /// 按钮宽度取开关两种标签中较宽的一个，切换时不跳动。

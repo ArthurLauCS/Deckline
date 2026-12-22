@@ -53,6 +53,59 @@ fn viewport_at(fonts:Fonts,test:impl FnOnce(&Paint)) {
 }
 
 #[test]
+fn empty_viewport_accepts_home_and_scrollbar_before_the_first_line() {
+    viewport(|paint|{
+        let mut r=Reader::new(History::default());
+        r.draw_rows(paint,420.,300.).unwrap();
+        r.jump(0);
+        r.begin_seek(125.);
+        r.seek(208.);
+        r.draw_rows(paint,420.,300.).unwrap();
+        assert!(r.visible.is_empty());
+        r.begin("第一条问题","Codex");
+        r.draw_rows(paint,420.,300.).unwrap();
+        assert_eq!(r.first,0);
+    });
+}
+
+#[test]
+fn small_wheel_move_during_output_leaves_the_bottom() {
+    viewport(|paint| {
+        let mut r=Reader::new(History::demo(10));
+        r.set_work(26.);
+        r.tail();
+        r.draw(paint,540.,530.).unwrap();
+        assert!(r.following());
+        r.scroll(-10.);
+        r.draw(paint,540.,530.).unwrap();
+        assert!(!r.following(),"工作提示还有一部分在屏幕外，不能因为末行正文可见就跟随");
+        let (top,thumb,_)=r.bar();
+        assert!(top+thumb<r.header+r.height-0.1);
+    });
+}
+
+#[test]
+fn manual_scroll_wins_over_pending_layout_and_stream_follow() {
+    viewport(|paint| {
+        let mut r=Reader::new(History::demo(10));
+        let draw=|r:&mut Reader,h|r.draw(paint,540.,h).unwrap();
+        r.tail();
+        draw(&mut r,530.);
+        let bottom=r.first;
+        r.scroll(-460.);
+        draw(&mut r,505.);
+        assert!(r.first<bottom && !r.following(),"输入区变化后不能按旧帧重新跟随");
+        r.tail();
+        draw(&mut r,505.);
+        r.begin_seek(260.);
+        let at=r.first;
+        r.append("\n下一段",true);
+        draw(&mut r,505.);
+        assert_eq!(r.first,at,"滑块移动和下一帧之间的正文不能抢走阅读位置");
+    });
+}
+
+#[test]
 fn inputs_jump_in_wide_and_narrow_windows_with_live_output() {
     viewport(|paint| {
         let mut r=Reader::new(History::demo(120));
@@ -267,6 +320,61 @@ fn answer_copy_and_subagent_buttons_report_hover_targets_and_turn_time() {
 // 规则 6：单栏宽窗正文最宽 820 居中，代码块与表格最宽 960 同中心；双栏或窄窗铺满。
 // 链接、选区、折叠批次行和协作四操作都按绘制时的同一套坐标命中。
 #[test]
+fn a_wider_cell_below_the_viewport_repaints_a_visible_table_only() {
+    viewport(|p|{
+        let mut r=Reader::new(History::default());
+        r.append(&format!("|A|B|\n|---|---|\n{}","|a|b|\n".repeat(40)),false);
+        r.draw(p,740.,330.).unwrap();
+        assert!(r.fresh && !r.following());
+        let first=r.first;
+        let initial=r.cache[&0].cells[1].left;
+        assert!(r.append("|从视口外补进来的长单元格|b|\n",false),"可见的表头要重新绘制");
+        r.draw(p,740.,330.).unwrap();
+        assert_eq!(r.first,first);
+        assert!(r.cache[&0].cells[1].left>initial);
+        assert!(!r.append("\n|头|列|\n|-|-|\n|屏幕外的另一张表|2|\n",false));
+        assert!(!r.visible.is_empty() && r.cache.contains_key(&0));
+    });
+}
+
+#[test]
+fn late_wide_cells_realign_the_visible_header_and_all_rows() {
+    viewport(|p|{
+        let mut r=Reader::new(History::default());
+        r.append("|A|B|\n|---|---|\n|a|b|\n",true);
+        r.draw(p,740.,540.).unwrap();
+        let initial=r.cache[&0].cells[1].left;
+        r.append("|第一列有较长的中文说明，后来的内容也要和表头对齐|b|\n",true);
+        r.draw(p,740.,540.).unwrap();
+        let x=r.cache[&0].cells[1].left;
+        assert!(x>initial+25.,"表头没有跟随数据行更新列宽");
+        for i in [1,2] { assert_eq!(x,r.cache[&i].cells[1].left); }
+        r.append(&"|a|b|\n".repeat(150),true);
+        r.draw(p,740.,540.).unwrap();
+        assert_eq!(x,r.cache[&152].cells[1].left);
+        r.jump(0);
+        r.draw(p,740.,540.).unwrap();
+        assert_eq!(x,r.cache[&0].cells[1].left);
+    });
+}
+
+#[test]
+fn streamed_table_replaces_already_drawn_header() {
+    viewport(|p|{
+        let mut r=Reader::new(History::default());
+        r.append("| **名称** | `a|b` |\r\n",true);
+        r.draw(p,740.,540.).unwrap();
+        let head=r.order.len()-2;
+        assert_eq!(r.cache[&head].cells.len(),1);
+        for chunk in ["|:---","|---:|\r","\n| 修复 | 路径 |\n"] { r.append(chunk,true); }
+        r.draw(p,740.,540.).unwrap();
+        assert_eq!(r.row(head).kind,Kind::Table);
+        assert_eq!(r.cache[&head].cells.len(),2);
+        assert_eq!(r.cache[&(head+1)].cells.len(),2);
+    });
+}
+
+#[test]
 fn wide_single_column_centers_text_and_every_hit_follows_the_drawn_column() {
     use crate::history::operation::{Operation,State};
     viewport(|p|{
@@ -279,7 +387,7 @@ fn wide_single_column_centers_text_and_every_hit_follows_the_drawn_column() {
             r.relay_action_row(7,true);
             r
         };
-        for (single,w,expect) in [(true,1400.,Some((READ_MAX,WIDE_MAX))),(false,1400.,None),(true,900.,None)] {
+        for (single,w,expect) in [(true,1400.,Some((READ_MAX,WIDE_MAX))),(false,1400.,None),(true,900.,Some((READ_MAX,852.))),(true,680.,None)] {
             let mut r=build();
             r.single=single;
             r.draw(p,w,900.).unwrap();

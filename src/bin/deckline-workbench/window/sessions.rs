@@ -461,7 +461,7 @@ impl App {
                 c.client=Some(client);
             } else if empty {
                 self.reader=Reader::new(match access {
-                    Permission::Read=>History::welcome_at(false,&self.directory,self.side),
+                    Permission::Read=>History::welcome_at(false,&self.directory),
                     Permission::Review=>History::review(),
                     Permission::Full=>History::full(),
                 });

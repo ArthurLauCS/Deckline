@@ -61,23 +61,50 @@ impl Json {
     }
 }
 
-/// 把文字写成 JSON 字符串（带两侧引号）：转义引号、反斜杠和控制字符，非 ASCII 字符原样保留为 UTF-8
-pub fn quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
+/// 写回 JSON 文字，用于把收到的参数原样交回。
+impl std::fmt::Display for Json {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        match self {
+            Json::Null=>f.write_str("null"),
+            Json::Bool(b)=>write!(f,"{b}"),
+            Json::Num(n)=>write!(f,"{n}"),
+            Json::Str(s)=>f.write_str(&quote(s)),
+            Json::Arr(v)=>{
+                f.write_str("[")?;
+                for (i,v) in v.iter().enumerate() { write!(f,"{}{v}",if i>0 { "," } else { "" })?; }
+                f.write_str("]")
+            }
+            Json::Obj(m)=>{
+                f.write_str("{")?;
+                for (i,(k,v)) in m.iter().enumerate() { write!(f,"{}{}:{v}",if i>0 { "," } else { "" },quote(k))?; }
+                f.write_str("}")
+            }
         }
     }
+}
+
+/// 把文字写成 JSON 字符串（带两侧引号）：转义引号、反斜杠和控制字符，非 ASCII 字符原样保留为 UTF-8
+pub fn quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + s.len() / 16 + 2);
+    out.push('"');
+    // 不需要转义的整段一次抄过去。要转义的都是单字节字符，切在它们前后不会断开汉字
+    let mut from = 0;
+    for (i, b) in s.bytes().enumerate() {
+        if b >= 0x20 && b != b'"' && b != b'\\' { continue }
+        out.push_str(&s[from..i]);
+        from = i + 1;
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            8 => out.push_str("\\b"),
+            12 => out.push_str("\\f"),
+            b => out.push_str(&format!("\\u{b:04x}")),
+        }
+    }
+    out.push_str(&s[from..]);
     out.push('"');
     out
 }
@@ -182,11 +209,13 @@ impl P<'_> {
         self.eat("\"")?;
         let mut out = Vec::new();
         loop {
-            let c = *self.b.get(self.i)?;
-            self.i += 1;
-            match c {
+            // 到下一个引号或转义为止整段抄过去，几兆的正文也只扫一遍
+            let run = self.b.get(self.i..)?.iter().position(|c| matches!(c, b'"' | b'\\'))?;
+            out.extend_from_slice(&self.b[self.i..self.i + run]);
+            self.i += run + 1;
+            match self.b[self.i - 1] {
                 b'"' => return String::from_utf8(out).ok(),
-                b'\\' => {
+                _ => {
                     let e = *self.b.get(self.i)?;
                     self.i += 1;
                     let ch = match e {
@@ -209,7 +238,6 @@ impl P<'_> {
                     let mut buf = [0; 4];
                     out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
                 }
-                c => out.push(c),
             }
         }
     }
