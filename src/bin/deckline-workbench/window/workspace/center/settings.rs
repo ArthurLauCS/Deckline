@@ -1,4 +1,4 @@
-//! 设置页里的「外观」「窗口」「通用」「关于」。左列是名称，右列是可选的值，点了马上生效。
+//! 设置窗口里的「外观」「窗口」「通用」「关于」，和其余几页共用的排版。左列是名称，右列是可选的值，点了马上生效。
 use super::*;
 use super::view::{Pen,PAD,HEAD};
 use sidebar::{settings::{Setting,builds,saved},shelf::Reminders};
@@ -10,9 +10,10 @@ const STACK:f32=560.;
 const LINE:f32=32.;
 
 /// 一行：名称、可选的值和现在选中的是不是它。
-struct Choice { text:String,on:bool,act:Act,sketch:Option<usize>,danger:bool }
+pub(super) struct Choice { text:String,on:bool,act:Act,sketch:Option<usize>,danger:bool }
 
-fn choice(text:impl Into<String>,on:bool,setting:Setting)->Choice { Choice { text:text.into(),on,act:Act::Set(setting),sketch:None,danger:false } }
+pub(super) fn choice(text:impl Into<String>,on:bool,setting:Setting)->Choice { Choice { text:text.into(),on,act:Act::Set(setting),sketch:None,danger:false } }
+pub(super) fn button(text:impl Into<String>,act:Act)->Choice { Choice { text:text.into(),on:false,act,sketch:None,danger:false } }
 fn switch(on:bool,setting:fn(bool)->Setting)->Vec<Choice> { vec![choice(tr("开","On"),on,setting(true)),choice(tr("关","Off"),!on,setting(false))] }
 
 /// 从开头省略，保住能认出目录的尾部。
@@ -29,11 +30,11 @@ fn keep_tail(text:&str,fits:impl Fn(&str)->bool)->String {
 }
 
 /// 正在往下排的一页。
-struct Sheet<'a,'b> { pen:&'a mut Pen<'b>,left:f32,right:f32,y:f32,stacked:bool,groups:usize }
+pub(super) struct Sheet<'a,'b> { pen:&'a mut Pen<'b>,left:f32,right:f32,pub(super) y:f32,stacked:bool,groups:usize }
 
 impl Sheet<'_,'_> {
     /// 一组设置的小标题。
-    fn group(&mut self,text:&str) {
+    pub(super) fn group(&mut self,text:&str) {
         if self.groups>0 { self.y+=14.; }
         self.groups+=1;
         self.pen.p.line(PAD,self.y,self.right-PAD,text,&self.pen.p.fonts.single_bold,PAL.text);
@@ -47,8 +48,15 @@ impl Sheet<'_,'_> {
         self.left
     }
 
-    fn row(&mut self,name:&str,choices:Vec<Choice>) {
+    pub(super) fn row(&mut self,name:&str,choices:Vec<Choice>) {
         let left=self.name(name);
+        self.options(left,choices);
+    }
+
+    /// 一排按钮，不带名称。
+    pub(super) fn buttons(&mut self,choices:Vec<Choice>) { self.options(PAD,choices); }
+
+    fn options(&mut self,left:f32,choices:Vec<Choice>) {
         let mut x=left;
         for c in choices {
             let icon=if c.sketch.is_some() { 36. } else { 0. };
@@ -61,7 +69,66 @@ impl Sheet<'_,'_> {
         self.y+=LINE+4.;
     }
 
-    fn fact(&mut self,name:&str,value:&str) {
+    /// 一行：名字、现在的情况，右边是能做的事。放不下时按钮折到下一行。`open` 是点名字展开的那种，带现在开没开。
+    pub(super) fn item(&mut self,dot:Option<u32>,name:&str,note:&str,ink:u32,open:Option<(bool,Act)>,buttons:Vec<Choice>) {
+        let f=self.pen.p.fonts;
+        let widths=buttons.iter().map(|b|self.pen.wide(&b.text,&f.action)+18.).collect::<Vec<_>>();
+        let total=widths.iter().map(|w|w+6.).sum::<f32>();
+        let column=PAD+LABEL;
+        let folded=!buttons.is_empty() && self.right-total-column<150.;
+        let end=if folded { self.right } else { self.right-total };
+        let mut x=PAD;
+        if let Some(c)=dot { self.pen.p.round(x+1.,self.y+9.5,7.,7.,3.5,c); x+=16.; }
+        if let Some((on,act))=open {
+            self.pen.p.chevron(x+4.,self.y+13.,f32::from(on),PAL.muted);
+            x+=16.;
+            self.pen.hit([PAD-6.,self.y,end-PAD,26.],act);
+        }
+        self.pen.p.line(x,self.y+1.5,column-x-8.,name,&f.single,if x>PAD { PAL.text } else { PAL.muted });
+        self.pen.p.line(column,self.y+1.5,end-column-8.,note,&f.single,ink);
+        if folded { self.y+=30.; }
+        let mut x=if folded { column } else { self.right-total+6. };
+        for (b,wide) in buttons.into_iter().zip(widths) { self.pen.option(x,self.y,wide,0.,&b.text,b.on,b.danger,b.act); x+=wide+6.; }
+        self.y+=LINE+2.;
+    }
+
+    /// 展开的一段原文，左边一道线。
+    pub(super) fn text(&mut self,text:&str) {
+        let from=self.y+2.;
+        let high=self.pen.text(PAD+34.,from,self.right-PAD-40.,text,&self.pen.p.fonts.small,PAL.muted);
+        self.pen.p.fill(PAD+20.,from,2.,high,PAL.line);
+        self.y=from+high+14.;
+    }
+
+    /// 一家的小标题：色点、名字和右边的链接。
+    pub(super) fn head(&mut self,tone:u32,text:&str,link:Option<(&str,Act)>) {
+        if self.groups>0 { self.y+=14.; }
+        self.groups+=1;
+        self.pen.p.round(PAD+1.,self.y+8.,7.,7.,3.5,tone);
+        self.pen.p.line(PAD+16.,self.y,self.right-PAD-116.,text,&self.pen.p.fonts.single_bold,PAL.text);
+        if let Some((text,act))=link { let wide=self.pen.wide(text,&self.pen.p.fonts.single); self.pen.link(self.right-wide,self.y,text,act); }
+        self.y+=30.;
+    }
+
+    pub(super) fn quiet(&mut self,text:&str) { self.pen.p.line(PAD+16.,self.y,self.right-PAD-16.,text,&self.pen.p.fonts.single,PAL.muted); self.y+=26.; }
+
+    /// 清单里的一行：什么时候、叫什么、管哪些，右边写问题。整行能点。
+    pub(super) fn entry(&mut self,when:&str,name:&str,about:&str,state:&str,ink:u32,act:Act) {
+        let f=self.pen.p.fonts;
+        let x=PAD+16.;
+        let wide=if state.is_empty() { 0. } else { self.pen.wide(state,&f.single)+14. };
+        let column=x+LABEL-16.;
+        let room=(self.right-column-wide).max(0.);
+        let named=self.pen.wide(name,&f.single).min(if about.is_empty() { room } else { room*0.6 });
+        self.pen.p.line(x,self.y,LABEL-24.,when,&f.single,PAL.muted);
+        self.pen.p.line(column,self.y,named+2.,name,&f.single,PAL.text);
+        self.pen.p.line(column+named+14.,self.y,room-named-14.,about,&f.single,PAL.muted);
+        if wide>0. { self.pen.p.line(self.right-wide+14.,self.y,wide,state,&f.single,ink); }
+        self.pen.hit([PAD+8.,self.y-1.,self.right-PAD-8.,25.],act);
+        self.y+=26.;
+    }
+
+    pub(super) fn fact(&mut self,name:&str,value:&str) {
         let left=self.name(name);
         self.pen.p.line(left,self.y+1.5,self.right-left,value,&self.pen.p.fonts.single,PAL.text);
         self.y+=if self.stacked { 34. } else { 26. };
@@ -77,6 +144,9 @@ impl Page {
             let stacked=w<STACK;
             let mut s=Sheet { pen,left:if stacked { PAD } else { PAD+LABEL },right:w-PAD,y:HEAD+18.-top,stacked,groups:0 };
             match self.tab {
+                Tab::Start=>self.draw_start(&mut s),
+                Tab::Prompts=>self.draw_prompts(&mut s),
+                Tab::Hooks=>self.draw_hooks(&mut s),
                 Tab::Look=>look(&mut s),
                 Tab::Layout=>layout(&mut s),
                 Tab::General=>self.general(&mut s),
@@ -89,6 +159,11 @@ impl Page {
 
     fn general(&self,s:&mut Sheet) {
         let now=saved();
+        s.group(tr("新会话","New chats"));
+        let (cli,access)=(sidebar::prefers_cli(),sidebar::new_permission());
+        s.row(tr("打开方式","Open as"),vec![choice(tr("聊天","Chat"),!cli,Setting::Cli(false)),choice("CLI",cli,Setting::Cli(true))]);
+        s.row(tr("工作方式","Mode"),start::flows(sidebar::flow()));
+        s.row(tr("权限","Access"),[Permission::Read,Permission::Review,Permission::Full].into_iter().map(|v|choice(v.label(),v==access,Setting::Access(v))).collect());
         s.group(tr("会话","Chats"));
         s.row(tr("AI 忙时发消息","Message while busy"),vec![choice(tr("立即调整","Steer now"),now.redirect,Setting::Steer(true)),choice(tr("排队","Queue"),!now.redirect,Setting::Steer(false))]);
         s.row(tr("自动归档","Auto-archive"),restore::catalog::PERIODS.into_iter().map(|d|{
@@ -159,11 +234,17 @@ fn layout(s:&mut Sheet) {
     let now=match screens::layout() { 0|1=>!screens::prefers_single() as usize,n=>n };
     s.row(tr("布局","Layout"),screens::layouts().into_iter().enumerate().map(|(i,t)|Choice { sketch:Some(i),..choice(t,i==now,Setting::Layout(i)) }).collect());
     s.row(tr("主对话位置","Main chat side"),vec![choice(tr("左","Left"),!right,Setting::MainRight(false)),choice(tr("右","Right"),right,Setting::MainRight(true))]);
+    s.row(tr("改动栏","Changes panel"),vec![choice(tr("常开","Always open"),sidebar::settings::review(),Setting::Review(true)),choice(tr("点了才开","On demand"),!sidebar::settings::review(),Setting::Review(false))]);
     if screens::mode()==screens::Mode::Overview {
         s.row(tr("两窗一起移动","Move together"),switch(screens::dock::locked(),Setting::Lock));
         let single=screens::prefers_single();
         s.row(tr("主屏会话","Main screen"),vec![choice(tr("一栏","One column"),single,Setting::Single(true)),choice(tr("两栏","Two columns"),!single,Setting::Single(false))]);
     }
+    let (zones,more)=chrome::common_zones();
+    let mut zones=zones.into_iter().map(|(label,key,on)|choice(label,on,Setting::Zone(key))).collect::<Vec<_>>();
+    zones.extend(more.map(|label|choice(label,true,Setting::MoreZones)));
+    zones.push(choice(tr("其他…","More…"),false,Setting::MoreZones));
+    s.row(tr("标题栏时钟","Title bar clock"),zones);
     s.row(tr("各栏宽度","Column widths"),vec![choice(tr("还原默认","Reset"),false,Setting::ResetSizes)]);
 }
 

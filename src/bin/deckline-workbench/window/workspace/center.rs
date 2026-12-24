@@ -1,12 +1,16 @@
-//! 设置页：外观、窗口、通用、团队、技能、上下文和关于各一个标签，工作台能改的都在这里。
-//! 占用会话区的位置，侧边栏和改动栏照常在两边，技能的更新记录可以直接在改动栏里看改了什么。
+//! 设置窗口：左边一列分页，右边是内容，工作台能改的都在这里。
+//! 是主窗口上面的独立窗口，开着时会话照常能用，记住上次的位置和大小。
 use super::*;
-use crate::{language::tr,profile::Flow,roles::{Duty,Reading,Roles}};
+use crate::{kit::{Help,Piece},language::tr,profile::Flow,roles::{Duty,Reading,Roles}};
 use std::{collections::HashSet,sync::Arc};
 mod inventory;
 mod history;
+mod hooks;
+mod share;
 mod context;
 mod settings;
+mod start;
+mod prompts;
 mod view;
 use history::Log;
 use inventory::{Inventory,Load,Reports};
@@ -16,20 +20,32 @@ pub(super) use history::{start as watch_skills,turn_ended};
 const READY:u32=WM_APP+61;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(in crate::window) enum Tab { Look, Layout, General, Roles, Skills, Context, About }
+pub(in crate::window) enum Tab { Start, Look, Layout, General, Roles, Prompts, Skills, Hooks, Context, About }
 
 impl Tab {
-    const ALL:[Self;7]=[Self::Look,Self::Layout,Self::General,Self::Roles,Self::Skills,Self::Context,Self::About];
+    const ALL:[Self;10]=[Self::Start,Self::Look,Self::Layout,Self::General,Self::Roles,Self::Prompts,Self::Skills,Self::Hooks,Self::Context,Self::About];
     fn label(self)->&'static str {
         match self {
+            Self::Start=>tr("开始使用","Get started"),Self::Prompts=>tr("提示词","Prompts"),Self::Hooks=>tr("钩子","Hooks"),
             Self::Look=>tr("外观","Appearance"),Self::Layout=>tr("窗口","Window"),Self::General=>tr("通用","General"),Self::Roles=>tr("团队","Team"),
             Self::Skills=>tr("技能","Skills"),Self::Context=>tr("上下文","Context"),Self::About=>tr("关于","About"),
         }
     }
-    /// 内容跟着项目目录走、可以重新读的几页。
-    fn follows_folder(self)->bool { matches!(self,Self::Roles|Self::Skills|Self::Context) }
+    /// 内容从硬盘读来、可以重新读的几页。
+    fn reads(self)->bool { self.asks() || matches!(self,Self::Start|Self::Hooks) }
+    /// 还要去问三家客户端的几页。
+    fn asks(self)->bool { matches!(self,Self::Roles|Self::Skills|Self::Context) }
     /// 用哪一个滚动位置。
     fn slot(self)->usize { match self { Self::Skills=>0,Self::Roles=>2,Self::Context=>3,_=>4 } }
+    fn glyph(self)->&'static str {
+        match self {
+            Self::Start=>"\u{e80f}",Self::Prompts=>"\u{e8a5}",Self::Hooks=>"\u{e945}",
+            Self::Look=>"\u{e790}",Self::Layout=>"\u{e78b}",Self::General=>"\u{e713}",Self::Roles=>"\u{e716}",
+            Self::Skills=>"\u{e8f1}",Self::Context=>"\u{e9d9}",Self::About=>"\u{e946}",
+        }
+    }
+    /// 左边一列里，这一页前面空一格，把同类的隔开。
+    fn leads(self)->bool { matches!(self,Self::Look|Self::Roles|Self::About) }
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -38,14 +54,25 @@ enum Filter { All, Agent(usize), Team, Off, Twins }
 /// 点得到的东西。
 #[derive(Clone,Debug,PartialEq)]
 enum Act {
-    Close, Refresh, Tab(Tab), Filter(Filter), Fold(usize), Pick(usize), Back,
+    Refresh, Tab(Tab), Filter(Filter), Fold(usize), Pick(usize), Back,
     Folder(PathBuf), File(PathBuf), Isolate(String,bool), Lead(usize), Quiet, Diff(usize),
-    Duty(usize,Duty), ReadOnly(usize), Unread(usize,usize), Flow(Option<Flow>), Rules, Skills(usize), Shared(PathBuf),
+    Duty(usize,Duty), ReadOnly(usize), Unread(usize,usize), Flow(Option<Flow>), Skills(usize), Shared(PathBuf),
     Set(sidebar::settings::Setting),
+    Login(usize), Guide(usize), Join(usize,bool), TeamChat, Ask(Help),
+    Starter, ShareAll, Share, Unshare(PathBuf), Adopt(PathBuf),
+    Open(Piece), Edit(Piece), Restore(Piece), Keep(Piece), Whole,
+}
+
+impl Act {
+    /// 点一下只问一声，再点一下才做。
+    fn twice(&self)->bool {
+        use sidebar::settings::Setting;
+        matches!(self,Self::Set(Setting::Forget(_)|Setting::Quit)|Self::ShareAll|Self::Adopt(_)|Self::Restore(_))
+    }
 }
 
 enum Answer { Codex(crate::json::Json), Claude(crate::json::Json), Gemini(Vec<(String,String)>), Failed(usize) }
-enum News { Disk(Box<Inventory>), Answer(Answer), Log(PathBuf,Log), Patch(Option<Arc<str>>) }
+enum News { Disk(Box<Inventory>), Answer(Answer), Log(PathBuf,Log), Patch(PathBuf,usize,Option<Arc<str>>), Hooks(Vec<hooks::Hook>), Same(PathBuf,Vec<(PathBuf,Option<bool>)>), Shared(String) }
 
 struct Page {
     hwnd:HWND,
@@ -76,8 +103,35 @@ struct Page {
     /// 窄窗口里正看着右边那半页。
     detail:bool,
     logs:std::collections::HashMap<PathBuf,Log>,
+    /// 和选中的那个同名的几份，内容是不是一样，比不了的是空的。
+    same:std::collections::HashMap<PathBuf,Option<bool>>,
+    /// 用户自己放的、还不是三家都能用的技能。
+    apart:Vec<(PathBuf,[Load;3])>,
+    hooks:Vec<hooks::Hook>,
+    scanned:bool,
+    /// 问过三家没有。
+    asked:bool,
+    /// 「提示词」里展开着的那一份，和给队长的全文开没开。
+    opened:Option<Piece>,
+    whole:bool,
+    pieces:Vec<(Piece,crate::kit::State)>,
+    guide:String,
+    lead:&'static str,
+    /// 正在用的那条会话停在 CLI 那一面。
+    cli:bool,
+    /// 读好的东西是什么时候读的，和三家现在能不能用、剩多少额度、有没有查到登录、上下文占用。
+    read:Option<std::time::Instant>,
+    crew:[Option<crate::members::Trouble>;3],
+    lineup:String,
+    left:[String;3],
+    out:[bool;3],
+    /// 正在后台共用或替换技能，做完以前不接着做下一件。
+    busy:bool,
+    used:[context::Usage;3],
     quiet:bool,
+    /// 展开着的那条更新记录，和它改了什么。
     shown:Option<usize>,
+    patch:Option<Arc<str>>,
     /// 技能列表、技能详情、团队、上下文和其余设置各自滚到哪里，和各自的总高。
     top:[f32;5],
     tall:[f32;5],
@@ -101,17 +155,19 @@ thread_local! {
     static PAGE:RefCell<Option<Page>>=const { RefCell::new(None) };
     /// 问过的结果留着，再打开时先显示，后台再问一遍。
     static CACHE:RefCell<Option<(PathBuf,Inventory,Reports)>>=const { RefCell::new(None) };
-    static LAST:Cell<Tab>=const { Cell::new(Tab::Look) };
+    static LAST:Cell<Tab>=const { Cell::new(Tab::Start) };
 }
 
 fn access<T>(f:impl FnOnce(&mut Page)->T)->Option<T> { PAGE.with(|s|Some(f(s.try_borrow_mut().ok()?.as_mut()?))) }
+/// 额度和登录有了新结果。
+pub(super) fn refreshed() { access(|p|p.reread()); repaint(); }
 fn repaint() { if let Some(h)=window() { unsafe { let _=InvalidateRect(Some(h),None,false); } } }
 
 pub(super) fn window()->Option<HWND> { access(|p|p.hwnd) }
 pub(super) fn is_open()->bool { PAGE.with(|s|s.try_borrow().is_ok_and(|p|p.is_some())) }
 
-/// 这一栏会话正被设置页挡着。
-pub(super) fn over(hwnd:HWND)->bool { is_open() && unsafe { GetAncestor(hwnd,GA_ROOT)==screens::frame() } }
+/// 选文件夹、复制这类要找个窗口当主人的，设置开着就用它。
+pub(super) fn owner()->HWND { window().unwrap_or_else(screens::frame) }
 
 pub(super) fn toggle() { if is_open() { close(); } else if open(LAST.get()).is_err() { sidebar::error(tr("暂时打不开设置","Could not open settings")); } }
 
@@ -139,28 +195,33 @@ pub(in crate::window) fn counts(hwnd:HWND,dir:&Path)->Option<[usize;3]> {
 
 pub(in crate::window) fn open(tab:Tab)->Result<()> {
     LAST.set(tab);
-    if is_open() { act(Act::Tab(tab)); return Ok(()) }
-    changes::reveal_chats();
+    if let Some(hwnd)=window() {
+        act(Act::Tab(tab));
+        unsafe { if IsIconic(hwnd).as_bool() { let _=ShowWindow(hwnd,SW_RESTORE); } let _=SetForegroundWindow(hwnd); }
+        return Ok(())
+    }
     let Some((gfx,fonts,dir))=current().and_then(|d|{ let a=d.apps[0].try_borrow().ok()?; Some((a.gfx.clone(),a.fonts.clone(),a.directory.clone())) }) else { return Err(E_ACCESSDENIED.into()) };
     let frame=screens::frame();
     unsafe {
         let wc=WNDCLASSW { style:CS_DBLCLKS,lpfnWndProc:Some(page_proc),hInstance:GetModuleHandleW(None)?.into(),hCursor:LoadCursorW(None,IDC_ARROW)?,lpszClassName:w!("DecklineSkillCenter"),..Default::default() };
         RegisterClassW(&wc);
-        let hwnd=CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP,wc.lpszClassName,w!("设置"),WS_CHILD|WS_CLIPSIBLINGS|WS_CLIPCHILDREN,0,0,1,1,Some(frame),None,Some(wc.hInstance),None)?;
+        let [x,y,width,height]=bounds(frame);
+        let hwnd=CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP,wc.lpszClassName,&windows::core::HSTRING::from(tr("设置","Settings")),WS_POPUP|WS_CAPTION|WS_THICKFRAME|WS_SYSMENU|WS_CLIPCHILDREN,x,y,width,height,Some(frame),None,Some(wc.hInstance),None)?;
+        screens::colors(hwnd);
         let init=||->Result<_>{ Ok((gfx.pane_surface(hwnd)?,edit::Edit::new(hwnd,false)?,[edit::Edit::new(hwnd,true)?,edit::Edit::new(hwnd,true)?,edit::Edit::new(hwnd,true)?])) };
         let (surface,query,notes)=match init() { Ok(v)=>v,Err(e)=>{ let _=DestroyWindow(hwnd); return Err(e) } };
         let (tx,rx)=mpsc::channel();
         let roles=crate::roles::load();
         for (n,r) in notes.iter().zip(&roles) { n.replace(&r.note.replace('\n',"\r\n")); }
-        let mut page=Page { hwnd,gfx,fonts,surface,size:(1,1),scale:GetDpiForWindow(frame).max(1) as f32/96.,motion:Default::default(),tab,dir,home:std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default(),
+        let mut page=Page { hwnd,gfx,fonts,surface,size:(1,1),scale:GetDpiForWindow(hwnd).max(1) as f32/96.,motion:Default::default(),tab,dir,home:std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default(),
             serial:0,tx,rx,disk:Default::default(),all:Default::default(),reports:Default::default(),failed:[false;3],waiting:[false;3],loaded:false,query,filter:Filter::All,folded:HashSet::new(),rows:vec![],picked:None,detail:false,
-            logs:Default::default(),quiet:false,shown:None,top:[0.;5],tall:[0.;5],drag:None,hits:vec![],bars:vec![],press:None,armed:None,editors:vec![],roles,notes,hint:String::new(),team:team_skills(),flow:None,chats:vec![] };
+            logs:Default::default(),same:Default::default(),apart:vec![],hooks:vec![],scanned:false,asked:false,opened:None,whole:false,pieces:vec![],guide:String::new(),lead:"Claude",cli:false,read:None,crew:[None;3],lineup:String::new(),left:Default::default(),out:[false;3],busy:false,used:Default::default(),quiet:false,shown:None,patch:None,top:[0.;5],tall:[0.;5],drag:None,hits:vec![],bars:vec![],press:None,armed:None,editors:vec![],roles,notes,hint:String::new(),team:team_skills(),flow:None,chats:vec![] };
         CACHE.with_borrow_mut(|c|if let Some((dir,disk,reports))=c.take() && dir==page.dir { (page.disk,page.reports,page.loaded)=(disk,reports,true); });
         page.name_inputs();
         page.merge();
         page.show(tab);
         PAGE.set(Some(page));
-        if let Err(e)=screens::resize() { close(); return Err(e) }
+        let _=ShowWindow(hwnd,if cfg!(test) { SW_SHOWNOACTIVATE } else { SW_SHOW });
         let _=SetFocus(Some(hwnd));
     }
     chrome::refresh();
@@ -170,45 +231,58 @@ pub(in crate::window) fn open(tab:Tab)->Result<()> {
     Ok(())
 }
 
+/// 上次关掉时的位置和大小；没开过，或那块屏幕已经不在，就放在主窗口正中。
+fn bounds(frame:HWND)->[i32;4] {
+    unsafe {
+        let scale=GetDpiForWindow(frame).max(1) as f32/96.;
+        let (mut main,mut old)=(RECT::default(),RECT::default());
+        let _=GetWindowRect(frame,&mut main);
+        let saved=sidebar::settings_place();
+        if let Some([x,y,w,h])=saved { old=RECT { left:x,top:y,right:x+w,bottom:y+h }; }
+        let seen=saved.is_some() && !MonitorFromRect(&old,MONITOR_DEFAULTTONULL).is_invalid();
+        let area=screens::work_area(if seen { MonitorFromRect(&old,MONITOR_DEFAULTTONEAREST) } else { MonitorFromWindow(frame,MONITOR_DEFAULTTONEAREST) }).unwrap_or(main);
+        let (width,height)=if seen { (old.right-old.left,old.bottom-old.top) } else { ((1080.*scale) as i32,(740.*scale) as i32) };
+        let (width,height)=(width.min(area.right-area.left),height.min(area.bottom-area.top));
+        let (x,y)=if seen { (old.left,old.top) } else { ((main.left+main.right-width)/2,(main.top+main.bottom-height)/2) };
+        [x.min(area.right-width).max(area.left),y.min(area.bottom-height).max(area.top),width,height]
+    }
+}
+
+/// 记下现在的位置，下次开在原处。
+fn keep_place(hwnd:HWND) {
+    let mut r=RECT::default();
+    if unsafe { !IsIconic(hwnd).as_bool() && !IsZoomed(hwnd).as_bool() && GetWindowRect(hwnd,&mut r).is_ok() } { sidebar::save_settings_place([r.left,r.top,r.right-r.left,r.bottom-r.top]); }
+}
+
 pub(super) fn close() {
     let Some(mut p)=PAGE.with(|s|s.try_borrow_mut().ok()?.take()) else { return };
     p.keep_roles();
     if p.loaded { CACHE.set(Some((p.dir.clone(),std::mem::take(&mut p.disk),std::mem::take(&mut p.reports)))); }
+    keep_place(p.hwnd);
+    // 先让主窗口回到前面，再收掉这个窗口，免得别的程序被推上来。
+    let front=unsafe { GetForegroundWindow()==p.hwnd };
+    if front { unsafe { let _=SetForegroundWindow(screens::frame()); } }
     unsafe { let _=DestroyWindow(p.hwnd); }
     drop(p);
-    changes::leave_page();
-    let _=screens::resize();
     chrome::refresh();
     chrome::redraw();
     sidebar::redraw();
     if let Some(pair)=panes::visible() { for pane in pair { unsafe { let _=InvalidateRect(Some(pane.hwnd),None,false); } } }
-    panes::locate(panes::side());
+    if front { panes::locate(panes::side()); }
 }
 
 pub(super) fn shutdown() { if let Some(mut p)=PAGE.take() { p.keep_roles(); unsafe { let _=DestroyWindow(p.hwnd); } } }
-pub(super) fn restyle(fonts:&Rc<Fonts>) { access(|p|{ p.fonts=fonts.clone(); p.name_inputs(); }); repaint(); }
+pub(super) fn restyle(fonts:&Rc<Fonts>) {
+    if let Some(hwnd)=access(|p|{ p.fonts=fonts.clone(); p.name_inputs(); p.hwnd }) {
+        screens::colors(hwnd);
+        unsafe { let _=SetWindowTextW(hwnd,&windows::core::HSTRING::from(tr("设置","Settings"))); }
+    }
+    repaint();
+}
 
 pub(super) fn revive(gfx:&Rc<Gfx>,fonts:&Rc<Fonts>)->Result<()> {
     access(|p|{ gfx.adopt(&mut p.gfx,&mut p.surface,p.hwnd)?; p.fonts=fonts.clone(); p.size=(1,1); Ok(()) }).unwrap_or(Ok(()))
 }
-
-/// 放到会话区的位置。放大看改动时先藏起来，退出放大再露出来。
-pub(super) fn place(area:RECT,show:bool)->Result<()> {
-    let Some(hwnd)=window() else { return Ok(()) };
-    let title=chrome::height(screens::frame());
-    unsafe {
-        if !show { let _=ShowWindow(hwnd,SW_HIDE); return Ok(()) }
-        SetWindowPos(hwnd,None,area.left,title,(area.right-area.left).max(1),(area.bottom-title).max(1),SWP_NOZORDER|SWP_NOACTIVATE|SWP_SHOWWINDOW)?;
-        let _=InvalidateRect(Some(hwnd),None,false);
-        // 输入焦点还留在被挡住的会话里时接过来，免得打字进了看不见的输入框。
-        let focus=GetFocus();
-        if panes::visible().is_some_and(|pair|pair.iter().any(|p|p.hwnd==focus || IsChild(p.hwnd,focus).as_bool())) { let _=SetFocus(Some(hwnd)); }
-    }
-    Ok(())
-}
-
-/// 关掉改动栏后把焦点还给这一页。
-pub(super) fn take_focus()->bool { window().is_some_and(|h|unsafe { SetFocus(Some(h)).is_ok() }) }
 
 impl Page {
     /// 输入框里的淡色提示，换了语言要重写一遍。
@@ -226,8 +300,10 @@ impl Page {
             self.editors=links::installed();
             if self.editors.is_empty() { self.editors.push(links::Editor::Notepad); }
         }
-        // 只看外观这些不用去问三家，第一次用到时才问。
-        if tab.follows_folder() && self.serial==0 { self.load(); }
+        self.reread();
+        // 只看外观这些不用读，也不用去问三家，第一次用到时才做。
+        if tab.reads() && self.serial==0 { self.load(); }
+        if tab.asks() && !self.asked { self.ask(); }
     }
 
     fn send(&self,news:impl FnOnce()->News+Send+'static) {
@@ -235,14 +311,24 @@ impl Page {
         std::thread::spawn(move ||if tx.send((id,news())).is_ok() { unsafe { let _=PostMessageW(Some(HWND(target as _)),READY,WPARAM(0),LPARAM(0)); } });
     }
 
-    /// 先列硬盘上的，同时分头去问三家。
+    /// 重新读硬盘上的技能和钩子。
     fn load(&mut self) {
         self.serial+=1;
-        (self.failed,self.waiting)=([false;3],[true;3]);
         self.logs.clear();
+        self.same.clear();
         self.read_log();
+        let (dir,home,team)=(self.dir.clone(),self.home.clone(),crate::profile::folder());
+        self.send(move ||News::Disk(Box::new(Inventory::scan(&dir,&home,team.as_deref()))));
         let (dir,home)=(self.dir.clone(),self.home.clone());
-        self.send(move ||News::Disk(Box::new(Inventory::scan(&dir,&home,crate::profile::folder().as_deref()))));
+        self.send(move ||News::Hooks(hooks::scan(&home,&dir)));
+        // 前一次问的回答作废了，问过的要再问。
+        if self.asked { self.ask(); }
+    }
+
+    /// 分头去问三家各加载了哪些技能。
+    fn ask(&mut self) {
+        self.asked=true;
+        (self.failed,self.waiting)=([false;3],[true;3]);
         if cfg!(test) { self.waiting=[false;3]; return }
         use commands::native;
         let dir=self.dir.clone();
@@ -253,10 +339,10 @@ impl Page {
         self.send(move ||News::Answer(native::gemini_skills(&dir).map_or(Answer::Failed(2),Answer::Gemini)));
     }
 
-    fn receive(&mut self)->Option<Option<Arc<str>>> {
-        let mut patch=None;
+    fn receive(&mut self) {
         while let Ok((id,news))=self.rx.try_recv() {
-            if id!=self.serial { continue }
+            // 共用做完了总要重读一遍，哪怕中间刷新过。
+            if id!=self.serial && !matches!(news,News::Shared(_)) { continue }
             match news {
                 News::Disk(all)=>{ self.disk=*all; self.loaded=true; self.merge(); }
                 News::Answer(answer)=>{
@@ -270,14 +356,21 @@ impl Page {
                     self.merge();
                 }
                 News::Log(folder,log)=>{ self.logs.insert(folder,log); }
-                News::Patch(p)=>patch=Some(p),
+                News::Hooks(all)=>{ self.hooks=all; self.scanned=true; }
+                // 比完以前可能已经换了一个看，对不上的不要。
+                News::Same(of,all)=>if self.chosen()==Some(of) { self.same.extend(all); },
+                News::Shared(hint)=>{ self.busy=false; self.changed(); self.hint=hint; }
+                News::Patch(of,n,p)=>if self.shown==Some(n) && self.chosen()==Some(of) {
+                    if p.is_none() { self.hint=tr("这次更新没有能显示的文字改动","Nothing to show for this update").into(); }
+                    self.patch=p;
+                }
             }
         }
-        patch
     }
 
     /// 重算谁能用什么，选中的那一个保持不动。
     fn merge(&mut self) {
+        self.apart=share::apart(&self.disk,&self.home);
         let key=|s:&inventory::Skill|(s.name.clone(),s.path.clone(),s.place);
         let old=self.picked.and_then(|i|self.all.skills.get(i)).map(key);
         self.all=self.disk.clone();
@@ -285,7 +378,11 @@ impl Page {
         for i in 0..3 { if self.failed[i] && !self.waiting[i] { self.all.give_up(i); } }
         self.picked=old.and_then(|k|self.all.skills.iter().position(|s|key(s)==k));
         self.rebuild();
+        if self.tab==Tab::Context { self.reread(); }
     }
+
+    /// 选中的那个技能的文件夹。
+    fn chosen(&self)->Option<PathBuf> { self.picked.and_then(|i|self.all.skills.get(i)).and_then(|s|s.folder()).map(Path::to_owned) }
 
     fn rebuild(&mut self) {
         self.rows=view::rows(&self.all,self.filter,&self.query.text(),&self.folded,&self.team);
@@ -295,14 +392,24 @@ impl Page {
     fn pick(&mut self,i:Option<usize>) {
         if i==self.picked { return }
         self.picked=i;
-        (self.top[1],self.quiet,self.shown)=(0.,false,None);
+        (self.top[1],self.quiet,self.shown,self.patch)=(0.,false,None,None);
+        self.same.clear();
         self.read_log();
     }
 
     /// 读选中那个技能的更新记录，读过的不再读。
     fn read_log(&self) {
-        let Some(folder)=self.picked.and_then(|i|self.all.skills.get(i)).and_then(|s|s.folder()).map(Path::to_owned) else { return };
+        let Some(folder)=self.chosen() else { return };
+        let name=&self.all.skills[self.picked.unwrap()].name;
+        let others=self.all.skills.iter().filter(|t|t.name.eq_ignore_ascii_case(name)).filter_map(|t|t.folder()).filter(|f|*f!=folder && !self.same.contains_key(*f)).map(Path::to_owned).collect::<Vec<_>>();
+        if !others.is_empty() { let folder=folder.clone(); self.send(move ||{ let all=others.into_iter().map(|o|{ let same=share::same(&folder,&o); (o,same) }).collect(); News::Same(folder,all) }); }
         if !self.logs.contains_key(&folder) { self.send(move ||{ let log=history::log(&folder); News::Log(folder,log) }); }
+    }
+
+    /// 技能的放法变了：旧的回答对不上了，全部重新读。
+    fn changed(&mut self) {
+        self.reports=Default::default();
+        self.load();
     }
 
     /// 上下键换技能，选中的那一行保持在眼前。
@@ -322,7 +429,11 @@ impl Page {
     }
 
     /// 「团队」那一页改的是哪条会话：正在用的那一栏，队友栏算它的主对话。每次画之前现取。
-    fn look_flow(&mut self) { self.flow=target().and_then(|h|with_app(h,|a|a.chat.flow)).flatten(); }
+    fn look_flow(&mut self) {
+        let Some((flow,agent,cli))=target().and_then(|h|with_app(h,|a|(a.chat.flow,a.chat.agent(),a.cli_visible()))) else { return };
+        let lead=crate::roles::AGENTS.into_iter().find(|a|*a==agent).unwrap_or("Claude");
+        if (self.flow,self.lead,self.cli)!=(flow,lead,cli) { (self.flow,self.lead,self.cli)=(flow,lead,cli); self.reread(); }
+    }
 
     /// 打开着的会话各用了多少上下文。每次画之前现取，不另外记。
     fn look(&mut self) {
@@ -343,13 +454,12 @@ fn target()->Option<HWND> { panes::visible().map(|pair|columns::home(pair[panes:
 fn act(action:Act) {
     let outside=access(|p|{
         p.hint.clear();
-        use sidebar::settings::Setting;
-        if matches!(action,Act::Set(Setting::Forget(_)|Setting::Quit)) && p.armed.as_ref()!=Some(&action) { p.armed=Some(action.clone()); return None }
+        if action.twice() && p.armed.as_ref()!=Some(&action) { p.armed=Some(action.clone()); return None }
         p.armed=None;
         match &action {
             Act::Tab(t)=>{ p.show(*t); p.motion.change_page(p.hwnd); }
-            Act::Refresh=>p.load(),
-            Act::Filter(f)=>{ p.filter=if p.filter==*f { Filter::All } else { *f }; p.top[0]=0.; p.picked=None; p.rebuild(); }
+            Act::Refresh=>{ p.load(); if p.tab==Tab::Start { crate::members::recheck(); return Some(()) } }
+            Act::Filter(f)=>{ p.filter=if p.filter==*f && p.tab==Tab::Skills { Filter::All } else { *f }; if p.tab!=Tab::Skills { p.show(Tab::Skills); p.motion.change_page(p.hwnd); } p.top[0]=0.; p.picked=None; p.rebuild(); }
             Act::Skills(i)=>{ p.show(Tab::Skills); p.filter=Filter::Agent(*i); p.top[0]=0.; p.picked=None; p.rebuild(); }
             Act::Fold(i)=>{ if !p.folded.remove(i) { p.folded.insert(*i); } p.rebuild(); }
             Act::Pick(i)=>{ p.pick(Some(*i)); p.detail=true; }
@@ -363,12 +473,48 @@ fn act(action:Act) {
                 p.keep_roles();
             }
             Act::Diff(i)=>{
-                let Some(folder)=p.picked.and_then(|i|p.all.skills.get(i)).and_then(|s|s.folder()).map(Path::to_owned) else { return None };
+                let Some(folder)=p.chosen() else { return None };
                 let Some(rev)=p.logs.get(&folder).and_then(|l|l.items.get(*i)).cloned() else { return None };
+                p.patch=None;
+                if p.shown==Some(*i) { p.shown=None; return None }
                 p.shown=Some(*i);
-                p.send(move ||News::Patch(history::patch(&folder,&rev).map(Arc::from)));
+                let n=*i;
+                p.send(move ||{ let text=history::patch(&folder,&rev).map(Arc::from); News::Patch(folder,n,text) });
             }
             Act::Duty(i,d)=>{ p.roles[*i].duty=*d; p.keep_roles(); }
+            Act::Join(i,on)=>{ p.roles[*i].paused=!on; p.keep_roles(); if *on { crate::members::retry(*i); } }
+            Act::Open(piece)=>p.opened=if p.opened==Some(*piece) { None } else { Some(*piece) },
+            Act::Whole=>p.whole=!p.whole,
+            Act::Starter=>{ if let Err(e)=crate::kit::add_skills() { p.hint=format!("{} · {e}",tr("没放进去","Could not add")); } p.load(); }
+            Act::Restore(piece)=>if let Err(e)=piece.restore() { p.hint=format!("{} · {e}",tr("没换成","Could not restore")); } else { p.hint=tr("已换好，原来那份在「旧版」文件夹","Done. Your version is in the 旧版 folder").into(); },
+            Act::Keep(piece)=>if let Err(e)=piece.keep() { p.hint=format!("{} · {e}",tr("没存上","Could not save")); },
+            Act::Share|Act::Unshare(_)|Act::Adopt(_)|Act::ShareAll if p.busy=>p.hint=tr("正在处理…","Working…").into(),
+            Act::Share|Act::Unshare(_)|Act::Adopt(_)=>{
+                let Some(s)=p.picked.and_then(|i|p.all.skills.get(i)) else { return None };
+                let Some(folder)=s.folder().map(Path::to_owned) else { return None };
+                let (home,loads)=(p.home.clone(),s.loads);
+                // 建链接要等系统命令，挪文件夹也可能慢，放到后台做，窗口不卡。
+                let work:Box<dyn FnOnce()->std::result::Result<&'static str,String>+Send>=match &action {
+                    Act::Share=>Box::new(move ||share::share(&home,&folder,&loads).map(|_|tr("三家读的都是这一份了","All three now read this copy"))),
+                    Act::Unshare(at)=>{ let at=at.clone(); Box::new(move ||share::unshare(&home,&folder,&at).map(|_|tr("已取消，正本还在","Unshared. The original stays"))) }
+                    Act::Adopt(other)=>{
+                        let Some(old)=crate::profile::folder().map(|d|d.join("旧版")) else { return None };
+                        let other=other.clone();
+                        Box::new(move ||share::adopt(&home,&folder,&other,&old).map(|_|tr("换好了，原来那份在「旧版」文件夹","Done. The other copy is in the 旧版 folder")))
+                    }
+                    _=>return None,
+                };
+                (p.busy,p.hint)=(true,tr("正在处理…","Working…").into());
+                p.send(move ||News::Shared(work().map_or_else(|e|e,str::to_owned)));
+            }
+            Act::ShareAll=>{
+                let (home,list)=(p.home.clone(),std::mem::take(&mut p.apart));
+                (p.busy,p.hint)=(true,tr("正在共用…","Sharing…").into());
+                p.send(move ||{
+                    let bad=list.iter().filter_map(|(f,l)|share::share(&home,f,l).err().map(|e|format!("{}：{e}",projects::name(f)))).collect::<Vec<_>>();
+                    News::Shared(match bad.first() { None=>tr("{} 个技能已共用","{} skills shared").replace("{}",&list.len().to_string()),Some(e)=>format!("{} · {e}",tr("{} 个没成功","{} failed").replace("{}",&bad.len().to_string())) })
+                });
+            }
             Act::ReadOnly(i)=>{ p.roles[*i].read_only=!p.roles[*i].read_only; p.keep_roles(); }
             Act::Unread(i,n)=>{ if *n<p.roles[*i].skills.len() { p.roles[*i].skills.remove(*n); } p.keep_roles(); }
             _=>return Some(()),
@@ -377,7 +523,6 @@ fn act(action:Act) {
     }).flatten();
     if outside.is_some() {
         let hint=match &action {
-            Act::Close=>{ close(); return }
             Act::Folder(p)=>if crate::sys::open(p) { "" } else { tr("打不开这个文件夹","Cannot open the folder") }.into(),
             Act::File(p)|Act::Shared(p)=>links::open_file(p,None).into(),
             Act::Isolate(name,team)=>{
@@ -392,20 +537,18 @@ fn act(action:Act) {
                 notify();
                 if done==Some(false) && f.is_some() { tr("临时会话不能用团队","Temporary chats cannot use a team").into() } else { String::new() }
             }
-            Act::Rules=>crate::window::team::edit_rules(),
+            Act::Edit(piece)=>match piece.edit() { Ok(path)=>links::open_file(&path,None).into(),Err(e)=>format!("{} · {e}",tr("打不开这份文件","Cannot open the file")) },
+            Act::Refresh=>{ sidebar::refresh_usage(); String::new() }
+            Act::Login(i)=>start::login(*i),
+            Act::Guide(i)=>start::guide(*i),
+            Act::Ask(help)=>start::ask(*help),
+            Act::TeamChat=>start::team_chat(),
             Act::Set(s)=>sidebar::settings::set(s.clone()),
             _=>String::new(),
         };
         access(|p|p.hint=hint);
     }
-    repaint();
-}
-
-/// 改动栏里看这一次改了什么。
-fn show_patch(patch:Option<Arc<str>>) {
-    let Some(patch)=patch else { access(|p|p.hint=tr("这次更新没有能显示的文字改动","Nothing to show for this update").into()); return repaint() };
-    let Some((pane,_))=panes::focus() else { return };
-    if changes::open_update(pane.hwnd,patch).is_err() { access(|p|p.hint=tr("打不开改动栏，先切到一条会话再试","Cannot open changes. Switch to a chat first").into()); }
+    access(|p|p.reread());
     repaint();
 }
 
@@ -419,7 +562,10 @@ pub(super) fn input(msg:&MSG)->bool {
             SendMessageW(hwnd,WM_MOUSEWHEEL,Some(msg.wParam),Some(msg.lParam));
             return true
         }
-        if msg.message!=WM_KEYDOWN || !mine || commands::composing(msg.hwnd) { return false }
+        if !mine || !(WM_KEYFIRST..=WM_KEYLAST).contains(&msg.message) { return false }
+        // 这个窗口里的按键只归它自己，不触发主窗口的快捷键。
+        let pass=||{ let _=TranslateMessage(msg); DispatchMessageW(msg); true };
+        if msg.message!=WM_KEYDOWN || commands::composing(msg.hwnd) { return pass() }
         let ctrl=GetKeyState(VK_CONTROL.0 as i32)<0;
         let editing=notes.contains(&msg.hwnd);
         match msg.wParam.0 {
@@ -427,6 +573,7 @@ pub(super) fn input(msg:&MSG)->bool {
             27 if editing=>{ let _=SetFocus(Some(hwnd)); }
             27 if msg.hwnd==query && GetWindowTextLengthW(query)>0=>{ let _=SetWindowTextW(query,w!("")); }
             27=>if access(|p|std::mem::take(&mut p.detail) && p.narrow())==Some(true) { repaint(); } else { close(); },
+            0xbc if ctrl=>if msg.lParam.0&(1<<30)==0 { close(); },
             0x46 if ctrl && tab==Tab::Skills=>{ let _=SetFocus(Some(query)); }
             0x41 if ctrl && msg.hwnd!=hwnd=>{ SendMessageW(msg.hwnd,0xb1,Some(WPARAM(0)),Some(LPARAM(-1))); }
             38|40 if tab==Tab::Skills && !editing=>{ access(|p|p.step(if msg.wParam.0==38 { -1 } else { 1 })); repaint(); }
@@ -435,7 +582,7 @@ pub(super) fn input(msg:&MSG)->bool {
                 let step=if GetKeyState(VK_SHIFT.0 as i32)<0 { n-1 } else { 1 };
                 act(Act::Tab(Tab::ALL[(tab as usize+step)%n]));
             }
-            _=>return false,
+            _=>return pass(),
         }
     }
     true
@@ -455,7 +602,7 @@ fn page_event(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
                 let _=EndPaint(hwnd,&ps);
             }
             READY=>{
-                if let Some(patch)=access(|p|p.receive()).flatten() { show_patch(patch); }
+                access(|p|p.receive());
                 repaint();
             }
             WM_TIMER if wp.0==motion::TICK=>{ if access(|p|p.motion.tick(hwnd))==Some(true) { repaint(); } }
@@ -463,6 +610,19 @@ fn page_event(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
             // 输入框滚出画面时，是在画的过程中失去焦点的，这时还借着这一页，画完再存。
             WM_COMMAND if wp.0>>16==0x200=>{ if access(|p|p.keep_roles()).is_none() { let _=PostMessageW(Some(hwnd),msg,wp,lp); } repaint(); }
             WM_SIZE=>repaint(),
+            // 去编辑器改完回来，看到的是改过的样子。
+            WM_ACTIVATE if wp.0&0xffff!=0=>{ access(|p|p.reread()); repaint(); return DefWindowProcW(hwnd,msg,wp,lp) }
+            WM_CLOSE=>close(),
+            WM_EXITSIZEMOVE=>keep_place(hwnd),
+            WM_GETMINMAXINFO=>{
+                let scale=GetDpiForWindow(hwnd).max(1) as f32/96.;
+                (*(lp.0 as *mut MINMAXINFO)).ptMinTrackSize=POINT { x:(660.*scale) as i32,y:(470.*scale) as i32 };
+            }
+            WM_DPICHANGED=>{
+                let r=*(lp.0 as *const RECT);
+                let _=SetWindowPos(hwnd,None,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);
+                repaint();
+            }
             WM_LBUTTONDOWN=>{
                 let _=SetFocus(Some(hwnd));
                 access(|p|p.mouse_down(lp));
@@ -479,7 +639,7 @@ fn page_event(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
                 let mut pt=POINT::default();
                 let _=GetCursorPos(&mut pt);
                 let _=ScreenToClient(hwnd,&mut pt);
-                access(|p|p.wheel(pt.x as f32/p.scale,pt.y as f32/p.scale,(wp.0>>16) as i16));
+                access(|p|p.wheel(pt.x as f32/p.scale-view::NAV,pt.y as f32/p.scale,(wp.0>>16) as i16));
                 repaint();
             }
             _=>return DefWindowProcW(hwnd,msg,wp,lp),

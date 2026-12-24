@@ -104,7 +104,7 @@ fn ours(store:&Path,root:&Path,folder:&Path)->Vec<Revision> {
     text(&mut command(&[&git,"log","-n","200","--numstat",FORMAT,&branch(root),"--",&rel])).map(|s|parse(&s,Store::Ours)).unwrap_or_default()
 }
 
-/// 一次更新改了什么，交给改动栏显示。
+/// 一次更新改了什么，在更新记录下面展开看。
 pub(super) fn patch(folder:&Path,rev:&Revision)->Option<String> {
     let here=folder.display().to_string();
     let show=["show","--format=","--no-color","--no-ext-diff","--find-renames","--unified=3","--default-prefix",&rev.hash,"--"];
@@ -173,7 +173,9 @@ fn record(store:&Path,root:&Path,message:&str)->Option<bool> {
         for who in ["AUTHOR","COMMITTER"] { cmd.env(format!("GIT_{who}_NAME"),"Deckline").env(format!("GIT_{who}_EMAIL"),"deckline@localhost"); }
         cmd
     };
-    text(&mut git(&["add","-A","--","."]))?;
+    // 指到别处的链接不记，正本那一处会记。
+    let links=std::fs::read_dir(root).into_iter().flatten().flatten().filter(|e|super::share::is_link(&e.path())).filter_map(|e|Some(format!(":(exclude,literal){}",e.file_name().to_str()?))).collect::<Vec<_>>();
+    text(git(&["add","-A","--","."]).args(links))?;
     let tree=text(&mut git(&["write-tree"]))?.trim().to_owned();
     let last=text(&mut git(&["rev-parse","-q","--verify",&name])).map(|s|s.trim().to_owned());
     if let Some(last)=&last && text(&mut git(&["rev-parse",&format!("{last}^{{tree}}")]))?.trim()==tree { return Some(false) }

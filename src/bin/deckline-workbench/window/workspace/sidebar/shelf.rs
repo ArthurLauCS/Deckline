@@ -43,6 +43,8 @@ pub(super) struct Shelf {
     pub by_id:HashMap<String,usize>,
     file:Option<PathBuf>,
     saved:Option<String>,
+    /// 还没有存过设置，是第一次打开。
+    pub(super) first:bool,
 }
 
 pub(in crate::window) fn extension(value:&str)->Option<String> {
@@ -62,7 +64,7 @@ impl Shelf {
         if let Some(file)=&shelf.file {
             match fs::read_to_string(file) {
                 Ok(text)=>{ shelf.read(&text); shelf.saved=Some(text); }
-                Err(e) if e.kind()==io::ErrorKind::NotFound=>{}
+                Err(e) if e.kind()==io::ErrorKind::NotFound=>shelf.first=true,
                 Err(_)=>shelf.file=None,
             }
         }
@@ -105,7 +107,7 @@ impl Shelf {
         let mut group=None;
         for (tag,value) in text.lines().filter_map(|s|s.split_once('|')) {
             // reading_font 是「纯等宽 / 阅读双字体」开关，写入时随保留项保存，读回也必须认。
-            if matches!(tag,"theme"|"density"|"clock_tz2"|"font_size"|"reading_font"|"heat_single"|"heat_dual"|"monitor_all"|"team_flow"|"team_skills"|"columns"|"main_side"|"review") { self.reserved.insert(tag.into(),value.into()); }
+            if matches!(tag,"theme"|"density"|"clock_tz2"|"font_size"|"reading_font"|"heat_single"|"heat_dual"|"monitor_all"|"team_flow"|"team_last"|"team_skills"|"face"|"columns"|"main_side"|"review"|"settings_place") { self.reserved.insert(tag.into(),value.into()); }
             else if tag=="worktree-root" {
                 if Path::new(value).is_absolute() && !value.contains('|') { self.worktree_root=Some(value.into()); }
             }

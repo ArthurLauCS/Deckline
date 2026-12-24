@@ -191,6 +191,8 @@ impl Usage {
         if labels.is_empty() { self.readiness(agent).into() } else { labels.join(" / ") }
     }
 
+    pub(super) fn signed_out(&self,i:usize)->bool { self.accounts[i].status=="未登录" }
+
     pub(super) fn readiness(&self,agent:&str)->&'static str {
         use crate::language::tr;
         let i=NAMES.iter().position(|&s|s==agent).unwrap_or(0);

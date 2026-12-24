@@ -1,6 +1,8 @@
 //! 自绘标题栏保留系统缩放、贴靠、拖动和窗口菜单。
 use super::*;
 mod time;
+pub(super) fn common_zones()->(Vec<(String,String,bool)>,Option<String>) { time::picks() }
+pub(super) fn choose_zone() { time::choose_here(center::owner()); }
 const CLOCK_SPAN:WINDOW_LONG_PTR_INDEX=WINDOW_LONG_PTR_INDEX(std::mem::size_of::<isize>() as i32);
 use windows::core::PCWSTR;
 
@@ -151,7 +153,7 @@ fn tip_lines(bar:HWND)->[String;2] {
                 tr("右键选择来源","Right-click for source").into()]
         }
         SETTINGS=>[tr("设置","Settings").into(),"Ctrl+,".into()],
-        6=>[if sidebar::folded() { tr("展开侧边栏","Show sidebar") } else { tr("收起侧边栏","Hide sidebar") }.into(),"Ctrl+B".into()],
+        6=>[if sidebar::folded() { tr("展开侧边栏","Show sidebar") } else { tr("收起侧边栏","Hide sidebar") }.into(),tr("项目和会话","Projects and chats").into()],
         _=>time::tip(),
     }
 }

@@ -6,6 +6,8 @@ use crate::style::Agent;
 use windows::Win32::Graphics::{Direct2D::D2D1_ANTIALIAS_MODE_ALIASED,DirectWrite::{DWRITE_TEXT_METRICS,IDWriteTextFormat}};
 
 pub(super) const HEAD:f32=46.;
+/// 左边一列分页的宽度。画面和点击都从内容区左上角算起，这一列在负的横坐标里。
+pub(super) const NAV:f32=168.;
 pub(super) const PAD:f32=16.;
 /// 宽到这里，列表和详情左右并排；窄的时候点进去再返回。
 const WIDE:f32=780.;
@@ -70,7 +72,7 @@ impl Pen<'_> {
     pub(super) fn wide(&self,text:&str,fmt:&IDWriteTextFormat)->f32 { self.p.fonts.width(text,fmt) }
 
     /// 自动换行的一段字，返回占多高。
-    fn text(&self,x:f32,y:f32,w:f32,text:&str,fmt:&IDWriteTextFormat,ink:u32)->f32 {
+    pub(super) fn text(&self,x:f32,y:f32,w:f32,text:&str,fmt:&IDWriteTextFormat,ink:u32)->f32 {
         let Some((layout,m))=measure(self.p.fonts,text,fmt,w) else { return 0. };
         self.p.layout(x,y,&layout,ink);
         m.height.ceil()
@@ -109,7 +111,7 @@ impl Pen<'_> {
         self.hit([x,y,w,26.],act);
     }
 
-    fn link(&mut self,x:f32,y:f32,text:&str,act:Act)->f32 {
+    pub(super) fn link(&mut self,x:f32,y:f32,text:&str,act:Act)->f32 {
         let w=self.wide(text,&self.p.fonts.single);
         self.p.line(x,y,w+2.,text,&self.p.fonts.single,PAL.link);
         self.hit([x-4.,y-1.,w+8.,25.],act);
@@ -133,11 +135,13 @@ impl Pen<'_> {
 }
 
 impl Page {
-    fn dimensions(&self)->(f32,f32) { (self.size.0 as f32/self.scale,self.size.1 as f32/self.scale) }
+    /// 内容区的宽和高，不含左边那一列。
+    fn dimensions(&self)->(f32,f32) { (self.size.0 as f32/self.scale-NAV,self.size.1 as f32/self.scale) }
     pub(super) fn narrow(&self)->bool { self.dimensions().0<WIDE }
 
     pub(super) fn draw(&mut self)->Result<()> {
-        match self.tab { Tab::Context=>self.look(),Tab::Roles=>self.look_flow(),_=>{} }
+        match self.tab { Tab::Context=>self.look(),Tab::Roles|Tab::Prompts=>self.look_flow(),_=>{} }
+        self.freshen();
         let mut area=RECT::default();
         unsafe { GetClientRect(self.hwnd,&mut area)?; }
         if area.right<=0 || area.bottom<=0 { return Ok(()) }
@@ -149,16 +153,16 @@ impl Page {
         let (gfx,fonts)=(self.gfx.clone(),self.fonts.clone());
         // 输入框是系统控件，先摆好再画，免得画面里先露一下旧位置。
         let list=self.tab==Tab::Skills && !(self.narrow() && self.detail);
-        if list { let [x,y,width,_]=self.search_area(w); self.query.place(dpi,x+10.,y+5.,width-20.,20.)?; } else { self.query.hide(); }
+        if list { let [x,y,width,_]=self.search_area(w); self.query.place(dpi,NAV+x+10.,y+5.,width-20.,20.)?; } else { self.query.hide(); }
         let cards=if self.tab==Tab::Roles { self.cards(w) } else { vec![] };
         for i in 0..3 {
             match cards.get(i).map(|c|c.note(self.top[2])).filter(|[_,y,_,height]|*y>=HEAD+4. && y+height<=h-4.) {
-                Some([x,y,width,height])=>self.notes[i].place(dpi,x+8.,y+6.,width-16.,height-12.)?,
+                Some([x,y,width,height])=>self.notes[i].place(dpi,NAV+x+8.,y+6.,width-16.,height-12.)?,
                 None=>self.notes[i].hide(),
             }
         }
         gfx.bind(&self.surface.swap,dpi as f32)?;
-        unsafe { gfx.dc.BeginDraw(); gfx.dc.Clear(Some(&color(PAL.bg))); }
+        unsafe { gfx.dc.BeginDraw(); gfx.dc.Clear(Some(&color(PAL.bg))); gfx.dc.SetTransform(&windows_numerics::Matrix3x2::translation(NAV,0.)); }
         let mut pen=Pen { p:Paint { gfx:&gfx,fonts:&fonts,press:self.motion.depth() },hits:vec![],bars:vec![],clip:None };
         match self.tab {
             Tab::Skills=>self.draw_skills(&mut pen,w,h),
@@ -167,10 +171,11 @@ impl Page {
             _=>self.draw_settings(&mut pen,w,h),
         }
         self.draw_head(&mut pen,w);
+        self.draw_nav(&mut pen,h);
         self.motion.paint_hover(&pen.p);
         pen.p.veil(0.,HEAD,w,h-HEAD,0.,PAL.bg,self.motion.page_offset()*0.6);
         let (hits,bars)=(pen.hits,pen.bars);
-        unsafe { gfx.dc.EndDraw(None,None)?; }
+        unsafe { gfx.dc.SetTransform(&windows_numerics::Matrix3x2::identity()); gfx.dc.EndDraw(None,None)?; }
         (self.hits,self.bars)=(hits,bars);
         for b in &self.bars { let (slot,page)=(b.0,b.1[3]); self.tall[slot]=b.2; self.top[slot]=self.top[slot].clamp(0.,(b.2-page).max(0.)); }
         gfx.present(&self.surface.swap)
@@ -180,33 +185,38 @@ impl Page {
         let f=pen.p.fonts;
         pen.p.fill(0.,0.,w,HEAD-1.,PAL.panel);
         pen.p.fill(0.,HEAD-1.,w,1.,PAL.line);
+        let title=pen.wide(self.tab.label(),&f.single_bold);
+        pen.p.line(PAD,11.,title+4.,self.tab.label(),&f.single_bold,PAL.text);
         let mut right=w-10.;
-        for (glyph,act) in [("\u{e711}",Act::Close),("\u{e72c}",Act::Refresh)].into_iter().take(1+usize::from(self.tab.follows_folder())) {
+        if self.tab.reads() {
             right-=32.;
-            pen.p.paragraph(rect(right,8.,30.,30.),glyph,&f.icons,PAL.muted);
-            pen.hit([right,8.,30.,30.],act);
+            pen.p.paragraph(rect(right,8.,30.,30.),"\u{e72c}",&f.icons,PAL.muted);
+            pen.hit([right,8.,30.,30.],Act::Refresh);
         }
-        // 窄窗口先收紧标签间距，还放不下就让当前标签留在中间，两头的裁掉。
-        let words=Tab::ALL.map(|t|pen.wide(t.label(),&f.single_bold));
-        let (total,room)=(words.iter().sum::<f32>(),right-8.);
-        let gap=((room-2.*PAD-total)/6.).clamp(12.,24.);
-        let whole=2.*PAD+total+gap*6.;
-        let at=words[..self.tab as usize].iter().sum::<f32>()+gap*self.tab as usize as f32+PAD;
-        let shift=(at+words[self.tab as usize]/2.-room/2.).clamp(0.,(whole-room).max(0.));
-        let mut x=PAD-shift;
-        pen.clip([0.,0.,room,HEAD],|pen|for (tab,width) in Tab::ALL.into_iter().zip(words) {
-            let on=self.tab==tab;
-            pen.p.line(x,11.,width+4.,tab.label(),&f.single_bold,if on { PAL.text } else { PAL.muted });
-            if on { pen.p.fill(x,HEAD-3.,width,2.,PAL.accent); }
-            pen.hit([x-gap/2.,6.,width+gap,HEAD-12.],Act::Tab(tab));
-            x+=width+gap;
-        });
         let busy=(0..3).filter(|&i|self.waiting[i]).map(|i|Agent::ALL[i].name()).collect::<Vec<_>>();
-        let state=if !self.hint.is_empty() { self.hint.clone() } else if !self.tab.follows_folder() { return } else if !busy.is_empty() { tr("正在问 {}…","Asking {}…").replace("{}",&busy.join("、")) }
+        let state=if !self.hint.is_empty() { self.hint.clone() } else if !self.tab.asks() { return } else if !busy.is_empty() { tr("正在问 {}…","Asking {}…").replace("{}",&busy.join("、")) }
             else if self.failed.contains(&true) { tr("{} 没有回答","{} did not answer").replace("{}",&(0..3).filter(|&i|self.failed[i]).map(|i|Agent::ALL[i].name()).collect::<Vec<_>>().join("、")) }
             else { format!("{} {}",tr("所在目录","Folder"),projects::name(&self.dir)) };
-        let width=pen.wide(&state,&f.single).min(right-x-20.+gap/2.);
+        let width=pen.wide(&state,&f.single).min(right-PAD-title-32.);
         if width>60. { pen.p.line(right-12.-width,12.,width+2.,&state,&f.single,if self.hint.is_empty() { PAL.muted } else { PAL.link }); }
+    }
+
+    /// 左边一列：图标加名字，正看着的那页左边有一道色条。
+    fn draw_nav(&self,pen:&mut Pen,h:f32) {
+        let f=pen.p.fonts;
+        pen.p.fill(-NAV,0.,NAV-1.,h,PAL.panel);
+        pen.p.fill(-1.,0.,1.,h,PAL.line);
+        let mut y=10.;
+        for tab in Tab::ALL {
+            if tab.leads() { y+=12.; }
+            let on=self.tab==tab;
+            if on { pen.p.round(8.-NAV,y,NAV-17.,32.,4.,PAL.surface); pen.p.round(8.-NAV,y+8.,3.,16.,1.5,PAL.accent); }
+            let ink=if on { PAL.text } else { PAL.muted };
+            pen.p.paragraph(rect(18.-NAV,y,24.,32.),tab.glyph(),&f.icons,ink);
+            pen.p.line(50.-NAV,y+4.5,NAV-64.,tab.label(),&f.single_body,ink);
+            pen.hit([8.-NAV,y,NAV-17.,32.],Act::Tab(tab));
+            y+=34.;
+        }
     }
 
     fn list_width(&self,w:f32)->f32 { if self.narrow() { w } else { (w*0.56).clamp(420.,w-360.).min(820.) } }
@@ -335,9 +345,21 @@ impl Page {
             }
             if s.twins>0 {
                 y+=pen.text(x,y,w,&tr("另有 {} 份同名","{} more with the same name").replace("{}",&s.twins.to_string()),&f.small,PAL.gold)+4.;
+                let mine=s.folder().filter(|f|share::own(&self.home,f) && !share::is_link(f));
                 for (n,t) in self.all.skills.iter().enumerate().filter(|(n,t)|*n!=i && t.name.eq_ignore_ascii_case(&s.name)) {
-                    pen.link(x+12.,y,&self.all.places[t.place].label,Act::Pick(n));
+                    let wide=pen.link(x+12.,y,&self.all.places[t.place].label,Act::Pick(n));
+                    let Some(other)=t.folder() else { y+=26.; continue };
+                    // 哪份新一眼看得出，一样的不用管。
+                    let same=self.same.get(other).copied();
+                    let about=match same { Some(Some(true))=>tr("内容一样","Same content").to_owned(),Some(None)=>tr("太大或有链接，没比","Too large or has links. Not compared").to_owned(),Some(Some(false))=>format!("{}{}",tr("内容不同","Different"),t.touched.map_or(String::new(),|at|format!(" · {} {}",tr("更新于","updated"),day(at)))),None=>String::new() };
+                    pen.p.line(x+24.+wide,y,w-wide-24.,&about,&f.single,if same==Some(Some(false)) { PAL.gold } else { PAL.muted });
                     y+=26.;
+                    if mine.is_some() && share::own(&self.home,other) {
+                        let act=Act::Adopt(other.to_owned());
+                        let text=if self.armed.as_ref()==Some(&act) { tr("确认，那份换成链接","Confirm. The other becomes a link") } else { tr("以这份为准","Keep this one") };
+                        pen.chip(x+12.,y,text,None,false,act);
+                        y+=34.;
+                    }
                 }
             }
             y+=12.;
@@ -347,6 +369,21 @@ impl Page {
                 draw_load(pen,x-CELL/2.+14.,y-1.,25.,s.loads[a as usize],a.tone());
                 pen.p.line(x+36.,y,66.,a.name(),&f.single_body,PAL.text);
                 y+=pen.text(x+104.,y+3.,w-104.,&reason(s,place,a as usize),&f.small,PAL.muted).max(23.)+6.;
+            }
+            if let Some(folder)=s.folder().filter(|f|share::own(&self.home,f)) {
+                for at in &s.shared {
+                    // 项目和插件里的链接是别处建的，只列出来，不在这里去掉。
+                    let text=if share::removable(&self.home,at) { tr("取消共用","Unshare") } else { "" };
+                    let wide=pen.wide(text,&f.single);
+                    pen.p.line(x+36.,y,w-wide-50.,&format!("{} {}",tr("共用到","Shared to"),brief_path(at.parent().unwrap_or(at),&self.home)),&f.single,PAL.muted);
+                    if !text.is_empty() { pen.link(x+w-wide,y,text,Act::Unshare(at.clone())); }
+                    y+=26.;
+                }
+                if s.twins==0 && s.link.is_none() && !share::is_link(folder) && !share::complete(&s.loads) {
+                    y+=4.;
+                    pen.chip(x,y,tr("让三家都能用","Share with all three"),None,false,Act::Share);
+                    y+=34.;
+                }
             }
             y+=10.;
 
@@ -411,8 +448,9 @@ impl Page {
             y+=pen.text(left,y+6.,room,why,&f.small,if on { PAL.accent } else if r.silent() { PAL.muted } else { PAL.text }).max(19.)+8.;
             if on && !r.detail.is_empty() { y+=pen.text(left,y,room,&r.detail.chars().take(1200).collect::<String>(),&f.small,PAL.muted)+4.; }
             else if r.store==history::Store::Ours && !r.detail.is_empty() { y+=pen.text(left,y-2.,room,&r.detail,&f.small,PAL.muted)+2.; }
-            pen.p.fill(x,y+1.,w,1.,PAL.line);
             pen.hit([x,from,w,y-from],Act::Diff(i));
+            if on { y+=self.draw_patch(pen,s,x+8.,y,w-8.); }
+            pen.p.fill(x,y+1.,w,1.,PAL.line);
             y+=4.;
         }
         if !quiet.is_empty() {
@@ -421,6 +459,37 @@ impl Page {
             y+=34.;
         }
         y
+    }
+}
+
+/// 展开一条更新记录时最多显示多少行。
+const LINES:usize=400;
+
+impl Page {
+    /// 这一次改了哪几行：加的绿、删的红，每个文件前写名字。
+    fn draw_patch(&self,pen:&mut Pen,s:&Skill,x:f32,mut y:f32,w:f32)->f32 {
+        let f=pen.p.fonts;
+        let from=y;
+        let Some(patch)=&self.patch else { return 0. };
+        y+=4.;
+        let lines=patch.lines().filter(|l|!["diff --git","index ","--- ","new file","deleted file","similarity","rename ","old mode","new mode","\\ No newline"].iter().any(|h|l.starts_with(h)));
+        let total=lines.clone().count();
+        for line in lines.take(LINES) {
+            if let Some(name)=line.strip_prefix("+++ ") { y+=6.; pen.p.line(x,y,w,name.strip_prefix("b/").unwrap_or(name),&f.single,PAL.muted); y+=24.; continue }
+            if line.starts_with("@@") { pen.p.fill(x,y+4.,40.,1.,PAL.edge); y+=9.; continue }
+            let (ink,back)=match line.as_bytes().first() { Some(b'+')=>(PAL.pos,PAL.pos),Some(b'-')=>(PAL.neg,PAL.neg),_=>(PAL.muted,0) };
+            let (layout,m)=match measure(f,line.get(1..).unwrap_or(""),&f.small,w-14.) { Some(v)=>v,None=>continue };
+            let high=m.height.ceil().max(16.);
+            if back!=0 { pen.p.fill(x,y,2.,high,back); }
+            pen.p.layout(x+10.,y,&layout,ink);
+            y+=high;
+        }
+        if total>LINES && let Some(path)=&s.path {
+            y+=4.;
+            pen.link(x,y,&tr("还有 {} 行，打开文件看","{} more lines. Open the file").replace("{}",&(total-LINES).to_string()),Act::File(path.clone()));
+            y+=26.;
+        }
+        y+8.-from
     }
 }
 
@@ -437,6 +506,9 @@ fn draw_load(pen:&Pen,x:f32,y:f32,h:f32,load:Load,tone:u32) {
         Load::Asking=>word("…",PAL.muted),
     }
 }
+
+/// 卡片上「参加 / 暂停」那一行占的高度。
+const JOIN:f32=36.;
 
 /// 「团队」标签里一家占的一块。
 pub(super) struct Card { x:f32,pub(super) y:f32,w:f32,h:f32,duties:Vec<(Duty,f32,f32)>,note:f32,skills:f32 }
@@ -467,7 +539,7 @@ impl Page {
         for i in 0..3 {
             let column=i%columns;
             if column==0 && i>0 { top=cards.iter().map(|c|c.y+c.h).fold(0.,f32::max)+26.; }
-            let (mut x,mut y)=(0.,42.);
+            let (mut x,mut y)=(0.,42.+JOIN);
             let duties=Duty::ALL.map(|d|{
                 let need=f.width(d.label(),&f.action)+18.;
                 if x+need>width { x=0.; y+=32.; }
@@ -491,9 +563,9 @@ impl Page {
         pen.clip(area,|pen|{
             let mut y=HEAD+16.-top;
             pen.p.line(PAD,y,w-2.*PAD,tr("这条会话的模式","Mode of this chat"),&f.single_bold,PAL.text);
-            let edit=tr("编辑分工约定…","Edit team rules…");
+            let edit=tr("改分工约定和流程","Edit rules and flows");
             let wide=pen.wide(edit,&f.single);
-            pen.link(w-PAD-wide,y,edit,Act::Rules);
+            pen.link(w-PAD-wide,y,edit,Act::Tab(Tab::Prompts));
             y+=30.;
             for (flow,x,down) in self.modes(w) {
                 let wide=pen.chip(x,y+down,flow.map_or(tr("单人","Solo"),|f|f.label()),None,self.flow==flow,Act::Flow(flow));
@@ -504,7 +576,11 @@ impl Page {
             let about=self.flow.map_or(tr("只用这一个 AI，不派活","This AI only, no delegation"),|v|v.about());
             pen.p.line(PAD,y,w-2.*PAD,about,&f.single,PAL.muted);
             y+=36.;
-            pen.p.line(PAD,y,w-2.*PAD,tr("职责","Roles"),&f.single_bold,PAL.text);
+            let title=tr("职责","Roles");
+            pen.p.line(PAD,y,w-2.*PAD,title,&f.single_bold,PAL.text);
+            // 有一家用不了时，写清现在怎么协作。
+            let troubles=self.crew;
+            if troubles.iter().any(Option::is_some) { let at=PAD+pen.wide(title,&f.single_bold)+16.; pen.p.line(at,y,w-PAD-at,&self.lineup,&f.single,PAL.gold); }
             for (i,c) in cards.iter().enumerate() {
                 let (a,role)=(Agent::ALL[i],&self.roles[i]);
                 let y=c.y-top;
@@ -514,6 +590,10 @@ impl Page {
                 let text=tr("{} 个技能 ›","{} skills ›").replace("{}",&usable.to_string());
                 let wide=pen.wide(&text,&f.single);
                 pen.link(c.x+c.w-wide,y+10.,&text,Act::Skills(i));
+                let trouble=troubles[i];
+                let join=pen.chip(c.x,y+42.,tr("参加","In"),None,!role.paused,Act::Join(i,true))+6.;
+                let join=join+pen.chip(c.x+join,y+42.,tr("暂停","Paused"),None,role.paused,Act::Join(i,false))+10.;
+                if let Some(t)=trouble.filter(|t|*t!=crate::members::Trouble::Paused) { pen.p.line(c.x+join,y+43.5,c.w-join,&t.label(),&f.single,PAL.gold); }
                 for &(d,dx,dy) in &c.duties { pen.chip(c.x+dx,y+dy,d.label(),None,role.duty==d,Act::Duty(i,d)); }
                 let brief=if role.duty==Duty::Any { "" } else { role.duty.brief() };
                 pen.p.paragraph(rect(c.x,y+c.note-40.,c.w,38.),brief,&f.small,PAL.muted);
@@ -570,7 +650,7 @@ impl Page {
                 }
                 y+=18.;
             }
-            for a in Agent::ALL { y=self.draw_usage(pen,a,&context::usage(a as usize,&self.dir,&self.home,&self.all,&self.reports),PAD,y,width); }
+            for a in Agent::ALL { y=self.draw_usage(pen,a,&self.used[a as usize],PAD,y,width); }
             end=y+top-HEAD+20.;
         });
         pen.bar(3,area,end,top);
@@ -619,7 +699,7 @@ impl Page {
         y+22.
     }
 
-    fn at(&self,lp:LPARAM)->(f32,f32) { (lp.0 as i16 as f32/self.scale,(lp.0>>16) as i16 as f32/self.scale) }
+    fn at(&self,lp:LPARAM)->(f32,f32) { (lp.0 as i16 as f32/self.scale-NAV,(lp.0>>16) as i16 as f32/self.scale) }
     /// 后画的在上面，从后往前找。
     fn find(&self,x:f32,y:f32)->Option<&([f32;4],Act)> { self.hits.iter().rev().find(|h|tabs::inside(h.0,x,y)) }
     fn slot_at(&self,x:f32,y:f32)->Option<(usize,[f32;4],f32)> { self.bars.iter().find(|b|tabs::inside(b.1,x,y)).copied() }

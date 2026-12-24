@@ -60,7 +60,7 @@ pub(super) fn diff_host()->HWND {
 }
 
 pub(super) fn covered(hwnd:HWND)->bool {
-    hidden(hwnd) || !changes::zen() && center::over(hwnd) || changes::zen() && !changes::beside(hwnd) && unsafe { GetAncestor(hwnd,GA_ROOT)==diff_host() }
+    hidden(hwnd) || changes::zen() && !changes::beside(hwnd) && unsafe { GetAncestor(hwnd,GA_ROOT)==diff_host() }
 }
 
 /// 会话区现在是不是只放一栏。左右分窗时每个窗口各有一栏，不算。
@@ -164,7 +164,7 @@ pub(super) fn finish() {
     if !state.second.is_invalid() { unsafe { let _=DestroyWindow(state.second); } }
 }
 
-fn work_area(monitor:HMONITOR) -> Option<RECT> {
+pub(super) fn work_area(monitor:HMONITOR) -> Option<RECT> {
     let mut info=MONITORINFO { cbSize:size_of::<MONITORINFO>() as u32,..Default::default() };
     unsafe { GetMonitorInfoW(monitor,&mut info).as_bool().then_some(info.rcWork) }
 }
@@ -415,7 +415,7 @@ fn arrange() -> Result<()> {
 }
 
 pub(super) fn resize_pair() -> Result<()> {
-    if changes::zen() || center::is_open() { return arrange() }
+    if changes::zen() { return arrange() }
     let first=if single() { panes::side() } else { columns::at(0) };
     let Some(pair)=panes::visible() else { return Ok(()) };
     let mut origin=POINT::default();
@@ -428,7 +428,6 @@ fn layout_pair(offset:i32) -> Result<()> {
     let Some(pair)=panes::visible() else { return Ok(()) };
     if changes::zen() {
         let host=diff_host();
-        if host==hosts.main { center::place(RECT::default(),false)?; }
         let mut area=bounds(host)?;
         let joined=hosts.mode==Mode::Joined;
         // 会话停在左边，改动占其余地方，看着代码就能接着聊。
@@ -454,22 +453,6 @@ fn layout_pair(offset:i32) -> Result<()> {
             let x=if hosts.second_left { 0 } else { offset };
             return place(pair[i],x,main.right-x,main.bottom)
         }
-    }
-    if center::is_open() {
-        // 设置页占用主窗口的会话区，侧边栏和改动栏照常在两边。左右分窗时另一个窗口的会话不受影响。
-        let mut area=bounds(hosts.main)?;
-        if hosts.projects()==hosts.main { area.left=offset; }
-        area.right=changes::position(hosts.main,area)?;
-        center::place(area,true)?;
-        unsafe { let _=ShowWindow(splitter::bar(),SW_HIDE); }
-        for (i,pane) in pair.iter().enumerate() {
-            if hosts.pane(i)==hosts.main { unsafe { let _=ShowWindow(pane.hwnd,SW_HIDE); } continue }
-            let mut other=bounds(hosts.pane(i))?;
-            other.right=changes::position(hosts.pane(i),other)?;
-            let left=if hosts.projects()==hosts.pane(i) { offset } else { 0 };
-            place(*pane,left,other.right-left,other.bottom)?;
-        }
-        return Ok(())
     }
     // 左右是看到的位置，对应第几栏由 columns 决定。
     let [first,last]=[columns::at(0),columns::at(1)];
@@ -603,7 +586,7 @@ pub(super) fn focus(hwnd:HWND) {
 }
 
 pub(super) fn reveal_peer(child:HWND) {
-    if hidden(child) || center::over(child) || !panes::visible().is_some_and(|pair|pair.iter().any(|p|p.hwnd==child)) { return }
+    if hidden(child) || !panes::visible().is_some_and(|pair|pair.iter().any(|p|p.hwnd==child)) { return }
     unsafe {
         let frame=GetAncestor(child,GA_ROOT);
         if covered(child) { changes::reveal_chats(); }

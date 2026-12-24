@@ -42,6 +42,8 @@ pub(super) struct Skill {
     pub touched:Option<i64>,
     /// 另外还有几个同名的。
     pub twins:usize,
+    /// 别处指到这一份的目录链接。
+    pub shared:Vec<PathBuf>,
 }
 
 impl Skill {
@@ -154,7 +156,7 @@ impl Inventory {
         let body=tokens(&text);
         let about=if crate::language::is_en() { about } else { zh.unwrap_or(about) };
         let touched=path.parent().and_then(touched);
-        self.skills.push(Skill { name,about,link:linked(&text),path:Some(path),place,loads:Default::default(),intro,body,touched,twins:0 });
+        self.skills.push(Skill { name,about,link:linked(&text),path:Some(path),place,loads:Default::default(),intro,body,touched,twins:0,shared:vec![] });
         self.skills.len()-1
     }
 
@@ -204,8 +206,31 @@ impl Inventory {
         for s in &mut all.skills {
             for (load,reads) in s.loads.iter_mut().zip(all.places[s.place].readers) { if reads { *load=Load::Asking; } }
         }
+        all.fold_links();
         all.count_twins();
         all
+    }
+
+    /// 真实位置相同的并成一份：读得到链接的也算读得到正本，不当成同名的两份。技能本身是链接、上一层目录是链接都算。
+    fn fold_links(&mut self) {
+        let own=self.skills.iter().map(|s|s.folder().map(id)).collect::<Vec<_>>();
+        let real=self.skills.iter().map(|s|fs::canonicalize(s.folder()?).ok().map(|p|id(&p))).collect::<Vec<_>>();
+        let mut kept=HashMap::<&str,usize>::new();
+        for (i,at) in real.iter().enumerate() {
+            let Some(at)=at else { continue };
+            // 正本是路径上没有链接的那一份，都带链接就算先找到的。
+            if own[i]==real[i] { kept.insert(at,i); } else { kept.entry(at).or_insert(i); }
+        }
+        let mut gone=vec![false;self.skills.len()];
+        for i in 0..self.skills.len() {
+            let Some(&to)=real[i].as_deref().and_then(|at|kept.get(at)).filter(|&&to|to!=i) else { continue };
+            let loads=self.skills[i].loads;
+            for (load,more) in self.skills[to].loads.iter_mut().zip(loads) { if *load==Load::No { *load=more; } }
+            if own[i]!=own[to] && let Some(folder)=self.skills[i].folder().map(Path::to_owned) { self.skills[to].shared.push(folder); }
+            gone[i]=true;
+        }
+        let mut gone=gone.into_iter();
+        self.skills.retain(|_|!gone.next().unwrap());
     }
 
     fn count_twins(&mut self) {
@@ -226,7 +251,7 @@ impl Inventory {
 
     fn find(&self,path:&str)->Option<usize> {
         let key=id(Path::new(path));
-        self.skills.iter().position(|s|s.path.as_ref().is_some_and(|p|id(p)==key))
+        self.skills.iter().position(|s|s.path.as_ref().is_some_and(|p|id(p)==key) || s.shared.iter().any(|f|id(&f.join("SKILL.md"))==key))
     }
 
     fn codex(&mut self,j:&Json) {
@@ -256,7 +281,7 @@ impl Inventory {
                 self.skills.iter().position(|s|s.loads[CLAUDE]!=Load::No && (s.name==name || s.name==short))
             }).unwrap_or_else(||{
                 let place=self.place(tr("Claude 自带","Built into Claude").into(),None,std::array::from_fn(|i|i==CLAUDE),false);
-                self.skills.push(Skill { name:name.into(),about:String::new(),path:None,place,loads:Default::default(),intro:0,body:0,link:None,touched:None,twins:0 });
+                self.skills.push(Skill { name:name.into(),about:String::new(),path:None,place,loads:Default::default(),intro:0,body:0,link:None,touched:None,twins:0,shared:vec![] });
                 self.skills.len()-1
             });
             let s=&mut self.skills[i];
@@ -281,13 +306,13 @@ impl Inventory {
             found.sort();
             if let Some(&(_,_,i))=found.first() { self.skills[i].loads[GEMINI]=Load::Yes; continue }
             let place=self.place(tr("Gemini 自带","Built into Gemini").into(),None,std::array::from_fn(|i|i==GEMINI),false);
-            self.skills.push(Skill { name:name.clone(),about:about.lines().next().unwrap_or("").into(),path:None,place,loads:std::array::from_fn(|i|if i==GEMINI { Load::Yes } else { Load::No }),intro:tokens(name)+tokens(about),body:0,link:None,touched:None,twins:0 });
+            self.skills.push(Skill { name:name.clone(),about:about.lines().next().unwrap_or("").into(),path:None,place,loads:std::array::from_fn(|i|if i==GEMINI { Load::Yes } else { Load::No }),intro:tokens(name)+tokens(about),body:0,link:None,touched:None,twins:0,shared:vec![] });
         }
         self.settle(GEMINI);
     }
 
     /// 某家不回答时别一直转圈。
-    pub(super) fn give_up(&mut self,agent:usize) { for s in &mut self.skills { if s.loads[agent]==Load::Asking { s.loads[agent]=if self.places[s.place].readers[agent] { Load::Yes } else { Load::No }; } } }
+    pub(super) fn give_up(&mut self,agent:usize) { for s in &mut self.skills { if s.loads[agent]==Load::Asking { s.loads[agent]=if self.places[s.place].readers[agent] || !s.shared.is_empty() { Load::Yes } else { Load::No }; } } }
 }
 
 /// 用不了或打了折扣时，说明原因和在哪里改。
@@ -351,9 +376,33 @@ mod tests {
     }
 
     #[test]
+    fn a_link_to_another_copy_counts_as_that_copy() {
+        let root=std::env::temp_dir().join(format!("deckline-inventory-link-{}",std::process::id()));
+        let _=fs::remove_dir_all(&root);
+        let home=root.join("home");
+        write(&home,".claude/skills/review/SKILL.md",&skill("review","审查"));
+        write(&home,".agents/skills/build/SKILL.md",&skill("build","编译"));
+        super::super::share::share(&home,&home.join(".claude/skills/review"),&[Load::No,Load::Yes,Load::No]).unwrap();
+        let mut all=Inventory::scan(&root,&home,None);
+        assert_eq!(all.skills.iter().map(|s|s.name.as_str()).collect::<Vec<_>>(),["review","build"]);
+        assert_eq!((all.skills[0].loads,all.skills[0].twins,all.skills[0].shared.len()),([Load::Asking;3],0,1));
+        // Codex 报的是正本的位置，也有客户端报链接的位置，两种都认。
+        let path=|p:&str|crate::json::quote(&home.join(p).display().to_string());
+        for p in [".claude/skills/review/SKILL.md",".agents/skills/review/SKILL.md"] {
+            let codex=Json::parse(&format!(r#"{{"data":[{{"skills":[{{"name":"review","enabled":true,"path":{}}}]}}]}}"#,path(p))).unwrap();
+            all.apply(&home,&Reports { codex:Some(codex),..Default::default() });
+            assert_eq!((all.skills.len(),all.skills[0].loads[CODEX]),(2,Load::Yes),"{p}");
+        }
+        all.give_up(GEMINI);
+        assert_eq!(all.skills[0].loads[GEMINI],Load::Yes);
+        fs::remove_dir(home.join(".agents/skills/review")).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_silent_client_falls_back_to_the_folder_rules() {
         let mut all=Inventory { places:vec![Place { label:"共用".into(),path:None,readers:[true,false,true],team:false }],skills:vec![] };
-        all.skills.push(Skill { name:"x".into(),about:"".into(),path:None,place:0,loads:[Load::Asking,Load::No,Load::Asking],intro:0,body:0,link:None,touched:None,twins:0 });
+        all.skills.push(Skill { name:"x".into(),about:"".into(),path:None,place:0,loads:[Load::Asking,Load::No,Load::Asking],intro:0,body:0,link:None,touched:None,twins:0,shared:vec![] });
         all.give_up(CODEX);
         assert_eq!(all.skills[0].loads,[Load::Yes,Load::No,Load::Asking]);
         assert_eq!(tokens("中文 abcd"),2+1);

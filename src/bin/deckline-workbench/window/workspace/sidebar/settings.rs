@@ -15,9 +15,18 @@ pub(in crate::window::workspace) enum Setting {
     /// 窗口布局的第几项，和标题栏「窗口布局」同一份。
     Layout(usize),
     MainRight(bool),
+    /// 改动栏常开。
+    Review(bool),
     Lock(bool),
     Single(bool),
     ResetSizes,
+    /// 标题栏时钟按哪个时区走，空的是本地时间。
+    Zone(String),
+    MoreZones,
+    /// 新会话开在 CLI 还是聊天、单人还是团队、用哪档权限。
+    Cli(bool),
+    Flow(Option<Flow>),
+    Access(Permission),
     Steer(bool),
     Archive(u8),
     Remind(Reminders),
@@ -43,6 +52,9 @@ pub(in crate::window::workspace) fn saved()->Saved {
 
 /// 版本、两边的构建时间和是否一致，给「关于」用。
 pub(in crate::window::workspace) fn builds()->[String;3] { build_info(crate::bridge::online(),crate::bridge::caps()) }
+
+/// 改动栏要不要常开。
+pub(in crate::window::workspace) fn review()->bool { super::review() }
 
 fn large()->bool { SIZE.get().body>METRICS.body }
 
@@ -77,9 +89,15 @@ pub(in crate::window::workspace) fn set(setting:Setting)->String {
         }
         Setting::Layout(i)=>screens::choose(i),
         Setting::MainRight(right)=>columns::set_main_right(right),
+        Setting::Review(on)=>if on { super::save_review(true); changes::follow(); } else { changes::hide(); },
         Setting::Lock(on)=>if screens::dock::locked()!=on { screens::dock::toggle(); },
         Setting::Single(single)=>screens::set_single(single),
         Setting::ResetSizes=>{ splitter::reset(); screens::dock::reset(); return tr("各栏宽度已还原","Sizes reset").into() }
+        Setting::Zone(zone)=>{ set_clock_zone(zone); chrome::redraw(); }
+        Setting::MoreZones=>chrome::choose_zone(),
+        Setting::Cli(on)=>remember_face(on),
+        Setting::Flow(flow)=>remember_flow(flow),
+        Setting::Access(value)=>remember_permission(value),
         Setting::Steer(on)=>set_redirect(on),
         Setting::Archive(days)=>{
             access(|b|{ b.shelf.archive_days=days; b.save_later(); });
@@ -100,7 +118,7 @@ pub(in crate::window::workspace) fn set(setting:Setting)->String {
         }
         Setting::OpenWith=>if open_with::show().is_err() { return tr("无法打开应用设置","Could not open app settings").into() },
         Setting::AddRoot=>{
-            let Some(dir)=pick(screens::frame(),true) else { return String::new() };
+            let Some(dir)=pick(center::owner(),true) else { return String::new() };
             access(|b|if !b.shelf.roots.iter().any(|p|key(p)==key(&dir)) { b.shelf.roots.push(dir); b.save_later(); });
             refresh();
         }
@@ -108,13 +126,13 @@ pub(in crate::window::workspace) fn set(setting:Setting)->String {
         Setting::Rescan=>{ refresh(); return tr("正在重新找工作树","Looking for worktrees").into() }
         Setting::CopyPath=>{
             let Some(path)=access(|b|projects::real(&b.selected).to_owned()) else { return String::new() };
-            return if copy(screens::frame(),&path.display().to_string()).is_ok() { format!("{} {}",tr("已复制","Copied"),path.display()) } else { tr("复制失败，请重试","Copy failed. Try again.").into() }
+            return if copy(center::owner(),&path.display().to_string()).is_ok() { format!("{} {}",tr("已复制","Copied"),path.display()) } else { tr("复制失败，请重试","Copy failed. Try again.").into() }
         }
         Setting::Diagnostics=>{
             let recent=access(|b|b.feed.log.iter().find(|r|r.kind.priority()==1).map(|r|r.kind)).flatten();
             let available=[crate::claude_exe::find().is_some(),crate::codex::executable().is_some(),crate::gemini::acp::executable().is_some()];
             let text=diagnostic_summary(unsafe { GetDpiForWindow(screens::frame()) } as f32/96.,crate::bridge::online(),available,recent);
-            return if copy(screens::frame(),&text).is_ok() { tr("已复制，不含路径和对话内容","Copied, without paths or chat text") } else { tr("复制失败，请重试","Copy failed. Try again.") }.into()
+            return if copy(center::owner(),&text).is_ok() { tr("已复制，不含路径和对话内容","Copied, without paths or chat text") } else { tr("复制失败，请重试","Copy failed. Try again.") }.into()
         }
         Setting::Quit=>unsafe { let _=PostMessageW(Some(main_frame()),crate::bridge::QUIT,WPARAM(0),LPARAM(0)); },
     }

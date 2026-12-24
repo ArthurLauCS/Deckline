@@ -183,10 +183,6 @@ pub(super) fn skill_names()->Vec<String> {
     names
 }
 
-pub(super) fn edit_rules()->String {
-    match crate::kit::Piece::Rules.edit() { Ok(path)=>links::open_file(&path,None).into(),Err(e)=>format!("{} · {e}",tr("无法打开分工约定","Cannot open the team rules")) }
-}
-
 #[test]
 fn the_team_button_never_overlaps_its_neighbours() {
     for w in [300.,340.,360.,380.,420.,520.,640.,760.,900.,1100.,1600.] {

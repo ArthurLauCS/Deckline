@@ -34,7 +34,6 @@ pub(super) fn settle_on(side:usize) {
 
 /// 只放一栏时换成指定的一栏，返回有没有换。两栏都在时只记下用的是哪一栏。
 pub(super) fn show(side:usize,read:bool)->bool {
-    center::close();
     let old=turn_to(side);
     if let Some(desk)=current() { desk.side.set(Some(side)); }
     if old==side || !screens::single() { return false }
@@ -165,7 +164,6 @@ pub(super) fn display(next:usize,read:[bool;2]) -> Result<()> {
 }
 
 pub(super) fn open(dir:&Path,focus:Option<usize>) -> Result<()> {
-    center::close();
     let gfx=current().unwrap().apps[0].borrow().gfx.clone();
     let count=DESKS.with_borrow(Vec::len);
     let next=open_desk(dir,gfx)?;

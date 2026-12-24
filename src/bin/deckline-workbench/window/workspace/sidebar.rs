@@ -371,6 +371,15 @@ pub(super) fn install(frame:HWND) -> Result<()> {
 
 pub(in crate::window) fn quota_summary(agent:&str)->String { access(|b|b.usage.summary(agent)).unwrap_or_default() }
 
+/// 查额度时没找到这一家的登录。登录过期的不算，客户端自己会续。
+pub(super) fn signed_out(agent:usize)->bool { access(|b|b.usage.signed_out(agent)).unwrap_or(false) }
+
+/// 这台电脑上第一次打开工作台。
+pub(super) fn first_run()->bool {
+    // 当场存一份设置，什么都没改就关掉的，下次也不再算第一次。
+    access(|b|{ if b.shelf.first { b.save_later(); } b.shelf.first }).unwrap_or(false)
+}
+
 pub(in crate::window) fn refresh_usage() {
     access(|b|b.usage.refresh(b.hwnd));
     progress();
@@ -415,6 +424,17 @@ pub(super) fn review()->bool { access(|b|b.shelf.reserved.get("review").map_or(!
 
 pub(super) fn save_review(open:bool) {
     if review()!=open { access(|b|{ b.shelf.reserved.insert("review".into(),(open as u8).to_string()); b.save_later(); }); }
+}
+
+/// 设置窗口上次的左上角和宽高，按屏幕像素。
+pub(super) fn settings_place()->Option<[i32;4]> {
+    let text=access(|b|b.shelf.reserved.get("settings_place").cloned()).flatten()?;
+    let v=text.split(',').filter_map(|s|s.parse().ok()).collect::<Vec<i32>>();
+    <[i32;4]>::try_from(v).ok().filter(|v|v[2]>=200 && v[3]>=200)
+}
+
+pub(super) fn save_settings_place(at:[i32;4]) {
+    if settings_place()!=Some(at) { access(|b|{ b.shelf.reserved.insert("settings_place".into(),at.map(|n|n.to_string()).join(",")); b.save_later(); }); }
 }
 
 /// 没存过选择的都从一个窗口、一栏会话开始，以后按用户选的来。
@@ -1552,6 +1572,7 @@ fn side_event(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM) -> LRESULT {
                 access(|b|b.usage.receive());
                 SetTimer(Some(hwnd),COOLDOWN,15_000,None);
                 progress();
+                center::refreshed();
             }
             WM_TIMER if wp.0==COOLDOWN=>{
                 let _=KillTimer(Some(hwnd),COOLDOWN);

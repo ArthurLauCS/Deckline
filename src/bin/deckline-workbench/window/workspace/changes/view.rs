@@ -325,7 +325,7 @@ impl Panel {
             return self.gfx.present(&self.surface.swap)
         }
         self.column=self.column.min(self.max_column());
-        let source=if self.update { crate::language::tr("技能更新","Skill update") } else if self.source.is_some() { crate::language::tr("任务改动","Task diff") } else { crate::language::tr("工作区改动","Workspace") };
+        let source=if self.source.is_some() { crate::language::tr("任务改动","Task diff") } else { crate::language::tr("工作区改动","Workspace") };
         let (zen,wide)=(self.zen(),self.wide());
         let split=self.is_split();
         let left=self.code_x();

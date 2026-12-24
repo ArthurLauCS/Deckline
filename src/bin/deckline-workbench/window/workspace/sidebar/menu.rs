@@ -635,7 +635,7 @@ pub(in crate::window) fn team_menu(source:HWND)->Result<()> {
     rows[1].separator=true;
     let only=team_skills();
     let skills=crate::window::team::skill_names().into_iter().map(|n|{ let on=only.contains(&n); entry(n.clone(),TabCommand::TeamSkill(n,!on),on) }).collect::<Vec<_>>();
-    rows.push(entry(tr("编辑分工约定…","Edit team rules…").into(),TabCommand::TeamRules,false).split());
+    rows.push(entry(tr("改分工约定和流程…","Edit rules and flows…").into(),TabCommand::TeamRules,false).split());
     rows.push(Entry::page(tr("团队专用技能","Team-only skills"),skills));
     footer_menu(source,left,tr("工作模式","Mode"),rows,300.)
 }
@@ -1001,6 +1001,7 @@ fn menu_event(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
                         Selection::Source(source,key,turn)=>changes::select_source(source,key,turn,false),
                         Selection::Settings(action)=>run_action(action),
                         Selection::Tab(source,key,action)=>{
+                            let mut prompts=false;
                             with_app(source,|a|{
                                 if a.chat.key!=key || a.chat.loading || a.details.is_some() {
                                     a.info=crate::language::tr("会话已变化或正在加载，请稍后重试","Chat changed or loading. Try again.").into();
@@ -1017,7 +1018,7 @@ fn menu_event(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
                                         set_team_skill(&name,team);
                                         a.info=format!("{name} · {}",if team { crate::language::tr("仅团队","Team only") } else { crate::language::tr("全部会话","All chats") });
                                     }
-                                    TabCommand::TeamRules=>a.info=crate::window::team::edit_rules(),
+                                    TabCommand::TeamRules=>prompts=true,
                                     TabCommand::History=>{
                                         if a.chat.claude.is_some() || a.chat.gemini.is_some() {
                                             let codex=(0..=a.sessions.others.len()).find(|&i|a.slot(i).agent()=="Codex");
@@ -1033,6 +1034,7 @@ fn menu_event(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
                                 }
                                 a.show_header_info();
                             });
+                            if prompts { let _=center::open(center::Tab::Prompts); }
                             restore::changed();
                             notify();
                             let _=InvalidateRect(Some(source),None,false);
@@ -1045,6 +1047,7 @@ fn menu_event(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
                         Selection::Relay(action)=>action.apply(),
                         Selection::Zone(bar,key)=>{
                             set_clock_zone(key);
+                            chrome::redraw();
                             let _=InvalidateRect(Some(bar),None,false);
                         }
                         Selection::Text(source,key,action,text)=>apply_text(source,key,action,text),

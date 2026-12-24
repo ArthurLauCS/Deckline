@@ -873,6 +873,7 @@ pub fn run() -> Result<()> {
         windows::Win32::System::Ole::OleInitialize(None)?;
         let (frame,_)=build()?;
         SetTimer(Some(frame),IDLE,60000,None);
+        crate::kit::sync();
         sidebar::install(frame)?;
         health::watch(frame);
         let mut side=restore::start(frame);
@@ -897,6 +898,8 @@ pub fn run() -> Result<()> {
         if let Err(e)=screens::placement::reopen() { sidebar::error(&e.to_string()); }
         let _=SetFocus(Some(panes[side].draft));
         for p in panes { with_app(p.hwnd,App::cli_pending); }
+        // 第一次用：入门的团队技能直接放好，打开「开始使用」。
+        if sidebar::first_run() { let _=crate::kit::add_skills(); let _=center::open(center::Tab::Start); }
         let mut msg=MSG::default();
         // 单条消息出错只丢这一条，循环继续。
         while crate::fault::caught(||step(&mut msg)).unwrap_or_else(||{ revive::broken(); true }) {}

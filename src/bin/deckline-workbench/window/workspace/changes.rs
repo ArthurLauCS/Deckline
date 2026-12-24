@@ -52,7 +52,6 @@ struct Panel {
     dir:PathBuf,
     source:Option<u64>,
     /// 看的是一次技能更新，不是会话里的改动。
-    update:bool,
     mode:Display,
     split:bool,
     /// 放大看时停在旁边的会话。
@@ -82,8 +81,6 @@ struct Panel {
     collapsed:bool,
     /// 自动打开的，用户还没用过。窗口放不下时直接让位。
     loose:bool,
-    /// 在设置页里打开的。只有它能和那一页并排，原来的改动栏先让位，回到会话再露出来。
-    guest:bool,
     /// 是窗口太窄自己折起的，放得下就自己展开。用户点折起的不算。
     squeezed:bool,
     motion:motion::Motion,
@@ -215,7 +212,7 @@ pub(super) fn button(frame:HWND)->Option<(HWND,Button)> {
     let hwnd=if screens::mode()==screens::Mode::Chats { panes::visible()?[usize::from(screens::host(0)!=frame)].hwnd } else { panes::focus()?.0.hwnd };
     with_app(hwnd,|a|{
         let (c,diff)=(&a.chat,a.chat.has_diff());
-        (hwnd,Button { open:access(|m|m.mode==Display::Drawer && !m.collapsed && !m.yields() && screens::host(m.side)==frame)==Some(true),turn:a.prefers_turn(),unseen:diff && c.review_len()!=c.patch_seen,ready:a.git || !c.busy && diff })
+        (hwnd,Button { open:access(|m|m.mode==Display::Drawer && !m.collapsed && screens::host(m.side)==frame)==Some(true),turn:a.prefers_turn(),unseen:diff && c.review_len()!=c.patch_seen,ready:a.git || !c.busy && diff })
     })
 }
 
@@ -235,16 +232,15 @@ pub(in crate::window) fn repaint() { access(|m|unsafe { let _=InvalidateRect(Som
 
 /// 收起右侧改动栏，以后不再自动打开，直到再点「± 改动」。没加入草稿的评论留着。
 pub(super) fn hide() {
-    if !center::is_open() { sidebar::save_review(false); }
+    sidebar::save_review(false);
     let Some((parent,keep))=access(|m|(m.parent,!m.notes.is_empty() || !m.edit.text().trim().is_empty())) else { return };
     if keep { let _=present(Display::Hidden); } else { dismiss(); }
-    if center::take_focus() { return }
     if foreground(parent) { with_app(parent,|a|a.focus_input()); }
 }
 
 /// 改动栏常开时跟着正在看的会话走，不抢输入焦点。窗口放不下时不自动占地方。
 pub(super) fn follow() {
-    if screens::minimized() || center::is_open() { return }
+    if screens::minimized() { return }
     if zen() { keep_beside(); return }
     if !sidebar::review() { return }
     let Some((pane,_))=panes::focus() else { return };
@@ -357,15 +353,11 @@ fn back(drafted:bool) {
     // 改动栏常开而且放得下时留在右边，只把光标交回会话。
     if sidebar::review() && unsafe { GetClientRect(host,&mut area) }.is_ok() && fits(host,area.right) { let _=arrange(Display::Drawer,false); }
     else if keep { let _=present(Display::Hidden); } else { dismiss(); }
-    if center::take_focus() { return }
     if foreground(parent) {
         if drafted { screens::show_target(parent); }
         with_app(parent,|a|a.focus_input());
     }
 }
-
-/// 离开设置页：在那里打开的更新记录一起收起，原来的改动栏照旧。
-pub(super) fn leave_page() { if access(|m|m.guest && m.source.is_some())==Some(true) { dismiss(); } else { access(|m|m.guest=false); } }
 
 pub(super) fn reveal_chats() { if zen() { let _=present(Display::Hidden); } }
 
@@ -383,16 +375,9 @@ pub(super) fn from_layout()->Result<()> {
     Ok(())
 }
 
-/// 看一次技能更新改了什么。
-pub(super) fn open_update(parent:HWND,patch:Arc<str>)->Result<()> {
-    open(parent,Some(patch))?;
-    access(|m|{ m.update=true; unsafe { let _=InvalidateRect(Some(m.hwnd),None,false); } });
-    Ok(())
-}
-
 pub(in crate::window) fn open(parent:HWND,patch:Option<Arc<str>>)->Result<()> {
     open_view(parent,patch,false)?;
-    if !center::is_open() && access(|m|m.mode==Display::Drawer)==Some(true) { sidebar::save_review(true); }
+    if access(|m|m.mode==Display::Drawer)==Some(true) { sidebar::save_review(true); }
     Ok(())
 }
 
@@ -437,7 +422,7 @@ fn open_at(parent:HWND,patch:Option<Arc<str>>,force:bool,focus:bool)->Result<()>
     let host=screens::host(side);
     unsafe { GetClientRect(host,&mut area)?; }
     let mode=if force || !fits(host,area.right) { Display::Zen } else { Display::Drawer };
-    if access(|m|{ let same=m.key==key && m.parent==parent && m.source==source; m.guest|=same && center::is_open(); same })==Some(true) {
+    if access(|m|m.key==key && m.parent==parent && m.source==source)==Some(true) {
         arrange(mode,focus)?;
         if focus { mark_read(parent); }
         return Ok(())
@@ -461,7 +446,7 @@ fn open_at(parent:HWND,patch:Option<Arc<str>>,force:bool,focus:bool)->Result<()>
             if tx.send(reply).is_err() { return false }
             PostMessageW(Some(HWND(handle as _)),READY,WPARAM(0),LPARAM(0)).is_ok()
         }));
-        let mut panel=Panel { hwnd,parent,side,key,root:dir.clone(),dir,source,update:false,gfx,fonts,surface,edit,query,find_open:false,find_files:false,filtered:None,match_row:None,refreshing:false,size:(1,1),scale,preferred:HABIT.get().drawer,collapsed:false,loose:!focus,guest:center::is_open(),squeezed:false,drag:None,requests,replies,
+        let mut panel=Panel { hwnd,parent,side,key,root:dir.clone(),dir,source,gfx,fonts,surface,edit,query,find_open:false,find_files:false,filtered:None,match_row:None,refreshing:false,size:(1,1),scale,preferred:HABIT.get().drawer,collapsed:false,loose:!focus,squeezed:false,drag:None,requests,replies,
             mode:Display::Hidden,split:!saved.unified,docked:None,starts:vec![],shape:(false,0),digits:3,file_width:HABIT.get().tree,pairs:vec![],counterparts:vec![],lane:Lane::Both,
             tree:Vec::new(),closed:saved.closed,flat:saved.flat,counts:vec![],states:vec![],confirm_after_read:false,
             reviews,patch:original,positions:saved.positions,editing:None,jump:None,
@@ -569,7 +554,7 @@ fn fits(host:HWND,total:i32)->bool {
 
 pub(super) fn width(host:HWND,total:i32)->i32 {
     access(|m|{
-        if m.mode!=Display::Drawer || screens::host(m.side)!=host || m.yields() { return 0 }
+        if m.mode!=Display::Drawer || screens::host(m.side)!=host { return 0 }
         let dpi=unsafe { GetDpiForWindow(host) }.max(1) as f32/96.;
         if total>0 && !fits(host,total) {
             m.squeezed|=!m.collapsed;
@@ -586,7 +571,6 @@ pub(super) fn width(host:HWND,total:i32)->i32 {
 pub(super) fn position(host:HWND,area:RECT)->Result<i32> {
     let Some((hwnd,side))=window() else { return Ok(area.right) };
     if area.right<=0 || area.bottom<=0 { return Ok(area.right) }
-    if access(|m|m.yields() && screens::host(m.side)==host)==Some(true) { unsafe { let _=ShowWindow(hwnd,SW_HIDE); } return Ok(area.right) }
     let w=if zen() && host==screens::diff_host() { area.right-area.left } else if screens::host(side)==host { width(host,area.right) } else { 0 };
     if w<=0 { return Ok(area.right) }
     let x=area.right-w;
@@ -600,8 +584,6 @@ pub(super) fn position(host:HWND,area:RECT)->Result<i32> {
 }
 
 impl Panel {
-    fn yields(&self)->bool { !self.guest && self.mode==Display::Drawer && center::over(self.parent) }
-
     /// 同一目录的另一条会话：文件和改动不用重读，只换成那条会话的评论和上次看到的位置。
     fn rebind(&mut self,parent:HWND,side:usize,key:u64,reviews:Reviews) {
         self.park_edit();
@@ -852,7 +834,7 @@ fn panel_event(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
                             select_source(parent,key,turn,zen);
                         }
                     }
-                    Some(view::Action::Close)=>{ if !center::is_open() { sidebar::save_review(false); } dismiss(); center::take_focus(); }
+                    Some(view::Action::Close)=>{ sidebar::save_review(false); dismiss(); }
                     Some(view::Action::Toggle)=>{
                         if present(if zen() {Display::Drawer} else {Display::Zen}).is_err() { sidebar::error(crate::language::tr("无法切换改动视图","Cannot switch diff view")); }
                     }

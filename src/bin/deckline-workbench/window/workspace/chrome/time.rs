@@ -91,6 +91,21 @@ fn tip_at(t:i64,key:&str)->[String;2] {
     [format!("{name} · {place}"),format!("{date} {short} · {shift}")]
 }
 
+/// 常用时区的系统名和叫法。
+fn common_zones()->Vec<(&'static str,&'static str)> {
+    use crate::language::tr;
+    vec![("China Standard Time",tr("北京","Beijing")),("Pacific Standard Time",tr("洛杉矶","Los Angeles")),("Eastern Standard Time",tr("纽约","New York")),("GMT Standard Time",tr("伦敦","London")),("Tokyo Standard Time",tr("东京","Tokyo")),("UTC","UTC")]
+}
+
+/// 设置里的常用时区：叫法、系统名和是不是正在用。用的不在常用里时，另给出它的名字。
+pub(super) fn picks()->(Vec<(String,String,bool)>,Option<String>) {
+    let now=sidebar::clock_zone();
+    let mut list=vec![(crate::language::tr("本地时间","Local time").to_owned(),String::new(),now.is_empty())];
+    list.extend(common_zones().into_iter().map(|(key,label)|(label.to_owned(),key.to_owned(),now==key)));
+    let more=(!list.iter().any(|z|z.2)).then(||zones().iter().find(|z|z.0==now).map_or(now.clone(),|z|string(&z.1.StandardName)));
+    (list,more)
+}
+
 /// 时区菜单的常用行与全部时区。标题含 UTC 偏移和该时区此刻的时间。
 fn rows_at(t:i64,selected:&str)->(Vec<sidebar::menu::ZoneRow>,Vec<sidebar::menu::ZoneRow>) {
     use crate::language::tr;
@@ -102,7 +117,7 @@ fn rows_at(t:i64,selected:&str)->(Vec<sidebar::menu::ZoneRow>,Vec<sidebar::menu:
         format!("{label} · {shift} · {time}")
     };
     let mut common=vec![ZoneRow { title:line(tr("本地时间","Local time"),&local_zone()),key:String::new(),checked:selected.is_empty() }];
-    for (key,label) in [("China Standard Time",tr("北京","Beijing")),("Pacific Standard Time",tr("洛杉矶","Los Angeles")),("Eastern Standard Time",tr("纽约","New York")),("GMT Standard Time",tr("伦敦","London")),("Tokyo Standard Time",tr("东京","Tokyo")),("UTC","UTC")] {
+    for (key,label) in common_zones() {
         if let Some((_,z))=items.iter().find(|v|v.0==key) { common.push(ZoneRow { title:line(label,z),key:key.into(),checked:key==selected }); }
     }
     let mut all:Vec<_>=items.iter().map(|(name,z)|(offset(t,z).unwrap_or_default(),name,z)).collect();
@@ -112,6 +127,14 @@ fn rows_at(t:i64,selected:&str)->(Vec<sidebar::menu::ZoneRow>,Vec<sidebar::menu:
         key:name.clone(),checked:*name==selected,
     }).collect();
     (common,all)
+}
+
+/// 在鼠标的位置打开时区菜单，给设置窗口用。
+pub(super) fn choose_here(hwnd:HWND) {
+    let (common,all)=rows_at(clock::now(),&sidebar::clock_zone());
+    let mut at=POINT::default();
+    unsafe { let _=GetCursorPos(&mut at); let _=ScreenToClient(hwnd,&mut at); }
+    let _=sidebar::menu::zone_menu(hwnd,common,all,at);
 }
 
 pub(super) fn choose(bar:HWND) {
