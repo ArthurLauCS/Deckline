@@ -294,7 +294,7 @@ fn click_row(index:usize) {
 
 #[test]
 fn chats_list_only_real_conversations_and_follow_the_worktree_scope() {
-    // 阶段 1 规则 1–2：默认只列当前工作树里已发生实际对话的主会话；草稿和空白页签不列；可切到本项目全部工作树与全部项目。
+    // 默认只列当前工作树里已发生实际对话的主会话；草稿和空白页签不列；可切到本项目全部工作树与全部项目。
     let (_window,[left,right])=setup();
     let root=current().unwrap().dir.clone();
     let other=root.join("src");
@@ -306,7 +306,7 @@ fn chats_list_only_real_conversations_and_follow_the_worktree_scope() {
         a.draft.replace("本地预览也不能显示");
     });
     right.inspect(|a|{
-        // 规则 2：有对话的临时会话只在打开期间留在标签栏，不进长期的主会话列表。
+        // 有对话的临时会话只在打开期间留在标签栏，不进长期的主会话列表。
         assert!(a.new_claude());
         a.reader.begin("临时问题","Claude");
         a.chat.subject="临时答复".into();
@@ -327,7 +327,7 @@ fn chats_list_only_real_conversations_and_follow_the_worktree_scope() {
         assert_eq!(rows.len(),1,"默认只看当前工作树");
         assert_eq!(rows[0].kind,Change::Unread);
         b.draw().unwrap();
-        // #15：宽窄栏顶部都有范围按钮，直接点一下依次切换；窄栏只把归档收进「⋯」筛选菜单。
+        // 宽窄栏顶部都有范围按钮，直接点一下依次切换；窄栏只把归档收进「⋯」筛选菜单。
         let bar=b.chat_bar();
         let &(l,w,_)=bar.buttons.iter().find(|v|matches!(v.2,library::ChatButton::Scope|library::ChatButton::ScopeShort)).expect("顶部一键切换范围");
         assert!(b.click(l+w/2.,b.tree_y()-18.).is_none());
@@ -522,7 +522,7 @@ fn chats_group_requests_per_session_and_route_to_first_pending_item() {
     run_action(Action::Page(Tab::Chats));
     access(|b|{
         let rows=b.chats();
-        // 阶段 1 规则 2：只有草稿、还没发过消息的页签不进会话列表。
+        // 只有草稿、还没发过消息的页签不进会话列表。
         assert_eq!(rows.len(),1);
         assert_eq!(rows[0].target.request,Some(first));
         assert_eq!(b.items(false).len(),2);
@@ -1143,7 +1143,7 @@ fn restored_collaboration_filters_by_task_and_keeps_the_original_worker() {
         let found=b.chats();
         assert_eq!(found.len(),2);
         assert_eq!(found[0].target,owner);
-        // 阶段 1 规则 3：协作会话只挂在所属主会话下，不单独成行。
+        // 协作会话只挂在所属主会话下，不单独成行。
         assert!(found[1].detail.starts_with("↳"));
         b.feed.search.clear();
         assert!(b.chats().iter().all(|r|r.target!=found[1].target));

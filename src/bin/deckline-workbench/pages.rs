@@ -26,9 +26,9 @@ impl Page {
 pub struct Pages {
     packed: Vec<Option<Page>>,
     hot: Option<(usize,String)>,
-    /// 已封存后又被并入派单折叠块的续行（只含前导空白与半截指令名），读取时当作空行。
+    /// 已封存后又被并入派单折叠块的续行，读取时当作空行。
     cleared: std::collections::HashSet<usize>,
-    /// 07：已封存后又被改写的轮次标记（交接结果），读取时以新文字为准。
+    /// 已封存后又被改写的轮次标记，读取时以新文字为准。
     rewritten: std::collections::HashMap<usize,String>,
 }
 

@@ -1,0 +1,126 @@
+//! 设置页上每一项的当前值，以及点了以后真正做的事。
+use super::*;
+use crate::language::tr;
+
+/// 设置页能改的每一项，带着要改成的值。
+#[derive(Clone,Debug,PartialEq)]
+pub(in crate::window::workspace) enum Setting {
+    Theme(Theme),
+    /// 主题跟着系统的深浅色走。
+    System,
+    Large(bool),
+    Prose(bool),
+    Motion(bool),
+    English(bool),
+    /// 窗口布局的第几项，和标题栏「窗口布局」同一份。
+    Layout(usize),
+    MainRight(bool),
+    Lock(bool),
+    Single(bool),
+    ResetSizes,
+    Steer(bool),
+    Archive(u8),
+    Remind(Reminders),
+    Sound(bool),
+    Editor(Editor),
+    OpenWith,
+    AddRoot,
+    Forget(PathBuf),
+    Rescan,
+    CopyPath,
+    Diagnostics,
+    Quit,
+}
+
+/// 侧边栏存着的那几项现在是什么。
+#[derive(Default)]
+pub(in crate::window::workspace) struct Saved { pub system:bool,pub still:bool,pub redirect:bool,pub archive:u8,pub reminders:Reminders,pub silent:bool,pub editor:Editor,pub roots:Vec<PathBuf> }
+
+pub(in crate::window::workspace) fn saved()->Saved {
+    let system=follows_system();
+    access(|b|Saved { system,still:b.shelf.still,redirect:b.shelf.redirect,archive:b.shelf.archive_days,reminders:b.shelf.reminders,silent:b.shelf.silent,editor:b.shelf.editor,roots:b.shelf.roots.clone() }).unwrap_or_default()
+}
+
+/// 版本、两边的构建时间和是否一致，给「关于」用。
+pub(in crate::window::workspace) fn builds()->[String;3] { build_info(crate::bridge::online(),crate::bridge::caps()) }
+
+fn large()->bool { SIZE.get().body>METRICS.body }
+
+/// 改一项设置，返回要在设置页上说的话，没什么可说就是空的。
+pub(in crate::window::workspace) fn set(setting:Setting)->String {
+    let unchanged=||tr("无法更新显示设置","Cannot update display settings").to_owned();
+    let keep=|key:&str,value:&str|{ access(|b|{ b.shelf.reserved.insert(key.into(),value.into()); b.save_later(); }); };
+    match setting {
+        Setting::Theme(theme)=>if appearance(theme,large(),true).is_err() { return unchanged() },
+        Setting::System=>{ keep("theme","system"); sync_theme(); }
+        Setting::Large(on)=>{
+            if appearance(PAL.theme(),on,false).is_err() { return unchanged() }
+            keep("font_size",if on { "large" } else { "standard" });
+        }
+        Setting::Prose(on)=>{
+            let previous=crate::style::PROSE.replace(on);
+            if appearance(PAL.theme(),large(),false).is_err() { crate::style::PROSE.set(previous); return unchanged() }
+            keep("reading_font",if on { "prose" } else { "mono" });
+            refresh_panes();
+        }
+        Setting::Motion(on)=>if saved().still==on { toggle_motion(); },
+        Setting::English(en)=>{
+            crate::language::set(en);
+            crate::bridge::control(crate::wire::Action::Language(en));
+            let _=appearance(PAL.theme(),large(),false);
+            access(|b|{ b.shelf.english=en; b.save_later(); });
+            refresh_panes();
+            for h in [screens::frame(),screens::diff_host()] {
+                chrome::resize(h);
+                unsafe { let _=RedrawWindow(Some(h),None,None,RDW_INVALIDATE|RDW_FRAME|RDW_ALLCHILDREN); }
+            }
+        }
+        Setting::Layout(i)=>screens::choose(i),
+        Setting::MainRight(right)=>columns::set_main_right(right),
+        Setting::Lock(on)=>if screens::dock::locked()!=on { screens::dock::toggle(); },
+        Setting::Single(single)=>screens::set_single(single),
+        Setting::ResetSizes=>{ splitter::reset(); screens::dock::reset(); return tr("各栏宽度已还原","Sizes reset").into() }
+        Setting::Steer(on)=>set_redirect(on),
+        Setting::Archive(days)=>{
+            access(|b|{ b.shelf.archive_days=days; b.save_later(); });
+            let n=auto_archive();
+            redraw();
+            if n>0 { return tr("已归档 {} 条会话","{} chats archived").replace("{}",&n.to_string()) }
+        }
+        Setting::Remind(mode)=>monitor::reminder(mode),
+        Setting::Sound(on)=>if saved().silent==on { monitor::sound(); },
+        Setting::Editor(editor)=>{
+            let kept=access(|b|{
+                let old=std::mem::replace(&mut b.shelf.editor,editor);
+                let done=b.shelf.save().is_ok();
+                if !done { b.shelf.editor=old; }
+                done
+            });
+            if kept!=Some(true) { return tr("无法保存默认编辑器","Could not save default editor").into() }
+        }
+        Setting::OpenWith=>if open_with::show().is_err() { return tr("无法打开应用设置","Could not open app settings").into() },
+        Setting::AddRoot=>{
+            let Some(dir)=pick(screens::frame(),true) else { return String::new() };
+            access(|b|if !b.shelf.roots.iter().any(|p|key(p)==key(&dir)) { b.shelf.roots.push(dir); b.save_later(); });
+            refresh();
+        }
+        Setting::Forget(dir)=>{ access(|b|{ b.shelf.roots.retain(|p|key(p)!=key(&dir)); b.save_later(); b.refresh(); }); }
+        Setting::Rescan=>{ refresh(); return tr("正在重新找工作树","Looking for worktrees").into() }
+        Setting::CopyPath=>{
+            let Some(path)=access(|b|projects::real(&b.selected).to_owned()) else { return String::new() };
+            return if copy(screens::frame(),&path.display().to_string()).is_ok() { format!("{} {}",tr("已复制","Copied"),path.display()) } else { tr("复制失败，请重试","Copy failed. Try again.").into() }
+        }
+        Setting::Diagnostics=>{
+            let recent=access(|b|b.feed.log.iter().find(|r|r.kind.priority()==1).map(|r|r.kind)).flatten();
+            let available=[crate::claude_exe::find().is_some(),crate::codex::executable().is_some(),crate::gemini::acp::executable().is_some()];
+            let text=diagnostic_summary(unsafe { GetDpiForWindow(screens::frame()) } as f32/96.,crate::bridge::online(),available,recent);
+            return if copy(screens::frame(),&text).is_ok() { tr("已复制，不含路径和对话内容","Copied, without paths or chat text") } else { tr("复制失败，请重试","Copy failed. Try again.") }.into()
+        }
+        Setting::Quit=>unsafe { let _=PostMessageW(Some(main_frame()),crate::bridge::QUIT,WPARAM(0),LPARAM(0)); },
+    }
+    redraw();
+    String::new()
+}
+
+#[cfg(test)]
+pub(in crate::window::workspace) fn add_root(dir:PathBuf) { access(|b|b.shelf.roots.push(dir)); }

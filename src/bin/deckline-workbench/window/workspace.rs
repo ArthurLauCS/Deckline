@@ -73,7 +73,7 @@ pub(super) fn foreground(hwnd:HWND) -> bool {
         !screens::minimized() && !unsafe { IsIconic(GetAncestor(hwnd,GA_ROOT)).as_bool() }
 }
 
-/// 阶段 1 规则 6：窗格属于当前视图（它的当前页签正在显示）。最小化不算离开，自动归档不收这一页。
+/// 窗格属于当前视图。最小化不算离开，自动归档不收这一页。
 pub(super) fn displayed(hwnd:HWND) -> bool {
     panes::visible().is_none_or(|pair|pair.iter().any(|p|p.hwnd==hwnd))
 }
@@ -84,7 +84,7 @@ thread_local! {
     pub(super) static FRONT:Cell<Option<bool>>=const { Cell::new(None) };
 }
 
-/// 规则 22：窗格在当前视图、未最小化，而且所在顶层窗口真的是系统前台窗口（切到其他应用即为否）。
+/// 窗格在当前视图、未最小化，而且所在顶层窗口真的是系统前台窗口。
 pub(super) fn shown(hwnd:HWND) -> bool {
     #[cfg(test)]
     if let Some(front)=FRONT.get() { return front && foreground(hwnd) }
@@ -140,9 +140,9 @@ pub(super) fn settle_soon() {
 const SETTLED:u32=WM_APP+53;
 thread_local! { static SETTLING:Cell<bool>=const { Cell::new(false) }; }
 
-/// 阶段 1 规则 6：按设置的期限，对所有项目、所有主会话（已打开的页签与已关闭留在列表里的）统一自动归档。
+/// 按设置的期限，对所有项目、所有主会话统一自动归档。
 /// 运行中、待审批、有未发草稿或已置顶的不收。返回本次归档条数。
-/// 阶段 1 规则 5：删除会话后，各栏撤销关闭记录与内存副本里的同一会话一并清掉，快捷键与撤销都不会再找回。
+/// 删除会话后，各栏撤销关闭记录与内存副本里的同一会话一并清掉，快捷键与撤销都不会再找回。
 /// 正在调用的那一栏已借出，由调用方自己清。
 pub(super) fn forget_recent(space:&Path,agent:&str,id:&str) {
     DESKS.with_borrow(|ds|for d in ds {
@@ -152,7 +152,7 @@ pub(super) fn forget_recent(space:&Path,agent:&str,id:&str) {
     });
 }
 
-/// 阶段 1 规则 5：同一会话有了更新的关闭结果，其他栏内存里的旧撤销副本作废（正在操作的这一栏由调用方自己处理）。
+/// 同一会话有了更新的关闭结果，其他栏内存里的旧撤销副本作废。
 pub(super) fn forget_copies(space:&Path,agent:&str,id:&str,listed:bool) {
     DESKS.with_borrow(|ds|for d in ds {
         for cell in &d.apps {
@@ -179,7 +179,7 @@ pub(super) fn auto_archive()->usize {
 }
 pub(super) fn notify() { restore::changed(); progress(); }
 
-/// 规则 6：不属于任何一组窗口（示例窗）时视为单栏；否则只有「左右对话分屏」时每栏独占窗口。
+/// 不属于任何一组窗口时视为单栏；否则只有「左右对话分屏」时每栏独占窗口。
 pub(super) fn single_column(hwnd:HWND)->bool { owner(hwnd).is_none() || !splitter::paired() }
 
 fn owner(hwnd:HWND) -> Option<(Rc<Desk>,usize)> {
@@ -626,6 +626,12 @@ fn frame_event(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM) -> LRESULT {
                 return LRESULT(0)
             }
             WM_QUERYENDSESSION=>{ if !cfg!(test) { let _=restore::save(); } return LRESULT(1) }
+            // 注销、关机或安装包升级，上面已经存好，直接退出。
+            WM_ENDSESSION if wp.0!=0=>{
+                crate::bridge::leaving();
+                let _=DestroyWindow(hwnd);
+                return LRESULT(0)
+            }
             WM_DESTROY => { screens::finish(); PostQuitMessage(0); }
             WM_TIMER if wp.0==IDLE=>{ sleep_background(Instant::now()); auto_archive(); }
             updates::RELEASE=>release_clients(wp.0==1),
@@ -810,6 +816,10 @@ fn step(msg:&mut MSG)->bool {
         }
         let ctrl=GetKeyState(VK_CONTROL.0 as i32)<0;
         let shift=GetKeyState(VK_SHIFT.0 as i32)<0;
+        if msg.message==WM_KEYDOWN && ctrl && !shift && msg.wParam.0==VK_OEM_COMMA.0 as usize {
+            if msg.lParam.0&(1<<30)==0 { center::toggle(); }
+            return true
+        }
         // CLI 在前面时按键归它。弹出的菜单、Alt+↓、Ctrl+1/2 和 Ctrl+Shift 加字母除外，后几组 CLI 本来就收不到或分不清。
         if matches!(msg.message,WM_KEYDOWN|WM_SYSKEYDOWN|WM_CHAR) && panes.iter().any(|p|p.hwnd==msg.hwnd)
             && !(msg.message==WM_KEYDOWN && ctrl && match msg.wParam.0 { 0x31|0x32=>!shift,0x43|0x56=>false,0x41..=0x5a=>shift,_=>false })

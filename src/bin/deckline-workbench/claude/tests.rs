@@ -428,8 +428,8 @@ fn user_defaults_only_take_safe_model_and_known_effort() {
     assert_eq!(pick(r#"{"model":"opus x"}"#).model,"");
 }
 
-// 规则 13：本机 Claude Code 2.1.347 实测——stream-json 运行中写入的用户消息不会中断当前回合：
-// 工具调用之间写入的并进本回合（只有一个 result），纯文字生成中写入的排在本回合之后（先后两个 result）。
+// 本机 Claude Code 2.1.347 实测——stream-json 运行中写入的用户消息不会中断当前回合：
+// 工具调用之间写入的并进本回合，纯文字生成中写入的排在本回合之后。
 // 开启 --replay-user-messages 后按编号回显，据此确认接收；两种情况都在同一个界面回合里收尾。
 #[test]
 fn running_steers_are_confirmed_by_their_echo_and_never_end_the_turn_early() {
@@ -466,7 +466,7 @@ fn running_steers_are_confirmed_by_their_echo_and_never_end_the_turn_early() {
     assert!(matches!(rx.try_iter().last(),Some(Event::Stopped)));
 }
 
-// 规则 15：顺便问用的 Claude 临时通道零工具、不持久化、没有派单管道；启动回执里出现任何工具或 MCP 都断开。
+// 顺便问用的 Claude 临时通道零工具、不持久化、没有派单管道；启动回执里出现任何工具或 MCP 都断开。
 #[test]
 fn btw_temporary_channel_is_tool_free_and_has_no_dispatch_pipe() {
     let mut cmd=command("claude.exe".into(),None,&Settings::default()).unwrap();
@@ -485,7 +485,7 @@ fn btw_temporary_channel_is_tool_free_and_has_no_dispatch_pipe() {
     assert!(Turn::default().line(&Json::parse(r#"{"type":"system","subtype":"init","session_id":"s","mcp_servers":[]}"#).unwrap(),&tx).is_err(),"缺 tools");
 }
 
-// 规则 17：临时零工具通道在写入第一问之前，先用控制请求和零费用的本地探针拿到明确的证据：
+// 临时零工具通道在写入第一问之前，先用控制请求和零费用的本地探针拿到明确的证据：
 // MCP 状态为空、上下文用量里没有工具，且启动回执里 `tools`、`mcp_servers` 都是明确存在的空数组。确认不了就不发出问题。
 #[test]
 fn temporary_channel_confirms_no_tools_and_no_mcp_before_the_first_question() {

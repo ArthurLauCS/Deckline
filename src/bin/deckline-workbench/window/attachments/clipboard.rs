@@ -123,7 +123,7 @@ pub(in crate::window) fn choose_files(hwnd:HWND,skill:bool) -> Option<Vec<PathBu
     let mut data=vec![0u16;65536];
     let mut dialog=OPENFILENAMEW {
         lStructSize:size_of::<OPENFILENAMEW>() as u32,hwndOwner:hwnd,lpstrFile:PWSTR(data.as_mut_ptr()),nMaxFile:data.len() as u32,
-        lpstrTitle:if crate::language::is_en() { w!("Add images or text files · Send file contents") } else { w!("添加图片或文本文件 · 发送文件内容") },
+        lpstrTitle:if crate::language::is_en() { w!("Add images or text files") } else { w!("添加图片或文本文件") },
         lpstrFilter:if crate::language::is_en() { w!("Images and text files\0*.*\0Images\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp\0\0") } else { w!("图片和文本文件\0*.*\0图片\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp\0\0") },
         Flags:OFN_ALLOWMULTISELECT|OFN_FILEMUSTEXIST|OFN_NOCHANGEDIR|OFN_DONTADDTORECENT|OFN_EXPLORER,
         ..Default::default()
@@ -131,7 +131,7 @@ pub(in crate::window) fn choose_files(hwnd:HWND,skill:bool) -> Option<Vec<PathBu
     let folder=std::env::var_os("USERPROFILE").map(PathBuf::from).map(|p|p.join(".claude/skills"))
         .filter(|p|p.is_dir()).map(|p|windows::core::HSTRING::from(p.as_os_str()));
     if skill {
-        dialog.lpstrTitle=if crate::language::is_en() { w!("Add only this SKILL.md to the current draft") } else { w!("选择技能 · 仅将这份 SKILL.md 的正文加入当前草稿") };
+        dialog.lpstrTitle=if crate::language::is_en() { w!("Choose a skill") } else { w!("选择技能") };
         dialog.lpstrFilter=if crate::language::is_en() { w!("Skill instructions\0SKILL.md\0\0") } else { w!("技能说明\0SKILL.md\0\0") };
         dialog.Flags=OFN_FILEMUSTEXIST|OFN_NOCHANGEDIR|OFN_DONTADDTORECENT|OFN_EXPLORER;
         if let Some(dir)=&folder { dialog.lpstrInitialDir=windows::core::PCWSTR(dir.as_ptr()); }

@@ -62,7 +62,7 @@ impl App {
             self.show_header_info();
             return false
         }
-        // 阶段 1 规则 8：首轮显式带上底栏显示的同一份模型与具体档位，显示与实发一致。
+        // 首轮显式带上底栏显示的同一份模型与具体档位，显示与实发一致。
         let first=self.first_turn().then(||self.first_settings().ok()).flatten();
         let c=&self.chat;
         let start=Start {
@@ -71,6 +71,7 @@ impl App {
             settings:first.clone().or_else(||c.meter.next.clone()).or_else(||c.claude.as_ref().map(|s|s.settings.clone()).filter(|s|!s.model.is_empty())),
             archive:c.gemini.as_ref().map_or_else(String::new,|g|g.save_with_budget(&mut [12*1024*1024;2])),
             title:c.guard_title.clone(),pane:self.hwnd.0 as u64,prompt,summary:summary.into(),dispatch:!c.relay.live(),previous:c.relay.order_tag(c.key).map_or_else(||self.previous_order(),|tag|format!("order/{tag}")),
+            files:c.relay.files(c.key),
         };
         let c=&mut self.chat;
         let base=if c.active { self.reader.history.questions.len() } else { c.parked.history.questions.len() };
@@ -126,6 +127,7 @@ impl App {
                     c.remote.reset=true;
                     c.remote.deadlines.clear();
                     c.last_reply=Some(String::new());
+                    c.earlier.clear();
                     c.tasks.replay();
                     c.patch=Default::default();
                     c.patch_large=false;
@@ -209,6 +211,8 @@ impl App {
                         if reader.history.questions.is_empty() && c.access==Permission::Review { *reader=Reader::new(History::review()); }
                         if reader.history.questions.is_empty() && c.access==Permission::Full { *reader=Reader::new(History::full()); }
                     }
+                    let said=workspace::relay::written(c,false);
+                    c.relay.keep_partial(c.key,c.turn,"后台断开，没有收到结束确认",said);
                     c.relay.interrupted();
                     self.missing_turn();
                     workspace::restore::changed();

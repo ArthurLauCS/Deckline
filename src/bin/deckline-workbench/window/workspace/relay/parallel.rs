@@ -55,7 +55,7 @@ impl Job {
         self.parallel.as_ref()?.get(i)
     }
 
-    /// 第 i 位并行成员的回复已经合并或被选中（已选择），排进了发给发起人的汇总，但不一定已实际发出。
+    /// 第 i 位并行成员的回复已经合并或被选中，排进了发给发起人的汇总，但不一定已实际发出。
     pub(super) fn collected(&self,i:usize)->bool {
         let label=source_label(self.people[i],i-1);
         self.answers.iter().any(|(seat,_)|*seat==label)
@@ -64,14 +64,14 @@ impl Job {
     /// 第 i 位并行成员的回复已实际发到发起会话。只在汇总真正发出后登记，暂停、取消或发送失败都不算。
     pub(super) fn handed(&self,i:usize)->bool {
         if i==0 || self.parallel.is_none() { return false }
-        // 07：任务自己的交接名单是唯一事实，从已有会话发起、没有协作记录时也一样。
+        // 任务自己的交接名单是唯一事实，从已有会话发起、没有协作记录时也一样。
         if let Some(list)=&self.handed { return list.contains(&(i-1)) }
-        // 旧现场没有交接名单时，只在发起会话已确认接收汇总后推断；仅入队（待接收）不算。
+        // 旧现场没有交接名单时，只在发起会话已确认接收汇总后推断；仅入队不算。
         if let Some(list)=self.entry.as_ref().and_then(|e|e.borrow().handed.clone()) { return list.contains(&(i-1)) }
         self.collected(i) && (self.step==Step::Report && self.state==State::Received || self.state==State::Ended && self.delivered)
     }
 
-    /// 汇总已被发起会话的模型真正接收（收到本轮 Running，或本轮已正常回复）：把已选择的分支登记为已交接，
+    /// 汇总已被发起会话的模型真正接收：把已选择的分支登记为已交接，
     /// 并排队把成员正文改成「已交接」。本地入队、Host 拒收、暂停、取消和发送失败都不会走到这里。
     pub(super) fn hand_over(&mut self) {
         if self.parallel.is_none() || self.step!=Step::Report || !(self.state==State::Received || self.delivered) { return }
@@ -301,7 +301,7 @@ pub(super) fn drive(job:&Shared,now:Instant) {
                 _=>continue,
             }
         };
-        // 规则 12：手动并行先跑发起轮时排给「后续执行人」的补充，随被选定的那位成员自己的任务发出（不走串行附加）。
+        // 手动并行先跑发起轮时排给「后续执行人」的补充，随被选定的那位成员自己的任务发出。
         let held=job.borrow_mut().prepare_branch(index-1);
         if let Some(d)=&job.borrow().debate { d.speaker.set(index-1); }
         let result=send_step(job,addr);

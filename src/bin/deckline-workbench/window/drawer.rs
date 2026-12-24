@@ -1,4 +1,4 @@
-//! 窗内右侧轻量详情抽屉。宽窗（≥1040 DIP 且不是双栏）停靠在正文右侧，双栏或窄窗覆盖滑出，点外部或 Esc 收起。
+//! 窗内右侧轻量详情抽屉。宽窗停靠在正文右侧，双栏或窄窗覆盖滑出，点外部或 Esc 收起。
 //! 抽屉只负责栏位、标题和一份只读阅读器；内容由调用方按需重建，同一栏位可以承载不同的详情。
 use super::*;
 
@@ -86,7 +86,7 @@ impl Frame {
     }
     /// 群聊标题行右侧的「到此为止」。
     fn stop(&self)->[f32;4] { let width=if crate::language::is_en() { 96. } else { 84. }; [self.x+self.width-width-14.,self.top+8.,width,24.] }
-    /// BTW 输入框所在区域（不含外框留白）。
+    /// BTW 输入框所在区域。
     pub(super) fn btw_input(&self)->[f32;4] {
         [self.x+18.,self.bottom-INPUT+12.,(self.width-42.).max(60.),INPUT-24.]
     }
@@ -114,7 +114,7 @@ fn drawer_docks_only_in_wide_single_panes_and_keeps_its_width_range() {
     }
 }
 
-/// 09：刷新前的阅读位置。过程日志在首个小标题之前，不能只靠小标题定位。
+/// 刷新前的阅读位置。过程日志在首个小标题之前，不能只靠小标题定位。
 struct Anchor {
     // 顶行原文与行号：日志逐条追加或末行原地改写时，顶行原文通常不变。
     text:String,
@@ -141,7 +141,7 @@ impl Anchor {
                 if matches!(h.rows[i].kind,crate::history::Kind::Markdown(_)) && h.text(i)==heading { return (i+delta).min(last) }
             }
         }
-        // 三、首个小标题之前（过程日志）：日志只在末尾增长或原地改写，原行号仍指向同一处。
+        // 三、首个小标题之前：日志只在末尾增长或原地改写，原行号仍指向同一处。
         self.row.min(last)
     }
 }
@@ -278,7 +278,7 @@ impl Drawer {
         result
     }
 
-    /// BTW 分区：通道名（只有已确认零工具的 Claude 临时通道；未安装时写明原因并置灰）、只读说明、记录与输入框外框。
+    /// BTW 分区：通道名、只读说明、记录与输入框外框。
     /// 输入框本身是原生子窗口，由 App 摆放。
     fn draw_btw(&mut self,p:&Paint,f:&Frame,_hover:Option<[f32;4]>)->Result<()> {
         let fonts=p.fonts;
@@ -290,8 +290,8 @@ impl Drawer {
         if !self.btw_busy { p.line(area[0]+area[2]-16.,area[1]+2.,16.,"▾",&fonts.single,PAL.link); }
         let mode=match self.agent {
             "Claude"=>super::btw::note(self.btw_verified),
-            "Gemini"=>crate::language::tr("Gemini 只读拦截模式 · 调用工具即停止","Gemini · Read-only · Stop on tools"),
-            _=>crate::language::tr("Codex 只读拦截模式 · 调用工具即停止","Codex · Read-only · Stop on tools"),
+            "Gemini"=>crate::language::tr("Gemini · 只读","Gemini · Read-only"),
+            _=>crate::language::tr("Codex · 只读","Codex · Read-only"),
         };
         let base=off.unwrap_or(mode);
         let note=if self.btw_busy { format!("{} · {base}",crate::language::tr("正在回答","Answering")) } else { base.to_string() };
@@ -406,7 +406,7 @@ impl App {
     }
 
     /// 统一的指针入口：抽屉区域内的悬停、左右键、双击和中键都只给抽屉，不穿透到背后的正文链接；
-    /// 覆盖模式下按在抽屉外任何位置（正文、顶栏、底栏、输入框）都收起抽屉。返回 true 表示这次消息已处理。
+    /// 覆盖模式下按在抽屉外任何位置都收起抽屉。返回 true 表示这次消息已处理。
     pub(super) fn drawer_pointer(&mut self,hwnd:HWND,msg:u32,lp:LPARAM)->bool {
         if !matches!(msg,WM_MOUSEMOVE|WM_LBUTTONDOWN|WM_LBUTTONUP|WM_LBUTTONDBLCLK|WM_RBUTTONDOWN|WM_RBUTTONUP|WM_MBUTTONDOWN|WM_MBUTTONUP) { return false }
         if self.selecting || self.seeking.is_some() || self.nav_drag || self.chat.meter.dragging() { return false }
@@ -566,7 +566,7 @@ impl App {
     }
 }
 
-// 09：读到首个小标题之前的过程日志中部，刷新（日志末尾追加、末行原地改写、成员状态变化）不跳回顶部，行内偏移也保留；
+// 读到首个小标题之前的过程日志中部，刷新不跳回顶部，行内偏移也保留；
 // 顶行本身被改写时退回按小标题定位。
 #[test]
 fn refresh_keeps_the_reading_place_inside_the_log_before_any_heading() {

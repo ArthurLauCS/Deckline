@@ -20,7 +20,7 @@ pub fn real(dir:&Path) -> &Path {
     if is_general(dir) && let Some(root)=dir.parent() { root } else { dir }
 }
 
-/// 规则 28：后台接回时核对工作区身份（space，通用对话为虚拟路径）确实落在这个实际目录（dir）上。
+/// 后台接回时核对工作区身份确实落在这个实际目录上。
 /// 两者都是 key() 规范化后的文字。旧记录没有 space 时只看实际目录，且实际目录不能是虚拟路径。
 pub fn same_root(space:Option<&str>,dir:&str) -> bool {
     !is_general(Path::new(dir)) && space.is_none_or(|s|key(real(Path::new(s)))==dir)
@@ -360,7 +360,7 @@ mod tests {
         insert(&mut rebuilt,Tree { dir:repo.join("x"),branch:"x".into(),main:false,primary:Some(repo.clone()) });
         insert(&mut rebuilt,main.clone());
         assert!(rebuilt[0].trees[0].general() && rebuilt[0].trees[1].main);
-        // 普通目录（非仓库）不补通用对话。
+        // 普通目录不补通用对话。
         let plain=tmp.0.join("Plain");
         std::fs::create_dir_all(&plain).unwrap();
         assert_eq!(scan(&[],vec![plain.clone()])[0].trees,[Tree::folder(plain)]);

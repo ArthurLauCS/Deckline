@@ -183,7 +183,7 @@ impl Inventory {
         }
         all.collect(tr("Codex 用户技能","Codex user skills"),home.join(".codex/skills"),set(&[CODEX]),false);
         all.collect(tr("Codex 自带","Built into Codex"),home.join(".codex/skills/.system"),set(&[CODEX]),false);
-        all.collect(tr("共用技能（Codex 和 Gemini）","Shared (Codex and Gemini)"),home.join(".agents/skills"),set(&[CODEX,GEMINI]),false);
+        all.collect(tr("Codex 和 Gemini 共用","Codex and Gemini"),home.join(".agents/skills"),set(&[CODEX,GEMINI]),false);
         for (i,group) in folders(&home.join(".agents/skills/synced")).into_iter().enumerate() {
             all.collect(&format!("{} {}",tr("账号同步来的","Synced from account"),i+1),group,set(&[CODEX]),false);
         }
@@ -200,7 +200,7 @@ impl Inventory {
                 if s.folder().is_some_and(|f|f.parent().is_some_and(|p|id(p)==key) && (only.is_empty() || only.iter().any(|n|f.file_name().is_some_and(|x|x.eq_ignore_ascii_case(n))))) { s.loads[GEMINI]=Load::Asking; }
             }
         }
-        if let Some(team)=team { all.collect(tr("团队专用（工作台）","Team only (workbench)"),team.join("skills"),[false;3],true); }
+        if let Some(team)=team { all.collect(tr("团队专用","Team only"),team.join("skills"),[false;3],true); }
         for s in &mut all.skills {
             for (load,reads) in s.loads.iter_mut().zip(all.places[s.place].readers) { if reads { *load=Load::Asking; } }
         }
@@ -294,14 +294,14 @@ impl Inventory {
 pub(super) fn reason(s:&Skill,place:&Place,agent:usize)->String {
     match (s.loads[agent],agent) {
         (Load::Asking,_)=>tr("正在问客户端…","Asking the client…").into(),
-        (Load::Yes,_)=>tr("能用，会按介绍自己判断什么时候读","Available, loads when relevant").into(),
-        (Load::Name,_)=>tr("只看得到名字，不带介绍，点名时才会读","Name only, loads when mentioned").into(),
-        (Load::Manual,_)=>tr("只有你输入 / 点名才会读","Only when you invoke it").into(),
-        (Load::Off,CLAUDE)=>tr("关着，在 ~/.claude/settings.json 的 skillOverrides 里","Off in ~/.claude/settings.json, skillOverrides").into(),
-        (Load::Off,CODEX)=>tr("关着，在 ~/.codex/config.toml 的 skills.config 里","Off in ~/.codex/config.toml, skills.config").into(),
-        (Load::Off,_)=>tr("没加载，被 skills.json 排除或被同名的盖住了","Not loaded, excluded or shadowed by a twin").into(),
-        (Load::No,_) if place.team=>tr("不在它的技能菜单里，团队会话由队长按需读","Not in its menu. The lead reads it in team chats").into(),
-        (Load::No,_)=>tr("读不到，它不看这个目录","Cannot see this folder").into(),
+        (Load::Yes,_)=>tr("需要时自动读","Loads when relevant").into(),
+        (Load::Name,_)=>tr("只知道名字，点名才读","Name only, loads when mentioned").into(),
+        (Load::Manual,_)=>tr("用 / 点名才读","Only when you invoke it").into(),
+        (Load::Off,CLAUDE)=>tr("关着 · ~/.claude/settings.json 的 skillOverrides","Off · ~/.claude/settings.json, skillOverrides").into(),
+        (Load::Off,CODEX)=>tr("关着 · ~/.codex/config.toml 的 skills.config","Off · ~/.codex/config.toml, skills.config").into(),
+        (Load::Off,_)=>tr("没加载 · 被 skills.json 排除或被同名的盖住","Not loaded · excluded or shadowed by a twin").into(),
+        (Load::No,_) if place.team=>tr("只有团队的队长会读","Only the team lead reads it").into(),
+        (Load::No,_)=>tr("不看这个目录","Does not read this folder").into(),
     }
 }
 

@@ -57,7 +57,7 @@ struct Panel {
     split:bool,
     /// 放大看时停在旁边的会话。
     docked:Option<HWND>,
-    /// 每一行（并排时每一对）从第几个可视行开始，最后一个是总数。不换行时为空。
+    /// 每一行从第几个可视行开始，最后一个是总数。不换行时为空。
     starts:Vec<u32>,
     /// `starts` 按哪种样子算的：是否并排，每行几格（0 为不换行）。
     shape:(bool,usize),
@@ -82,7 +82,7 @@ struct Panel {
     collapsed:bool,
     /// 自动打开的，用户还没用过。窗口放不下时直接让位。
     loose:bool,
-    /// 在「技能」页里打开的。只有它能和那一页并排，原来的改动栏先让位，回到会话再露出来。
+    /// 在设置页里打开的。只有它能和那一页并排，原来的改动栏先让位，回到会话再露出来。
     guest:bool,
     /// 是窗口太窄自己折起的，放得下就自己展开。用户点折起的不算。
     squeezed:bool,
@@ -188,7 +188,7 @@ thread_local! { static EXIT_ALLOWED:std::cell::Cell<bool>=const { std::cell::Cel
 pub(super) fn allow_exit() { EXIT_ALLOWED.set(true); }
 
 /// 还有评论未入草稿，或 CLI 还在回答时不直接退出：弹出工作台自绘的主题确认层并先拦下这次关闭，
-/// 用户确认后由弹层按原消息重新关闭；确认以后的重试（`wp` 为 1）不再问。
+/// 用户确认后由弹层按原消息重新关闭；确认以后的重试不再问。
 pub(super) fn confirm_exit(frame:HWND,msg:u32,wp:WPARAM)->bool {
     access(|m|m.checkpoint());
     if EXIT_ALLOWED.take() || wp.0==1 { return true }
@@ -364,7 +364,7 @@ fn back(drafted:bool) {
     }
 }
 
-/// 离开「技能」页：在那里打开的更新记录一起收起，原来的改动栏照旧。
+/// 离开设置页：在那里打开的更新记录一起收起，原来的改动栏照旧。
 pub(super) fn leave_page() { if access(|m|m.guest && m.source.is_some())==Some(true) { dismiss(); } else { access(|m|m.guest=false); } }
 
 pub(super) fn reveal_chats() { if zen() { let _=present(Display::Hidden); } }

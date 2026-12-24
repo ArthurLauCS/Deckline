@@ -223,7 +223,7 @@ pub(super) fn read(root:&Path,file:&File,from:Option<&str>)->Load<Vec<Line>> {
             let path=root.join(&file.path);
             let meta=path.symlink_metadata().map_err(|_|crate::language::tr("文件已移动或无法访问，请刷新","File moved or inaccessible. Refresh to retry."))?;
             if !meta.is_file() { return Err(crate::language::tr("目录或链接不提供内容预览","No preview for folders or links")) }
-            if meta.len()==0 { return lines(crate::language::tr("空文件（0 字节）","Empty file (0 bytes)")) }
+            if meta.len()==0 { return lines(crate::language::tr("空文件","Empty file")) }
             if meta.len()>LIMIT { return Err(crate::language::tr("文件超过 8 MB，请在编辑器查看","File over 8 MB. Open in editor.")) }
             args.extend(["--no-index","--","NUL"]);
         }
@@ -383,7 +383,7 @@ fn lines(text:&str)->Load<Vec<Line>> {
         let text=match renamed {
             Some(old)=>format!("{} {}",crate::language::tr("只改了文件名，内容没有变。原来叫","Renamed only, same content. It was"),unquote(old)),
             None if mode=>crate::language::tr("只改了文件权限，内容没有变","Only the file mode changed").into(),
-            None=>crate::language::tr("空文件（0 字节）","Empty file (0 bytes)").into(),
+            None=>crate::language::tr("空文件","Empty file").into(),
         };
         rows.push(Line { old:None,new:None,columns:text.chars().count(),width:display_width(&text),text,open:Open::None,offsets:vec![] });
     }

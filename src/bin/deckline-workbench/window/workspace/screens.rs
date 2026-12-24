@@ -121,6 +121,7 @@ pub(super) fn rehost()->Result<()> {
 }
 
 pub(super) fn layout_name()->&'static str { picker::name() }
+pub(super) use picker::{active as layout,choose,options as layouts,sketch};
 
 /// 启动时按上次的选择摆放，不保存。
 pub(super) fn restore_columns(single:bool) { SINGLE.set(single); }
@@ -455,7 +456,7 @@ fn layout_pair(offset:i32) -> Result<()> {
         }
     }
     if center::is_open() {
-        // 「技能」页占用主窗口的会话区，侧边栏和改动栏照常在两边。左右分窗时另一个窗口的会话不受影响。
+        // 设置页占用主窗口的会话区，侧边栏和改动栏照常在两边。左右分窗时另一个窗口的会话不受影响。
         let mut area=bounds(hosts.main)?;
         if hosts.projects()==hosts.main { area.left=offset; }
         area.right=changes::position(hosts.main,area)?;
@@ -546,7 +547,7 @@ pub(super) fn mark_visible(frame:HWND) {
     if unsafe { IsIconic(frame).as_bool() } { return }
     if let Some(pair)=panes::visible() {
         for pane in pair {
-            // 阶段 1 规则 7：窗口恢复显示时与其他入口同一判断：只定位到第一条未读，不替用户读掉新回复。
+            // 窗口恢复显示时与其他入口同一判断：只定位到第一条未读，不替用户读掉新回复。
             if covered(pane.hwnd) { continue }
             with_app(pane.hwnd,|a|if unsafe { IsChild(frame,a.hwnd).as_bool() } {
                 a.revisit();

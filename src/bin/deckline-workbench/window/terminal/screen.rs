@@ -39,13 +39,59 @@ pub(super) struct Screen {
     pressed:Option<u8>,
     clicks:(Option<Instant>,Point,u8),
     pub(super) title:String,
-    /// 正在拖滚动条：按下处离滑块顶端多远。程序自己管滚动时记的是上一次的位置。
+    /// 正在拖滚动条：按下处离滑块顶端多远。
     grab:f32,
+    roll:Roll,
     /// 鼠标停在滚动条上，画宽一点。
     pub(super) hot:bool,
     /// 历史里每次提问在第几行，从最早的一行数起，画在滚动条旁边。
     asked:Vec<usize>,
     find:Option<Find>,
+}
+
+/// 滚一下以后，过这么久画面还没变，才算没滚动。
+const SETTLE:std::time::Duration=std::time::Duration::from_millis(150);
+
+/// 全屏程序滚到了哪里。程序自己不说，只能按滚过的格数推算；再滚画面也不动，就是到头了。
+#[derive(Default)]
+struct Roll {
+    /// 比最新内容高多少格。
+    above:i32,
+    /// 到过的最高处。`top` 说明那里就是开头。
+    deep:i32,
+    top:bool,
+    /// 这一次核对从什么时候、往上还是往下、第几格、什么画面开始。
+    from:Option<(Instant,bool,i32,u64)>,
+}
+
+impl Roll {
+    /// 一共能滚多少格。没到过开头时先往大里估，滑块不会提前顶到头。
+    fn range(&self)->i32 { if self.top { self.deep } else { self.deep.max(self.above+10).max(40) } }
+
+    /// 往上（正数）或往下滚几格。`view` 是滚之前的画面。
+    fn step(&mut self,steps:i32,view:u64,now:Instant) {
+        let up=steps>0;
+        match self.from {
+            Some((at,way,..)) if way==up && now.saturating_duration_since(at)<SETTLE=>{}
+            Some((_,way,was,seen)) if way==up && seen==view=>{
+                self.above=if up { was } else { 0 };
+                if up { (self.deep,self.top)=(was,true); }
+                self.from=Some((now,up,self.above,view));
+                return
+            }
+            _=>{
+                // 以为到头了却还能往上，说明后来又多了内容。
+                if up && self.above>=self.deep { self.top=false; }
+                self.from=Some((now,up,self.above,view));
+            }
+        }
+        self.above=(self.above+steps).max(0);
+        if self.top { self.above=self.above.min(self.deep); }
+        self.deep=self.deep.max(self.above);
+    }
+
+    /// 发了消息，程序会回到最新内容。
+    fn latest(&mut self) { (self.above,self.top,self.from)=(0,false,None); }
 }
 
 /// CLI 里的查找。`at` 是当前这一处的行和起止格，行从最早的一行数起。
@@ -100,7 +146,7 @@ impl Screen {
         let (tx,events)=mpsc::channel();
         let area=Area { cols:80,rows:24 };
         let config=Config { scrolling_history:5000,..Default::default() };
-        Self { term:Term::new(config,&area,Proxy(tx)),parser:Processor::new(),events,face:None,area,high:None,pressed:None,clicks:(None,Point::default(),0),title:String::new(),grab:0.,hot:false,asked:Vec::new(),find:None }
+        Self { term:Term::new(config,&area,Proxy(tx)),parser:Processor::new(),events,face:None,area,high:None,pressed:None,clicks:(None,Point::default(),0),title:String::new(),grab:0.,roll:Default::default(),hot:false,asked:Vec::new(),find:None }
     }
 
     /// 按绘制区域算出行列，变了才返回新的大小。
@@ -111,6 +157,8 @@ impl Screen {
         if next==self.area { return Ok(None) }
         self.area=next;
         self.term.resize(next);
+        // 行数变了，到头的位置也变了，重新试。
+        (self.roll.top,self.roll.from)=(false,None);
         Ok(Some((next.cols as u16,next.rows as u16)))
     }
 
@@ -118,6 +166,9 @@ impl Screen {
 
     pub(super) fn feed(&mut self,data:&[u8])->Reply {
         self.parser.advance(&mut self.term,data);
+        // 一屏就放得下的不画滑块。画面变了说明内容可能多了，重新估。
+        let short=self.roll.top && self.roll.deep==0;
+        if !self.own_scroll() || short && { let view=self.view(); self.roll.from.is_none_or(|f|f.3!=view) } { self.new_session(); }
         self.drain()
     }
 
@@ -165,7 +216,7 @@ impl Screen {
     }
 
     /// 输入框里正好是这段文字。Codex 和 AGY 的输入框以 › 或 > 开头，上面那条横线有时和它连成一行。
-    /// 最靠下的才是输入框，再往上的是以前发过的；它下面弹出的补全列表（文字后面带说明）跳过。
+    /// 最靠下的才是输入框，再往上的是以前发过的；它下面弹出的补全列表跳过。
     pub(super) fn typed_in(&self,text:&str)->bool {
         // Codex 会在命令后面同一行跟一句灰色说明，按输入框里的实字认。
         self.composed().is_some_and(|c|c.text==text) || self.text().lines().rev().filter_map(|l|l.trim_start_matches(['─','│',' ']).strip_prefix(['›','>']).map(str::trim))
@@ -184,7 +235,7 @@ impl Screen {
     }
 
     /// 输入框里还没发的字。三家的输入框都夹在两条横线之间，第一行以 ❯ › > 开头，光标停在里面；灰色的提示字不算。
-    /// 找不到输入框（菜单、选择题盖住了）时返回空，和「框里没有字」分得开。
+    /// 找不到输入框时返回空，和「框里没有字」分得开。
     pub(super) fn composed(&self)->Option<Composed> {
         let rows=self.area.rows as i32;
         let rule=|l:i32|self.cells(l).take(3).all(|(_,c,_)|c=='─');
@@ -283,13 +334,24 @@ impl Screen {
         out
     }
 
-    /// 程序自己管滚动（全屏画面）：没有位置可显示，滚动条做成一根可以上下拨的杆。
+    /// 程序自己管滚动，滚动条的位置由 `Roll` 推算。
     fn own_scroll(&self)->bool { self.mode(TermMode::ALT_SCREEN) && (self.term.mode().intersects(TermMode::MOUSE_MODE) || self.mode(TermMode::ALTERNATE_SCROLL)) }
+
+    /// 换了会话，从最新内容重新算。
+    pub(super) fn new_session(&mut self) { self.roll=Default::default(); }
+
+    /// 滚一格大约几行：收鼠标滚轮的程序三行，收方向键的一行。
+    fn stride(&self)->i32 { if self.term.mode().intersects(TermMode::MOUSE_MODE) { 3 } else { 1 } }
 
     /// 滑块的上边和长度，从终端区域顶端算起。没有可翻的内容时不画。
     fn thumb(&self,h:f32)->Option<(f32,f32)> {
         let track=(h-8.).max(1.);
-        if self.own_scroll() { let len=72f32.min(track); return Some((4.+(track-len)*0.5,len)) }
+        if self.own_scroll() {
+            let (range,rows)=(self.roll.range() as f32,self.area.rows as f32);
+            if range<1. { return None }
+            let len=(track*rows/(rows+range*self.stride() as f32)).clamp(36f32.min(track),track);
+            return Some((4.+(track-len)*(1.-self.roll.above as f32/range),len))
+        }
         let history=self.term.grid().history_size();
         if history<3 { return None }
         let len=(track*self.area.rows as f32/(history+self.area.rows) as f32).clamp(36f32.min(track),track);
@@ -299,22 +361,33 @@ impl Screen {
     /// 鼠标在不在滚动条上。
     pub(super) fn on_bar(&self,x:f32,y:f32,w:f32,h:f32)->bool { (w-BAR..w).contains(&x) && (0. ..h).contains(&y) && self.thumb(h).is_some() }
 
+    /// 画面上半截的样子，用来看滚没滚动。下半截有输入框和进度，不滚也会变。
+    fn view(&self)->u64 {
+        use std::hash::{Hash,Hasher};
+        let mut hash=std::hash::DefaultHasher::new();
+        for line in 0..(self.area.rows/2).max(1) as i32 { for (col,c,_) in self.cells(line) { (line,col,c).hash(&mut hash); } }
+        hash.finish()
+    }
+
+    /// 全屏程序往上（正数）或往下滚几格，记下滚到了哪里。
+    fn roll_by(&mut self,steps:i32,now:Instant) { if self.own_scroll() && steps!=0 { let view=self.view(); self.roll.step(steps,view,now); } }
+
     /// 把滑块拖到这个高度。程序自己管滚动时换成一格格的滚轮。
     fn drag_bar(&mut self,y:f32,h:f32)->Reply {
+        let Some((_,len))=self.thumb(h) else { return Reply::default() };
+        let room=(h-8.-len).max(1.);
+        let place=1.-((y-self.grab-4.)/room).clamp(0.,1.);
         if self.own_scroll() {
-            let steps=((y-self.grab)/14.) as i32;
+            let steps=(self.roll.range() as f32*place).round() as i32-self.roll.above;
             if steps==0 { return Reply::default() }
-            self.grab+=steps as f32*14.;
-            let up=steps<0;
+            self.roll_by(steps,Instant::now());
+            let up=steps>0;
             let data=if self.term.mode().intersects(TermMode::MOUSE_MODE) {
                 if self.mode(TermMode::SGR_MOUSE) { format!("\x1b[<{};2;2M",if up { 64 } else { 65 }).into_bytes() } else { vec![0x1b,b'[',b'M',32+if up { 64 } else { 65 },34,34] }
             } else { match (self.mode(TermMode::APP_CURSOR),up) { (true,true)=>b"\x1bOA".to_vec(),(true,false)=>b"\x1bOB".to_vec(),(_,true)=>b"\x1b[A".to_vec(),_=>b"\x1b[B".to_vec() } };
             return data.repeat(steps.unsigned_abs() as usize).into()
         }
-        let Some((_,len))=self.thumb(h) else { return Reply::default() };
-        let room=(h-8.-len).max(1.);
-        let history=self.term.grid().history_size() as f32;
-        let want=(history*(1.-((y-self.grab-4.)/room).clamp(0.,1.))).round() as i32;
+        let want=(self.term.grid().history_size() as f32*place).round() as i32;
         self.term.scroll_display(Scroll::Delta(want-self.term.grid().display_offset() as i32));
         Reply::default()
     }
@@ -327,7 +400,7 @@ impl Screen {
         let x=left+w-width-3.;
         if on { p.round(x-1.,top+4.,width+2.,h-8.,5.,0x1d1b19); }
         p.round(x,top+y,width,len,width*0.5,if self.pressed==Some(254) { 0xa39c8f } else if on { 0x837c70 } else { 0x4d4841 });
-        if self.own_scroll() { for i in -1..=1 { p.fill(x+1.,top+y+len*0.5+i as f32*4.,width-2.,1.,BACK); } return }
+        if self.own_scroll() { return }
         let (total,_)=self.span();
         let place=|n:usize|top+4.+(h-8.)*n as f32/total.max(1) as f32;
         for &n in &self.asked { p.fill(x-5.,place(n),4.,2.,0x7a8fae); }
@@ -464,7 +537,7 @@ impl Screen {
                     let (t,len)=self.thumb(h).unwrap_or((0.,0.));
                     self.pressed=Some(254);
                     // 点空白处直接到那里，按住滑块接着拖。
-                    self.grab=if self.own_scroll() { y } else if (t..t+len).contains(&y) { y-t } else { len*0.5 };
+                    self.grab=if (t..t+len).contains(&y) { y-t } else { len*0.5 };
                     return self.drag_bar(y,h)
                 }
                 let key=if msg==WM_LBUTTONDOWN { 0 } else { 1 };
@@ -499,12 +572,18 @@ impl Screen {
             },
             WM_MOUSEWHEEL=>{
                 let lines=(delta*3/120).unsigned_abs().max(1) as usize;
-                if reports { return report(if delta>0 { 64 } else { 65 },true,self.term.mode()).repeat(lines.div_ceil(3)).into() }
+                let turn=|steps:usize|if delta>0 { steps as i32 } else { -(steps as i32) };
+                if reports {
+                    let steps=lines.div_ceil(3);
+                    self.roll_by(turn(steps),Instant::now());
+                    return report(if delta>0 { 64 } else { 65 },true,self.term.mode()).repeat(steps).into()
+                }
                 if self.mode(TermMode::ALT_SCREEN) && self.mode(TermMode::ALTERNATE_SCROLL) {
+                    self.roll_by(turn(lines),Instant::now());
                     let key:&[u8]=match (self.mode(TermMode::APP_CURSOR),delta>0) { (true,true)=>b"\x1bOA",(true,false)=>b"\x1bOB",(_,true)=>b"\x1b[A",_=>b"\x1b[B" };
                     return key.repeat(lines).into()
                 }
-                self.term.scroll_display(Scroll::Delta(if delta>0 { lines as i32 } else { -(lines as i32) }));
+                self.term.scroll_display(Scroll::Delta(turn(lines)));
             }
             _=>{}
         }
@@ -517,7 +596,10 @@ impl Screen {
     pub(super) fn release(&mut self) { self.pressed=None; }
 
     /// 功能键和带修饰键的组合。普通文字走 `typed`，这里返回 None。
-    pub(super) fn key(&self,k:usize,ctrl:bool,shift:bool,alt:bool)->Option<Vec<u8>> {
+    pub(super) fn key(&mut self,k:usize,ctrl:bool,shift:bool,alt:bool)->Option<Vec<u8>> {
+        // 翻页键在全屏程序里翻半屏。
+        let half=(self.area.rows as i32/2/self.stride()).max(1);
+        match k { 13 if !shift && !ctrl && !alt && self.composed().is_none_or(|c|c.image || !c.text.is_empty())=>self.roll.latest(),33=>self.roll_by(half,Instant::now()),34=>self.roll_by(-half,Instant::now()),_=>{} }
         let m=1+shift as u8+2*alt as u8+4*ctrl as u8;
         let letter=|c:char|if m>1 { format!("\x1b[1;{m}{c}") } else if self.mode(TermMode::APP_CURSOR) { format!("\x1bO{c}") } else { format!("\x1b[{c}") };
         let number=|n:u8|if m>1 { format!("\x1b[{n};{m}~") } else { format!("\x1b[{n}~") };
@@ -636,11 +718,79 @@ mod tests {
         s.mouse(WM_LBUTTONDOWN,w-4.,h-2.,w,h,0);
         assert_eq!(s.term.grid().display_offset(),0);
         s.mouse(WM_LBUTTONUP,w-4.,h-2.,w,h,0);
-        // 程序自己管滚动时换成滚轮，内容不多的画面不出现滚动条。
+        // 内容不多的画面不出现滚动条。
         assert!(shown(40,10,"一行").thumb(h).is_none());
+    }
+
+    #[test]
+    fn the_bar_comes_back_when_a_short_screen_grows_and_starts_over_in_a_new_chat() {
+        let full="\x1b[?1049h\x1b[?1000h\x1b[?1006h";
+        let t=Instant::now();
+        let mut s=shown(40,10,full);
+        s.feed("\x1b[H一屏放得下".as_bytes());
+        for i in 0..2 { s.roll_by(1,t+SETTLE*2*i); }
+        assert!(s.thumb(208.).is_none());
+        s.feed("\x1b[H后来又多了".as_bytes());
+        assert!(s.thumb(208.).is_some());
+        s.roll_by(6,t+SETTLE*6);
+        s.new_session();
+        assert_eq!((s.roll.above,s.roll.deep),(0,0));
+        // 输入框空着按回车什么也没发，还停在原来的地方；写了字再按才回到最新。
+        let mut s=shown(40,10,&format!("{full}\x1b[5;1H────────\r\n❯ \r\n────────\x1b[6;3H"));
+        s.roll_by(4,t);
+        s.key(13,false,false,false);
+        assert_eq!(s.roll.above,4);
+        s.feed("你好".as_bytes());
+        s.key(13,false,false,false);
+        assert_eq!(s.roll.above,0);
+        // 只收方向键的程序一格就是一行，翻半屏的格数跟着变。
+        let mut s=shown(40,12,"\x1b[?1049h\x1b[?1007h");
+        s.key(33,false,false,false);
+        assert_eq!(s.roll.above,6);
+    }
+
+    #[test]
+    fn the_bar_follows_a_full_screen_program_that_scrolls_itself() {
+        let (w,h)=(400.,208.);
         let mut s=shown(40,10,"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
-        s.mouse(WM_LBUTTONDOWN,w-4.,100.,w,h,0);
-        assert_eq!(s.mouse(WM_MOUSEMOVE,w-4.,70.,w,h,0).bytes,b"\x1b[<64;2;2M\x1b[<64;2;2M");
+        let gap=|s:&Screen|{ let (y,len)=s.thumb(h).unwrap(); (y-4.,h-4.-y-len) };
+        let show=|s:&mut Screen,text:&str|{ s.feed(format!("\x1b[H{text}\x1b[K").as_bytes()); };
+        let t=Instant::now();
+        show(&mut s,"最新");
+        assert!(gap(&s).1<1.,"没往上滚就停在最下面");
+        s.roll_by(4,t);
+        show(&mut s,"开头");
+        let after=gap(&s);
+        assert!(after.0>1. && after.1>1.,"滚上去一点，两头都还有：{after:?}");
+        // 连着滚得太快，画面还没来得及变，不算到头。
+        s.roll_by(4,t+SETTLE*2);
+        s.roll_by(1,t+SETTLE*2+SETTLE/2);
+        assert!(!s.roll.top);
+        // 再滚画面也不动，就是开头，滑块顶到最上面。
+        s.roll_by(4,t+SETTLE*4);
+        assert_eq!((s.roll.above,s.roll.top),(4,true));
+        assert!(gap(&s).0<1.);
+        // 后来多了内容，还能接着往上。
+        show(&mut s,"更早");
+        s.roll_by(4,t+SETTLE*6);
+        assert!(!s.roll.top && s.roll.above==8);
+        show(&mut s,"最新");
+        s.roll_by(-20,t+SETTLE*8);
+        assert!(gap(&s).1<1.);
+        // 按住滑块往上拖，换成往上的滚轮，滑块跟着走。
+        let (y,_)=s.thumb(h).unwrap();
+        s.mouse(WM_LBUTTONDOWN,w-4.,y+5.,w,h,0);
+        let sent=s.mouse(WM_MOUSEMOVE,w-4.,y-35.,w,h,0).bytes;
+        assert!(!sent.is_empty() && sent.chunks(10).all(|c|c==b"\x1b[<64;2;2M"));
+        assert!(gap(&s).1>1.);
+        s.mouse(WM_LBUTTONUP,w-4.,y-35.,w,h,0);
+        // 发了消息就回到最新。
+        s.key(13,false,false,false);
+        assert!(gap(&s).1<1.);
+        // 退出全屏后从头算。
+        s.roll_by(4,t+SETTLE*10);
+        s.feed(b"\x1b[?1049l");
+        assert_eq!(s.roll.above,0);
     }
 
     #[test]
@@ -679,14 +829,14 @@ mod tests {
     #[test]
     fn keys_paste_and_queries_follow_the_programs_mode() {
         let mut s=Screen::new();
-        let key=|s:&Screen,k,c,h,a|String::from_utf8(s.key(k,c,h,a).unwrap()).unwrap();
-        assert_eq!(key(&s,38,false,false,false),"\x1b[A");
-        assert_eq!(key(&s,38,true,false,false),"\x1b[1;5A");
-        assert_eq!((key(&s,13,false,false,false),key(&s,13,false,true,false),key(&s,9,false,true,false)),("\r".into(),"\n".into(),"\x1b[Z".into()));
+        let key=|s:&mut Screen,k,c,h,a|String::from_utf8(s.key(k,c,h,a).unwrap()).unwrap();
+        assert_eq!(key(&mut s,38,false,false,false),"\x1b[A");
+        assert_eq!(key(&mut s,38,true,false,false),"\x1b[1;5A");
+        assert_eq!((key(&mut s,13,false,false,false),key(&mut s,13,false,true,false),key(&mut s,9,false,true,false)),("\r".into(),"\n".into(),"\x1b[Z".into()));
         assert_eq!(s.key(0x41,false,false,false),None);
         assert_eq!(s.paste("a\r\nb\x1b"),b"a\rb");
         s.feed(b"\x1b[?1h\x1b[?2004h");
-        assert_eq!(key(&s,38,false,false,false),"\x1bOA");
+        assert_eq!(key(&mut s,38,false,false,false),"\x1bOA");
         assert_eq!(s.paste("a\nb"),b"\x1b[200~a\nb\x1b[201~");
         assert_eq!((s.typed(0xd83d,false),s.typed(0xde00,false)),(Vec::new(),"😀".as_bytes().to_vec()));
         assert!(s.feed(b"\x1b[c").bytes.starts_with(b"\x1b[?"));

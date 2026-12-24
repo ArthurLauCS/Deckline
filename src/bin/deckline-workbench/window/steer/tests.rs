@@ -1,6 +1,6 @@
 use super::*;
 
-// 规则 11：普通单会话运行中同样是三种方式，各自保留草稿；排队与追加沿用原有处理，顺便问不发给本会话。
+// 普通单会话运行中同样是三种方式，各自保留草稿；排队与追加沿用原有处理，顺便问不发给本会话。
 #[test]
 fn a_running_chat_switches_modes_without_losing_drafts_and_btw_sends_nothing() {
     let hwnd=create().unwrap();
@@ -41,7 +41,7 @@ fn a_running_chat_switches_modes_without_losing_drafts_and_btw_sends_nothing() {
     unsafe { DestroyWindow(hwnd).unwrap(); }
 }
 
-// 规则 13：确认中断前状态条只有确认、改选稍后与取消，宽窄两档都放得下，两档字号都不越界。
+// 确认中断前状态条只有确认、改选稍后与取消，宽窄两档都放得下，两档字号都不越界。
 #[test]
 fn interrupt_confirmation_fits_narrow_and_wide_panes() {
     let hwnd=create().unwrap();
@@ -61,7 +61,7 @@ fn interrupt_confirmation_fits_narrow_and_wide_panes() {
     unsafe { DestroyWindow(hwnd).unwrap(); }
 }
 
-// 规则 11、14–16：主输入框切到顺便问后没发的文字，任务结束、按 Enter（含审批/排队等主任务状态）、切换会话都不混进主草稿，
+// 主输入框切到顺便问后没发的文字，任务结束、按 Enter、切换会话都不混进主草稿，
 // 也不会发给主任务；只有在 BTW 里发出，或用户主动「带回主对话草稿 / 引用到草稿」才进入主草稿。
 #[test]
 fn unsent_btw_text_in_the_main_composer_never_becomes_a_main_message() {
@@ -75,7 +75,7 @@ fn unsent_btw_text_in_the_main_composer_never_becomes_a_main_message() {
     a.draft.replace("主任务的调整");
     a.set_mode(Mode::Btw);
     a.draft.replace("还没发的顺便问");
-    // 主任务排队或等审批时（三态控件关闭），Enter 仍只发往 BTW。
+    // 主任务排队或等审批时，Enter 仍只发往 BTW。
     a.chat.redirect=Some(false);
     a.set_mode(Mode::Later);
     a.draft.replace("排队的话");
@@ -118,7 +118,7 @@ fn unsent_btw_text_in_the_main_composer_never_becomes_a_main_message() {
     unsafe { DestroyWindow(hwnd).unwrap(); }
 }
 
-// 规则 17：处于顺便问模式时（无论主会话在等成员还是已空闲），「换草稿」与退回的未发消息都不跨过 BTW 边界：
+// 处于顺便问模式时，「换草稿」与退回的未发消息都不跨过 BTW 边界：
 // BTW 文字不进主暂存，主暂存也不换进 BTW 输入框。
 #[test]
 fn swapping_drafts_in_btw_mode_never_mixes_btw_text_with_saved_main_drafts() {
@@ -132,7 +132,7 @@ fn swapping_drafts_in_btw_mode_never_mixes_btw_text_with_saved_main_drafts() {
     a.set_mode(Mode::Btw);
     a.draft.replace("没发的顺便问");
     a.chat.spare.push_back(("主草稿暂存".into(),Default::default()));
-    // 发起人这一轮已结束、仍在等成员（不忙、协作仍在）与普通空闲两种情况都一样。
+    // 发起人这一轮已结束、仍在等成员与普通空闲两种情况都一样。
     for _ in 0..2 {
         a.chat.busy=false;
         assert!(a.chat.compose.btw);
@@ -160,7 +160,7 @@ fn swapping_drafts_in_btw_mode_never_mixes_btw_text_with_saved_main_drafts() {
     unsafe { DestroyWindow(hwnd).unwrap(); }
 }
 
-// 规则 27：连到缺能力的旧 Host 时，新发、运行中追加、排队续发、确认中断都在动手前拦下（不先停旧任务再拒绝），
+// 连到缺能力的旧 Host 时，新发、运行中追加、排队续发、确认中断都在动手前拦下，
 // 草稿保留并说明原因；旧任务的主动停止照常可用。
 #[test]
 fn an_old_host_refuses_new_turns_steers_and_interrupts_but_still_stops() {
@@ -198,7 +198,7 @@ fn an_old_host_refuses_new_turns_steers_and_interrupts_but_still_stops() {
     unsafe { DestroyWindow(hwnd).unwrap(); }
 }
 
-// 规则 27：断线重连、本次握手还没就绪时，不按上一次连接的能力行事：新发、追加、排队续发与确认中断都先拦下，
+// 断线重连、本次握手还没就绪时，不按上一次连接的能力行事：新发、追加、排队续发与确认中断都先拦下，
 // 草稿保留、不先停旧任务；主动停止照常可用。
 #[test]
 fn before_the_reconnect_handshake_is_ready_nothing_is_steered_or_interrupted_but_stop_works() {
@@ -227,8 +227,8 @@ fn before_the_reconnect_handshake_is_ready_nothing_is_steered_or_interrupted_but
     unsafe { DestroyWindow(hwnd).unwrap(); }
 }
 
-// 规则 13：普通单会话按目标真实能力处理：Claude 走原生运行中追加（不中断）；不能无中断注入的目标（Gemini，
-// 或缺追加能力的旧后台下的 Claude）先在状态条给出完整影响说明，确认后才停止并改发，也可改为排队或取消。
+// 普通单会话按目标真实能力处理：Claude 走原生运行中追加；其他目标
+// 先在状态条给出完整影响说明，确认后才停止并改发，也可改为排队或取消。
 #[test]
 fn ordinary_chats_steer_claude_natively_and_ask_before_interrupting_others() {
     let hwnd=create().unwrap();
@@ -279,7 +279,7 @@ fn ordinary_chats_steer_claude_natively_and_ask_before_interrupting_others() {
     unsafe { DestroyWindow(hwnd).unwrap(); }
 }
 
-// 规则 13：窄双栏下中断影响说明按宽度完整换行（中英文、两档字号），不截断后果；
+// 窄双栏下中断影响说明按宽度完整换行，不截断后果；
 // 极窄时三种方式收成一个轮换按钮，接收对象入口仍在。
 #[test]
 fn interrupt_notice_wraps_completely_and_the_recipient_stays_reachable_when_narrow() {

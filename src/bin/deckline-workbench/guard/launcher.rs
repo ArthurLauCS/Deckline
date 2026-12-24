@@ -10,7 +10,7 @@ mod style {
 }
 use std::{env,process::{Command,exit}};
 
-// 规则 27：完整权限的 Codex 进程不装这个入口，所以入口里的高危命令一律确认，不认线程编号或标记文件。
+// 完整权限的 Codex 进程不装这个入口，所以入口里的高危命令一律确认，不认线程编号或标记文件。
 fn main() {
     let Ok(exe)=env::current_exe() else { exit(126) };
     let Some(name)=exe.file_stem() else { exit(126) };

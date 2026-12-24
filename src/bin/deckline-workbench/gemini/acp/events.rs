@@ -183,12 +183,12 @@ impl Turn {
                 let id=field(u,"toolCallId");
                 if id.is_empty() { return Ok(()) }
                 let args=if matches!(u.get("rawInput"),Json::Obj(_)) { u.get("rawInput") } else { u.get("args") };
+                let (name,args)=files::shown(field(u,"name"),args);
                 let agent=["Role","role","TypeName","Action","Description","description","Prompt","prompt","Message"].into_iter()
                     .filter_map(|k|args.get(k).str()).filter(|s|!s.is_empty()).collect::<Vec<_>>().join(" · ");
-                let path=["CommandLine","Path","AbsolutePath","TargetFile","Query","command","path"].iter()
+                let path=["CommandLine","Path","AbsolutePath","TargetFile","Query","query","command","path"].iter()
                     .find_map(|k|args.get(k).str()).unwrap_or("");
                 let status=match field(u,"status") { ""|"pending"|"in_progress"=>"running",s=>s };
-                let name=field(u,"name");
                 let mut tool=Tool::read(if name.is_empty() && matches!(field(u,"title"),"invoke_subagent"|"send_message"|"manage_subagents"|"run_workflow") { field(u,"title") } else { name },status);
                 let sub=matches!(tool.name.as_str(),"invoke_subagent"|"send_message"|"manage_subagents"|"run_workflow");
                 let path=if sub && !agent.is_empty() { tool.target=agent.chars().take(128).collect(); agent.as_str() } else { path };
@@ -312,6 +312,48 @@ fn only_the_current_click_can_grant_one_operation() {
     }
 }
 
+
+#[test]
+fn a_command_blocked_by_read_only_is_a_failed_step_and_not_a_refusal() {
+    let (tx,rx)=mpsc::channel();
+    let (_,clicks)=mpsc::channel();
+    let mut turn=Turn { tx,clicks,title:None,cancel:Arc::new(AtomicBool::new(false)),link:Default::default(),submitted:true,state:Default::default() };
+    turn.state.access=Some(Access::Read);
+    for msg in [
+        r#"{"sessionUpdate":"tool_call","toolCallId":"a","name":"run_command","rawInput":{"CommandLine":"Get-ChildItem"}}"#,
+        r#"{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"failed","rawOutput":"tool call denied by pre-tool hook"}"#,
+        r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"共查 5 条"}}"#,
+    ] { turn.update(&Json::parse(msg).unwrap()).unwrap(); }
+    assert_eq!(turn.finish(&Json::parse(r#"{"stopReason":"end_turn"}"#).unwrap()),Ok(true));
+    let mut last=None;
+    let mut completed=false;
+    for update in rx.try_iter() {
+        match update {
+            Update::Operation(_,tool,op)=>last=Some((tool,op)),
+            Update::Progress(Event::Denied(reason))=>panic!("不应算作拒绝：{reason}"),
+            Update::Completed=>completed=true,
+            _=>{}
+        }
+    }
+    let (tool,op)=last.unwrap();
+    assert!(completed && op.state==State::Failed && op.title.contains("只读已拦截"),"{:?} {}",op.state,op.title);
+    // 重开后从存档里读回来的也一样。
+    let saved=tool.operation("");
+    assert!(saved.state==State::Failed && saved.title.contains("只读已拦截"),"{:?} {}",saved.state,saved.title);
+}
+
+#[test]
+fn the_workbench_search_shows_as_an_ordinary_search() {
+    let (tx,rx)=mpsc::channel();
+    let (_,clicks)=mpsc::channel();
+    let mut turn=Turn { tx,clicks,title:None,cancel:Arc::new(AtomicBool::new(false)),link:Default::default(),submitted:true,state:Default::default() };
+    for (tool,args,title) in [("search",r#"{"query":"finish(","path":"src"}"#,"搜索内容 finish("),("list",r#"{"path":"src"}"#,"查看目录 src")] {
+        let msg=format!(r#"{{"sessionUpdate":"tool_call_update","toolCallId":"{tool}","name":"call_mcp_tool","status":"completed","rawInput":{{"ServerName":"deckline-files","ToolName":"{tool}","Arguments":{args}}},"rawOutput":"共 2 处"}}"#);
+        turn.update(&Json::parse(&msg).unwrap()).unwrap();
+        let Update::Operation(_,_,op)=rx.try_recv().unwrap() else { panic!() };
+        assert_eq!((op.title.as_str(),op.state),(title,State::Passed));
+    }
+}
 
 #[test]
 fn native_child_id_survives_ack_and_finishes_on_later_result() {

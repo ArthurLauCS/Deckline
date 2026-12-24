@@ -295,7 +295,7 @@ fn outside_fence(fence:&mut Option<(char,usize)>,line:&str)->bool {
 }
 
 /// 逐行判断是否为派单指令候选行。围栏内、四格缩进或制表符开头的示例行不算。
-/// 执行（取最后一条）与阅读区折叠（逐条折叠、以最后一条为准）共用这一份判断，不改变执行规则。
+/// 执行与阅读区折叠共用这一份判断，不改变执行规则。
 pub(crate) fn candidate_line(fence:&mut Option<(char,usize)>,line:&str)->bool {
     if !outside_fence(fence,line) { return false }
     let s=line.trim_start();
@@ -303,7 +303,7 @@ pub(crate) fn candidate_line(fence:&mut Option<(char,usize)>,line:&str)->bool {
     s.strip_prefix("DECKLINE_DISPATCH").is_some_and(|tail|tail.is_empty() || tail.starts_with(char::is_whitespace))
 }
 
-/// 全部候选行的位置（指向 DECKLINE_DISPATCH 起点）。
+/// 全部候选行的位置。
 pub(crate) fn candidates(text:&str)->Vec<usize> {
     let mut fence=None;
     let mut found=Vec::new();

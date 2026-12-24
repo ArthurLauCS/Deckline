@@ -127,7 +127,7 @@ impl Head {
     }
 }
 
-/// 铃铛四态：全部提醒、仅重要（金点）、静默（关铃字形）、静音（叠一道斜杠）。
+/// 铃铛四态：全部提醒、仅重要、静默、静音。
 #[derive(PartialEq,Eq,Debug,Clone,Copy)]
 pub(super) struct BellLook { glyph:char,dim:bool,dot:bool,slash:bool }
 pub(super) fn bell_look(mode:Reminders,silent:bool)->BellLook {
@@ -736,7 +736,7 @@ fn header_and_stats_fit_large_english_and_chinese_at_real_widths() {
                 // 标题宽度不足时省略，不会压到切换按钮。
                 assert!(current[0]-24.>=0.,"{en} {large} {width}");
                 for (i,&w) in list.head.seg.iter().enumerate() { assert!(w>=list.head.seg[i]-0.01 && w>20.); }
-                // 四项统计（含异常）数字始终完整：每格的数字宽度放得下。
+                // 四项统计数字始终完整：每格的数字宽度放得下。
                 let step=(width-16.)/4.;
                 assert!(list.head.digit*3.+2.+9.<step);
                 let fits=list.head.stats.iter().all(|&w|w+list.head.digit*2.+2.+9.<=step);

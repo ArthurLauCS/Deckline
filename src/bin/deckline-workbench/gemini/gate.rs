@@ -38,12 +38,15 @@ const UNAVAILABLE:&str="无法装载本轮 Gemini 权限规则，未发送。请
 pub(super) const MISSING:&str="Gemini 未确认加载本轮权限规则，已中断连接。请核对项目，未自动重发";
 const DENY:&str=r#"{"decision":"deny","reason":"Deckline：未执行。工具、参数或会话身份不符合当前权限，请核对后再操作。"}"#;
 const READ_ONLY:&str=r#"{"decision":"deny","reason":"Deckline：未执行。当前会话只读，不能运行命令或修改文件。"}"#;
-const OUTSIDE:&str=r#"{"decision":"deny","reason":"Deckline：未执行。当前工具只能读取项目内文件，请核对路径和链接目标。"}"#;
+const OUTSIDE:&str=r#"{"decision":"deny","reason":"Deckline：未执行。当前工具只能读取项目内文件和派单时列出的文件，请核对路径和链接目标。"}"#;
 const ASK:&str=r#"{"decision":"force_ask","reason":"Confirm this single change or command in Deckline."}"#;
 const PASS:&str=r#"{"decision":"allow"}"#;
 const TEAM:&str="mcp_config.json";
 const BRIEF:&str="team.md";
 const TOLD:&str="told";
+const FILES:&str="DECKLINE_GEMINI_FILES";
+
+const PATHS:[&str;7]=["Path","SearchPath","AbsolutePath","TargetFile","path","dir_path","file_path"];
 
 fn in_project(dir:&Path,path:&str)->bool {
     if path.is_empty() || !dir.is_absolute() { return false }
@@ -52,15 +55,34 @@ fn in_project(dir:&Path,path:&str)->bool {
     real.starts_with(base)
 }
 
+/// 能单独放行的文件：本机已有的普通文件，写的就是它的真实位置。目录、链接和带 `..` 的写法都不算。
+pub(crate) fn plain_file(path:&str)->bool {
+    let file=Path::new(path);
+    if path.as_bytes().get(1)!=Some(&b':') || path[2..].contains(':') || !file.is_absolute() || path.split(['\\','/']).any(|s|s=="..") { return false }
+    file.canonicalize().is_ok_and(|real|real.is_file() && key(&real)==key(file))
+}
+
+/// 派单时列出的项目外文件。只放行文件本身，只能读，同目录的其他文件照旧拦下。
+fn listed(files:&[String],name:&str,args:&Json)->bool {
+    if !matches!(name,"read_file"|"view_file") { return false }
+    let mut paths=PATHS.iter().filter(|k|!matches!(args.get(k),Json::Null));
+    let (Some(k),None)=(paths.next(),paths.next()) else { return false };
+    let path=field(args,k);
+    // 按磁盘上的真实名字比：有的目录里 A.txt 和 a.txt 是两个文件。
+    let real=Path::new(path).canonicalize().ok();
+    plain_file(path) && files.iter().any(|f|Path::new(f).canonicalize().ok()==real)
+}
+
 pub(super) fn mutating(name:&str)->bool { matches!(name,"write_file"|"edit_file"|"run_command"|"run_shell_command"|"write_to_file"|"replace_file_content"|"multi_replace_file_content"|"replace") }
 
 // allow 只表示继续客户端原有的权限检查，绝不自动批准已有的请求。
-fn decision(access:Access,j:&Json)->String {
+fn decision(access:Access,files:&[String],j:&Json)->String {
     if field(j,"hookEventName")!="PreToolUse" { return DENY.into() }
     let tool=j.get("toolCall");
-    // 规则 27：完整权限不再弹 Git 确认，命令与其他工具一样交回客户端，审批模式仍逐条询问。
+    // 完整权限不再弹 Git 确认，命令与其他工具一样交回客户端，审批模式仍逐条询问。
     if access==Access::Full { return PASS.into() }
     let name=field(tool,"name");
+    if listed(files,name,tool.get("args")) { return PASS.into() }
     let result=rule(access,name,tool.get("args"),Path::new(field(j,"cwd")));
     if result!=DENY { return result.into() }
     if access==Access::Read && mutating(name) { return READ_ONLY.into() }
@@ -81,7 +103,7 @@ fn rule(access:Access,name:&str,args:&Json,dir:&Path)->&'static str {
                 }
             }
             let mut found=false;
-            for key in ["Path","SearchPath","AbsolutePath","TargetFile","path","dir_path","file_path"] {
+            for key in PATHS {
                 if matches!(args.get(key),Json::Null) { continue }
                 if !in_project(dir,field(args,key)) { return DENY }
                 found=true;
@@ -90,6 +112,7 @@ fn rule(access:Access,name:&str,args:&Json,dir:&Path)->&'static str {
         }
         // 叫队友的工具是工作台自己接上去的，任何权限都能用，队友的权限不会比这条会话高。
         "call_mcp_tool" if field(args,"ServerName")=="deckline" && matches!(field(args,"ToolName"),"ask"|"wait")=>PASS,
+        "call_mcp_tool" if access==Access::Read && field(args,"ServerName")==files::SERVER && matches!(field(args,"ToolName"),"search"|"list")=>PASS,
         _ if mutating(name) && access==Access::Review=>ASK,
         _=>DENY,
     }
@@ -111,7 +134,9 @@ pub(crate) fn hook(mode:&str,id:&str) {
     if let Some(j)=&input {
         let mut out=io::stdout().lock();
         if let Some(result)=long_prompt::route(&root.join(".agents"),mode,j,&mut out) {
-            if !result.is_empty() { let _=writeln!(out,"{result}"); }
+            // 长任务的正文占了第一次，说明等下一次再给。
+            if result=="{}" { let _=writeln!(out,"{}",brief(Path::new(""),j)); }
+            else if !result.is_empty() { let _=writeln!(out,"{result}"); }
             return
         }
     }
@@ -130,7 +155,8 @@ pub(crate) fn hook(mode:&str,id:&str) {
             DENY
         }
         Some(j)=>{
-            let mut result=decision(policy,&j);
+            let files=env::var(FILES).ok().and_then(|s|Json::parse(&s)).map_or_else(Vec::new,|v|v.arr().iter().filter_map(|s|s.str().map(str::to_owned)).collect());
+            let mut result=decision(policy,&files,&j);
             if policy!=Access::Full && result!=DENY && env::var_os("DECKLINE_GEMINI_DIR").is_some_and(|dir|
                 crate::projects::key(Path::new(&dir))!=crate::projects::key(Path::new(field(&j,"cwd")))) {
                 result=OUTSIDE.into();
@@ -172,6 +198,12 @@ pub(crate) fn scope()->Checked<String> {
     valid(&id).then_some(id).ok_or(UNAVAILABLE)
 }
 
+/// 钩子和小工具都由后台程序自己充当。
+fn host()->Checked<PathBuf> {
+    if cfg!(test) { env::var_os("DECKLINE_GEMINI_TEST_BIN").map(PathBuf::from) } else { env::current_exe().ok() }
+        .filter(|p|p.is_absolute() && p.is_file()).ok_or(UNAVAILABLE)
+}
+
 pub(crate) struct Gate {
     folder:PathBuf,
     pub(super) policy:Access,
@@ -180,31 +212,42 @@ pub(crate) struct Gate {
     rules:Option<File>,
     confirmed:bool,
     delivery:Option<long_prompt::Holding>,
+    files:Vec<String>,
+    /// 本轮接给客户端的小工具，只读时是搜索和列目录。
+    pub(super) tools:String,
 }
 
 impl Gate {
     pub(super) fn permits(&self,call:&Json,tree:&str)->bool {
-        !self.btw && rule(self.policy,field(call,"name"),call.get("rawInput"),Path::new(tree))!=DENY
+        !self.btw && (listed(&self.files,field(call,"name"),call.get("rawInput")) || rule(self.policy,field(call,"name"),call.get("rawInput"),Path::new(tree))!=DENY)
     }
 
-    pub(crate) fn attach(cmd:&mut Command,policy:Access,id:&str,btw:bool)->Checked<Option<Self>> { Self::open(cmd,policy,id,btw,false) }
+    /// `files` 是派单时列出的项目外文件，只对这一轮有效。
+    pub(crate) fn attach(cmd:&mut Command,policy:Access,id:&str,btw:bool,dir:&Path,files:Vec<String>)->Checked<Self> {
+        cmd.env(FILES,format!("[{}]",files.iter().map(|s|quote(s)).collect::<Vec<_>>().join(",")));
+        let mut gate=Self::open(cmd,policy,id,btw,false)?;
+        if policy==Access::Read && !btw {
+            fs::write(gate.folder.join(BRIEF),files::HOW).map_err(|_|UNAVAILABLE)?;
+            gate.tools=files::server(&host()?,dir).ok_or(UNAVAILABLE)?;
+        }
+        gate.files=files;
+        Ok(gate)
+    }
 
     /// 终端里用的同一套权限，另外让钩子报出现在是哪条会话、答完没有。
     /// `team` 是叫队友的工具配置和给队长的说明，和权限规则放在同一个附加目录里，一起清掉。
     pub(crate) fn watch(cmd:&mut Command,policy:Access,id:&str,team:Option<(String,String)>)->Checked<Option<Self>> {
         let gate=Self::open(cmd,policy,id,false,true)?;
-        if let (Some(g),Some((tools,text)))=(&gate,team) {
-            fs::write(g.folder.join(TEAM),tools).and_then(|_|fs::write(g.folder.join(BRIEF),text)).map_err(|_|UNAVAILABLE)?;
+        if let Some((tools,text))=team {
+            fs::write(gate.folder.join(TEAM),tools).and_then(|_|fs::write(gate.folder.join(BRIEF),text)).map_err(|_|UNAVAILABLE)?;
         }
-        Ok(gate)
+        Ok(Some(gate))
     }
 
-    fn open(cmd:&mut Command,policy:Access,id:&str,btw:bool,watched:bool)->Checked<Option<Self>> {
+    fn open(cmd:&mut Command,policy:Access,id:&str,btw:bool,watched:bool)->Checked<Self> {
         let full_id;
         let id=if policy==Access::Full && id.is_empty() { full_id=scope()?; full_id.as_str() } else { id };
-        let exe=if cfg!(test) { env::var_os("DECKLINE_GEMINI_TEST_BIN").map(PathBuf::from) }
-            else { env::current_exe().ok() }.filter(|p|p.is_absolute() && p.is_file()).ok_or(UNAVAILABLE)?;
-        Self::install(cmd,policy,id,&exe,btw,watched).map(Some)
+        Self::install(cmd,policy,id,&host()?,btw,watched)
     }
 
     fn install(cmd:&mut Command,policy:Access,id:&str,exe:&Path,btw:bool,watched:bool)->Checked<Self> {
@@ -228,7 +271,7 @@ impl Gate {
         }
         let lease=OpenOptions::new().read(true).write(true).create(true).truncate(false).share_mode(0)
             .open(root.join("active")).map_err(|_|UNAVAILABLE)?;
-        let mut gate=Self { folder,policy,btw,lease:Some(lease),rules:None,confirmed:false,delivery:None };
+        let mut gate=Self { folder,policy,btw,lease:Some(lease),rules:None,confirmed:false,delivery:None,files:Vec::new(),tools:String::new() };
         // 上轮异常退出可能留下规则。只替换本会话写过的文件，不截断原文件或追随链接。
         let path=gate.folder.join("hooks.json");
         if path.try_exists().map_err(|_|UNAVAILABLE)? {
@@ -248,7 +291,7 @@ impl Gate {
     pub(crate) fn told(folder:PathBuf,text:&str)->Self {
         fs::create_dir_all(&folder).unwrap();
         fs::write(folder.join("seat"),text).unwrap();
-        Self { folder,policy:Access::Full,btw:false,lease:None,rules:None,confirmed:false,delivery:None }
+        Self { folder,policy:Access::Full,btw:false,lease:None,rules:None,confirmed:false,delivery:None,files:Vec::new(),tools:String::new() }
     }
 
     pub(crate) fn seat(&self)->Option<Seat> {
@@ -351,7 +394,7 @@ mod tests {
         let args=Json::parse(r#"{"pattern":"../*.txt"}"#).unwrap();
         assert_eq!(rule(Access::Read,"glob",&args,&cwd),DENY);
         let cmd=Json::parse(r#"{"hookEventName":"PreToolUse","cwd":"C:/Repo","toolCall":{"name":"run_command","args":{"CommandLine":"pwd"}}}"#).unwrap();
-        let reply=decision(Access::Read,&cmd);
+        let reply=decision(Access::Read,&[],&cmd);
         assert!(reply.contains("只读") && reply.contains("未执行"));
     }
 
@@ -372,8 +415,49 @@ mod tests {
                 assert_eq!(rule(access,tool,&args,dir),if access==Access::Read { DENY } else { ASK });
             }
             assert_eq!(rule(access,"unknown",&args,dir),DENY);
-            assert_eq!(decision(access,&args),DENY);
+            assert_eq!(decision(access,&[],&args),DENY);
         }
+    }
+
+    #[test]
+    fn only_the_listed_file_itself_opens_outside_the_project() {
+        let root=env::temp_dir().canonicalize().unwrap().join(format!("deckline-files-{}",std::process::id()));
+        let root=PathBuf::from(root.to_str().unwrap().trim_start_matches(r"\\?\"));
+        let (project,outside)=(root.join("project"),root.join("outside"));
+        for d in [&project,&outside] { fs::create_dir_all(d).unwrap(); }
+        for name in ["note.md","other.md"] { fs::write(outside.join(name),"x").unwrap(); }
+        assert!(Command::new("cmd").args(["/c","mklink","/J"]).arg(root.join("link")).arg(&outside).stdout(Stdio::null()).status().unwrap().success());
+        let at=|p:&str|root.join(p).to_str().unwrap().to_owned();
+        assert!(plain_file(&at(r"outside\note.md")));
+        for bad in [r"outside",r"link\note.md",r"outside\..\outside\note.md",r"outside\none.md",r"outside\note.md:x"] { assert!(!plain_file(&at(bad)),"{bad}"); }
+        // 藏在文件名后面的附加内容，磁盘上真有也不算这个文件。
+        fs::write(at(r"outside\note.md:x"),"x").unwrap();
+        assert!(!plain_file(&at(r"outside\note.md:x")));
+        let files=[at(r"outside\note.md")];
+        let ask=|access,tool:&str,path:&str|decision(access,&files,&Json::parse(&format!(r#"{{"hookEventName":"PreToolUse","cwd":{},"toolCall":{{"name":"{tool}","args":{{"Path":{},"StartLine":1}}}}}}"#,quote(project.to_str().unwrap()),quote(path))).unwrap());
+        for access in [Access::Read,Access::Review] {
+            assert_eq!(ask(access,"read_file",&files[0]),PASS);
+            assert_eq!(ask(access,"read_file",&files[0].replace('\\',"/").to_uppercase()),PASS,"大小写和斜杠方向不影响");
+            for bad in [r"outside\other.md","outside",r"link\note.md",r"outside\..\outside\note.md",r"project\..\outside\note.md",r"outside\note.md:x"] { assert_eq!(ask(access,"read_file",&at(bad)),OUTSIDE,"{bad}"); }
+            assert_eq!(ask(access,"list_dir",&files[0]),OUTSIDE,"只能读，不能当目录列");
+            assert_ne!(ask(access,"write_file",&files[0]),PASS);
+        }
+        assert_eq!(ask(Access::Read,"write_file",&files[0]),READ_ONLY);
+        fs::remove_dir(root.join("link")).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn search_and_list_are_the_only_extra_tools_and_only_while_read_only() {
+        let dir=env::current_dir().unwrap();
+        let ask=|access,server:&str,tool:&str|rule(access,"call_mcp_tool",&Json::parse(&format!(r#"{{"ServerName":"{server}","ToolName":"{tool}","Arguments":{{}}}}"#)).unwrap(),&dir);
+        for tool in ["search","list"] {
+            assert_eq!(ask(Access::Read,files::SERVER,tool),PASS);
+            assert_eq!(ask(Access::Review,files::SERVER,tool),DENY);
+            assert_eq!(ask(Access::Read,"other",tool),DENY);
+        }
+        assert_eq!(ask(Access::Read,files::SERVER,"write"),DENY);
+        assert_eq!(ask(Access::Read,"deckline","search"),DENY);
     }
 
     #[test]
@@ -381,7 +465,7 @@ mod tests {
         let dir=env::current_exe().unwrap().parent().unwrap().to_string_lossy().into_owned();
         for line in ["git push --force","git commit -am x","gh pr create","glab mr create"] {
             for name in ["run_command","run_shell_command"] {
-                let call=|access|decision(access,&Json::parse(&format!(r#"{{"hookEventName":"PreToolUse","cwd":{},"toolCall":{{"name":"{name}","args":{{"CommandLine":{},"Cwd":{}}}}}}}"#,quote(&dir),quote(line),quote(&dir))).unwrap());
+                let call=|access|decision(access,&[],&Json::parse(&format!(r#"{{"hookEventName":"PreToolUse","cwd":{},"toolCall":{{"name":"{name}","args":{{"CommandLine":{},"Cwd":{}}}}}}}"#,quote(&dir),quote(line),quote(&dir))).unwrap());
                 assert_eq!(call(Access::Full),PASS,"{line}");
                 assert_eq!(call(Access::Review),ASK,"{line}");
                 assert_eq!(call(Access::Read),READ_ONLY,"{line}");

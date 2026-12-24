@@ -214,6 +214,11 @@ impl Tail {
 type Seat=(String,State,bool);
 fn registered(pid:u32,since:u64)->Option<Seat> { seat(&fs::read_to_string(home("CLAUDE_CONFIG_DIR",".claude")?.join(format!("sessions/{pid}.json"))).ok()?,since) }
 
+/// CLI 自己是哪个进程。认准以后就不换：它跑的命令里可能又开了一个 Claude，也会登记，那不是换了会话。
+fn own(pid:Option<u32>,alive:&[u32],known:impl Fn(u32)->bool)->Option<u32> {
+    pid.filter(|p|alive.contains(p)).or_else(||alive.iter().copied().find(|&p|known(p)))
+}
+
 fn seat(text:&str,since:u64)->Option<Seat> {
     let v=Json::parse(text)?;
     // 进程号会重复使用，只认这次打开以后登记的。
@@ -269,7 +274,7 @@ impl Parsed {
             if text.trim().is_empty() || ["<local-command-","<command-name>","<bash-std"].iter().any(|s|text.starts_with(s)) { return None }
             self.running=!text.starts_with("[Request interrupted by user");
             if !self.running { return None }
-            let text=if text.starts_with("<task-notification>") { tr("（后台任务有了结果）","(A background task finished)").into() }
+            let text=if text.starts_with("<task-notification>") { tr("后台任务有了结果","A background task finished").into() }
                 else if text.starts_with("<command-message>") { format!("{} {}",between(&text,"command-name"),between(&text,"command-args")).trim().to_owned() }
                 else if text.starts_with("<bash-input>") { format!("! {}",between(&text,"bash-input")) }
                 else { text };
@@ -298,7 +303,7 @@ impl Parsed {
 
 /// 从 CLI 留下的记录里认出新问答。
 enum Watch {
-    Claude { project:Project,tail:Tail,parsed:Parsed,seat:Option<Seat>,since:u64,quiet:u8 },
+    Claude { project:Project,tail:Tail,parsed:Parsed,pid:Option<u32>,seat:Option<Seat>,since:u64,quiet:u8 },
     Codex { dir:PathBuf,tail:Tail,running:bool },
     Gemini { dir:PathBuf,id:String,before:Option<Replay>,seat:Option<gemini::gate::Seat>,left:Option<Replay> },
 }
@@ -317,7 +322,7 @@ fn recorded(running:bool,was:State,ms:u64)->State {
 impl Watch {
     fn new(target:&Target)->Checked<Self> {
         Ok(match target {
-            Target::Claude(p,_)=>Self::Claude { project:p.clone(),tail:Tail::end(transcript(p).ok_or(RECORD)?),parsed:Default::default(),seat:None,
+            Target::Claude(p,_)=>Self::Claude { project:p.clone(),tail:Tail::end(transcript(p).ok_or(RECORD)?),parsed:Default::default(),pid:None,seat:None,
                 since:SystemTime::now().duration_since(UNIX_EPOCH).map_or(0,|d|d.as_millis() as u64),quiet:0 },
             Target::Codex { dir,file,id,.. }=>{
                 if !id.is_empty() { workspace::restore::codex_record(dir,id,file).ok_or(tr("找不到这条会话的本地记录，请从历史恢复","Session record not found. Restore it from history."))?; }
@@ -356,8 +361,9 @@ impl Watch {
     fn poll(&mut self,out:&Out,alive:&[u32],gate:Option<&gemini::gate::Gate>,entered:&mut Option<SystemTime>)->bool {
         let mut changed=false;
         match self {
-            Self::Claude { project,tail,parsed,seat,since,quiet }=>{
-                if let Some(now)=alive.iter().find_map(|&pid|registered(pid,*since)) { *seat=Some(now); }
+            Self::Claude { project,tail,parsed,pid,seat,since,quiet }=>{
+                *pid=own(*pid,alive,|p|registered(p,*since).is_some());
+                if let Some(now)=pid.and_then(|p|registered(p,*since)) { *seat=Some(now); }
                 let asked=tail.lines().iter().filter_map(|line|parsed.line(&project.id,line)).last();
                 if let Some(q)=asked.filter(|_|parsed.running) { out.send(Output::Asked(q)); }
                 // 中断的那轮没有结束标记。登记说闲下来了，记录也不再增长，就按答完处理。
@@ -492,7 +498,7 @@ mod tests {
         assert!(!p.running && p.turns.len()==1);
         // 技能、后台任务和 ! 命令都会引出一轮回答，提问写成人看得懂的样子。
         for (raw,shown) in [(r#""<command-message>review</command-message>\n<command-name>/review</command-name>\n<command-args>src</command-args>""#,"/review src"),
-            (r#""<bash-input>git status</bash-input>""#,"! git status"),(r#""<task-notification>x</task-notification>""#,"（后台任务有了结果）")] {
+            (r#""<bash-input>git status</bash-input>""#,"! git status"),(r#""<task-notification>x</task-notification>""#,"后台任务有了结果")] {
             assert_eq!(p.line(id,&line("user","",raw,"null")).as_deref(),Some(shown));
             assert_eq!(p.line(id,&line("user","",r#""<bash-stdout>x</bash-stdout>""#,"null")),None);
             p.line(id,&line("assistant","",r#"[{"type":"text","text":"好"}]"#,r#""end_turn""#));
@@ -518,6 +524,16 @@ mod tests {
         // 进程号重复使用时，别人留下的旧登记不算；还没写完整的也不算。
         assert_eq!(seat(&text("b","busy"),1001),None);
         assert_eq!(seat(r#"{"pid":7,"sessionId":"a","startedAt":1000}"#,900),None);
+    }
+
+    #[test]
+    fn another_claude_started_by_a_command_is_not_taken_for_a_switch() {
+        // 7 是 CLI 自己，9 是它跑的命令里又开的一个，两个都登记过。
+        let known=|p:u32|p==7 || p==9;
+        assert_eq!(own(None,&[3,7],known),Some(7));
+        assert_eq!(own(Some(7),&[9,3,7],known),Some(7),"排在前面也不换过去");
+        assert_eq!(own(Some(7),&[3,9],known),Some(9),"原来的进程没了才重新认");
+        assert_eq!(own(None,&[3],known),None);
     }
 
     #[test]

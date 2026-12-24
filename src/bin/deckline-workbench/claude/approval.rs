@@ -94,7 +94,7 @@ fn questions(input:&Json)->Option<RequestKind> {
     let questions=input.get("questions").arr().iter().map(|q|{
         let text=q.get("question").str().filter(|s|!s.trim().is_empty())?;
         let options=q.get("options").arr().iter().filter_map(|o|Some((o.get("label").str()?.to_owned(),o.get("description").str().unwrap_or("").to_owned()))).collect();
-        let more=if q.get("multiSelect").bool() { crate::language::tr("（可多选，选多项时写在下方）"," (multiple allowed; type them below)") } else { "" };
+        let more=if q.get("multiSelect").bool() { crate::language::tr(" · 可多选，写在下方"," · choose several by typing below") } else { "" };
         Some(Question { id:text.into(),title:q.get("header").str().unwrap_or("").into(),text:format!("{text}{more}"),options,custom:true })
     }).collect::<Option<Vec<_>>>()?;
     (!questions.is_empty()).then_some(RequestKind::Ask { questions,blocking:true })

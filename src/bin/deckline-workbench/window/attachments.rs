@@ -15,7 +15,7 @@ const MAX_TEXT:usize=1<<20;
 const MAX_ITEMS:usize=32;
 static NEXT:AtomicUsize=AtomicUsize::new(1);
 pub(super) const PREFIX:&str="⟦粘贴 #";
-fn limit()->&'static str { crate::language::tr("一条消息最多 32 项，附件合计最多 48 MB（含预览）","Up to 32 items and 48 MB per message, including previews") }
+fn limit()->&'static str { crate::language::tr("一条消息最多 32 项，附件合计最多 48 MB","Up to 32 items and 48 MB per message") }
 
 enum Item {
     Skill(String,String),

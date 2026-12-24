@@ -34,15 +34,15 @@ impl App {
         // 正在答的这一轮不受影响，再点另一边就能撤回。
         self.info=if self.chat.busy {
             match flow {
-                None=>tr("这轮答完后改成单人，点「团队」撤回","Solo after this turn. Click Team to undo").into(),
-                Some(f)=>format!("{} · {}",tr("这轮答完后改成团队，点「单人」撤回","Team after this turn. Click Solo to undo"),f.label()),
+                None=>tr("下一轮改成单人，点「团队」撤回","Solo from the next turn. Click Team to undo").into(),
+                Some(f)=>format!("{} · {}",tr("下一轮改成团队，点「单人」撤回","Team from the next turn. Click Solo to undo"),f.label()),
             }
         } else { match flow {
             // CLI 会当场带着对话重开，不用等下一轮。
-            None if self.cli_visible()=>tr("已切到单人，CLI 接着刚才的对话","Solo mode. The CLI continues this chat").into(),
-            Some(_) if self.cli_visible()=>tr("已切到团队，直接在 CLI 里让它派给队友","Team mode. Ask the CLI to call its teammates").into(),
-            None=>tr("已切到单人，下一轮起用原生方式","Solo mode from the next turn").into(),
-            Some(f)=>format!("{} · {}",tr("已切到团队，下一轮起可以派给队友","Team mode from the next turn"),f.label()),
+            None if self.cli_visible()=>tr("已切到单人","Solo mode").into(),
+            Some(_) if self.cli_visible()=>tr("已切到团队","Team mode").into(),
+            None=>tr("已切到单人","Solo mode").into(),
+            Some(f)=>format!("{} · {}",tr("已切到团队","Team mode"),f.label()),
         } };
     }
 
@@ -52,9 +52,9 @@ impl App {
     /// 队友栏空着时能点的行：分工方式，再往下是派出过的队友。
     fn board_rows(&self,w:f32,h:f32,mates:usize)->Vec<(Row,[f32;4])> {
         let row=board_row(self.fonts.metrics.body);
-        let left=board_left(w);
+        let left=BOARD_LEFT;
         let width=(w-2.*left).min(620.);
-        let mut y=self.header_height()+100.;
+        let mut y=self.header_height()+52.;
         let mut rows=Vec::new();
         for f in Flow::ALL { rows.push((Row::Flow(f),[left-12.,y,width+24.,row])); y+=row; }
         y+=50.;
@@ -66,13 +66,12 @@ impl App {
     }
 
     pub(super) fn draw_board(&self,p:&Paint,w:f32,h:f32) {
-        let Some((flow,agent,busy,mates))=workspace::other_pane(self.hwnd,|a|(a.chat.flow,a.chat.agent(),a.chat.busy,a.chat.relay.roster())) else { return };
+        let Some((flow,agent,mates))=workspace::other_pane(self.hwnd,|a|(a.chat.flow,a.chat.agent(),a.chat.relay.roster())) else { return };
         let f=p.fonts;
-        let left=board_left(w);
+        let left=BOARD_LEFT;
         let width=(w-2.*left).min(620.);
         let top=self.header_height()+20.;
-        p.line(left,top,width,tr("怎么分工","How to split the work"),&f.single_bold,PAL.text);
-        p.line(left,top+26.,width,&if busy { tr("{} 正在处理，派出队友后会出现在这一栏。","{} is working. Teammates it calls appear here.").replace("{}",agent) } else if crate::language::is_en() { format!("Send the task to {agent}. Teammates it calls appear in this column.") } else { format!("任务照常发给 {agent}，它派出去的队友会出现在这一栏。") },&f.single,PAL.muted);
+        p.line(left,top,width,tr("分工方式","How to split"),&f.single_bold,PAL.text);
         let rows=self.board_rows(w,h,mates.len());
         let roles=crate::roles::load();
         let skills=workspace::center::counts(self.hwnd,&self.directory);
@@ -87,27 +86,27 @@ impl App {
                 Row::Flow(v)=>{
                     let on=flow==Some(v);
                     if on { p.round(x,y,width,height,4.,PAL.surface); p.round(x,y+7.,3.,height-14.,1.5,PAL.accent); }
-                    p.line(x+12.,line,name,v.label(),if on { &f.single_bold } else { &f.single_body },if on { PAL.text } else { PAL.muted });
+                    p.line(x+12.,line,name,v.label(),&f.single_body,if on { PAL.text } else { PAL.muted });
                     p.line(x+22.+name,line,width-name-34.,v.about(),&f.single,if on { PAL.text } else { PAL.muted });
                 }
                 Row::Duty(i)=>{
-                    if i==0 { head(x,y,width,tr("各自干什么","Who does what")); }
+                    if i==0 { head(x,y,width,tr("职责","Roles")); }
                     let a=crate::style::Agent::ALL[i];
                     p.round(x+12.,y+height*0.5-3.5,7.,7.,3.5,a.tone());
                     p.line(x+26.,line,name-4.,a.name(),&f.single_body,PAL.text);
                     let edge=skill_edge(f);
-                    if let Some(n)=skills { p.line(x+width-edge+6.,line,edge-12.,&if crate::language::is_en() { format!("{} skills ›",n[i]) } else { format!("{} 个技能 ›",n[i]) },&f.single,PAL.link); }
+                    if let Some(n)=skills { p.line_end(x+width-12.,line,edge,&if crate::language::is_en() { format!("{} skills ›",n[i]) } else { format!("{} 个技能 ›",n[i]) },&f.single,PAL.link); }
                     let about=roles[i].line();
-                    let about=match (a.name()==agent,about.is_empty()) { (true,true)=>tr("队长","Lead").into(),(true,false)=>format!("{} · {about}",tr("队长","Lead")),(false,true)=>tr("由队长按任务安排","The lead decides").into(),_=>about };
+                    let about=match (a.name()==agent,about.is_empty()) { (true,true)=>tr("队长","Lead").into(),(true,false)=>format!("{} · {about}",tr("队长","Lead")),(false,true)=>tr("不限","Any").into(),_=>about };
                     p.line(x+22.+name,line,(width-name-edge-26.).max(0.),&about,&f.single,PAL.muted);
                 }
                 Row::Mate(i)=>{
                     let m=&mates[i];
-                    if i==0 { head(x,y,width,tr("派出过的队友","Earlier teammates")); }
+                    if i==0 { head(x,y,width,tr("做过的队友","Earlier teammates")); }
                     let state=mono_width(m.state.0,f.metrics.project).ceil()+4.;
                     p.line(x+12.,line,name+10.,&m.name,&f.single_body,PAL.text);
                     p.line(x+22.+name,line,(width-name-state-46.).max(0.),&m.task,&f.single,PAL.muted);
-                    p.line(x+width-state-12.,line,state,m.state.0,&f.single,m.state.1);
+                    p.line_end(x+width-12.,line,state,m.state.0,&f.single,m.state.1);
                 }
             }
         }
@@ -116,7 +115,7 @@ impl App {
     /// 单人会话里点名让另一家 AI 做事时，提醒可以切到团队。消息照常发给当前 AI。
     pub(super) fn suggest_team(&mut self,text:&str) {
         if self.chat.flow.is_none() && !self.chat.temporary && crate::dispatch::named(text)!=0 {
-            self.info=tr("单人会话不会派给其他 AI，点标题行的「团队」就能派","Solo chats do not delegate. Click Team in the header to switch.").into();
+            self.info=tr("单人会话不派活，切到「团队」后再发","Solo chats do not delegate. Switch to Team first.").into();
             self.show_header_info();
         }
     }
@@ -125,11 +124,12 @@ impl App {
 #[derive(Clone,Copy,Debug,PartialEq)]
 enum Row { Flow(Flow), Duty(usize), Mate(usize) }
 
-/// 「各自干什么」那几行右边留给技能数的宽度，点它看这一家的技能，点别处改职责。
+/// 「职责」那几行右边留给技能数的宽度，点它看这一家的技能，点别处改职责。
 fn skill_edge(f:&Fonts)->f32 { mono_width(if crate::language::is_en() { "000 skills ›" } else { "000 个技能 ›" },f.metrics.project).ceil()+12. }
 
 fn board_row(body:f32)->f32 { ((body*1.55).ceil()+9.).max(32.) }
-fn board_left(w:f32)->f32 { (w*0.06).clamp(20.,64.) }
+/// 选中行的底色从这里往左 12，正好和对话那栏的输入框、消息框同一条左边线。
+const BOARD_LEFT:f32=28.;
 
 /// 队友栏空着时的鼠标和键盘。标题行照常，其余地方只有这几行能点，打字直接进主对话的输入框。
 pub(super) fn board_event(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->Option<LRESULT> {

@@ -1,7 +1,7 @@
-//! 规则 22：运行中的 100 毫秒脉冲与协作条脉冲只重画会动的位置。
-//! 会动的位置在每帧绘制时如实记下：标签行（运行圆点）、正文末尾的工作行、底部协作条与状态条、正文里运行中的子代理胶囊。
+//! 运行中的 100 毫秒脉冲与协作条脉冲只重画会动的位置。
+//! 会动的位置在每帧绘制时如实记下：标签行、正文末尾的工作行、底部协作条与状态条、正文里运行中的子代理胶囊。
 //! 脉冲只让这些位置失效；画的时候先用上一帧铺底，再把整帧绘制限制在失效区域内，呈现时也只交出这些区域。
-//! 任何别处的失效（新文本、滚动、悬停、尺寸变化）都会并进同一块失效区域照常重画；区域覆盖整窗、尺寸或 DPI 变了、
+//! 任何别处的失效都会并进同一块失效区域照常重画；区域覆盖整窗、尺寸或 DPI 变了、
 //! 正在拖动分隔条或有翻页过渡时一律画整帧。
 use windows::{core::{Interface,Result},Win32::{Foundation::*,Graphics::{Direct2D::{*,Common::*},Dxgi::{IDXGISwapChain1,DXGI_PRESENT,DXGI_PRESENT_PARAMETERS,Common::DXGI_FORMAT_B8G8R8A8_UNORM},Gdi::*}}};
 
@@ -15,7 +15,7 @@ pub(super) struct Pulse {
     pub(super) dirty:Option<Vec<RECT>>,
     /// 本帧会动的位置（DIP）。
     pub(super) areas:Vec<[f32;4]>,
-    /// 其中按秒变化文字的位置（工作行、状态条、底栏计时、子代理胶囊）。只跨秒、没有动效相位变化时只让这些位置失效。
+    /// 其中按秒变化文字的位置。只跨秒、没有动效相位变化时只让这些位置失效。
     pub(super) seconds:Vec<[f32;4]>,
     #[cfg(test)]
     pub(super) partial_frames:usize,
@@ -67,7 +67,7 @@ impl Pulse {
     /// 让会动的位置失效。还没画过、不知道位置时整窗失效。
     pub(super) fn invalidate(&mut self,hwnd:HWND,scale:f32) { self.invalidate_areas(hwnd,scale,false); }
 
-    /// 规则 22：只跨秒时只让按秒变化的位置失效，标签行等没变的位置不重画。
+    /// 只跨秒时只让按秒变化的位置失效，标签行等没变的位置不重画。
     pub(super) fn invalidate_seconds(&mut self,hwnd:HWND,scale:f32) { self.invalidate_areas(hwnd,scale,true); }
 
     fn invalidate_areas(&mut self,hwnd:HWND,scale:f32,seconds:bool) {
@@ -85,13 +85,13 @@ impl Pulse {
         self.pending=true;
     }
 
-    /// 外部已自行让某块区域失效（例如后台会话的标签），仍按脉冲处理。
+    /// 外部已自行让某块区域失效，仍按脉冲处理。
     pub(super) fn mark(&mut self) { self.pending=true; }
 }
 
 // 局部更新是工作台专用的绘制路径，独立监视器不需要编译或保留这组资源。
 impl crate::gfx::Gfx {
-    /// 局部重绘用：EndDraw 之后、呈现之前，把这一帧整幅存进 `last`（尺寸或 DPI 变了就重建）。
+    /// 局部重绘用：EndDraw 之后、呈现之前，把这一帧整幅存进 `last`。
     /// 下一帧只重画脏区时先用它铺底，脏区以外与上一帧逐像素一致。
     pub(super) fn keep_frame(&self, last: &mut Option<(ID2D1Bitmap1, f32)>) -> Result<()> {
         unsafe {
@@ -157,7 +157,7 @@ impl super::App {
     /// 脉冲：只重画会动的位置。
     pub(super) fn pulse_redraw(&mut self,hwnd:HWND) { self.pulse.invalidate(hwnd,self.scale); }
 
-    /// 只跨秒（没有动效相位变化）：只重画秒数所在的位置。
+    /// 只跨秒：只重画秒数所在的位置。
     pub(super) fn second_redraw(&mut self,hwnd:HWND) { self.pulse.invalidate_seconds(hwnd,self.scale); }
 
     /// 是否需要保留上一帧：有会话在运行或协作进行中，下一次脉冲才可能局部重画。
@@ -196,7 +196,7 @@ mod tests {
         }
     }
 
-    // 脉冲帧只改动失效区域：区域外与上一帧逐像素一致（哪怕正文已变），区域内与随后的整帧逐像素一致；
+    // 脉冲帧只改动失效区域：区域外与上一帧逐像素一致，区域内与随后的整帧逐像素一致；
     // 失效区域覆盖整窗、没有上一帧或不是脉冲触发时都画整帧。
     #[test]
     fn pulse_frames_repaint_only_the_moving_areas() {
@@ -376,7 +376,7 @@ mod tests {
         unsafe { DestroyWindow(hwnd).unwrap(); }
     }
 
-    // 规则 22：没有动效相位变化、只跨秒时，标签行不在失效范围内，只重画工作行、状态条和底栏计时。
+    // 没有动效相位变化、只跨秒时，标签行不在失效范围内，只重画工作行、状态条和底栏计时。
     #[test]
     fn a_bare_second_tick_leaves_the_tab_row_alone() {
         use std::time::{Duration,Instant};
@@ -410,7 +410,7 @@ mod tests {
         unsafe { DestroyWindow(hwnd).unwrap(); }
     }
 
-    // 规则 22：计时跨秒只重画会动的位置（含底栏计时），不整窗格重画；等待审批静止不重画；不是真正前台时不重画。
+    // 计时跨秒只重画会动的位置，不整窗格重画；等待审批静止不重画；不是真正前台时不重画。
     #[test]
     fn second_ticks_repaint_only_moving_areas_and_stay_still_while_awaiting_approval() {
         use std::time::{Duration,Instant};

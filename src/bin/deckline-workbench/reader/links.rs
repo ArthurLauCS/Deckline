@@ -175,7 +175,7 @@ pub(super) fn parse(text:&str,wide:&mut [u16],format:bool)->Vec<Link> {
         }
         if let Some((label,offset,target,end))=found {
             if format && offset<=1 && matches!(target,Target::File {..}) && let Some(hide)=short_prefix(label) {
-                // 规则 4：正文里的裸路径与反引号路径只显示末两级加行号，前缀换成零宽字符，UTF-16 长度与源偏移不变；
+                // 正文里的裸路径与反引号路径只显示末两级加行号，前缀换成零宽字符，UTF-16 长度与源偏移不变；
                 // 复制、搜索、悬停与打开仍用完整原文。
                 let from=pos+offset;
                 wide[from..from+hide].fill(0x2060);
@@ -227,7 +227,7 @@ fn long_paths_show_the_last_two_levels_but_keep_the_source() {
         let links=parse(text,&mut wide,true);
         assert_eq!(wide.len(),text.encode_utf16().count());
         assert_eq!(String::from_utf16(&wide).unwrap().replace('\u{2060}',""),shown);
-        // 点击与悬停打开完整路径，显示文字（复制用）仍是原文。
+        // 点击与悬停打开完整路径，显示文字仍是原文。
         let Target::File { path,.. }=&links[0].target else { panic!() };
         assert!(path.ends_with("window\\tabs.rs") && text.contains(&links[0].label));
         // 代码块等非正文不改写。

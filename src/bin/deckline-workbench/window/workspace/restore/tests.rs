@@ -788,7 +788,7 @@ fn general_slot_restores_its_own_tabs_and_drafts_apart_from_the_main_tree() {
     });
 }
 
-// 规则 28：通用对话与主工作树共用实际目录，但 Codex/Claude 历史列表、关闭后的命名与归档按工作区身份各归各的，重启后仍分开；
+// 通用对话与主工作树共用实际目录，但 Codex/Claude 历史列表、关闭后的命名与归档按工作区身份各归各的，重启后仍分开；
 // 后台接回记录写实际目录和身份两项，只接回到身份对应的那组窗口。
 #[test]
 fn general_slot_history_names_and_owners_stay_apart_and_survive_restart() {
@@ -798,7 +798,7 @@ fn general_slot_history_names_and_owners_stay_apart_and_survive_restart() {
     let general=crate::projects::general(&root);
     panes::open(&general,Some(0)).unwrap();
     let [g_left,_]=panes::visible().unwrap();
-    // 通用对话里发出的 Codex 会话（服务回 Ready）和 Claude 会话都登记归通用对话。
+    // 通用对话里发出的 Codex 会话和 Claude 会话都登记归通用对话。
     let (client,emit,_)=Client::local_queue();
     g_left.inspect(|a|{ assert_eq!(a.space,general); a.chat.claude=None; a.chat.gemini=None; a.chat.client=Some(client); a.chat.busy=true; });
     emit.send(Event::Ready { model:"m".into(),effort:"high".into(),id:"t-general".into(),path:Default::default() }).unwrap();
@@ -852,7 +852,7 @@ fn general_slot_history_names_and_owners_stay_apart_and_survive_restart() {
     assert!(restore::marks(&root,"Codex","t-general").name.is_empty());
 }
 
-// 规则 28：早于归属登记的旧快照里，保存在通用对话这组窗口的会话补登记；已有登记不改，主工作树不登记，无证据的不猜。
+// 早于归属登记的旧快照里，保存在通用对话这组窗口的会话补登记；已有登记不改，主工作树不登记，无证据的不猜。
 #[test]
 fn old_snapshots_adopt_sessions_saved_in_the_general_slot_without_overriding_claims() {
     let root=std::env::temp_dir().join("deckline-adopt-repo");
@@ -872,7 +872,7 @@ fn old_snapshots_adopt_sessions_saved_in_the_general_slot_without_overriding_cla
     OWNERS.with_borrow_mut(|m|m.clear());
 }
 
-// 规则 28：Gemini 的会话编号在内层存档。补登记按内层编号，外层编号为空或另有值都不作数；已确认的登记不被覆盖。
+// Gemini 的会话编号在内层存档。补登记按内层编号，外层编号为空或另有值都不作数；已确认的登记不被覆盖。
 #[test]
 fn gemini_sessions_are_adopted_by_their_inner_archive_id_without_overriding_claims() {
     let root=std::env::temp_dir().join("deckline-adopt-gemini");
@@ -889,7 +889,7 @@ fn gemini_sessions_are_adopted_by_their_inner_archive_id_without_overriding_clai
     OWNERS.with_borrow_mut(|m|m.clear());
 }
 
-// 07：Claude/Codex 成员轮次标记随现场保存，重启后按轮次改写、交给重建过程；Gemini 与临时对话不另存。
+// Claude/Codex 成员轮次标记随现场保存，重启后按轮次改写、交给重建过程；Gemini 与临时对话不另存。
 #[test]
 fn member_turn_marks_survive_restart_and_are_rewritten_by_turn() {
     let (window,[left,_])=setup();
@@ -923,7 +923,7 @@ fn member_turn_marks_survive_restart_and_are_rewritten_by_turn() {
     assert!(notes[&1].contains("尚未交接"));
 }
 
-// 规则 11、14–17：快照恢复时顺便问草稿保持 BTW 身份：主输入框只恢复主草稿，BTW 文字单独保存，打开 BTW 抽屉时回到 BTW 输入框。
+// 快照恢复时顺便问草稿保持 BTW 身份：主输入框只恢复主草稿，BTW 文字单独保存，打开 BTW 抽屉时回到 BTW 输入框。
 #[test]
 fn restored_btw_drafts_keep_their_identity_and_never_become_main_drafts() {
     let saved={
@@ -959,7 +959,7 @@ fn restored_btw_drafts_keep_their_identity_and_never_become_main_drafts() {
     });
 }
 
-/// 阶段 1 第四轮 #4：单独落盘的目录索引比工作现场新时，旧现场里已收进列表或已删除的会话页签不再装回，其余照常。
+/// 单独落盘的目录索引比工作现场新时，旧现场里已收进列表或已删除的会话页签不再装回，其余照常。
 #[test]
 fn a_newer_index_drops_tabs_that_were_closed_into_the_list_or_deleted() {
     catalog::reset();

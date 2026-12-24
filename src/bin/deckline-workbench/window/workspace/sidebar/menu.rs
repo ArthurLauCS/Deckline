@@ -19,14 +19,13 @@ fn text_width(fonts:&Fonts,fmt:&windows::Win32::Graphics::DirectWrite::IDWriteTe
     }
 }
 
-/// 按标题实测宽度放宽菜单，给定宽度按字号等比放大作为下限。路径行会另行中间截断，不参与测量。
+/// 按标题实测宽度放宽菜单，给定宽度按字号等比放大作为下限。
 fn fit_width(fonts:&Fonts,caption:&str,entries:&[Entry],width:f32)->f32 {
     let base=width*fonts.metrics.body/METRICS.body;
     let mut need=text_width(fonts,&fonts.bold,caption)+31.;
     let mut rest:Vec<&Entry>=entries.iter().collect();
     while let Some(e)=rest.pop() {
         rest.extend(&e.children);
-        if root_path(e).is_some() { continue }
         let left=if e.swatch.is_some() || e.bitmap.is_some() { 41. } else { 18. };
         need=need.max(text_width(fonts,&fonts.project,&e.title)+left+38.);
     }
@@ -56,29 +55,6 @@ fn shrinking_frame_dismisses_menu_and_outside_click_is_consumed() {
     show_menu();
     assert!(input(&MSG {hwnd:frame,message:WM_LBUTTONDOWN,..Default::default()}));
     assert!(MENU.with_borrow(Option::is_none));
-}
-
-#[test]
-fn nested_root_confirmation_keeps_settings_and_requires_explicit_choice() {
-    let (frame,_)=build().unwrap();
-    let _window=super::super::tests::TestWindow(frame);
-    install(frame).unwrap();
-    access(|b|b.shelf.roots=vec![PathBuf::from(r"C:\example")]);
-    settings().unwrap();
-    MENU.with_borrow_mut(|slot|{
-        let m=slot.as_mut().unwrap();
-        m.page(Some(3)).unwrap();
-        m.selected=4;
-        assert!(m.rows()[4].title.contains("example"));
-        m.event(WM_KEYDOWN,WPARAM(39),LPARAM(0));
-        assert_eq!(m.page,Some(3));
-        assert_eq!(m.trail,vec![4]);
-        assert!(matches!(m.rows()[0].command,Some(Selection::Settings(Action::Forget(_)))));
-        m.draw().unwrap();
-        m.event(WM_KEYDOWN,WPARAM(37),LPARAM(0));
-        assert!(m.page==Some(3) && m.trail.is_empty() && m.selected==4);
-    });
-    dismiss();
 }
 
 #[test]
@@ -132,7 +108,7 @@ fn wheel_and_pointer_leave_keyboard_selection_alone_in_submenus() {
 }
 
 #[test]
-fn diagnostics_and_right_click_diff_are_native_menu_actions() {
+fn right_click_on_changes_offers_both_sources() {
     let (frame,[pane,_])=build().unwrap();
     let _window=super::super::tests::TestWindow(frame);
     install(frame).unwrap();
@@ -148,52 +124,10 @@ fn diagnostics_and_right_click_diff_are_native_menu_actions() {
         }
     });
     dismiss();
-    settings().unwrap();
-    MENU.with_borrow(|m|{
-        let menu=m.as_ref().unwrap();
-        let version=menu.rows().iter().find(|e|e.title.contains(env!("CARGO_PKG_VERSION"))).unwrap();
-        assert!(version.children.iter().any(|e|matches!(e.command,Some(Selection::Settings(Action::Diagnostics)))));
-        assert_eq!(version.children.len(),4);
-        assert!(version.children[0].title.contains(crate::language::tr("工作台构建","Workbench build")));
-    });
-    dismiss();
 }
 
 #[test]
-fn appearance_menu_keeps_the_other_choice_and_marks_the_active_value() {
-    let (frame,_)=build().unwrap();
-    let _window=super::super::tests::TestWindow(frame);
-    install(frame).unwrap();
-    // 外观一页里三组选项：主题 0–3、字号 4–5、阅读字体 6–7，各有一个打勾。
-    let choose=|index:usize,checked:[usize;3]|{
-        settings().unwrap();
-        let action=MENU.with_borrow_mut(|slot|{
-            let menu=slot.as_mut().unwrap();
-            menu.page(Some(0)).unwrap();
-            assert_eq!(menu.rows().iter().enumerate().filter(|(_,r)|r.checked).map(|(i,_)|i).collect::<Vec<_>>(),checked);
-            menu.draw().unwrap();
-            menu.selected=index;
-            let Some(Selection::Settings(action))=menu.event(WM_KEYDOWN,WPARAM(13),LPARAM(0)) else { panic!("菜单无响应") };
-            action
-        });
-        dismiss();
-        run_action(action);
-    };
-    choose(2,[0,4,6]);
-    choose(5,[2,4,6]);
-    assert_eq!(PAL.theme(),Theme::Paper);
-    assert_eq!(SIZE.get().body,17.);
-    choose(1,[2,5,6]);
-    access(|b|{
-        assert_eq!(b.shelf.reserved["theme"],"ink");
-        assert_eq!(b.shelf.reserved["font_size"],"large");
-    }).unwrap();
-    choose(4,[1,5,6]);
-    choose(0,[1,4,6]);
-}
-
-#[test]
-fn menus_widen_for_long_titles_mark_groups_and_start_without_a_selection() {
+fn menus_widen_for_long_titles_and_start_without_a_selection() {
     let (frame,_)=build().unwrap();
     let _window=super::super::tests::TestWindow(frame);
     install(frame).unwrap();
@@ -205,14 +139,12 @@ fn menus_widen_for_long_titles_mark_groups_and_start_without_a_selection() {
     assert!(wide>238. && wide<=MAX_WIDTH);
     let large=Fonts::from_metrics(Metrics::for_size(true)).unwrap();
     assert!(fit_width(&large,"",&short,238.)>=238.*17./15.-0.5);
-    settings().unwrap();
+    let rows=vec![Entry::action("一".into(),Command::Cancel),Entry::action("二".into(),Command::Cancel).split()];
+    let gfx=access(|b|b.gfx.clone()).unwrap();
+    show(frame,gfx,fonts,String::new(),rows,(20.,20.),1.,310.).unwrap();
     MENU.with_borrow_mut(|slot|{
         let m=slot.as_mut().unwrap();
-        assert!(!m.keyboard && m.capacity<=MAX_ROWS);
-        assert!(m.width>=310.);
-        let quit=m.entries.iter().find(|e|matches!(e.command,Some(Selection::Settings(Action::Shutdown)))).unwrap();
-        assert!(quit.danger && quit.separator);
-        assert!(m.entries.iter().filter(|e|e.separator).count()>=3);
+        assert!(!m.keyboard && m.capacity<=MAX_ROWS && m.width>=310.);
         m.draw().unwrap();
         assert!(m.event(WM_KEYDOWN,WPARAM(40),LPARAM(0)).is_none());
         assert_eq!((m.keyboard,m.selected),(true,0));
@@ -254,7 +186,7 @@ enum Selection {
     Source(HWND,u64,bool),
     Settings(Action),
     Close(HWND,u64,sessions::Close),
-    /// 把标签放到右边（真）或左边那一栏。
+    /// 把标签放到右边或左边那一栏。
     Move(HWND,u64,bool),
     Tab(HWND,u64,TabCommand),
     Link(links::Item,links::Action),
@@ -291,7 +223,6 @@ impl Entry {
         Self { title:title.into(),command:None,children,bitmap:None,swatch:None,separator:false,danger:false,checked:false }
     }
     fn split(mut self)->Self { self.separator=true; self }
-    fn warn(mut self)->Self { self.danger=true; self }
 }
 
 /// 时区菜单的一行。标题已含 UTC 偏移与该时区当前时刻。
@@ -349,7 +280,7 @@ pub(in crate::window::workspace) fn active_x()->f32 {
     })
 }
 
-/// 测试用：当前弹出菜单的标题与各行（文字、是否警示红）。
+/// 测试用：当前弹出菜单的标题与各行。
 #[cfg(test)]
 pub(in crate::window::workspace) fn shown()->Option<(String,Vec<(String,bool)>)> {
     MENU.with_borrow(|m|m.as_ref().map(|m|(m.caption.clone(),m.entries.iter().map(|e|(e.title.clone(),e.danger)).collect())))
@@ -552,122 +483,6 @@ pub(super) fn editors()->Result<()> {
     options(crate::language::tr("编辑器","Editor"),list,190.)
 }
 
-fn roots()->Vec<Entry> {
-    use crate::language::tr;
-    let mut rows=vec![entry(tr("＋ 添加项目根目录…","Add project root…"),Action::AddRoot,false).split()];
-    for dir in access(|b|b.shelf.roots.clone()).unwrap_or_default() {
-        let path=dir.display().to_string();
-        rows.push(Entry::page(&path,vec![entry(tr("确认停止扫描此目录","Stop scanning this folder"),Action::Forget(dir),false).warn()]));
-    }
-    rows
-}
-
-pub(super) fn settings()->Result<()> {
-    use crate::language::{is_en,tr};
-    let large=SIZE.get().body>METRICS.body;
-    let theme=PAL.theme();
-    let system=follows_system();
-    let preferred=access(|b|b.shelf.editor).unwrap_or_default();
-    let mut editors=links::installed();
-    access(|b|b.editors=editors.clone());
-    if editors.is_empty() { editors.push(Editor::Notepad); }
-    let checked=if editors.contains(&preferred) { preferred } else { editors[0] };
-    // 一屏只放分组：外观、窗口、语言管看起来怎样，目录、打开方式、会话管怎么工作，诊断和退出压在最后。
-    let look=[(Theme::Warm,tr("暖炭橙黑","Warm charcoal")),(Theme::Ink,tr("深墨青蓝","Midnight teal")),(Theme::Paper,tr("暖纸浅色","Warm paper"))]
-        .into_iter().map(|(t,label)|entry(label,Action::Appearance(t,large),!system && theme==t)).chain([
-            entry(tr("跟随系统","System"),Action::SystemTheme,system),
-            entry(tr("标准字号","Standard text"),Action::FontSize(false),!large).split(),
-            entry(tr("偏大字号","Large text"),Action::FontSize(true),large),
-            entry(tr("阅读双字体（默认）","Prose + mono (default)"),Action::ReadingFont(true),crate::style::PROSE.get()).split(),
-            entry(tr("纯等宽字体","Mono only"),Action::ReadingFont(false),!crate::style::PROSE.get())]).collect();
-    let mut folders=vec![entry(tr("打开目录…","Open folder…"),Action::Pick,false),entry(tr("复制当前路径","Copy current path"),Action::Copy,false),
-        entry(tr("刷新工作树","Refresh worktrees"),Action::Refresh,false)];
-    folders.extend(roots());
-    let mut apps:Vec<_>=editors.into_iter().map(|ed|entry(ed.label(),Action::DefaultEditor(ed),ed==checked)).collect();
-    apps.push(entry(tr("各类文件的打开方式…","Default apps by file type…"),Action::OpenWith,false).split());
-    // 阶段 1 规则 6：全局统一的自动归档，按最近活动时间对所有项目、所有主会话生效。
-    let period=|days:u8|if days==0 { tr("关闭（仅手动）","Off (manual only)").to_owned() }
-        else if is_en() { format!("After {days} day{} without activity",if days==1 { "" } else { "s" }) }
-        else { format!("{days} 天无活动后") };
-    let chats=vec![entry(tr("AI 忙时，新消息立即调整（关掉则排队）","Steer while the AI works (off: queue)"),Action::DefaultRedirect(!redirect()),redirect()),
-        Entry::page(&format!("{} · {}",tr("自动归档","Auto-archive"),period(archive_days())),
-            restore::catalog::PERIODS.into_iter().map(|days|entry(period(days),Action::AutoArchive(days),archive_days()==days)).collect()).split()];
-    let mut about:Vec<_>=build_info(crate::bridge::online(),crate::bridge::caps()).iter().map(|s|Entry::page(s,vec![])).collect();
-    about.push(entry(tr("复制诊断摘要","Copy diagnostics"),Action::Diagnostics,false).split());
-    let entries=vec![Entry::page(tr("外观","Appearance"),look),
-        entry(tr("窗口布局…","Window layout…"),Action::Displays,false),
-        Entry::page("语言 / Language",vec![entry("中文 / Chinese",Action::Language(false),!is_en()),entry("English",Action::Language(true),is_en())]),
-        Entry::page(tr("项目目录","Project folders"),folders).split(),
-        Entry::page(tr("编辑器与打开方式","Editor and default apps"),apps),
-        Entry::page(tr("发送与归档","Sending and archiving"),chats),
-        Entry::page(&format!("{} · {}",tr("诊断与版本","Diagnostics and version"),env!("CARGO_PKG_VERSION")),about).split(),
-        entry(tr("彻底退出（停止全部后台任务）","Quit and stop all tasks"),Action::Shutdown,false).split().warn()];
-    let Some((hwnd,gfx,fonts,scale,bottom))=access(|b|(b.hwnd,b.gfx.clone(),b.fonts.clone(),b.scale,b.layout().buttons)) else { return Ok(()) };
-    let parent=unsafe { GetAncestor(hwnd,GA_ROOT) };
-    let mut pos=POINT::default();
-    unsafe { MapWindowPoints(Some(hwnd),Some(parent),std::slice::from_mut(&mut pos)); }
-    let y=bottom-FIRST-STEP*entries.len().min(MAX_ROWS) as f32-MARGIN-6.;
-    show(parent,gfx,fonts,tr("设置","Settings").into(),entries,(pos.x as f32/scale+8.,pos.y as f32/scale+y.max(0.)),scale,310.)
-}
-
-fn root_path(row:&Entry)->Option<&Path> {
-    if let Some(Selection::Settings(Action::Forget(dir)))=row.children.first()?.command.as_ref() { Some(dir) } else { None }
-}
-
-/// 抬头只给一行：放不下时从开头省略，保住能认出目录的尾部。
-fn path_head(path:&str,width:f32,fonts:&Fonts)->String {
-    keep_tail(path,|s|text_width(fonts,&fonts.single,s)<=width-2.)
-}
-
-fn keep_tail(text:&str,fits:impl Fn(&str)->bool)->String {
-    if fits(text) { return text.into() }
-    let chars=text.chars().collect::<Vec<_>>();
-    let clip=|n:usize|format!("…{}",chars[chars.len()-n..].iter().collect::<String>());
-    let (mut low,mut high)=(0,chars.len());
-    while low<high {
-        let n=(low+high).div_ceil(2);
-        if fits(&clip(n)) { low=n; } else { high=n-1; }
-    }
-    clip(low)
-}
-
-#[test]
-fn long_scan_paths_stay_on_one_line_and_keep_their_tail() {
-    let fonts=crate::style::Fonts::from_metrics(crate::style::Metrics::for_size(true)).unwrap();
-    let path=format!("C:\\{}\\deckline-project",["very-long-folder-name";12].join("\\"));
-    let head=path_head(&path,214.,&fonts);
-    assert!(head.starts_with('…') && head.ends_with("deckline-project"),"{head}");
-    assert!(text_width(&fonts,&fonts.single,&head)<=212.);
-    let mut m=windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
-    unsafe {
-        let layout=fonts.dw.CreateTextLayout(&head.encode_utf16().collect::<Vec<_>>(),&fonts.single,214.,38.).unwrap();
-        layout.GetMetrics(&mut m).unwrap();
-    }
-    assert_eq!(m.lineCount,1);
-    assert_eq!(keep_tail("C:\\a",|_|true),"C:\\a");
-    assert_eq!(keep_tail("abcdef",|s|s.chars().count()<=4),"…def");
-}
-
-fn root_label(dir:&Path,width:f32,fonts:&Fonts)->String {
-    let fits=|s:&str|unsafe {
-        let mut m=windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
-        fonts.dw.CreateTextLayout(&s.encode_utf16().collect::<Vec<_>>(),&fonts.single,100000.,30.)
-            .and_then(|layout|layout.GetMetrics(&mut m)).is_ok() && m.width<=width-2.
-    };
-    let path=dir.display().to_string();
-    let name=projects::name(dir);
-    let full=format!("{name} · {path}");
-    if fits(&full) { return full }
-    let chars=path.chars().collect::<Vec<_>>();
-    let clip=|n:usize|format!("{name} · {}…{}",chars[..n/2].iter().collect::<String>(),chars[chars.len()-n.div_ceil(2)..].iter().collect::<String>());
-    let (mut low,mut high)=(0,chars.len());
-    while low<high {
-        let n=(low+high).div_ceil(2);
-        if fits(&clip(n)) { low=n; } else { high=n-1; }
-    }
-    clip(low)
-}
-
 /// 右键标题栏的「± 改动」：选看本次任务还是整个工作区的改动。
 pub(in crate::window::workspace) fn source_menu(source:HWND,key:u64)->Result<()> {
     use crate::language::tr;
@@ -679,7 +494,7 @@ pub(in crate::window::workspace) fn source_menu(source:HWND,key:u64)->Result<()>
     show(frame,gfx,fonts,tr("改动来源","Diff source").into(),entries,chrome::changes_corner(frame,scale),scale,226.)
 }
 
-/// 规则 14：正文选区的轻量右键菜单。只有三项，标题写明不影响主任务。
+/// 正文选区的轻量右键菜单。只有三项，标题写明不影响主任务。
 pub(in crate::window) fn text_menu(source:HWND,key:u64,text:String,lp:LPARAM)->Result<()> {
     use crate::language::tr;
     dismiss();
@@ -734,14 +549,14 @@ pub(in crate::window) fn close_menu(source:HWND,key:u64,lp:LPARAM)->Result<()> {
     if let Some((marks,turn,archive))=with_app(source,|a|(0..=a.sessions.others.len()).map(|i|a.slot(i)).find(|c|c.key==key && !c.relay.background()).map(|c|(c.marks.clone(),c.turn,library::archivable(a,c)))).flatten() {
         let target=Target {pane:source,session:key,turn,request:None};
         let first=entries.len();
-        // 阶段 1 规则 2：临时会话与空白页签不进长期列表，菜单里不给「归档」。
+        // 临时会话与空白页签不进长期列表，菜单里不给「归档」。
         let mut edits=vec![(tr("重命名","Rename"),library::Edit::Name),
             (if marks.pinned { tr("取消置顶","Unpin") } else { tr("置顶","Pin") },library::Edit::Pin(!marks.pinned))];
         if archive || marks.archived { edits.push((if marks.archived { tr("移出归档","Unarchive") } else { tr("归档","Archive") },library::Edit::Archive(!marks.archived))); }
         // 团队分栏里两栏各有分工，换边用标题行的按钮。
         if columns::lead().is_none() && let Some((_,side))=owner(source) {
             let right=!columns::right(side);
-            let label=if screens::single() { tr("放到右边，分成两栏","Split to the right") } else if right { tr("移到右栏","Move to the right column") } else { tr("移到左栏","Move to the left column") };
+            let label=if screens::single() { tr("分到右边","Split to the right") } else if right { tr("移到右栏","Move to the right column") } else { tr("移到左栏","Move to the left column") };
             entries.push(Entry { title:label.into(),command:Some(Selection::Move(source,key,right || screens::single())),children:vec![],bitmap:None,swatch:None,separator:true,danger:false,checked:false });
         }
         for (label,cmd) in edits {
@@ -751,7 +566,7 @@ pub(in crate::window) fn close_menu(source:HWND,key:u64,lp:LPARAM)->Result<()> {
     let mut pt=POINT { x:lp.0 as i16 as i32,y:(lp.0>>16) as i16 as i32 };
     let parent=unsafe { GetAncestor(source,GA_ROOT) };
     unsafe { MapWindowPoints(Some(source),Some(parent),std::slice::from_mut(&mut pt)); }
-    show(parent,gfx,fonts,tr("整理页签 · 不停止任务，不删历史","Tidy tabs · Tasks keep running, history kept").into(),entries,(pt.x as f32/scale,pt.y as f32/scale),scale,if crate::language::is_en() { 300. } else { 252. })
+    show(parent,gfx,fonts,tr("整理标签","Tidy tabs").into(),entries,(pt.x as f32/scale,pt.y as f32/scale),scale,if crate::language::is_en() { 300. } else { 252. })
 }
 
 enum TabCommand {
@@ -815,14 +630,14 @@ pub(in crate::window) fn team_menu(source:HWND)->Result<()> {
     dismiss();
     let Some((key,current,left))=with_app(source,|a|(a.chat.key,a.chat.flow,a.team_area(a.size.0 as f32/a.scale,a.size.1 as f32/a.scale)[0])) else { return Ok(()) };
     let entry=|title:String,cmd,checked|Entry { title,command:Some(Selection::Tab(source,key,cmd)),children:Vec::new(),bitmap:None,swatch:None,separator:false,danger:false,checked };
-    let mut rows=vec![entry(format!("{} · {}",tr("单人","Solo"),tr("原生用法，不带分工约定","Native, no team rules")),TabCommand::Team(None),current.is_none())];
-    rows.extend(Flow::ALL.map(|f|entry(format!("{} {} · {}",tr("团队","Team"),f.label(),f.about()),TabCommand::Team(Some(f)),current==Some(f))));
+    let mut rows=vec![entry(tr("单人","Solo").into(),TabCommand::Team(None),current.is_none())];
+    rows.extend(Flow::ALL.map(|f|entry(format!("{} · {}",f.label(),f.about()),TabCommand::Team(Some(f)),current==Some(f))));
     rows[1].separator=true;
     let only=team_skills();
     let skills=crate::window::team::skill_names().into_iter().map(|n|{ let on=only.contains(&n); entry(n.clone(),TabCommand::TeamSkill(n,!on),on) }).collect::<Vec<_>>();
     rows.push(entry(tr("编辑分工约定…","Edit team rules…").into(),TabCommand::TeamRules,false).split());
-    rows.push(Entry::page(tr("只在团队里出现的技能","Team-only skills"),skills));
-    footer_menu(source,left,tr("这条会话怎么工作","How this chat works"),rows,300.)
+    rows.push(Entry::page(tr("团队专用技能","Team-only skills"),skills));
+    footer_menu(source,left,tr("工作模式","Mode"),rows,300.)
 }
 
 fn pane_menu(source:HWND,caption:String,entries:Vec<Entry>,menu_width:f32)->Result<()> {
@@ -840,7 +655,7 @@ pub(super) fn session_menu(target:Target,point:(f32,f32),rows:Vec<(&str,library:
     let mut entries:Vec<Entry>=rows.into_iter().map(|(label,cmd)|Entry {
         title:label.into(),command:Some(Selection::Session(target,cmd)),children:Vec::new(),bitmap:None,swatch:None,separator:false,danger:false,checked:false,
     }).collect();
-    // 阶段 1 规则 5：删除要在子菜单里再点一次确认，写明不删除 CLI 原始记录。
+    // 删除要在子菜单里再点一次确认，写明不删除 CLI 原始记录。
     entries.push(Entry::page(crate::language::tr("删除会话…","Delete chat…"),vec![Entry {
         title:crate::language::tr("确认删除 · 保留 CLI 原始记录","Delete · keep CLI files").into(),command:Some(Selection::Session(target,library::Edit::Delete)),
         children:Vec::new(),bitmap:None,swatch:None,separator:false,danger:true,checked:false,
@@ -909,10 +724,6 @@ fn show(parent:HWND,gfx:Rc<Gfx>,fonts:Rc<Fonts>,caption:String,entries:Vec<Entry
             Ok(s)=>s,
             Err(e)=>{ let _=DestroyWindow(hwnd); return Err(e) }
         };
-        let mut entries=entries;
-        for e in entries.iter_mut().flat_map(|e|&mut e.children) {
-            if let Some(dir)=root_path(e) { e.title=root_label(dir,width-52.,&fonts); }
-        }
         let anchor=POINT { x:x.min(r.right-w-6).max(0),y:y.min(r.bottom-height-6).max(0) };
         let m=Menu {
             hwnd,focus:GetFocus(),gfx,fonts,surface,scale,width,caption,entries,capacity,page:None,
@@ -1022,12 +833,7 @@ impl Menu {
             else { (self.page,self.hover,self.first,self.rows()) };
         let back=page.is_some() && hover==Some(BACK);
         if back { p.round(7.,4.,width-14.,32.,5.,self.motion.menu_color(false,true)); }
-        if let Some(path)=hover.and_then(|n|rows.get(n)).and_then(root_path)
-            .or_else(||page.and_then(|_|self.current_page()).and_then(root_path)) {
-            let indent=if page.is_some() { 36. } else { 12. };
-            let room=width-indent-12.;
-            p.line(indent,8.,room,&path_head(&path.display().to_string(),room,&self.fonts),&self.fonts.single,PAL.text);
-        } else if let Some(entry)=page.and_then(|_|self.current_page()) {
+        if let Some(entry)=page.and_then(|_|self.current_page()) {
             p.line(36.,10.,width-48.,&entry.title,&self.fonts.single_bold,PAL.text);
         } else { p.line(17.,11.,width-31.,&self.caption,&self.fonts.single_bold,PAL.text); }
         if page.is_some() { p.label(16.,9.,19.,"‹",&self.fonts.project,if back { PAL.text } else { PAL.muted }); }
@@ -1051,9 +857,7 @@ impl Menu {
             let left=if e.swatch.is_some() || e.bitmap.is_some() { 41. } else { 18. };
             let tone=if expanded { PAL.accent } else if e.danger || matches!(e.command,Some(Selection::Organize(Command::Split(_)))) { PAL.neg } else if e.checked { PAL.text }
                 else if e.children.is_empty() && e.command.is_none() { PAL.muted } else { PAL.text };
-            if root_path(e).is_some() {
-                p.paragraph(rect(x+left,y,width-left-34.,STEP),&e.title,&self.fonts.single,tone);
-            } else { p.label(x+left,y+5.,width-left-34.,&e.title,&self.fonts.project,tone); }
+            p.label(x+left,y+5.,width-left-34.,&e.title,&self.fonts.project,tone);
             if !e.children.is_empty() { p.chevron(width-24.,y+16.,0.,if hot { blend(PAL.muted,PAL.text,self.motion.hover_ease()) } else { PAL.muted }); }
             if e.checked { p.line(width-33.,y+5.,24.,"✓",&self.fonts.single_bold,PAL.text); }
         }
@@ -1124,8 +928,8 @@ impl Menu {
                 self.first=visible(self.first,self.selected,self.capacity);
                 return None
             }
-            // 退出或停止扫描前要先选中，避免回车误操作。
-            WM_KEYDOWN if key==13 && !self.keyboard && matches!(self.rows()[self.selected].command,Some(Selection::Exit(..)|Selection::Settings(Action::Forget(_))))=>return None,
+            // 退出前要先选中，避免回车误操作。
+            WM_KEYDOWN if key==13 && !self.keyboard && matches!(self.rows()[self.selected].command,Some(Selection::Exit(..)))=>return None,
             WM_KEYDOWN if matches!(key,13|39)=>{}
             WM_LBUTTONDOWN|WM_KEYDOWN if self.page.is_some() && (msg==WM_LBUTTONDOWN || matches!(key,27|37))=>{
                 self.keyboard=msg==WM_KEYDOWN;
@@ -1211,7 +1015,7 @@ fn menu_event(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
                                     TabCommand::Team(flow)=>a.set_flow(flow),
                                     TabCommand::TeamSkill(name,team)=>{
                                         set_team_skill(&name,team);
-                                        a.info=format!("{name} · {}",if team { crate::language::tr("只在团队会话里出现","Team chats only") } else { crate::language::tr("所有会话都能用","All chats") });
+                                        a.info=format!("{name} · {}",if team { crate::language::tr("仅团队","Team only") } else { crate::language::tr("全部会话","All chats") });
                                     }
                                     TabCommand::TeamRules=>a.info=crate::window::team::edit_rules(),
                                     TabCommand::History=>{

@@ -29,22 +29,23 @@ fn compact_status_keeps_the_action_and_reason_visible() {
 }
 
 /// 搜索框底线只画在输入框下方，不穿过右侧计数和关闭按钮；大字号时输入框向下扩，底线随之下移。
-pub(super) fn search_underline(clear:f32,project:f32)->(f32,f32,f32) {
+pub(super) fn search_underline(w:f32,project:f32)->(f32,f32,f32) {
     let extra=(project-METRICS.project)*2.;
-    (12.,clear-154.,68.+extra/2.)
+    (12.,super::search_area(w).0,68.+extra/2.)
 }
 
 #[test]
 fn search_underline_stays_under_the_field_in_both_sizes() {
     for large in [false,true] {
         let m=Metrics::for_size(large);
-        let w=640.;
-        let clear=w-142.;
-        let (left,right,line)=search_underline(clear,m.project);
+        for w in [300.,360.,640.] {
+        let (left,right,line)=search_underline(w,m.project);
         let field_bottom=44.+21.+(m.project-METRICS.project);
         assert!(line>=field_bottom+2. && line<HEADER-1.,"{large}");
-        let (counter,_)=super::search_area(w,true);
-        assert!(left<16. && right<=counter && right>=16.+(clear-174.));
+        // 输入框到上下箭头为止，箭头到关闭按钮为止，互不盖住。
+        let (counter,end)=super::search_area(w);
+        assert!(left<16. && right<=counter && counter-4.>=16.+64. && end-counter>=64. && end<=w-110.);
+        }
     }
 }
 
@@ -202,11 +203,11 @@ impl App {
                 let hint=self.chat.access.hint(self.chat.agent());
                 format!("{} · {hint}{}",self.chat.mode(),self.rules_notice().map(|n|format!("\n{n}")).unwrap_or_default())
             } else if let Some(f)=self.chat.flow && [x,y,width,height]==self.team_area(w,h) {
-                format!("{} {} · {}",tr("团队流程","Team flow"),f.label(),f.about())
+                f.about().to_owned()
             } else {
                 let branch=workspace::branch(&self.directory);
                 let branch=if branch.is_empty() { tr("分支未知","Branch unknown") } else { &branch };
-                format!("{} #{} · {} · {branch}\n{}",self.chat.agent(),self.chat.number,self.chat.mode(),self.directory.display())
+                format!("{branch}\n{}",self.directory.display())
             };
             let mut metrics=Default::default();
             unsafe {
@@ -228,24 +229,26 @@ impl App {
         if self.feedback_height()>0. && (status-FEEDBACK..status).contains(&cy) {
             let c=&self.chat;
             let mut text=c.display(self.slot_draft(c)).hint();
-            if let Some((_,ctl,_))=self.send_controls(w,status).into_iter().find(|v|tabs::inside(v.0,cx,cy)) {
+            let button=self.send_controls(w,status).into_iter().find(|v|tabs::inside(v.0,cx,cy));
+            let bare=button.is_none();
+            if let Some((_,ctl,_))=button {
                 use super::steer::{Ctl,Mode};
                 text=match ctl {
-                    Ctl::View=>tr("查看排队正文和附件","View queued message and attachments"),
-                    Ctl::Mode(Mode::Steer)=>tr("立即调整：Codex 运行中追加不中断，Claude 视后台能力追加或中断改发，Gemini 中断后改发。只影响此会话","Steer now: Codex steers without stopping; Claude steers or restarts per host; Gemini restarts. This chat only"),
-                    Ctl::Mode(Mode::Later)=>if c.relay.live() { tr("稍后发送：本步完成后随交接送达，发起人的补充在汇总时送达","Send later: delivered with the next hand-off; owner notes arrive with the summary") }
-                        else { tr("稍后发送：本轮结束后自动发出","Send later: sent after this turn") },
-                    Ctl::Mode(Mode::Btw)=>tr("顺便问：单独回答，不改变任务，不写入本会话","Ask BTW: answered separately; the task and this chat are unchanged"),
-                    Ctl::Target=>tr("切换接收对象：发起人 / 当前执行人 / 后续执行人（只列可达的）","Switch recipient: Owner / Current / Next (reachable only)"),
-                    Ctl::Confirm=>tr("中止对方当前未完成的生成和工具调用，已产生的改动保留，然后改发这段调整","Stop the unfinished reply and tools there, keep changes made, then resend this adjustment"),
-                    Ctl::Defer=>tr("不打断，本步完成后把这段文字附到下一阶段","Do not interrupt; attach this to the next stage after this step"),
-                    Ctl::Dismiss=>tr("不中断，草稿保留 · Esc","Keep running; draft kept · Esc"),
+                    Ctl::View=>tr("查看排队消息","View queued message"),
+                    Ctl::Mode(Mode::Steer)=>tr("发进正在跑的这一轮，要中断时先问你","Goes into the running turn. Asks first if it must interrupt"),
+                    Ctl::Mode(Mode::Later)=>if c.relay.live() { tr("下一步开始时送达，发起人的在汇总时送达","Delivered with the next step; owner notes with the summary") }
+                        else { tr("本轮结束后发出","Sent after this turn") },
+                    Ctl::Mode(Mode::Btw)=>tr("单独回答，不写入本会话 · Ctrl+B","Answered separately, not saved here · Ctrl+B"),
+                    Ctl::Target=>tr("切换接收人","Switch recipient"),
+                    Ctl::Confirm=>tr("中断并改发，已有改动保留","Interrupt and resend; changes made are kept"),
+                    Ctl::Defer=>tr("不中断，附到下一步","Do not interrupt; attach to the next step"),
+                    Ctl::Dismiss=>tr("取消，草稿保留 · Esc","Cancel, draft kept · Esc"),
                 }.into();
             }
-            if !c.status.is_empty() { text+=&format!("\n{}",c.display_status()); }
+            if bare && !c.status.is_empty() { text+=&format!("\n{}",c.display_status()); }
             let mut agents=self.reader.history.agents.values().collect::<Vec<_>>();
             agents.sort_by_key(|v|v.0);
-            for (_,role,since) in agents { text+=&format!("\n{role} ({}s)",since.elapsed().as_secs()); }
+            for (_,role,since) in agents.into_iter().filter(|_|bare) { text+=&format!("\n{role} ({}s)",since.elapsed().as_secs()); }
             let mut metrics=Default::default();
             let span=w-32.;
             let limit=(status-FEEDBACK-HEADER-20.).max(24.);
@@ -263,21 +266,21 @@ impl App {
         }
         let tip=if y<self.header_height() {
             match self.header_hit(w,cx,cy) {
-                Some(View)=>tr("聊天和 CLI 是同一条会话的两种看法 · Ctrl+` 切换","Chat and CLI show the same session · Ctrl+`"),
-                Some(Solo) if self.chat.relay.in_talk(self.chat.key)=>tr("只看这一位自己的会话","This AI's own chat"),
-                Some(Team) if self.chat.relay.in_talk(self.chat.key)=>tr("两位的发言排在一起看，写的话转给两位","Both sides in one view. What you type goes to both"),
-                Some(Solo)=>tr("单人：这一个 AI 原生的用法，不带分工约定","Solo: this AI in its native mode"),
-                Some(Team) if self.chat.flow.is_some()=>tr("看三家各自的职责和技能","Roles and skills of the three"),
-                Some(Team)=>tr("团队：这个 AI 当队长，可以把活派给另外两家","Team: this AI leads and can delegate to the other two"),
-                Some(Swap)=>tr("主对话放哪一边由你定，下次也这样分","Pick the side for the lead chat; remembered"),
-                Some(Fold)=>tr("收起队友栏，队友照常干活","Hide this column. Teammates keep working."),
-                Some(Peer) if self.sessions.role==workspace::columns::Role::Main=>tr("打开队友栏 · Ctrl+1 / Ctrl+2","Open the team column · Ctrl+1 / Ctrl+2"),
-                Some(Peer) if self.sessions.role==workspace::columns::Role::Member=>tr("回到主对话 · Ctrl+1 / Ctrl+2","Back to the lead chat · Ctrl+1 / Ctrl+2"),
-                Some(Peer)=>tr("这个项目还有一组会话，点击切过去 · Ctrl+1 / Ctrl+2","Another group of chats in this project · Ctrl+1 / Ctrl+2"),
-                Some(Add)=>tr("新建或恢复会话 · Ctrl+Tab 切换","Add or resume · Ctrl+Tab to switch"),
+                Some(View)=>tr("切换聊天和 CLI · Ctrl+`","Switch chat and CLI · Ctrl+`"),
+                Some(Solo) if self.chat.relay.in_talk(self.chat.key)=>tr("只看这一位","This AI only"),
+                Some(Team) if self.chat.relay.in_talk(self.chat.key)=>tr("群聊，消息发给两位","Group view. Messages go to both"),
+                Some(Solo)=>tr("只用这一个 AI","This AI only"),
+                Some(Team) if self.chat.flow.is_some()=>tr("打开团队设置","Team settings"),
+                Some(Team)=>tr("可以派活给另外两家","Can delegate to the other two"),
+                Some(Swap)=>if workspace::columns::right(self.side) { tr("换到左边","Move to the left") } else { tr("换到右边","Move to the right") },
+                Some(Fold)=>tr("收起队友栏","Hide the team column"),
+                Some(Peer) if self.sessions.role==workspace::columns::Role::Main=>tr("队友栏 · Ctrl+1 / Ctrl+2","Team column · Ctrl+1 / Ctrl+2"),
+                Some(Peer) if self.sessions.role==workspace::columns::Role::Member=>tr("主对话 · Ctrl+1 / Ctrl+2","Lead chat · Ctrl+1 / Ctrl+2"),
+                Some(Peer)=>tr("切到另一组会话 · Ctrl+1 / Ctrl+2","Switch to the other chats · Ctrl+1 / Ctrl+2"),
+                Some(Add)=>tr("新建或恢复会话","Add or resume a chat"),
                 Some(Back)=>tr("上一工作树","Previous worktree"),
-                Some(More)=>tr("协作、复制到草稿和更多操作","Collaboration, drafts and more"),
-                Some(Search)=>tr("查找 · Ctrl+F · 回车下一处","Find · Ctrl+F · Enter for next"),
+                Some(More)=>tr("更多操作","More"),
+                Some(Search)=>tr("查找 · Ctrl+F","Find · Ctrl+F"),
                 Some(Clear)=>tr("结束搜索 · Esc","Close search · Esc"),
                 _=>return,
             }
@@ -285,10 +288,10 @@ impl App {
             use composer::Input;
             match self.input_layout(w,h-FOOT-self.composer(h)).hit(cx,cy) {
                 Some((Input::Main,_)) if self.chat.tasks.pending().is_some()=>tr("去处理 · Alt+↓","Review · Alt+↓"),
-                Some((Input::Main,_)) if !self.chat.menu && !self.chat.busy && self.chat.tasks.pending().is_none()=>tr("Enter 发送 · Shift+Enter 换行 · / 指令","Enter to send · Shift+Enter newline · / commands"),
+                Some((Input::Main,_)) if !self.chat.menu && !self.chat.busy && self.chat.tasks.pending().is_none()=>tr("Enter 发送 · Shift+Enter 换行","Enter to send · Shift+Enter newline"),
                 Some((Input::Extras,_))=>tr("附件和技能","Files and skills"),
                 Some((Input::Attach,_))=>tr("添加附件 · @","Attach · @"),
-                Some((Input::Swap,_))=>tr("取回暂存的草稿","Retrieve held draft"),
+                Some((Input::Swap,_))=>tr("取回草稿","Retrieve draft"),
                 Some((Input::Skills,_))=>tr("查找技能 · $","Skills · $"),
                 Some((Input::Answer,_))=>tr("↑ ↓ 选择 · Enter 确认 · Alt+↓ 下一项","↑ ↓ select · Enter confirm · Alt+↓ next"),
                 _=>return,
@@ -331,7 +334,8 @@ impl App {
             p.fill(0.,HEADER-1.,w,1.,PAL.line);
         }
         self.draw_tabs(p,&l);
-        if let Some([x,y,width,height])=self.motion.hovered().filter(|a|a[1]<self.header_height() && (a[1]>=tabs::TOP || l.compact && a[0]>l.add)) {
+        // 「队友」按钮的悬停底色由标签行自己画，这里再画会盖住它的字。
+        if let Some([x,y,width,height])=self.motion.hovered().filter(|a|a[1]<self.header_height() && (a[1]>=tabs::TOP || l.compact && a[0]>l.add) && !(l.peer && *a==l.area(Peer))) {
             p.round(x,y,width,height,4.,PAL.hover);
         }
         workspace::panes::controls(p,self,&l);
@@ -340,7 +344,7 @@ impl App {
             p.paragraph(rect(x,y,width,height),text,&f.icons,PAL.muted);
         };
         if l.search {
-            let (left,right,line)=search_underline(l.area(Clear)[0],f.metrics.project);
+            let (left,right,line)=search_underline(w,f.metrics.project);
             p.fill(left,line,right-left,1.,PAL.muted);
             icon(Clear,"\u{e711}");
         } else if self.view_switch() && !self.board() { terminal::draw_switch(p,l.area(View),[crate::language::tr("聊天","Chat"),"CLI"],self.cli_visible(),PAL.text); }
@@ -352,17 +356,15 @@ impl App {
             terminal::draw_switch(p,[x,y,l.mode[1],height],names,on,if on { PAL.link } else { PAL.text });
         }
         if l.seat[1]>0. {
-            use crate::language::tr;
-            let [x,y,width,height]=l.area(Swap);
-            let text=if l.member { if width<60. { tr("收起","Hide") } else { tr("收起队友","Hide team") } } else if width<40. { "⇄" } else if workspace::columns::right(self.side) { tr("⇄ 换到左边","⇄ Move left") } else { tr("⇄ 换到右边","⇄ Move right") };
-            p.paragraph(rect(x,y,width,height),text,&f.action,PAL.muted);
+            // 换边是左右箭头，收起是朝着那一栏所在方向的尖角，和侧边栏、改动栏的收起一个样子。
+            icon(Swap,if !l.member { "\u{e8ab}" } else if workspace::columns::right(self.side) { "\u{e76c}" } else { "\u{e76b}" });
         }
         if self.board() { return }
         icon(Search,"\u{e721}");
         icon(More,"\u{e712}");
     }
 
-    /// 规则 27：审批模式 Codex 会话的本机放行规则提示（只提示，不拦截）。
+    /// 审批模式 Codex 会话的本机放行规则提示。
     pub(super) fn rules_notice(&self)->Option<&'static str> {
         let c=&self.chat;
         (c.active && !c.menu && c.agent()=="Codex" && c.access==Permission::Review).then(||crate::codex::rules::cached_notice(&self.directory)).flatten()
@@ -406,7 +408,7 @@ impl App {
         let room=(control.map_or(if self.request_target().is_some() { Self::action_area(w,y+FEEDBACK)[0]-6. } else { w-16. },|(r,_)|r[0]-6.)-32.).max(0.);
         let fits=|s:&str|mono_width(s,p.fonts.metrics.project)<=room;
         let (text,tone,action)=if let Some(notice)=self.interrupt_notice() {
-                // 规则 13：中断前的影响说明完整换行显示在状态条上方，状态条本身只留简短提示，不截断后果。
+                // 中断前的影响说明完整换行显示在状态条上方，状态条本身只留简短提示，不截断后果。
                 let lines=Self::wrap_notice(&notice,(w-48.).max(80.),|s|mono_width(s,p.fonts.metrics.project));
                 let height=lines.len() as f32*NOTICE_LINE+12.;
                 let top=y-height-4.;
@@ -414,7 +416,7 @@ impl App {
                 for (i,line) in lines.iter().enumerate() {
                     p.label(24.,top+6.+i as f32*NOTICE_LINE,w-48.,line,&p.fonts.project,PAL.text);
                 }
-                let short=crate::language::tr("确认中断？影响见上方","Interrupt? See above").to_string();
+                let short=crate::language::tr("确认中断？","Interrupt?").to_string();
                 (if fits(&short) { short } else { "?".into() },PAL.gold,"")
             } else if control.is_some() && let Some(summary)=c.queue_summary() {
                 (queued_status(c.agent(),c.started.map_or(0,|t|t.elapsed().as_secs()),&summary),PAL.link,"")
@@ -442,7 +444,7 @@ impl App {
                     else { format!("{} · {:02}:{:02} · {}",c.agent(),elapsed/60,elapsed%60,c.status).trim_end_matches(" · ").to_owned() };
                 (text,PAL.link,"")
             } else if !c.busy && let Some(work)=work.as_ref().filter(|w|matches!(w,super::working::Work::Relay(_,Some(_)))) {
-                // 规则 19–20：协作条收起、正文工作行看不见时，有成员静默也要在底栏写明是谁、多久没有新进度，优先于普通协作状态。
+                // 协作条收起、正文工作行看不见时，有成员静默也要在底栏写明是谁、多久没有新进度，优先于普通协作状态。
                 (super::working::fit(work,fits),PAL.gold,tr("查看 ›","View ›"))
             } else if let Some(peers)=c.relay.peers(c.key).filter(|_|self.card_height()==0.) {
                 (peers.map(|(agent,state,_)|format!("{agent} {state}")).join(" · "),PAL.link,tr("查看 ›","View ›"))
@@ -450,10 +452,10 @@ impl App {
                 let progress=c.relay.stages().map_or(String::new(),|(i,n)|format!("{i}/{n} · "));
                 (format!("{progress}{status}"),if c.relay.live() { PAL.link } else { PAL.neg },tr("查看 ›","View ›"))
             } else if state==Change::Running && let Some(work)=&work { (super::working::fit(work,fits),PAL.link,"") }
-            // 正文已显示完整工作行（例如协作条展开、发起会话等成员）：底栏只留会话名加最窄写法和静止圆点，不出现裸状态名。
+            // 正文已显示完整工作行：底栏只留会话名加最窄写法和静止圆点，不出现裸状态名。
             else if state==Change::Running && let Some(shown)=&current { (format!("{} · {}",c.agent(),shown.tiny()),PAL.link,"") }
             else if state==Change::Running { (state.label().0.into(),PAL.link,"") }
-            // 规则 27：审批模式的 Codex 会话在空闲时常驻提示本机放行规则。
+            // 审批模式的 Codex 会话在空闲时常驻提示本机放行规则。
             else if let Some(notice)=self.rules_notice() { (notice.into(),PAL.gold,"") }
             else { (if c.last_time.is_empty() { tr("就绪","Ready").into() } else { c.last_time.clone() },PAL.muted,"") };
         let [l,t,width,height]=Self::action_area(w,y+FEEDBACK);
@@ -461,7 +463,7 @@ impl App {
         // 接管时用与正文同一份旋转点环；正文已显示时只画静止圆点，不出现第二份动效。
         if let Some(work)=work.as_ref().filter(|_|tone!=PAL.muted && tone!=PAL.neg) {
             super::working::spinner(p,20.,y+17.,4.5,super::working::phase(super::working::clock() as u128,super::motion::enabled() && work.moving()),tone);
-        } else { p.round(17.,y+14.,6.,6.,3.,tone); }
+        } else { p.round(16.,y+14.,6.,6.,3.,tone); }
         let mut end=if target.is_some() { l-6. } else { w-16. };
         if !controls.is_empty() {
             use super::steer::Ctl;
@@ -469,7 +471,7 @@ impl App {
             for ([x,t,width,height],ctl,label) in &controls {
                 let area=[*x,*t,*width,*height];
                 let on=matches!(ctl,Ctl::Mode(m) if *m==mode) || *ctl==Ctl::Confirm;
-                let (bg,fg)=if on { (PAL.accent,PAL.panel) } else { (PAL.surface,if *ctl==Ctl::Target || *ctl==Ctl::View || *ctl==Ctl::Defer { PAL.link } else { PAL.text }) };
+                let (bg,fg)=if *ctl==Ctl::Confirm { (PAL.accent,PAL.panel) } else if on { (blend(PAL.surface,PAL.accent,0.18),PAL.accent) } else { (PAL.surface,if *ctl==Ctl::Target || *ctl==Ctl::View || *ctl==Ctl::Defer { PAL.link } else { PAL.text }) };
                 let bg=if self.motion.hovered()==Some(area) { blend(bg,if PAL.light { PAL.shade } else { PAL.text },0.12) } else { bg };
                 p.round(*x,*t,*width,*height,5.,bg);
                 p.paragraph(rect(*x,*t,*width,*height),label,&p.fonts.caption,fg);

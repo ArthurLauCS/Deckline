@@ -7,17 +7,19 @@ pub const VERSION:u32=1;
 pub const MAX_FRAME:usize=128*1024*1024;
 /// 后台能力位。协议号不变，新后台在接回时先发 `Data::Caps`；旧后台不发，工作台据此识别并拒发新消息。
 pub mod caps {
-    /// 规则 27：完整权限与受守卫的 Codex 分进程，审批模式 untrusted 且核对执行规则。
+    /// 完整权限与受守卫的 Codex 分进程，审批模式 untrusted 且核对执行规则。
     pub const ACCESS:u64=1;
-    /// 规则 20：接回后报告真实静默时长。
+    /// 接回后报告真实静默时长。
     pub const QUIET:u64=2;
-    /// 规则 28：Start 携带稳定工作区身份，接回时按身份核对。
+    /// Start 携带稳定工作区身份，接回时按身份核对。
     pub const SPACE:u64=4;
     /// 按会话区分单人和团队。缺这一位的后台会把派单约定塞进每条消息。
     pub const PROFILE:u64=32;
     pub const ALL:u64=ACCESS|QUIET|SPACE|PROFILE;
-    /// 规则 13：可选能力。Claude 运行中追加（不中断）。缺这一位时工作台对 Claude 改用「中断并改发」，不算旧后台。
+    /// 可选能力。Claude 运行中追加。缺这一位时工作台对 Claude 改用「中断并改发」，不算旧后台。
     pub const STEER:u64=8;
+    /// 可选能力：能收派单时列出的项目外文件。
+    pub const FILES:u64=64;
 
     // 原有客户端只按位核对低位。保留低 16 位给能力标记，高 48 位只在标记存在时作为构建编号。
     pub const BUILD:u64=16;
@@ -32,10 +34,12 @@ pub struct Start {
     pub agent:String,pub dir:PathBuf,pub id:String,pub resume:bool,pub temporary:bool,pub access:Access,
     pub settings:Option<Settings>,pub archive:String,pub title:String,pub pane:u64,pub prompt:Prompt,pub summary:String,
     pub dispatch:bool,pub previous:String,
-    /// 规则 28：稳定工作区身份（key 规范化，通用对话为虚拟路径）。追加在帧尾，旧工作台不带时为空。
+    /// 稳定工作区身份。追加在帧尾，旧工作台不带时为空。
     pub space:String,
     /// 单人或团队的工作方式。追加在帧尾，旧工作台不带时按单人处理。
     pub profile:crate::profile::Profile,
+    /// 派单时列出的项目外文件，只有 Gemini 用得上。追加在帧尾，旧工作台不带时为空。
+    pub files:Vec<String>,
 }
 pub enum Action {
     Attach { previous:String,frame:u64,cursors:Vec<Cursor> },Window(u64),Start(Start),Stop,Close,ShutdownAll,
@@ -46,16 +50,16 @@ pub struct Packet { pub instance:String,pub session_id:u64,pub turn_id:u64,pub s
 pub enum Data {
     Event(Event),Begin(String,Vec<Arc<str>>),Guard(String),Archive(String),Dispatch(String,u8,bool),Proposal(String),
     Missing,Attached(String),Process(u32),Stopping,Shutdown,Busy(bool),Deadline(u64,u64),Reset,Receipt(u64),Elapsed(u64),Steering(String,Vec<Arc<str>>),
-    /// 规则 20：接回时最近一次真实事件的时刻。在重放之后发，重放的旧事件不能把静默计时清零。
-    /// 新后台发 Unix 毫秒时间戳（大于 `QUIET_ABSOLUTE`），排队和传输的耗时不会被抹掉；更早的后台发距今毫秒。
+    /// 接回时最近一次真实事件的时刻。在重放之后发，重放的旧事件不能把静默计时清零。
+    /// 新后台发 Unix 毫秒时间戳，排队和传输的耗时不会被抹掉；更早的后台发距今毫秒。
     Quiet(u64),
     /// 后台能力位，见 `caps`。只在接回时、`Attached` 之前发一次。
     Caps(u64),
-    /// 规则 19：工作台内部标记，后台不发。连接重建后、游标重放开始前塞进每条保留的路由，之后的旧事件不算新进度，直到 `Quiet` 到达。
+    /// 工作台内部标记，后台不发。连接重建后、游标重放开始前塞进每条保留的路由，之后的旧事件不算新进度，直到 `Quiet` 到达。
     Replay,
 }
 
-/// `Data::Quiet` 大于它时按 Unix 毫秒时间戳读（约 2001 年之后），否则按距今毫秒读。
+/// `Data::Quiet` 大于它时按 Unix 毫秒时间戳读，否则按距今毫秒读。
 pub const QUIET_ABSOLUTE:u64=1_000_000_000_000;
 
 pub trait Wire:Sized {
@@ -157,19 +161,22 @@ macro_rules! tagged {
 fields!(Hello,protocol_version,host_instance_id,pid);
 fields!(Cursor,session_id,turn_id,last_seq,pane);
 fields!(Command,instance,req_id,session_id,turn_id,action);
-// space 和 profile 依次追加在末尾：旧工作台发来的 Start 没有这一段时读为空，不拒收整帧。
+// space、profile 和 files 依次追加在末尾：旧工作台发来的 Start 没有这一段时读为空，不拒收整帧。
 impl Wire for Start {
     fn put(&self,b:&mut Vec<u8>) {
         self.agent.put(b); self.dir.put(b); self.id.put(b); self.resume.put(b); self.temporary.put(b); self.access.put(b); self.settings.put(b);
         self.archive.put(b); self.title.put(b); self.pane.put(b); self.prompt.put(b); self.summary.put(b); self.dispatch.put(b); self.previous.put(b);
         self.space.put(b); self.profile.put(b);
+        // 上一版后台多收一个字节都会断开，没有文件时照原来的格式发。
+        if !self.files.is_empty() { self.files.put(b); }
     }
     fn get(b:&mut &[u8])->Option<Self> {
         let (agent,dir,id,resume,temporary,access,settings)=(Wire::get(b)?,Wire::get(b)?,Wire::get(b)?,Wire::get(b)?,Wire::get(b)?,Wire::get(b)?,Wire::get(b)?);
         let (archive,title,pane,prompt,summary,dispatch,previous)=(Wire::get(b)?,Wire::get(b)?,Wire::get(b)?,Wire::get(b)?,Wire::get(b)?,Wire::get(b)?,Wire::get(b)?);
         let space=if b.is_empty() { String::new() } else { Wire::get(b)? };
         let profile=if b.is_empty() { Default::default() } else { Wire::get(b)? };
-        Some(Self { agent,dir,id,resume,temporary,access,settings,archive,title,pane,prompt,summary,dispatch,previous,space,profile })
+        let files=if b.is_empty() { Vec::new() } else { Wire::get(b)? };
+        Some(Self { agent,dir,id,resume,temporary,access,settings,archive,title,pane,prompt,summary,dispatch,previous,space,profile,files })
     }
 }
 fields!(Packet,instance,session_id,turn_id,seq,data);
@@ -242,24 +249,29 @@ fn tool_frames_carry_the_real_activity_and_old_frames_still_decode() {
     let frame=Data::Event(Event::Tool(op)).encode();
     let Some(Data::Event(Event::Tool(got)))=Data::decode(&frame) else { panic!() };
     assert_eq!(got.activity,(Activity::Read,"a.rs".into()));
-    // 旧格式：去掉末尾的类别（1 字节标签 + 4 字节长度 + 4 字节「a.rs」）。
+    // 旧格式：去掉末尾的类别。
     let old=&frame[..frame.len()-9];
     let Some(Data::Event(Event::Tool(got)))=Data::decode(old) else { panic!("旧帧应能读入") };
     assert_eq!(got.activity,(Activity::Command,String::new()));
     assert!(Data::decode(&frame[..frame.len()-1]).is_none(),"截断的新帧仍拒收");
 }
 
-// 规则 28：Start 帧尾的工作区身份可往返；旧工作台不带时读为空，截断的新帧仍拒收。能力位可往返。
+// Start 帧尾的工作区身份可往返；旧工作台不带时读为空，截断的新帧仍拒收。能力位可往返。
 #[test]
 fn start_frames_carry_the_workspace_identity_and_old_frames_still_decode() {
     let start=Start { agent:"Gemini".into(),dir:"C:/repo".into(),id:"g1".into(),resume:false,temporary:false,access:Access::Review,settings:None,
         archive:String::new(),title:"t".into(),pane:3,prompt:Prompt::from("hi"),summary:"hi".into(),dispatch:true,previous:String::new(),space:"c:\\repo\\<general>".into(),
-        profile:crate::profile::Profile { team:false,hide:vec!["collab".into()],guide:String::new() } };
+        profile:crate::profile::Profile { team:false,hide:vec!["collab".into()],guide:String::new() },files:vec!["C:/a.md".into()] };
     let frame=Action::Start(start).encode();
     let Some(Action::Start(got))=Action::decode(&frame) else { panic!() };
     assert_eq!((got.space.as_str(),got.id.as_str()),("c:\\repo\\<general>","g1"));
-    assert_eq!(got.profile.hide,["collab"]);
-    let earlier=&frame[..frame.len()-got.profile.encode().len()];
+    assert_eq!((got.profile.hide.as_slice(),got.files.as_slice()),(["collab".to_owned()].as_slice(),["C:/a.md".to_owned()].as_slice()));
+    let plain=&frame[..frame.len()-got.files.encode().len()];
+    assert!(matches!(Action::decode(plain),Some(Action::Start(s)) if s.files.is_empty() && s.profile==got.profile),"不带文件清单的旧帧应能读入");
+    // 没有文件时一个字节都不多，上一版后台照样收。
+    let Some(Action::Start(old))=Action::decode(plain) else { panic!() };
+    assert_eq!(Action::Start(old).encode(),plain);
+    let earlier=&plain[..plain.len()-got.profile.encode().len()];
     let Some(Action::Start(got))=Action::decode(earlier) else { panic!("旧帧应能读入") };
     assert!(got.profile==Default::default() && !got.space.is_empty());
     let old=&earlier[..earlier.len()-4-got.space.len()];

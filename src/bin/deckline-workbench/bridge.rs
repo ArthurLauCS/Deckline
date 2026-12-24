@@ -38,12 +38,12 @@ static CAPS:AtomicU64=AtomicU64::new(0);
 static LEGACY:AtomicBool=AtomicBool::new(false);
 
 pub fn caps()->u64 { CAPS.load(Acquire) }
-/// 规则 27：本次连接已就绪（握手完成、接回结果已绑定）后确认的能力位。追加、确认中断与自动续发只认这里：
+/// 本次连接已就绪后确认的能力位。追加、确认中断与自动续发只认这里：
 /// 断线或重连握手尚未就绪时返回原因，调用方保留草稿、不先停任何任务；主动停止与审批不经过这里。
 pub fn handshake()->Result<u64,&'static str> {
     if !online() {
-        return Err(tr("后台正在重新连接，尚未确认本次连接的能力。草稿已保留，没有中断任何任务；可以照常停止或审批",
-            "The host is reconnecting and this connection's abilities are not confirmed yet. Draft kept and nothing was interrupted; you can still stop or approve."))
+        return Err(tr("后台正在重新连接，草稿已保留，任务没有中断",
+            "The host is reconnecting. Draft kept, nothing was interrupted."))
     }
     if let Some(reason)=legacy() { return Err(reason) }
     Ok(caps())
@@ -113,15 +113,14 @@ pub fn online()->bool { ready() && !EXIT.load(Acquire) && HUB.lock().unwrap().ou
 
 #[cfg(test)]
 mod tests {
-    // 规则 27：旧后台不报能力位，或能力不全，都判为旧版并给出明确原因；新后台放行。
+    // 旧后台不报能力位，或能力不全，都判为旧版并给出明确原因；新后台放行。
     #[test]
     fn hosts_without_the_new_abilities_are_named_and_a_reconnect_forgets_them_until_the_handshake_is_ready() {
         use crate::wire::caps::*;
         assert!(super::judge(None) && super::legacy().is_some());
         assert!(super::judge(Some(QUIET|SPACE)) && super::legacy().is_some(),"缺权限隔离仍是旧版");
         assert!(!super::judge(Some(ALL)) && super::legacy().is_none() && super::caps()==ALL);
-        // 规则 27：断线重连清掉上一次连接的能力；握手就绪前追加、确认中断与自动续发都拿不到能力，只能保留草稿、不先停。
-        // （与上面共用进程级能力位，放在同一个用例里顺序执行。）
+        // 断线重连清掉上一次连接的能力；握手就绪前追加、确认中断与自动续发都拿不到能力，只能保留草稿、不先停。
         assert!(!super::judge(Some(ALL|STEER)) && super::caps()&STEER!=0);
         super::forget_caps();
         assert_eq!(super::caps(),0,"断线后不沿用上次的能力");
@@ -201,7 +200,7 @@ impl Client {
     pub fn reopen(&self,id:&str)->bool { self.post(Action::Reopen(id.into())) }
     pub fn new_thread(&self) { self.post(Action::New); }
     pub fn stop(&self) { self.post(Action::Stop); }
-    /// 旧 Host 不接受运行中追加；重连握手尚未就绪时也不发（不能按上一次连接的能力投递）。界面另有统一检查。
+    /// 旧 Host 不接受运行中追加；重连握手尚未就绪时也不发。界面另有统一检查。
     pub fn steer(&self,turn:u64,p:Prompt)->bool { self.turn==turn && handshake().is_ok() && self.post(Action::Steer(p)) }
     pub fn reply(&self,k:RequestKey,r:Reply)->bool { self.post(Action::Decide(k,r)) }
     pub fn read_receipt(&self,e:Entry)->impl FnOnce(Result<(),String>)+use<> {
@@ -279,7 +278,7 @@ fn connect(pipe:Arc<Pipe>)->Option<()> {
         let previous=if hub.instance.is_empty() { hub.routes.values().find(|r|!r.host.is_empty()).map(|r|r.host.clone()).unwrap_or_default() } else { hub.instance.clone() };
         let cursors=hub.routes.values().filter_map(|r|{
             if r.host!=previous { let _=r.tx.send(Data::Missing); return None }
-            // 规则 19：每次重连都重新开启重放保护，游标之后重放的旧事件不当作新进度。
+            // 每次重连都重新开启重放保护，游标之后重放的旧事件不当作新进度。
             let _=r.tx.send(Data::Replay);
             let c=&r.cursor;
             Some(Cursor {session_id:c.session_id,turn_id:c.turn_id,pane:c.pane,last_seq:c.last_seq})

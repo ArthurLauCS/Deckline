@@ -9,7 +9,7 @@ mod tests;
 pub(crate) fn replay(dir:&Path,id:&str)->Checked<Vec<(String,String)>> {
     let error="Gemini 无法回读原会话，已保留聊天记录";
     if !valid(id) { return Err(error) }
-    let mut pipe=Pipe::open(dir,Access::Read,&gate::scope()?,&Default::default(),None,false)?;
+    let mut pipe=Pipe::open(dir,Access::Read,&gate::scope()?,&Default::default(),None,false,Vec::new())?;
     let start=Instant::now();
     let mut pairs=Vec::<(String,String)>::new();
     let mut answering=false;
@@ -49,6 +49,7 @@ pub(crate) fn replay(dir:&Path,id:&str)->Checked<Vec<(String,String)>> {
 
 
 const LOST:&str="Gemini 连接已中断，请核对本轮结果。工作台不会自动重发";
+const QUIET:&str="Gemini 超过一小时没有新进度，已断开。请核对本轮结果，工作台不会自动重发";
 const MISSING:&str="未找到本机 Antigravity，请安装并登录 agy 后重试";
 const MODE:&str="Gemini 未确认默认权限模式，未发送。请检查本机 Antigravity 设置";
 const MODEL_ERROR:&str="Gemini 未确认所选模型，未发送。请刷新模型列表后重新选择";
@@ -137,9 +138,10 @@ impl Session {
         self.archive.staged=images.clone();
         let dispatch=self.dispatch.clone();
         let profile=self.profile.clone();
+        let files=std::mem::take(&mut self.files);
         let scope=if access==Access::Full { std::mem::take(&mut self.guard_id) } else { scope };
         native.thread=Some(thread::Builder::new().name("gemini-acp".into()).spawn(move ||{
-            let result=turn.run(&dir,&settings,text,images,access,&scope,&profile,dispatch.as_ref(),btw);
+            let result=turn.run(&dir,&settings,text,images,access,&scope,&profile,dispatch.as_ref(),btw,files);
             let end=match result {
                 Ok(true)=>Event::Done,Ok(false)=>Event::Stopped,
                 Err(_) if !turn.submitted && turn.cancelled()=>Event::Stopped,
@@ -223,14 +225,14 @@ impl Drop for Pipe {
     fn drop(&mut self) { let _=self.child.kill(); let _=self.child.wait(); }
 }
 impl Pipe {
-    fn open(dir:&Path,access:Access,scope:&str,profile:&crate::profile::Profile,dispatch:Option<&crate::dispatch::Endpoint>,btw:bool)->Checked<Self> {
+    fn open(dir:&Path,access:Access,scope:&str,profile:&crate::profile::Profile,dispatch:Option<&crate::dispatch::Endpoint>,btw:bool,files:Vec<String>)->Checked<Self> {
         let mut cmd=command()?;
         crate::guard::plain(&mut cmd).map_err(|_|"无法隔离 Gemini 命令入口，未发送")?;
         cmd.env("DECKLINE_GEMINI_DIR",dir);
         crate::dispatch::Endpoint::configure(&mut cmd,dispatch);
         cmd.args(["acp","--stdio","--disable-telemetry"]);
         if let Some(dir)=profile.gemini_folder() { cmd.arg("--add-dir").arg(dir); }
-        let gate=gate::Gate::attach(&mut cmd,access,scope,btw)?;
+        let gate=Some(gate::Gate::attach(&mut cmd,access,scope,btw,dir,files)?);
         let (mut child,job)=crate::process::launch(cmd.current_dir(dir).stdin(Stdio::piped()),"Gemini").map_err(|_|MISSING)?;
         let (tx,lines)=mpsc::sync_channel(64);
         let stdout=child.stdout.take().unwrap();
@@ -278,7 +280,7 @@ impl Turn {
                 deadline=Instant::now()+Duration::from_secs(7);
             }
             if self.submitted && stopping.is_none() && self.state.awaiting() { deadline=Instant::now()+Duration::from_secs(3600); }
-            if Instant::now()>deadline { return Err(if self.submitted { LOST } else { "Gemini 启动超时，请检查登录和网络后重试" }) }
+            if Instant::now()>deadline { return Err(if stopping.is_some() { LOST } else if self.submitted { QUIET } else { "Gemini 启动超时，请检查登录和网络后重试" }) }
             // 极早停止时客户端可能还在注册取消处理器，仅补发一次停止通知。
             if !repeated && stopping.is_some_and(|start|start.elapsed()>Duration::from_millis(350)) {
                 pipe.send(&format!(r#""method":"session/cancel","params":{{"sessionId":{}}}"#,quote(&self.link.id)))?;
@@ -321,9 +323,9 @@ impl Turn {
         }
     }
 
-    fn run(&mut self,dir:&Path,choice:&Settings,text:String,images:Vec<Arc<str>>,access:Access,scope:&str,profile:&crate::profile::Profile,dispatch:Option<&crate::dispatch::Endpoint>,btw:bool)->Checked<bool> {
+    fn run(&mut self,dir:&Path,choice:&Settings,text:String,images:Vec<Arc<str>>,access:Access,scope:&str,profile:&crate::profile::Profile,dispatch:Option<&crate::dispatch::Endpoint>,btw:bool,files:Vec<String>)->Checked<bool> {
         self.emit(Event::Activity("正在连接本机 Gemini…".into()))?;
-        self.exchange(Pipe::open(dir,access,scope,profile,dispatch,btw)?,dir,choice,text,images)
+        self.exchange(Pipe::open(dir,access,scope,profile,dispatch,btw,files)?,dir,choice,text,images)
     }
 
     fn exchange(&mut self,mut pipe:Pipe,dir:&Path,choice:&Settings,text:String,images:Vec<Arc<str>>)->Checked<bool> {
@@ -338,7 +340,7 @@ impl Turn {
         let init=self.call(pipe,1,"initialize",r#""protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"deckline","version":"0.3.0"}"#,"Gemini 初始化失败，请检查 agy 版本和登录状态")?;
         let caps=init.get("result").get("agentCapabilities");
         if with_images && !caps.get("promptCapabilities").get("image").bool() { return Err("当前 Gemini 不支持图片，草稿已保留") }
-        let mut params=format!(r#""cwd":{},"mcpServers":[]"#,quote(dir.to_str().ok_or(MISMATCH)?));
+        let mut params=format!(r#""cwd":{},"mcpServers":[{}]"#,quote(dir.to_str().ok_or(MISMATCH)?),pipe.gate.as_ref().map_or("",|g|&g.tools));
         let fresh=self.link.id.is_empty();
         if !fresh {
             if !valid(&self.link.id) || self.link.tree!=key(dir) { return Err(MISMATCH) }

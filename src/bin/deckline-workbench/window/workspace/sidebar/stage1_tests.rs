@@ -1,4 +1,4 @@
-//! 阶段 1 规则 1–8 的回归测试：归属筛选、有效主会话、协作归口、排序、关闭/归档/删除三态、自动归档、未读定位、首屏模型。
+//! 会话列表的回归测试：归属筛选、有效主会话、协作归口、排序、关闭/归档/删除三态、自动归档、未读定位、首屏模型。
 use super::*;
 use super::super::tests::TestWindow;
 use crate::window::workspace::restore::{self,catalog};
@@ -19,7 +19,7 @@ thread_local! {
     static ROLLOUTS:crate::config::TempDir=crate::config::TempDir(crate::config::temp_path());
 }
 
-/// 工作台建立的 Codex 原始记录（目录、编号与来源都匹配），关闭后能按工作台记录完整重开。
+/// 工作台建立的 Codex 原始记录，关闭后能按工作台记录完整重开。
 fn rollout(dir:&Path,id:&str,question:&str)->PathBuf {
     ROLLOUTS.with(|root|{
         std::fs::create_dir_all(&root.0).unwrap();
@@ -37,13 +37,13 @@ fn talk(a:&mut App,id:&str,question:&str) {
     a.chat.path=rollout(&a.directory,id,question);
 }
 
-/// 发过一轮、但拿不到可恢复原始记录的 Codex 会话（例如不是工作台建立的线程）。
+/// 发过一轮、但拿不到可恢复原始记录的 Codex 会话。
 fn talk_unrecoverable(a:&mut App,id:&str,question:&str) {
     a.reader.begin(question,"Codex");
     a.chat.id=id.into();
 }
 
-/// 已保存过一轮的 Claude 项目会话（工作台自己的项目记录在测试临时目录里）。
+/// 已保存过一轮的 Claude 项目会话。
 fn talk_claude(a:&mut App,access:Permission,question:&str)->String {
     assert!(a.create_project(access));
     a.reader.begin(question,"Claude");
@@ -66,7 +66,7 @@ fn finish_reopen(pane:&Pane) {
     pane.inspect(|a|assert!(!a.chat.disconnected && !a.chat.cold && !a.chat.loading,"重开后会话可用：{}",a.chat.status));
 }
 
-/// 关闭当前页签（需要确认的按两次）。
+/// 关闭当前页签。
 fn close_current(a:&mut App) {
     let n=a.sessions.active;
     let key=a.chat.key;
@@ -251,7 +251,7 @@ fn closing_a_tab_keeps_the_main_chat_listed_and_it_reopens_to_continue() {
         close_current(a);
         a.space.clone()
     });
-    // 规则 5：关闭页签后仍在会话列表，标为「已关闭 · 可重新打开」，不是删除。
+    // 关闭页签后仍在会话列表，标为「已关闭 · 可重新打开」，不是删除。
     let rows=closed_rows();
     assert_eq!(rows.len(),1);
     assert_eq!(rows[0].detail,"整理会话列表");
@@ -291,7 +291,7 @@ fn closed_owner_keeps_its_collaboration_and_peers_never_list_on_top() {
         a.reader.begin("核对目录","Codex");
         a.select_slot(0);
     });
-    // 规则 3：协作专用会话不单独成行，只挂在主会话下。
+    // 协作专用会话不单独成行，只挂在主会话下。
     let rows=access(|b|b.chats()).unwrap();
     assert_eq!(rows.len(),1);
     assert_eq!(rows[0].children,1);
@@ -316,7 +316,7 @@ fn closed_owner_keeps_its_collaboration_and_peers_never_list_on_top() {
 fn closed_chats_archive_restore_and_delete_without_touching_cli_files() {
     let (_window,[left,_])=setup();
     run_action(Action::Page(Tab::Chats));
-    // Codex 的原始会话文件（工作台建立的记录）：删除只动工作台自己的记录。
+    // Codex 的原始会话文件：删除只动工作台自己的记录。
     let raw=left.inspect(|a|{
         talk(a,"thread-del","要删除的会话");
         restore::claim(&a.space,"Codex","thread-del");
@@ -328,12 +328,12 @@ fn closed_chats_archive_restore_and_delete_without_touching_cli_files() {
     });
     let original=std::fs::read_to_string(&raw).unwrap();
     let target=closed_rows()[0].target;
-    // 规则 5：归档移出默认列表，归入「已归档」，可还原。
+    // 归档移出默认列表，归入「已归档」，可还原。
     library::apply(target,library::Edit::Archive(true));
     assert!(closed_rows().is_empty());
     access(|b|b.toggle_chat_filter(library::ChatButton::Archive));
     assert_eq!(closed_rows().len(),1);
-    // 新口径：手动移出归档同步刷新最近活动，下一次定时检查不会立刻又收回去。
+    // 手动移出归档同步刷新最近活动，下一次定时检查不会立刻又收回去。
     catalog::sweep(30,catalog::now()+40*86_400);
     let stale=catalog::find(target.session).unwrap();
     assert!(stale.marks.archived);
@@ -533,7 +533,7 @@ fn auto_archive_covers_every_period_and_protects_busy_pending_draft_and_pinned()
     assert!(!list.iter().find(|e|e.id=="c-drafted").unwrap().marks.archived);
     // 再跑一次不重复计数。
     assert_eq!(auto_archive(),0);
-    // 新口径：当前正在显示的页签即使超期也不收。
+    // 当前正在显示的页签即使超期也不收。
     left.inspect(|a|a.chat.activity.set(old));
     assert_eq!(auto_archive(),0,"正在显示的当前页签不自动归档");
     left.inspect(|a|{ assert!(!a.chat.marks.archived); a.select_slot(0); });
@@ -575,7 +575,7 @@ fn unread_divider_marks_new_rows_and_return_resumes_from_the_first_unread() {
         a.draw(a.hwnd).unwrap();
         assert_eq!(a.reader.unread_row,Some(seen),"正文里画出未读分割线");
         assert!(!a.reader.unread_hint);
-        // 新口径：新内容不足一屏，定位后末尾也已整行可见，即算看完。
+        // 新内容不足一屏，定位后末尾也已整行可见，即算看完。
         a.draw(a.hwnd).unwrap();
         assert!(!a.chat.unread,"定位后最新内容已在视口内看完");
         // 用户主动上翻后离开：返回不抢位置，保留未读并在顶部提示「回到未读」。
@@ -689,13 +689,11 @@ fn blank_draft_temporary_and_team_tabs_never_enter_the_closed_list() {
     assert!(catalog::entries().is_empty(),"{:?}",catalog::entries().iter().map(|e|e.id.clone()).collect::<Vec<_>>());
 }
 
-// ───────────── 阶段 1 复审 #1–#16 与 7 项确认口径的回归 ─────────────
-
 fn row_named(title:&str)->feed::Row { access(|b|b.chats().into_iter().find(|r|r.detail==title)).unwrap().unwrap_or_else(||panic!("列表里没有「{title}」")) }
 
 const TEAM:&str=r#"{"history":[{"id":"DD123456","task":"复核","answers":[[1,2,"Codex","完成"]],"delivered":true}]}"#;
 
-/// #1：删除后的会话 Ctrl+Shift+T 不能复活；撤销关闭以会话列表为准，不绕过归档、不覆盖改名；有协作记录的会话也能撤销关闭。
+/// 删除后的会话 Ctrl+Shift+T 不能复活；撤销关闭以会话列表为准，不绕过归档、不覆盖改名；有协作记录的会话也能撤销关闭。
 #[test]
 fn deleted_chats_never_come_back_and_undo_close_follows_the_list() {
     let (_window,[left,_])=setup();
@@ -731,7 +729,7 @@ fn deleted_chats_never_come_back_and_undo_close_follows_the_list() {
     assert!(catalog::entries().is_empty());
 }
 
-/// 新口径：从「已归档」打开仅浏览不取消归档；发送新消息时自动回到活跃列表。
+/// 从「已归档」打开仅浏览不取消归档；发送新消息时自动回到活跃列表。
 #[test]
 fn archived_chats_stay_archived_while_browsing_and_return_when_a_message_is_sent() {
     let (_window,[left,_])=setup();
@@ -748,7 +746,7 @@ fn archived_chats_stay_archived_while_browsing_and_return_when_a_message_is_sent
     left.inspect(|a|{
         assert_eq!(a.chat.id,"thread-arch");
         assert!(a.chat.marks.archived,"打开查看不改归档");
-        assert!(a.info.contains("发送新消息后回到会话列表"),"{}",a.info);
+        assert!(a.info.contains("发新消息后回到会话列表"),"{}",a.info);
     });
     assert_eq!(access(|b|b.chats().len()).unwrap(),1,"仍在已归档视图里");
     access(|b|b.toggle_chat_filter(library::ChatButton::Archive));
@@ -770,7 +768,7 @@ fn archived_chats_stay_archived_while_browsing_and_return_when_a_message_is_sent
     assert!(access(|b|b.chats().iter().any(|r|!r.closed && r.target.session==key)).unwrap(),"回到默认会话列表");
 }
 
-/// #2：删除通用对话里的会话不改变原始记录的归属，不会出现在主工作树的历史里。
+/// 删除通用对话里的会话不改变原始记录的归属，不会出现在主工作树的历史里。
 #[test]
 fn deleting_a_general_chat_keeps_its_history_out_of_the_main_tree() {
     let (_window,_)=setup();
@@ -785,7 +783,7 @@ fn deleting_a_general_chat_keeps_its_history_out_of_the_main_tree() {
     assert!(restore::owns(&general,"Codex","thread-general"),"原始记录仍归通用对话");
 }
 
-/// #3：关闭时记录暂时存不下（附件仍在读取）——保留页签、输入与草稿并说明，不提示已关闭、列表里也不缺这条。
+/// 关闭时记录暂时存不下——保留页签、输入与草稿并说明，不提示已关闭、列表里也不缺这条。
 #[test]
 fn a_close_that_cannot_be_saved_keeps_the_tab() {
     let (_window,[left,_])=setup();
@@ -806,7 +804,7 @@ fn a_close_that_cannot_be_saved_keeps_the_tab() {
     });
 }
 
-/// #4 / 高危 1：从 Claude 项目历史或 Codex 历史重开仍在会话列表里的会话，与列表同一份记录：协作关系、草稿与关闭后改过的标记都回来；
+/// 从 Claude 项目历史或 Codex 历史重开仍在会话列表里的会话，与列表同一份记录：协作关系、草稿与关闭后改过的标记都回来；
 /// 权限按历史入口的承诺恢复为只读，绝不沿用或放宽成关闭前的完整权限；重开后正文重建完成、会话可用。
 #[test]
 fn reopening_from_history_keeps_team_draft_and_marks() {
@@ -831,7 +829,7 @@ fn reopening_from_history_keeps_team_draft_and_marks() {
         assert!(a.chat.relay.present(),"协作关系保留");
         assert_eq!(a.chat.marks.name,"列表里改的名");
         assert_eq!(a.draft.text(),"留着的草稿");
-        // 高危 1：界面写着「项目只读」，续聊不能带着完整权限。
+        // 界面写着「项目只读」，续聊不能带着完整权限。
         assert_eq!(a.chat.access,Permission::Read);
         assert_eq!(a.chat.project().unwrap().access,Permission::Read,"发给 Claude 的项目权限同为只读");
         assert_eq!(a.chat.mode_key(),"只读");
@@ -863,7 +861,7 @@ fn reopening_from_history_keeps_team_draft_and_marks() {
         assert_eq!(a.chat.access,Permission::Read,"从历史打开恢复只读");
     });
     finish_reopen(&left);
-    // 同一会话从会话列表重开（工作台自己的现场）则保留关闭前的权限。
+    // 同一会话从会话列表重开则保留关闭前的权限。
     left.inspect(|a|{
         assert!(a.create_slot());
         a.full_thread();
@@ -879,7 +877,7 @@ fn reopening_from_history_keeps_team_draft_and_marks() {
     finish_reopen(&left);
 }
 
-/// #5：切换发送方式留下的草稿、顺便问草稿，关闭前后都受自动归档保护。
+/// 切换发送方式留下的草稿、顺便问草稿，关闭前后都受自动归档保护。
 #[test]
 fn drafts_left_in_other_send_modes_protect_from_auto_archive() {
     use crate::window::steer::Mode;
@@ -910,7 +908,7 @@ fn drafts_left_in_other_send_modes_protect_from_auto_archive() {
     assert_eq!(auto_archive(),0,"关闭后同样不收");
 }
 
-/// #6：用户正在上翻读旧内容时新回复不算已读；首段文字即使续写在预留的空行里也落在未读分割线之后。
+/// 用户正在上翻读旧内容时新回复不算已读；首段文字即使续写在预留的空行里也落在未读分割线之后。
 #[test]
 fn a_reply_arriving_while_reading_older_text_stays_unread() {
     use crate::codex::Event;
@@ -953,14 +951,14 @@ fn a_reply_arriving_while_reading_older_text_stays_unread() {
     });
 }
 
-/// #7：重启恢复时未读起点与上翻位置都保留，装入其他页签切走不会清掉未读起点，当前页也不会被拉到未读行。
+/// 重启恢复时未读起点与上翻位置都保留，装入其他页签切走不会清掉未读起点，当前页也不会被拉到未读行。
 #[test]
 fn restart_keeps_the_unread_start_and_the_reading_position_together() {
     let (saved,unread)={
         let (_window,[left,_])=setup();
         let unread=left.inspect(|a|{
             a.switch(true);
-            // Gemini 正文随存档立即恢复（不等原始记录重建），是 #7 指出的路径。
+            // Gemini 正文随存档立即恢复。
             let turns=(0..8).map(|i|format!(r#"["问题 {i}","回答 {i} 第一段\n\n回答 {i} 第二段\n\n回答 {i} 第三段"]"#)).collect::<Vec<_>>().join(",");
             let mut session=crate::gemini::Session::with_access(crate::gemini::Access::Full);
             session.load_turns(&crate::json::Json::parse(&format!(r#"{{"turns":[{turns}]}}"#)).unwrap()).unwrap();
@@ -993,7 +991,7 @@ fn restart_keeps_the_unread_start_and_the_reading_position_together() {
     });
 }
 
-/// #7：从侧栏返回会话不跳底、不覆盖用户上翻的位置。
+/// 从侧栏返回会话不跳底、不覆盖用户上翻的位置。
 #[test]
 fn returning_from_the_sidebar_keeps_the_reading_position() {
     let (_window,[left,_])=setup();
@@ -1016,7 +1014,7 @@ fn returning_from_the_sidebar_keeps_the_reading_position() {
     left.inspect(|a|assert_eq!(a.reader.top_row(),top,"侧栏返回不跳底"));
 }
 
-/// #10：搜索命中已关闭会话后按回车与点击一致，直接重新打开。
+/// 搜索命中已关闭会话后按回车与点击一致，直接重新打开。
 #[test]
 fn enter_on_a_closed_search_hit_reopens_it() {
     let (_window,[left,_])=setup();
@@ -1039,7 +1037,7 @@ fn enter_on_a_closed_search_hit_reopens_it() {
     left.inspect(|a|assert_eq!(a.chat.id,"thread-enter"));
 }
 
-/// #11：协作子会话有待审批时冒泡到主会话行，按冒泡后的状态排序，归属位置行仍在。
+/// 协作子会话有待审批时冒泡到主会话行，按冒泡后的状态排序，归属位置行仍在。
 #[test]
 fn team_requests_bubble_up_sort_first_and_keep_the_place() {
     let (_window,[left,right])=setup();
@@ -1072,7 +1070,7 @@ fn team_requests_bubble_up_sort_first_and_keep_the_place() {
     assert_eq!(rows[1].detail,"刚有新回复的会话");
 }
 
-/// #12 / #16 / 新口径：分割线标签不被裁切；英文界面临时权限不残留中文；临时会话不进长期列表。
+/// 分割线标签不被裁切；英文界面临时权限不残留中文；临时会话不进长期列表。
 #[test]
 fn divider_label_stays_visible_and_temporary_chats_stay_out_of_the_list() {
     let header=40.;
@@ -1094,8 +1092,6 @@ fn divider_label_stays_visible_and_temporary_chats_stay_out_of_the_list() {
     left.inspect(|a|assert!((0..=a.sessions.others.len()).any(|i|a.slot(i).temporary),"仍在标签栏里"));
 }
 
-// ───────────── 阶段 1 第三轮：高危缺陷、逻辑链与新口径的真实流程回归 ─────────────
-
 /// 发过一轮、没有服务编号的 Gemini 本地问答。
 fn talk_gemini(a:&mut App,question:&str) {
     let mut session=crate::gemini::Session::with_access(crate::gemini::Access::Full);
@@ -1106,7 +1102,7 @@ fn talk_gemini(a:&mut App,question:&str) {
 
 fn slot_with(a:&App,f:impl Fn(&chat::Chat)->bool)->Option<usize> { (0..=a.sessions.others.len()).find(|&i|f(a.slot(i))) }
 
-/// 高危 2 / 规则 5：没有服务编号的 Gemini 会话关闭、撤销、再关闭始终覆盖写同一个正文文件；删除后列表、索引与文件一起移除，撤销也找不回。
+/// 没有服务编号的 Gemini 会话关闭、撤销、再关闭始终覆盖写同一个正文文件；删除后列表、索引与文件一起移除，撤销也找不回。
 #[test]
 fn local_gemini_chats_keep_one_fixed_file_and_delete_removes_it() {
     let dir=crate::config::TempDir(crate::config::temp_path());
@@ -1153,7 +1149,7 @@ fn local_gemini_chats_keep_one_fixed_file_and_delete_removes_it() {
     catalog::set_folder(None);
 }
 
-/// 高危 1 / 逻辑链 1：左栏关闭 → 右栏重开并续写 → 右栏关闭 → 左栏 Ctrl+Shift+T，取回的是列表里的最新记录，不是左栏的旧副本。
+/// 左栏关闭 → 右栏重开并续写 → 右栏关闭 → 左栏 Ctrl+Shift+T，取回的是列表里的最新记录，不是左栏的旧副本。
 #[test]
 fn undo_close_after_another_pane_reopened_returns_the_latest_record() {
     let (_window,[left,right])=setup();
@@ -1192,7 +1188,7 @@ fn undo_close_after_another_pane_reopened_returns_the_latest_record() {
     right.inspect(|a|assert!(slot_with(a,|c|c.id=="thread-cross").is_none()));
 }
 
-/// 规则 5：在列表里删除后，两栏的撤销关闭记录都清掉。
+/// 在列表里删除后，两栏的撤销关闭记录都清掉。
 #[test]
 fn deleting_from_the_list_clears_undo_in_both_panes() {
     let (_window,[left,right])=setup();
@@ -1223,7 +1219,7 @@ fn deleting_from_the_list_clears_undo_in_both_panes() {
     }
 }
 
-/// 高危 2：已对话但没有可恢复记录的 Codex 会话（含协作记录）关闭前如实提示「仅本次运行可撤销，重启后不保留」，不进列表，本次运行内可撤销。
+/// 已对话但没有可恢复记录的 Codex 会话关闭前如实提示「仅本次运行可撤销，重启后不保留」，不进列表，本次运行内可撤销。
 #[test]
 fn unrecoverable_chats_warn_before_closing_and_undo_only_in_this_run() {
     let (_window,[left,_])=setup();
@@ -1237,10 +1233,10 @@ fn unrecoverable_chats_warn_before_closing_and_undo_only_in_this_run() {
         a.close_slot(0);
         assert_eq!(a.chat.key,key,"第一次只提示，不关闭");
         assert!(a.info.contains("记录无法完整恢复") && a.info.contains("协作记录"),"{}",a.info);
-        assert!(a.info.contains("协作记录也不能持久保留") && a.info.contains("仅本次运行可用 Ctrl+Shift+T 撤销最近关闭的这 1 个，重启后不保留"),"{}",a.info);
+        assert!(a.info.contains("协作记录也不能保留") && a.info.contains("重启前可用 Ctrl+Shift+T 撤销"),"{}",a.info);
         a.close_slot(0);
         assert!(slot_with(a,|c|c.key==key).is_none());
-        assert!(a.info.contains("仅本次运行可用 Ctrl+Shift+T 撤销（含协作记录），重启后不保留"),"{}",a.info);
+        assert!(a.info.contains("重启前可用 Ctrl+Shift+T 连同协作记录一起撤销"),"{}",a.info);
     });
     assert!(catalog::entries().is_empty(),"不进会话列表");
     left.inspect(|a|{
@@ -1262,7 +1258,7 @@ fn unrecoverable_chats_warn_before_closing_and_undo_only_in_this_run() {
     });
 }
 
-/// 规则 5：临时会话与没发过消息的页签不能归档（菜单不给、直接调用也拒绝）。
+/// 临时会话与没发过消息的页签不能归档。
 #[test]
 fn temporary_and_blank_tabs_cannot_be_archived() {
     let (_window,[left,_])=setup();
@@ -1283,7 +1279,7 @@ fn temporary_and_blank_tabs_cannot_be_archived() {
     left.inspect(|a|for i in 0..=a.sessions.others.len() { assert!(!a.slot(i).marks.archived,"第 {i} 个页签不应被归档"); });
 }
 
-/// 新口径：窗口最小化时当前页签仍算正在显示，不被自动归档。
+/// 窗口最小化时当前页签仍算正在显示，不被自动归档。
 #[test]
 fn the_current_tab_of_a_minimized_window_is_not_auto_archived() {
     let (window,[left,_])=setup();
@@ -1298,8 +1294,8 @@ fn the_current_tab_of_a_minimized_window_is_not_auto_archived() {
     left.inspect(|a|assert!(!a.chat.marks.archived));
 }
 
-/// 高危 4 / 逻辑链 5：A 在底部离开 → B → 回 A，新内容超过一屏：定位到未读起点、不跳底、不秒清；
-/// 上翻后显示「回到未读」；滚到底才清。再次定位后明确离开（看到过未读起点）才清。
+/// A 在底部离开 → B → 回 A，新内容超过一屏：定位到未读起点、不跳底、不秒清；
+/// 上翻后显示「回到未读」；滚到底才清。再次定位后明确离开才清。
 #[test]
 fn returning_with_more_than_a_screen_of_new_content_keeps_unread_until_read() {
     let (_window,[left,_])=setup();
@@ -1336,7 +1332,7 @@ fn returning_with_more_than_a_screen_of_new_content_keeps_unread_until_read() {
         a.reader.tail();
         a.draw(a.hwnd).unwrap();
         assert!(!a.chat.unread,"滚到底看完即已读");
-        // 再来一屏以上新内容：定位后明确离开（已看到未读起点）即清。
+        // 再来一屏以上新内容：定位后明确离开即清。
         assert!(a.create_slot());
         let c=a.slot_mut(0);
         c.parked.append(&format!("\n\n{long}\n"),false);
@@ -1351,7 +1347,7 @@ fn returning_with_more_than_a_screen_of_new_content_keeps_unread_until_read() {
     });
 }
 
-/// #12/#16：英文界面下欢迎页、历史提示没有中文残留。
+/// 英文界面下欢迎页、历史提示没有中文残留。
 #[test]
 fn welcome_and_history_notes_have_no_chinese_in_english_mode() {
     let cjk=|s:&str|s.chars().any(|c|('\u{4e00}'..='\u{9fff}').contains(&c));
@@ -1363,9 +1359,7 @@ fn welcome_and_history_notes_have_no_chinese_in_english_mode() {
     crate::language::set(false);
 }
 
-// ───────────── 阶段 1 第四轮：剩余 #1–#8 与 3 处相邻交互的真实分支回归 ─────────────
-
-/// #1：同一会话仍以完整权限开在本栏时，Claude 历史这一行不再写「项目只读」，而是写明「已开 · 完整」；
+/// 同一会话仍以完整权限开在本栏时，Claude 历史这一行不再写「项目只读」，而是写明「已开 · 完整」；
 /// 点它切回原页并明确说明仍按完整权限继续，不改动原页权限，也不在用户不知情下按完整权限续发。
 #[test]
 fn history_read_only_entry_never_silently_resumes_an_open_full_access_tab() {
@@ -1391,7 +1385,7 @@ fn history_read_only_entry_never_silently_resumes_an_open_full_access_tab() {
     });
 }
 
-/// #3：A 在底部等回复 → 切到别的项目 → A 收到超过一屏的新内容 → 从侧栏「全部项目」直接点回 A 原来正在显示的会话：
+/// A 在底部等回复 → 切到别的项目 → A 收到超过一屏的新内容 → 从侧栏「全部项目」直接点回 A 原来正在显示的会话：
 /// 定位到第一条未读，不跳底、不秒清；上翻能看到「回到未读」，滚到底看完才清。
 #[test]
 fn returning_from_another_project_via_the_sidebar_starts_at_the_first_unread() {
@@ -1409,7 +1403,7 @@ fn returning_from_another_project_via_the_sidebar_starts_at_the_first_unread() {
     });
     activate(&original.join("src")).unwrap();
     left.inspect(|a|{
-        // 离开期间（A 不在显示）收到新回复：跟随到底的阅读器已经停在末尾。
+        // 离开期间收到新回复：跟随到底的阅读器已经停在末尾。
         let long=(0..80).map(|i|format!("跨项目新回复第 {i} 段，足够长以超过一屏。")).collect::<Vec<_>>().join("\n\n");
         a.reader.append(&format!("\n\n{long}\n"),true);
         a.mark_unread_start();
@@ -1432,7 +1426,7 @@ fn returning_from_another_project_via_the_sidebar_starts_at_the_first_unread() {
     });
 }
 
-/// #3：窗口回到前台、或其他不经过切页签的入口第一次重画时，跟随到底的阅读器已越过第一条未读：先定位，不把末屏当作看过。
+/// 窗口回到前台、或其他不经过切页签的入口第一次重画时，跟随到底的阅读器已越过第一条未读：先定位，不把末屏当作看过。
 #[test]
 fn the_first_draw_after_coming_back_does_not_treat_the_last_screen_as_read() {
     let (_window,[left,_])=setup();
@@ -1459,7 +1453,7 @@ fn the_first_draw_after_coming_back_does_not_treat_the_last_screen_as_read() {
     });
 }
 
-/// #3：长回复还在生成时切走再切回：只记了起点、尚未标为未读，同样从第一条未读接着看；上翻能「回到未读」。
+/// 长回复还在生成时切走再切回：只记了起点、尚未标为未读，同样从第一条未读接着看；上翻能「回到未读」。
 #[test]
 fn coming_back_while_a_long_reply_is_still_streaming_starts_at_the_first_new_row() {
     let (_window,[left,_])=setup();
@@ -1613,7 +1607,7 @@ fn wheel_crosses_unread_during_stream() { manual_scroll_during_stream(false); }
 #[test]
 fn thumb_crosses_unread_during_stream() { manual_scroll_during_stream(true); }
 
-/// #3：接回后台任务时，正文重放完、未读起点放回之前不判断已读，不会先清标记后放起点。
+/// 接回后台任务时，正文重放完、未读起点放回之前不判断已读，不会先清标记后放起点。
 #[test]
 fn replay_keeps_unread_until_the_saved_start_is_back() {
     let (_window,[left,_])=setup();
@@ -1638,7 +1632,7 @@ fn replay_keeps_unread_until_the_saved_start_is_back() {
     });
 }
 
-/// #4：关闭页签时目录索引写盘失败：保留页签并如实说明，不留只在内存里的列表项，也不留新生成的正文文件；
+/// 关闭页签时目录索引写盘失败：保留页签并如实说明，不留只在内存里的列表项，也不留新生成的正文文件；
 /// 写盘成功后单独落盘的目录索引能在重启时找回刚关的会话。
 #[test]
 fn closing_keeps_the_tab_when_the_index_cannot_be_saved() {
@@ -1679,7 +1673,7 @@ fn closing_keeps_the_tab_when_the_index_cannot_be_saved() {
     catalog::reset();
 }
 
-/// #4：删除会话时目录索引写盘失败：列表项与正文文件原样保留、不报告成功；成功后先落盘「已删除」再移除正文，重启不会冒出死条目。
+/// 删除会话时目录索引写盘失败：列表项与正文文件原样保留、不报告成功；成功后先落盘「已删除」再移除正文，重启不会冒出死条目。
 #[test]
 fn deleting_keeps_the_chat_listed_when_the_index_cannot_be_saved() {
     let dir=crate::config::TempDir(crate::config::temp_path());
@@ -1711,7 +1705,7 @@ fn deleting_keeps_the_chat_listed_when_the_index_cannot_be_saved() {
     catalog::reset();
 }
 
-/// #5：只有文件头、后面没有一轮有效问答的记录不算能完整恢复（Codex 与 Claude 都按重开时的判断）。
+/// 只有文件头、后面没有一轮有效问答的记录不算能完整恢复。
 #[test]
 fn only_records_with_a_real_turn_count_as_recoverable() {
     let (_window,[left,_])=setup();
@@ -1734,7 +1728,7 @@ fn only_records_with_a_real_turn_count_as_recoverable() {
     });
 }
 
-/// #5：不进列表的会话只留最近 1 份内存撤销副本；撤销出的页已断开时如实说明无法直接续聊，不引导去会话列表找。
+/// 不进列表的会话只留最近 1 份内存撤销副本；撤销出的页已断开时如实说明无法直接续聊，不引导去会话列表找。
 #[test]
 fn unlisted_undo_keeps_one_copy_and_says_when_it_cannot_continue() {
     let (_window,[left,_])=setup();
@@ -1762,7 +1756,7 @@ fn unlisted_undo_keeps_one_copy_and_says_when_it_cannot_continue() {
     });
 }
 
-/// #5：同时有未发草稿与协作记录、又没有可恢复记录时，单页确认写明协作记录不能持久保留；批量确认同样单列这一项。
+/// 同时有未发草稿与协作记录、又没有可恢复记录时，单页确认写明协作记录不能持久保留；批量确认同样单列这一项。
 #[test]
 fn closing_drafts_with_team_history_still_says_team_history_is_not_kept() {
     let (_window,[left,_])=setup();
@@ -1774,7 +1768,7 @@ fn closing_drafts_with_team_history_still_says_team_history_is_not_kept() {
         assert!(a.create_slot());
         a.select_slot(0);
         a.close_slot(0);
-        assert!(a.info.contains("有未发草稿") && a.info.contains("协作记录也不能持久保留"),"{}",a.info);
+        assert!(a.info.contains("有未发草稿") && a.info.contains("协作记录也不能保留"),"{}",a.info);
         a.draft.clear();
         a.sessions.confirm=None;
         // 批量整理：没有草稿的这类会话进集中确认条，协作记录单列一项。
@@ -1782,11 +1776,11 @@ fn closing_drafts_with_team_history_still_says_team_history_is_not_kept() {
         a.close_group(keep,crate::window::sessions::Close::Others);
         let text=a.sessions.pending.as_ref().map(|p|p.text()).unwrap_or_default();
         assert!(text.contains("记录无法完整恢复") && text.contains("协作记录不能持久保留"),"{text}");
-        assert!(text.contains("最后关闭的 1 个"),"{text}");
+        assert!(text.contains("撤销最后 1 个"),"{text}");
     });
 }
 
-/// #6：首次关闭时原文暂不可读、只留了内存副本；之后原文恢复，另一栏重开并关闭入列：旧内存副本作废，撤销取回的是列表里的最新记录。
+/// 首次关闭时原文暂不可读、只留了内存副本；之后原文恢复，另一栏重开并关闭入列：旧内存副本作废，撤销取回的是列表里的最新记录。
 #[test]
 fn a_memory_copy_is_dropped_once_the_same_chat_is_listed_from_another_pane() {
     let (_window,[left,right])=setup();
@@ -1819,7 +1813,7 @@ fn a_memory_copy_is_dropped_once_the_same_chat_is_listed_from_another_pane() {
     assert!(catalog::entries().is_empty());
 }
 
-/// #8：关闭后在列表里改名、移出归档，历史入口同步显示最新名称；英文界面的归档前缀、恢复提示与 Gemini 权限说明没有中文。
+/// 关闭后在列表里改名、移出归档，历史入口同步显示最新名称；英文界面的归档前缀、恢复提示与 Gemini 权限说明没有中文。
 #[test]
 fn history_rows_follow_list_edits_and_english_has_no_leftover_chinese() {
     let (_window,[left,_])=setup();
@@ -1889,9 +1883,7 @@ fn narrow_third_row_keeps_room_for_the_worktree_name() {
     assert!(lead>0. && lead+8.+tail<=160.+0.5,"两段不重叠：{lead} {tail}");
 }
 
-// ───────────── 阶段 1 第五轮：重启合并、删除与恢复一致性的真实流程回归 ─────────────
-
-/// 模拟退出后重启：只用给定的旧工作现场（来不及保存新现场）和已单独落盘的目录索引恢复。
+/// 模拟退出后重启：只用给定的旧工作现场和已单独落盘的目录索引恢复。
 fn restart(old:&str,window:TestWindow)->(TestWindow,[Pane;2]) {
     drop(window);
     restore::reset();
@@ -1902,7 +1894,7 @@ fn restart(old:&str,window:TestWindow)->(TestWindow,[Pane;2]) {
 
 fn open_ids(p:Pane)->Vec<String> { p.inspect(|a|(0..=a.sessions.others.len()).map(|i|a.slot(i).id.clone()).filter(|s|!s.is_empty()).collect()) }
 
-/// #4：已在列表里的 A 重新打开后，又关掉 B。工作现场还停在 A 重开之前就退出：重启按较新的索引恢复，A 仍回到列表、不凭空消失，
+/// 已在列表里的 A 重新打开后，又关掉 B。工作现场还停在 A 重开之前就退出：重启按较新的索引恢复，A 仍回到列表、不凭空消失，
 /// B 也在列表里且不再按旧现场装回页签。工作现场已含 A 页签时，A 只作为页签回来，不在列表里重复。
 #[test]
 fn reopening_a_then_closing_b_before_the_workspace_is_saved_keeps_both_after_restart() {
@@ -1948,7 +1940,7 @@ fn reopening_a_then_closing_b_before_the_workspace_is_saved_keeps_both_after_res
     }
 }
 
-/// #4：没有服务编号的 Gemini 旧对话随打开页保存过、旧页签上还没有本地编号。关闭或删除后来不及保存新现场就退出：
+/// 没有服务编号的 Gemini 旧对话随打开页保存过、旧页签上还没有本地编号。关闭或删除后来不及保存新现场就退出：
 /// 重启时旧页签按问答原文算出同一个本地编号，关闭的只在列表里出现一次，删除的不会被带回来。
 #[test]
 fn local_gemini_chats_closed_or_deleted_before_the_workspace_is_saved_do_not_come_back() {
@@ -1983,7 +1975,7 @@ fn local_gemini_chats_closed_or_deleted_before_the_workspace_is_saved_do_not_com
     }
 }
 
-/// #4：删除后来不及保存新现场就退出：旧现场带进来的工作台标记（关闭时的名称、归档、轮次标记）不再出现在历史入口。
+/// 删除后来不及保存新现场就退出：旧现场带进来的工作台标记不再出现在历史入口。
 #[test]
 fn deleted_chats_lose_their_old_names_and_notes_after_restart() {
     let dir=crate::config::TempDir(crate::config::temp_path());
@@ -2011,7 +2003,7 @@ fn deleted_chats_lose_their_old_names_and_notes_after_restart() {
     restore::reset();
 }
 
-/// #4：有编号但原文读不到的打开页（不进列表）删除时索引写盘失败：刚留下的内存副本放回页签，不让会话凭空消失，也不报告成功。
+/// 有编号但原文读不到的打开页删除时索引写盘失败：刚留下的内存副本放回页签，不让会话凭空消失，也不报告成功。
 #[test]
 fn deleting_an_unlisted_chat_keeps_its_tab_when_the_index_cannot_be_saved() {
     let dir=crate::config::TempDir(crate::config::temp_path());
@@ -2040,7 +2032,7 @@ fn deleting_an_unlisted_chat_keeps_its_tab_when_the_index_cannot_be_saved() {
     catalog::set_folder(None);
 }
 
-/// #8：关闭后在列表里改名、移出归档，再从列表重开：历史入口的名称与列表一致，不回退到上次关闭时的旧标记。
+/// 关闭后在列表里改名、移出归档，再从列表重开：历史入口的名称与列表一致，不回退到上次关闭时的旧标记。
 #[test]
 fn reopened_chats_keep_the_list_name_in_history_rows() {
     let (_window,[left,_])=setup();
@@ -2060,7 +2052,7 @@ fn reopened_chats_keep_the_list_name_in_history_rows() {
     assert_eq!(restore::title(&space,"Codex","thread-rename","原题"),"列表里改的名字");
 }
 
-/// #8：英文界面下，旧 Gemini 记录恢复与未完成任务的说明、请求失败与断线正文不再残留中文。
+/// 英文界面下，旧 Gemini 记录恢复与未完成任务的说明、请求失败与断线正文不再残留中文。
 #[test]
 fn english_restored_notes_and_failure_text_have_no_chinese() {
     let cjk=|s:&str|s.chars().any(|c|('\u{4e00}'..='\u{9fff}').contains(&c));
@@ -2094,7 +2086,7 @@ fn saved_unread_at(id:&str)->crate::json::Json {
         .map(|v|v.get("unreadAt").clone()).unwrap_or_else(||panic!("现场里没有 {id}"))
 }
 
-/// #3：切走后长回复还在生成（只记了起点、这一轮结束才标为未读）时保存工作现场，起点照样存下；重启接回、重放期间再次保存不丢起点，
+/// 切走后长回复还在生成时保存工作现场，起点照样存下；重启接回、重放期间再次保存不丢起点，
 /// 重放完从第一条新内容接着看，不跳到底、不提前清未读。
 #[test]
 fn a_streaming_reply_keeps_its_unread_start_through_save_replay_and_restart() {
@@ -2148,7 +2140,7 @@ fn a_streaming_reply_keeps_its_unread_start_through_save_replay_and_restart() {
     });
 }
 
-/// #5：Codex 原始记录里只有环境说明、空内容的用户消息时不算可恢复（与重开时的正文读取同一过滤）；
+/// Codex 原始记录里只有环境说明、空内容的用户消息时不算可恢复；
 /// 断开页再次发送按实际情况说明，不给「从会话列表恢复」的死胡同引导。
 #[test]
 fn codex_records_with_only_environment_notes_are_not_recoverable_and_disconnected_tabs_say_so() {
@@ -2183,4 +2175,26 @@ fn narrow_third_row_shortens_the_project_name_before_the_worktree_name() {
     let fitted=view::fit_place(context,room,size);
     assert!(fitted.ends_with(" / feature-tree · main") && fitted.contains('…'),"{fitted}");
     assert!(library::span(&fitted,size)<=room+0.5,"{fitted}");
+}
+
+/// 只放一栏时切到别的项目，会话会收到正看的那一栏。点通知过去要开对会话，不能按切换前的位置找。
+#[test]
+fn visiting_another_project_follows_a_chat_that_moves_between_columns() {
+    let (_window,_)=setup();
+    screens::set_single(true);
+    let root=current().unwrap().dir.clone();
+    let gfx=current().unwrap().apps[0].borrow().gfx.clone();
+    let index=open_desk(&root.join("src"),gfx).unwrap();
+    let desk=DESKS.with_borrow(|ds|ds[index].clone());
+    let target={
+        let mut a=desk.apps[1].borrow_mut();
+        talk(&mut a,"moved-first","第一条");
+        assert!(a.create_slot());
+        talk(&mut a,"moved-second","第二条");
+        Target::at(a.hwnd,&a.chat,None)
+    };
+    feed::visit(target,None).unwrap();
+    assert_eq!(current().unwrap().dir,desk.dir);
+    let a=desk.apps[panes::side()].borrow();
+    assert_eq!((a.chat.key,a.chat.id.as_str()),(target.session,"moved-second"));
 }

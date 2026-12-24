@@ -131,9 +131,9 @@ impl Dialog {
         let f=&b.fonts;
         let p=Paint { gfx:&self.gfx,fonts:f,press:None };
         let rules=&b.shelf.extensions;
-        p.label(18.,14.,544.,tr("点击应用即可更换，其他文件类型跟随系统","Click an app to change it. Other types follow Windows."),&f.single,PAL.muted);
+        p.label(18.,14.,544.,tr("按文件类型打开","Open by file type"),&f.single,PAL.muted);
         if rules.is_empty() {
-            p.paragraph(rect(20.,93.,540.,86.),tr("还没有自定义应用。右键点击文件即可设置。","No overrides yet. Right-click a file to set a default app."),&f.action,PAL.text);
+            p.paragraph(rect(20.,93.,540.,86.),tr("还没有自定义应用","No overrides yet"),&f.action,PAL.text);
         }
         for (i,(ext,app)) in rules.iter().skip(self.first).take(ROWS).enumerate() {
             let y=TOP+i as f32*STEP;
@@ -175,7 +175,7 @@ fn native_rules_window_switches_resets_and_redraws_each_theme() {
     let scratch=crate::config::TempDir(crate::config::temp_path());
     let file=scratch.0.join("projects.txt");
     access(|b|b.shelf=Shelf::load_from(Some(file.clone())));
-    run_action(Action::DefaultEditor(Editor::Windsurf));
+    settings::set(settings::Setting::Editor(Editor::Windsurf));
     assert_eq!(Shelf::load_from(Some(file.clone())).editor,Editor::Windsurf);
     show().unwrap();
     let hwnd=dialog(|d|d.hwnd).unwrap();

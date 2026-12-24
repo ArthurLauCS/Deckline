@@ -46,7 +46,7 @@ pub(in crate::window::workspace::relay) fn step(n:u64)->Option<Step> {
     [Step::Plan,Step::Work,Step::Review,Step::Revise,Step::Report,Step::Clarify].into_iter().find(|&s|number(s)==n)
 }
 
-/// 写入者按「栏位、编号」保存。本栏直接查；另一栏正被占用时查不到，记为 null（恢复时按待核对处理，不冒充他人）。
+/// 写入者按「栏位、编号」保存。本栏直接查；另一栏正被占用时查不到，记为 null。
 fn writer_seat(a:&App,key:u64)->String {
     if let Some(i)=(0..=a.sessions.others.len()).find(|&i|a.slot(i).key==key) { return format!("[{},{}]",a.side,a.slot(i).number) }
     DESKS.with_borrow(|ds|ds.iter().flat_map(|d|d.apps.iter().enumerate()).find_map(|(side,cell)|{
@@ -55,7 +55,7 @@ fn writer_seat(a:&App,key:u64)->String {
     })).unwrap_or_else(||"null".into())
 }
 
-/// 规则 12：手动协作停在本地等回答或选择回传时，未交接的补充随发起人那一行保存（可在之后的汇总送达）；
+/// 手动协作停在本地等回答或选择回传时，未交接的补充随发起人那一行保存；
 /// 已附在已发出步骤上、还没确认接收的补充，以及待退回的原文，单独保存，恢复后退回写入者，不重新投递。
 fn held_notes(a:&App,j:&Job)->String {
     let writer=|k:u64|writer_seat(a,k);
@@ -94,7 +94,7 @@ fn restore_notes(d:&Desk,j:&mut Job,data:&Json)->Option<()> {
     }
     for text in orphans {
         let at=j.log.len().saturating_sub(1);
-        j.log.insert(at,format!("{}{text}",crate::language::tr("待核对（写下它的会话已不在，未投递）：","Check (writer gone, not delivered): ")));
+        j.log.insert(at,format!("{}{text}",crate::language::tr("待核对 · 未送达：","Check · not delivered: ")));
     }
     Some(())
 }

@@ -46,7 +46,7 @@ impl App {
         let width=if wide { 154. } else { 96. }+if m.body>METRICS.body { 12. } else { 0. };
         // 输入框随多行增高时按钮贴底；协作中没有主按钮时，附件行顶上来，不在上排留空。
         let grow=self.composer_growth();
-        // 规则 11：协作期间输入框和主按钮保持可用，按三态发送。
+        // 协作期间输入框和主按钮保持可用，按三态发送。
         let main=true;
         if !c.menu {
             // 群聊里停的是整场讨论，用上面的「到此为止」。
@@ -71,6 +71,8 @@ impl App {
         use crate::language::tr;
         let c=&self.chat;
         let f=p.fonts;
+        // 并排两栏时，只有正在用的那一栏把主按钮涂成强调色，一眼看出打的字会发到哪边。
+        let here=!workspace::splitter::paired() || workspace::panes::side()==self.side;
         for (hit,[x,y,w,h]) in layout.buttons() {
             let label=match hit {
                 Attach=>tr("附件","Files"),Skills=>tr("技能","Skills"),Extras=>"＋",Stop=>tr("停止","Stop"),Swap=>tr("换草稿","Swap"),
@@ -82,14 +84,14 @@ impl App {
                 Main if c.queued()=>tr("撤回排队","Unqueue"),
                 Main if c.steering()=>tr("追加中…","Sending…"),
                 Main if self.compose_on()=>self.plan_label(layout.width>=150.),
-                Main if c.busy && c.redirect()=>if c.native_steer() { if layout.width>=150. { tr("运行中追加（不中断）","Steer (no stop)") } else { tr("追加·不中断","Steer") } } else { tr("中断并改发","Interrupt") },
+                Main if c.busy && c.redirect()=>if c.native_steer() { if layout.width>=150. { tr("运行中追加","Steer") } else { tr("追加","Steer") } } else { tr("中断并改发","Interrupt") },
                 Main if c.busy=>tr("排队发送","Queue"),
                 Main=>tr("发送","Send"),
                 _=>continue,
             };
             let (bg,fg)=if hit==Stop || hit==Main && !c.active && self.replay.is_some() { (PAL.minus,PAL.neg) }
                 else if hit!=Main || c.menu || c.queued() && c.tasks.pending().is_none() { (PAL.surface,PAL.text) }
-                else if c.stopping || c.steering() || self.compose_on() && matches!(self.plan(),super::steer::Plan::Blocked(_)) { (PAL.surface,PAL.muted) } else { (PAL.accent,PAL.panel) };
+                else if c.stopping || c.steering() || self.compose_on() && matches!(self.plan(),super::steer::Plan::Blocked(_)) { (PAL.surface,PAL.muted) } else if !here { (PAL.surface,PAL.text) } else { (PAL.accent,PAL.panel) };
             let bg=if hit==Main && self.motion.hovered()==Some([x,y,w,h]) { blend(bg,if PAL.light { PAL.shade } else { PAL.text },0.16) } else { bg };
             p.round(x,y,w,h,6.,bg);
             p.paragraph(rect(x,y,w,h),label,if hit==Main { &f.action } else { &f.caption },fg);

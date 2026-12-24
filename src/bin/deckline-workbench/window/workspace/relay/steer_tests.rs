@@ -1,4 +1,4 @@
-//! 规则 11–13：协作期三态发送、接收对象与中断前确认的窗口回归。
+//! 协作期三态发送、接收对象与中断前确认的窗口回归。
 use super::*;
 use super::super::tests::TestWindow;
 use crate::codex::{Client,Event};
@@ -49,7 +49,7 @@ fn single(no_steer:bool)->(TestWindow,Pane,Pane,Shared,mpsc::Sender<Event>,mpsc:
     (window,left,right,job,events,replies,first,second)
 }
 
-// 规则 11–12：协作中发起栏的输入框和主按钮可用；接收对象只列可达的，单人协作没有后续执行人。
+// 协作中发起栏的输入框和主按钮可用；接收对象只列可达的，单人协作没有后续执行人。
 #[test]
 fn the_composer_stays_open_during_a_relay_and_lists_only_reachable_recipients() {
     let (_w,left,right,job,events,replies,first,_second)=single(false);
@@ -58,7 +58,7 @@ fn the_composer_stays_open_during_a_relay_and_lists_only_reachable_recipients() 
         let (w,h)=(620.,760.);
         let layout=a.input_layout(w,h-FOOT-a.composer(h));
         assert!(layout.buttons().any(|(k,_)|k==crate::window::composer::Input::Main),"协作中保留主按钮");
-        // 规则 12：对象按发送方式过滤：立即调整只能给当前执行人，稍后发送只能给发起人（汇总时）。
+        // 对象按发送方式过滤：立即调整只能给当前执行人，稍后发送只能给发起人。
         a.set_mode(Mode::Steer);
         assert_eq!(a.targets(),vec![Target::Current]);
         a.set_mode(Mode::Later);
@@ -101,7 +101,7 @@ fn the_composer_stays_open_during_a_relay_and_lists_only_reachable_recipients() 
     assert!(job.borrow().state==State::Ended);
 }
 
-// 规则 11：协作中三种方式各自保留草稿（含附件状态），切换不丢输入；协作结束后其余草稿进暂存可取回。
+// 协作中三种方式各自保留草稿，切换不丢输入；协作结束后其余草稿进暂存可取回。
 #[test]
 fn three_modes_keep_separate_drafts_through_a_relay_and_return_them_after() {
     let (_w,left,right,job,events,replies,first,_second)=single(false);
@@ -145,17 +145,17 @@ fn three_modes_keep_separate_drafts_through_a_relay_and_return_them_after() {
     });
 }
 
-// 规则 13：Codex 执行人运行中追加，不中断本轮；追加后的最终回复照常交接。
+// Codex 执行人运行中追加，不中断本轮；追加后的最终回复照常交接。
 #[test]
 fn a_codex_member_is_steered_without_interrupting_the_step() {
     let (_w,left,right,job,events,replies,first,_second)=single(false);
     right.inspect(|a|{
         a.set_mode(Mode::Steer);
         assert_eq!(a.plan(),Plan::Steer("Codex"));
-        assert_eq!(a.plan_label(true),"运行中追加（不中断）");
+        assert_eq!(a.plan_label(true),"运行中追加");
         a.draft.replace("顺带核对第二项");
         a.send_compose();
-        assert!(a.draft.text().is_empty() && a.info.contains("不中断"),"{}",a.info);
+        assert!(a.draft.text().is_empty() && a.info.contains("已追加"),"{}",a.info);
     });
     let turn=left.inspect(|a|{
         assert!(a.chat.steering() && a.chat.busy && !a.chat.stopping,"只追加，不停止");
@@ -171,7 +171,7 @@ fn a_codex_member_is_steered_without_interrupting_the_step() {
     assert!(job.borrow().state==State::Ended && job.borrow().failure.is_none());
 }
 
-// 规则 13：不能运行中追加的执行人（Claude 旧后台、Gemini）先弹单行影响说明；确认后中断，改发调整给同一位，协作照常继续。
+// 不能运行中追加的执行人先弹单行影响说明；确认后中断，改发调整给同一位，协作照常继续。
 #[test]
 fn an_interrupting_member_asks_first_then_resends_the_adjustment_and_the_relay_continues() {
     let (_w,left,right,job,events,replies,first,second)=single(true);
@@ -215,7 +215,7 @@ fn an_interrupting_member_asks_first_then_resends_the_adjustment_and_the_relay_c
     right.inspect(|a|assert!(a.draft.text().is_empty()));
 }
 
-// 规则 13：确认条一键改选「稍后发送」：不打断执行人，同一段文字在本步完成后交给下一阶段（单人协作即汇总时交给发起人）。
+// 确认条一键改选「稍后发送」：不打断执行人，同一段文字在本步完成后交给下一阶段。
 #[test]
 fn deferring_an_interrupt_attaches_the_text_to_the_next_stage_without_stopping() {
     let (_w,left,right,job,events,replies,first,_second)=single(true);
@@ -243,7 +243,7 @@ fn deferring_an_interrupt_attaches_the_text_to_the_next_stage_without_stopping()
     right.inspect(|a|{ a.settle_compose(); assert!(a.chat.spare.iter().any(|d|d.0=="另存的稍后草稿")); });
 }
 
-// 规则 12：链式协作中给后续执行人的补充，附在下一步任务里（不发给当前执行人）；当前执行人不能「稍后」。
+// 链式协作中给后续执行人的补充，附在下一步任务里；当前执行人不能「稍后」。
 #[test]
 fn a_note_for_the_next_member_rides_on_the_following_task_only() {
     let (_window,left,right)=setup();
@@ -313,7 +313,7 @@ fn undelivered_notes_return_to_the_writer_when_the_relay_ends() {
     assert!(job.borrow().state==State::Ended);
 }
 
-// 规则 13：确认中断后，只有对方确实停止（不是自然完成、失败或失联）才改发一次；改发换新的一次性投递凭据，
+// 确认中断后，只有对方确实停止才改发一次；改发换新的一次性投递凭据，
 // 原凭据不复用；重复点击与再次推进都不会重发。
 #[test]
 fn only_a_confirmed_stop_resends_once_with_a_fresh_delivery_credential() {
@@ -356,7 +356,7 @@ fn only_a_confirmed_stop_resends_once_with_a_fresh_delivery_credential() {
     let _=key;
 }
 
-// 规则 13/27：确认停止、改发已进本地队列后，Host 异步拒收（或失联）：改发原文完整退回写入者、不自动再投，
+// 确认停止、改发已进本地队列后，Host 异步拒收：改发原文完整退回写入者、不自动再投，
 // 协作记录与发起会话状态带上具体拒收原因；迟到的旧轮回执不能清掉这次改发。
 #[test]
 fn a_resend_refused_by_the_host_after_queueing_returns_the_adjustment_with_the_real_reason() {
@@ -391,7 +391,7 @@ fn a_resend_refused_by_the_host_after_queueing_returns_the_adjustment_with_the_r
     });
 }
 
-// 规则 13：确认中断后对方却自然完成（或失败）：不改发，调整原文退回写下它的会话，本轮按原结局收尾（待用户核对）。
+// 确认中断后对方却自然完成：不改发，调整原文退回写下它的会话，本轮按原结局收尾。
 #[test]
 fn a_natural_finish_or_failure_after_confirming_never_resends_and_returns_the_adjustment() {
     for failed in [false,true] {
@@ -420,7 +420,7 @@ fn a_natural_finish_or_failure_after_confirming_never_resends_and_returns_the_ad
     }
 }
 
-// 规则 13：改发正文超过 64 KB 时在中断前就拒绝，不先停对方，草稿保留。
+// 改发正文超过 64 KB 时在中断前就拒绝，不先停对方，草稿保留。
 #[test]
 fn an_oversized_adjustment_is_refused_before_anything_is_stopped() {
     let (_w,left,right,job,_events,_replies,_first,_second)=single(true);
@@ -437,7 +437,7 @@ fn an_oversized_adjustment_is_refused_before_anything_is_stopped() {
     assert!(job.borrow().redirect.is_none());
 }
 
-// 规则 12：已进入汇总后不能再向发起人排入同一次汇总；随本步附上的补充直到对方确认接收前都按写入者保留，
+// 已进入汇总后不能再向发起人排入同一次汇总；随本步附上的补充直到对方确认接收前都按写入者保留，
 // 协作在接收前结束时退回原处。
 #[test]
 fn owner_notes_stop_once_the_summary_starts_and_attached_notes_return_until_received() {
@@ -468,7 +468,7 @@ fn owner_notes_stop_once_the_summary_starts_and_attached_notes_return_until_rece
     });
 }
 
-// 规则 11–13：排队补充与待改发状态随后台保存，接回后完整还原（原文与写入者），不丢、不重发。
+// 排队补充与待改发状态随后台保存，接回后完整还原，不丢、不重发。
 #[test]
 fn parked_relays_keep_queued_notes_and_pending_resends_with_their_writers() {
     let (_w,left,right,job,_events,replies,_first,second)=single(true);
@@ -507,8 +507,8 @@ fn parked_relays_keep_queued_notes_and_pending_resends_with_their_writers() {
     assert!(second().is_none());
 }
 
-// 规则 12：选定接收对象时同时绑定具体会话与它将接收的任务步骤。换步后同一角色换了人（执行人交给复核人、
-// 发起轮切到执行轮），不按角色改投，保留草稿提示重选。
+// 选定接收对象时同时绑定具体会话与它将接收的任务步骤。换步后同一角色换了人，
+// 不按角色改投，保留草稿提示重选。
 #[test]
 fn a_chosen_recipient_is_bound_to_its_session_and_step_and_never_rerouted() {
     let (_window,left,right)=setup();
@@ -528,7 +528,7 @@ fn a_chosen_recipient_is_bound_to_its_session_and_step_and_never_rerouted() {
     request.target=left.hwnd;
     let job=menu::launch(request,Worker::Chain(worker,extra),false,None,true).unwrap();
     assert!(origin().is_some());
-    // 发起轮：选「后续执行人」= 执行人（执行这一步），先写好不发。
+    // 发起轮：选「后续执行人」= 执行人，先写好不发。
     right.inspect(|a|{
         a.set_mode(Mode::Later);
         for _ in 0..3 { if a.chat.compose.target==Some(Target::Next) { break } a.cycle_target(); }
@@ -568,7 +568,7 @@ fn a_chosen_recipient_is_bound_to_its_session_and_step_and_never_rerouted() {
     assert!(last().is_none(),"复核人没有收到任何追加");
 }
 
-// 规则 12/13：确认条的「改为稍后」写明交给谁；协作已结束时不盲目转成普通排队，草稿保留。
+// 确认条的「改为稍后」写明交给谁；协作已结束时不盲目转成普通排队，草稿保留。
 #[test]
 fn the_later_button_names_its_recipient_and_never_falls_back_to_a_plain_queue() {
     let (_w,_left,right,job,_events,_replies,_first,second)=single(true);
@@ -593,7 +593,7 @@ fn the_later_button_names_its_recipient_and_never_falls_back_to_a_plain_queue() 
     assert!(second().is_none() && job.borrow().notes.is_empty());
 }
 
-// 规则 12/13：接回失败时，旧补充与待改发的调整退回原写入者（不自动再投）；写入者找不到时不冒充发起人，
+// 接回失败时，旧补充与待改发的调整退回原写入者；写入者找不到时不冒充发起人，
 // 在发起会话留一份标明「待核对」的原文。
 #[test]
 fn a_failed_resume_returns_notes_and_adjustments_to_their_writers_without_faking_the_owner() {
@@ -631,7 +631,7 @@ fn a_failed_resume_returns_notes_and_adjustments_to_their_writers_without_faking
     }
 }
 
-// 规则 12：手动协作不能从磁盘接回，但未送达的补充只存原文与写入者；重启后退回写入者，不重新派单。
+// 手动协作不能从磁盘接回，但未送达的补充只存原文与写入者；重启后退回写入者，不重新派单。
 #[test]
 fn manual_relays_keep_held_notes_on_disk_and_return_them_after_a_restart() {
     let (_w,left,right,job,_events,_replies,first,second)=single(true);
@@ -704,7 +704,7 @@ fn btw_stop_is_only_a_question(pane:Pane) {
     });
 }
 
-// 复审 #6：运行中切到顺便问，输入 `/stop` 不停主任务；独立停止按钮照常可用，回到主模式后 `/stop` 仍生效。
+// 运行中切到顺便问，输入 `/stop` 不停主任务；独立停止按钮照常可用，回到主模式后 `/stop` 仍生效。
 #[test]
 fn btw_slash_stop_never_stops_a_running_chat_but_main_mode_still_does() {
     use crate::window::composer::Input;
@@ -728,7 +728,7 @@ fn btw_slash_stop_never_stops_a_running_chat_but_main_mode_still_does() {
     left.inspect(|a|assert!(a.chat.stopping && a.draft.text().is_empty()));
 }
 
-// 复审 #6：协作中执行人与发起人切到顺便问，`/stop` 不取消后续协作；执行人回到主模式后 `/stop` 仍停止并取消协作。
+// 协作中执行人与发起人切到顺便问，`/stop` 不取消后续协作；执行人回到主模式后 `/stop` 仍停止并取消协作。
 #[test]
 fn btw_slash_stop_never_cancels_a_relay_but_main_mode_still_does() {
     let (_w,left,right,job,_events,_replies,_first,_second)=single(false);

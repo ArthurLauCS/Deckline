@@ -143,7 +143,7 @@ fn chat_history()->History {
     h
 }
 
-// 规则 15：BTW 只经自己的只读通道。主会话的运行、轮次、排队、草稿与正文都不变；首问带快照，追问只发问题，
+// BTW 只经自己的只读通道。主会话的运行、轮次、排队、草稿与正文都不变；首问带快照，追问只发问题，
 // 新选区附在下一问前。
 #[test]
 fn btw_asks_through_its_own_channel_and_leaves_the_main_chat_untouched() {
@@ -199,7 +199,7 @@ fn btw_asks_through_its_own_channel_and_leaves_the_main_chat_untouched() {
     close(hwnd,a);
 }
 
-// 规则 15 红线：回答一旦调用工具或请求审批就中止并关闭通道，请求一律拒绝；协议行只当文字，不派单。
+// 回答一旦调用工具或请求审批就中止并关闭通道，请求一律拒绝；协议行只当文字，不派单。
 #[test]
 fn tools_and_requests_stop_the_reply_and_dispatch_lines_stay_text() {
     let (hwnd,mut a)=app();
@@ -232,7 +232,7 @@ fn tools_and_requests_stop_the_reply_and_dispatch_lines_stay_text() {
     close(hwnd,a);
 }
 
-// 规则 17：快照带任务主题和最近问答摘要，超出上限截断并注明；选区单独设上限。
+// 快照带任务主题和最近问答摘要，超出上限截断并注明；选区单独设上限。
 #[test]
 fn snapshot_is_bounded_and_marks_truncation() {
     let mut h=chat_history();
@@ -253,7 +253,7 @@ fn snapshot_is_bounded_and_marks_truncation() {
     assert!(snapshot("",&mut empty).starts_with("当前任务：（未命名）"));
 }
 
-// 规则 14：正文选区右键是三项轻量菜单；顺便问带入选区并聚焦 BTW，引用到草稿只追加不发送。
+// 正文选区右键是三项轻量菜单；顺便问带入选区并聚焦 BTW，引用到草稿只追加不发送。
 #[test]
 fn selection_menu_asks_btw_copies_and_quotes_without_sending() {
     let (hwnd,mut a)=app();
@@ -283,7 +283,7 @@ fn selection_menu_asks_btw_copies_and_quotes_without_sending() {
     close(hwnd,a);
 }
 
-// 规则 16：带回主对话草稿只追加到主发送方式的草稿，不发送；顺便问模式下先回到主发送方式，BTW 草稿保留。
+// 带回主对话草稿只追加到主发送方式的草稿，不发送；顺便问模式下先回到主发送方式，BTW 草稿保留。
 #[test]
 fn bringing_an_answer_back_fills_the_main_draft_only() {
     let (hwnd,mut a)=app();
@@ -310,7 +310,7 @@ fn bringing_an_answer_back_fills_the_main_draft_only() {
     close(hwnd,a);
 }
 
-// 规则 11/14：主输入框选「顺便问」发送 → 打开 BTW 并发出，主会话收不到。
+// 主输入框选「顺便问」发送 → 打开 BTW 并发出，主会话收不到。
 #[test]
 fn composer_btw_mode_opens_the_panel_and_asks_there() {
     let (hwnd,mut a)=app();
@@ -365,7 +365,7 @@ fn escape_closes_only_the_drawer_and_the_btw_input_keeps_its_own_draft() {
 }
 
 // Claude 发问前核对零工具，未安装时原样保留问题。
-// 通道断开后重开时重新带上只读说明、快照与已有问答（发问前的无工具核对由 claude::tests 覆盖）。
+// 通道断开后重开时重新带上只读说明、快照与已有问答。
 #[test]
 fn claude_checks_tools_and_missing_claude_keeps_the_question() {
     let (hwnd,mut a)=app();
@@ -390,8 +390,8 @@ fn claude_checks_tools_and_missing_claude_keeps_the_question() {
     NO_CLAUDE.set(false);
     let mut log=Log::new();
     log.ask("q".into(),String::new).unwrap();
-    // 通道核对通过之前不显示「已确认」；收到通道的核对通过才显示。
-    assert!(!log.verified && !note(false).contains("已确认") && note(true).contains("已确认"));
+    // 通道核对通过之前写着「待确认」。
+    assert!(!log.verified && note(false).contains("待确认") && !note(true).contains("待确认"));
     feed(vec![Event::Inspected]);
     assert!(log.poll() && log.verified);
     log.exchanges[0].state=State::Done;
@@ -408,7 +408,7 @@ fn claude_checks_tools_and_missing_claude_keeps_the_question() {
     close(hwnd,a);
 }
 
-// 规则 17：最终合包（说明 + 摘要 + 选区 + 此前旁聊 + 问题）统一不超过 12 KB；问题完整保留，截断处可辨认。
+// 最终合包统一不超过 12 KB；问题完整保留，截断处可辨认。
 #[test]
 fn the_whole_btw_package_stays_within_twelve_kilobytes_and_keeps_the_question() {
     let snapshot="摘".repeat(4000);
@@ -438,7 +438,7 @@ fn the_whole_btw_package_stays_within_twelve_kilobytes_and_keeps_the_question() 
     assert!(sent.len()<=LIMIT && sent.ends_with(&question));
 }
 
-// 规则 17：抽屉宽窗停靠 360–440 DIP，窄窗或双栏覆盖；BTW 的分区、通道名与输入框都在抽屉里，不越界。
+// 抽屉宽窗停靠 360–440 DIP，窄窗或双栏覆盖；BTW 的分区、通道名与输入框都在抽屉里，不越界。
 #[test]
 fn btw_follows_the_active_agent_and_only_overrides_the_side_model() {
     let (hwnd,mut a)=app();

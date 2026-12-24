@@ -157,7 +157,7 @@ pub(in crate::window) fn visit_history(from:HWND,key:u64,index:usize,peer:usize)
 
 pub(super) fn rollover(context:Option<(u64,u64,u64)>,count:u8,prompt:usize)->Option<String> {
     match context {
-        Some((used,size,pct)) if pct>=65 || used.saturating_add(prompt as u64)>=size=>Some(format!("已换新会话（原占用 {pct}%）")),
+        Some((used,size,pct)) if pct>=65 || used.saturating_add(prompt as u64)>=size=>Some(format!("已换新会话 · 原占用 {pct}%")),
         None if count>=3=>Some("已换新会话".into()),
         _=>None,
     }

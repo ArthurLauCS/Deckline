@@ -1,11 +1,11 @@
-//! 规则 27：审批模式下的本机 Codex 执行规则提示。
-//! Codex 0.177.3 先匹配执行规则（`rules/*.rules` 中的 `prefix_rule`），放行结果直接执行，不再走审批策略；
-//! app-server 没有 `--ignore-rules` 一类开关。用户已拍板（2026-12-17）：遇到放行规则不再拒发，照常发送，
+//! 审批模式下的本机 Codex 执行规则提示。
+//! Codex 0.177.3 先匹配执行规则，放行结果直接执行，不再走审批策略；
+//! app-server 没有 `--ignore-rules` 一类开关。遇到放行规则时照常发送，
 //! 但在审批模式的顶栏与状态条明确提示「本机 Codex 规则已放行部分常规命令，高危 Git 仍由工作台逐条弹窗确认」。
 //! 高危 Git 由工作台受守卫进程逐条确认，不受这些规则影响。
 use std::path::{Path,PathBuf};
 
-/// 去掉 `#` 行尾注释（字符串里的 `#` 不算）。
+/// 去掉 `#` 行尾注释。
 fn strip_comments(text:&str)->String {
     let mut out=String::with_capacity(text.len());
     for line in text.lines() {
@@ -32,7 +32,7 @@ pub fn allow_rules(text:&str)->usize {
     let body=strip_comments(text);
     body.split("prefix_rule").skip(1).filter(|call|call.trim_start().starts_with('(')).filter(|call|{
         let compact=call.chars().filter(|c|!c.is_whitespace()).collect::<String>();
-        // 只看本次调用的参数（到下一个 prefix_rule 为止已由 split 切开）。
+        // 只看本次调用的参数。
         let decision=compact.split("decision=").nth(1).map(|v|v.trim_start_matches(['"','\'','r']).chars().take_while(|c|c.is_ascii_alphabetic()).collect::<String>());
         !matches!(decision.as_deref(),Some("prompt"|"forbidden"))
     }).count()
@@ -61,7 +61,7 @@ pub fn folders(home:Option<&Path>,dir:&Path)->Vec<PathBuf> {
     out
 }
 
-/// 统计放行规则：返回（条数，所在文件）。无法列出的规则目录若存在，同样按「可能有放行规则」计入。
+/// 统计放行规则：返回。无法列出的规则目录若存在，同样按「可能有放行规则」计入。
 pub fn scan(folders:&[PathBuf])->(usize,Vec<PathBuf>) {
     let mut total=0;
     let mut files=Vec::new();
@@ -82,7 +82,7 @@ pub fn scan(folders:&[PathBuf])->(usize,Vec<PathBuf>) {
     (total,files)
 }
 
-/// 审批模式顶栏与状态条的提示（中英双语）。没有放行规则时为空。只提示，不拦截发送。
+/// 审批模式顶栏与状态条的提示。没有放行规则时为空。只提示，不拦截发送。
 pub fn review_notice(dir:&Path)->Option<&'static str> {
     let (n,_)=scan(&folders(home().as_deref(),dir));
     (n>0).then(review_notice_text)
@@ -136,7 +136,7 @@ prefix_rule(pattern=["rm"], decision="forbidden")
         let project=root.join("repo").join("sub");
         std::fs::create_dir_all(home.join("rules")).unwrap();
         std::fs::create_dir_all(&project).unwrap();
-        // 没有 .git 时只看工作目录本身；项目根以上（含用户目录）不算项目层。
+        // 没有 .git 时只看工作目录本身；项目根以上不算项目层。
         assert_eq!(folders(None,&project),vec![project.join(".codex").join("rules")]);
         std::fs::create_dir_all(root.join("repo").join(".git")).unwrap();
         let dirs=folders(Some(&home),&project);

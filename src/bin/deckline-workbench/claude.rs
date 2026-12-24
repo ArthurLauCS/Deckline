@@ -15,7 +15,7 @@ use std::{
 
 enum Input {
     Send(String,String), Reply(RequestKey,Reply),
-    /// 规则 13：运行中追加（不中断）。轮次编号原样回报给界面核对。
+    /// 运行中追加。轮次编号原样回报给界面核对。
     Steer(u64,String),
     Stop, Close, Line(Result<String,&'static str>), Lost,
 }
@@ -196,7 +196,7 @@ impl Session {
         if let Some(w)=&self.worker { let _=w.tx.send(Input::Stop); }
     }
 
-    /// 规则 13：本机 Claude Code 的 stream-json 在运行中接收新的用户消息不会中断当前回合：
+    /// 本机 Claude Code 的 stream-json 在运行中接收新的用户消息不会中断当前回合：
     /// 工具调用之间并入本回合，纯文字生成中则排在本回合之后接着处理。接收回执按 `Steered(turn,..)` 报回。
     pub fn steer(&self,turn:u64,text:String)->bool {
         self.worker.as_ref().is_some_and(|w|w.tx.send(Input::Steer(turn,text)).is_ok())
@@ -221,7 +221,7 @@ impl Session {
         }
     }
 
-    /// 测试用：带一个替身工作线程的会话，记录收到的运行中追加（轮次、原文），不启动 Claude。
+    /// 测试用：带一个替身工作线程的会话，记录收到的运行中追加，不启动 Claude。
     #[cfg(test)]
     pub fn local_steer()->(Self,impl Fn()->Option<(u64,String)>) {
         let (tx,rx)=mpsc::channel();
@@ -442,7 +442,7 @@ impl Turn {
                 } else if !tool_free_init(j) { return Err("Claude 的工具范围与会话设置不符，已断开") }
                 if let Some(model)=j.get("model").str() { emit(Event::Rerouted(model.into())); }
             }
-            // 规则 13：回显的用户消息。只认自己写入的运行中追加，回显即说明 Claude 已开始处理它。
+            // 回显的用户消息。只认自己写入的运行中追加，回显即说明 Claude 已开始处理它。
             "user" if j.get("isReplay").bool()=>{
                 if let Some(uuid)=j.get("uuid").str() && let Some(i)=self.steers.iter().position(|s|s.0==uuid) {
                     let (_,token,text)=self.steers.remove(i);
@@ -493,7 +493,7 @@ impl Turn {
                     if !rest.is_empty() { emit(Event::Text(rest.into())); }
                 }
             }
-            // 规则 13：纯文字生成中追加的消息排在本回合之后。这一段先如实收尾并保存，回合保持运行，等追加的部分回复完再结束。
+            // 纯文字生成中追加的消息排在本回合之后。这一段先如实收尾并保存，回合保持运行，等追加的部分回复完再结束。
             "result" if self.busy && self.interrupted.is_none() && !self.steers.is_empty() && !j.get("is_error").bool()
                 && j.get("subtype").str()==Some("success") && self.tools.is_empty()
                 && j.get("stop_reason").str().is_none_or(|s|s=="end_turn" || s=="stop_sequence")=>{
@@ -601,13 +601,13 @@ fn run(exe:std::path::PathBuf,tx:Sender<Input>,rx:Receiver<Input>,out:&Publisher
     result
 }
 
-/// 规则 17：临时零工具会话（顺便问 BTW、临时对话）在写入第一问之前，先用两条不调用模型的控制请求核对
+/// 临时零工具会话在写入第一问之前，先用两条不调用模型的控制请求核对
 /// 本进程真的没有任何工具和外部 MCP 服务；任何一项不能确认就不发出问题，直接断开。
 /// 本机 Claude Code 2.1.347 实测：`--tools ""` 时 `get_context_usage` 没有 `system_tools` 分类、`mcpTools` 为空，
 /// `toolSearch.reason` 为 `no_tools_in_request`；`mcp_status` 的 `mcpServers` 为空。
-/// 启动回执 `system/init`（带 `tools` 与 `mcp_servers`）只在收到第一条用户消息时才发。为在写入真正问题之前拿到这两项，
+/// 启动回执 `system/init`只在收到第一条用户消息时才发。为在写入真正问题之前拿到这两项，
 /// 先发一条本地斜杠命令 `/context` 作探针：`--disable-slash-commands` 下 CLI 直接以 `<synthetic>` 回复「不可用」，
-/// 不调用模型、费用为 0（实测），但会先发出 `system/init`。两项必须是明确存在的空数组，缺失或类型不对都按不能确认处理。
+/// 不调用模型、费用为 0，但会先发出 `system/init`。两项必须是明确存在的空数组，缺失或类型不对都按不能确认处理。
 const GATE_MCP:&str=r#"{"type":"control_request","request_id":"deckline-gate-mcp","request":{"subtype":"mcp_status"}}"#;
 const GATE_TOOLS:&str=r#"{"type":"control_request","request_id":"deckline-gate-tools","request":{"subtype":"get_context_usage"}}"#;
 const GATE_PROBE:&str=r#"{"type":"user","message":{"role":"user","content":"/context"}}"#;
@@ -621,7 +621,7 @@ impl Gate {
     fn begin(&mut self,text:String,summary:String) {
         *self=Self { pending:Some((text,summary)),deadline:Some(Instant::now()+Duration::from_secs(20)),..Self::default() };
     }
-    /// 核对一行输出。Some(true) 表示四项证据（MCP 状态、上下文用量、启动回执的两项空列表、探针已结束）全部到齐且通过；
+    /// 核对一行输出。Some(true) 表示四项证据全部到齐且通过；
     /// Some(false) 表示任一项不通过或来了不该有的输出；None 表示还在等。
     fn check(&mut self,j:&Json)->Option<bool> {
         match j.get("type").str() {
@@ -642,7 +642,7 @@ impl Gate {
                 if self.init.is_none() { return Some(false) }
                 self.probed=true;
             }
-            // 核对完成前不接受任何控制请求（工具、审批等）。
+            // 核对完成前不接受任何控制请求。
             Some("control_request")=>return Some(false),
             _=>{}
         }
@@ -725,7 +725,7 @@ fn pump(rx:Receiver<Input>,write:&Sender<String>,out:&Publisher,project:Option<&
                 let line=line?;
                 if let Some(j)=Json::parse(&line) {
                     match j.get("type").str() {
-                        // 核对完成前的输出（控制回执、探针的启动回执与合成回复）只用于核对，不转给界面。
+                        // 核对完成前的输出只用于核对，不转给界面。
                         _ if gate.pending.is_some()=>{
                             match gate.check(&j) {
                                 Some(true)=>{

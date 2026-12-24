@@ -1,5 +1,5 @@
 //! 同一栏里的 CLI 视图。聊天和 CLI 是同一条会话的两种看法：切走时 CLI 留着不关，来回都是立刻到。
-//! 聊天要接着写这条会话时（发消息、换权限、协作），才把闲着的 CLI 收回来，两边不会同时写。
+//! 聊天要接着写这条会话时，才把闲着的 CLI 收回来，两边不会同时写。
 use super::*;
 use crate::{claude::project::Project,gemini::Access,language::tr};
 use workspace::Change;
@@ -18,6 +18,8 @@ const FRAME:usize=0x5241;
 const PRESS:usize=0x5242;
 /// CLI 面板四周留出的边，和标签行、底栏、旁边的聊天分得开。
 const EDGE:f32=6.;
+/// 左右和输入框、底栏按钮对齐。
+const SIDE:f32=16.;
 /// 切回聊天后，闲着的 CLI 再留这么多秒；停在后台标签里的留得久一些。
 const KEEP:[u64;2]=[180,900];
 
@@ -173,7 +175,7 @@ impl Terminal {
     /// 停在一道选择题或菜单上。
     fn held(&self)->bool { matches!(self.state,State::Waiting|State::Menu) || self.asking && self.state!=State::Opening }
 
-    /// 用户自己打开的菜单（/model、/status 之类）不算等他确认，任务做到一半停下来的才算。
+    /// 用户自己打开的菜单不算等他确认，任务做到一半停下来的才算。
     fn now(&self)->State {
         if !self.held() || self.state==State::Waiting { self.state } else if self.asked || !self.ready { State::Waiting } else { State::Idle }
     }
@@ -199,7 +201,7 @@ impl Terminal {
     fn waiting_note(&self)->&'static str {
         match self.now() {
             State::Waiting=>tr("CLI 在等你确认","The CLI needs your answer"),
-            _=>tr("CLI 正在回答，答完后聊天里就能看到","The CLI is working. The chat updates when it is done"),
+            _=>tr("CLI 正在回答","The CLI is working"),
         }
     }
 
@@ -207,7 +209,7 @@ impl Terminal {
     pub(super) fn note(&self)->Option<&'static str> {
         if self.closing { Some(tr("正在从 CLI 接回…","Resuming from the CLI…")) }
         else if self.busy() { Some(self.waiting_note()) }
-        else { self.background.then(||tr("CLI 里还有后台任务在跑","The CLI still has background tasks")) }
+        else { self.background.then(||tr("CLI 还有后台任务","The CLI has background tasks")) }
     }
 
     /// 底栏中间放不下整句时用的。
@@ -221,7 +223,7 @@ impl Terminal {
             State::Busy=>tr("正在回答","Working"),
             State::Waiting=>tr("等你确认","Needs you"),
             State::Idle|State::Menu if self.held()=>tr("菜单开着","Menu open"),
-            State::Idle if self.background=>tr("可以输入 · 后台还有任务","Ready · background tasks"),
+            State::Idle if self.background=>tr("可以输入 · 有后台任务","Ready · background tasks"),
             State::Idle|State::Menu=>tr("可以输入","Ready"),
         }
     }
@@ -266,7 +268,7 @@ impl chat::Chat {
     /// 用户在 CLI 里提了问。里面的一轮和聊天里的一轮一样，记进侧栏、进度和提醒。`seen` 是用户正看着这条会话。
     fn cli_asked(&mut self,hwnd:HWND,seen:bool,question:&str) {
         // 工作台替用户叫它取结果、后台任务来的通知，都不是新的提问，原来的限制和派单次数照旧。
-        let own=!question.starts_with(crate::ask::CALL) && question!=tr("（后台任务有了结果）","(A background task finished)");
+        let own=!question.starts_with(crate::ask::CALL) && question!=tr("后台任务有了结果","A background task finished");
         if let Some(t)=&mut self.terminal {
             t.asked=true;
             if own { (t.question,t.orders)=(question.into(),0); }
@@ -355,7 +357,7 @@ impl App {
     }
 
     /// CLI 面板在窗口里的位置。
-    fn cli_area(&self,w:f32,h:f32)->[f32;4] { let top=self.header_height()+EDGE; [EDGE,top,w-2.*EDGE,h-FOOT-EDGE-top] }
+    fn cli_area(&self,w:f32,h:f32)->[f32;4] { let top=self.header_height()+EDGE; [SIDE,top,w-2.*SIDE,h-FOOT-EDGE-top] }
 
     /// 光标放到正在看的那一边：CLI 或输入框。
     pub(super) fn focus_input(&self) {
@@ -402,8 +404,8 @@ impl App {
         if t.background || t.seen.image {
             if !t.warned {
                 t.warned=true;
-                self.info=if t.background { tr("CLI 里还有后台任务，新选的等它们结束、重开 CLI 后生效","The change applies once the CLI's background tasks end and it reopens") }
-                    else { tr("输入框里带着图片，新选的等你发出去、重开 CLI 后生效","The change applies after you send the attached image and the CLI reopens") }.into();
+                self.info=if t.background { tr("后台任务结束后生效","Applies once the background tasks end") }
+                    else { tr("图片发出后生效","Applies after the image is sent") }.into();
                 self.show_header_info();
             }
             return false
@@ -417,7 +419,7 @@ impl App {
     pub(super) fn warn_background(&mut self)->bool {
         let Some(t)=self.chat.terminal.as_mut().filter(|t|t.background && !t.warned && t.idle()) else { return false };
         t.warned=true;
-        self.info=tr("CLI 里还有后台任务，继续会中断它们。再做一次就继续","The CLI still has background tasks. Do it again to stop them and continue").into();
+        self.info=tr("CLI 里还有后台任务，再做一次会中断它们","The CLI still has background tasks. Do it again to stop them").into();
         self.show_header_info();
         true
     }
@@ -471,7 +473,7 @@ impl App {
         if !self.can_switch_permission() || self.chat.agents>0 || updates::replacing(self.chat.agent()).is_some() {
             self.chat.cli_wait=true;
             self.chat.cli_typed=typed;
-            self.info=tr("这轮结束后自动切到 CLI，再点一次取消","Switching when this turn ends. Click again to cancel.").into();
+            self.info=tr("这轮结束后切到 CLI，再点取消","Switching after this turn. Click again to cancel.").into();
             self.show_header_info();
             return
         }
@@ -655,6 +657,19 @@ impl App {
     /// CLI 里用 /clear、/new 或 /resume 换了会话：页签跟着换过去，原来那条收进会话列表，两边各是各的记录。
     fn cli_moved(&mut self,key:u64,id:String,path:PathBuf,turns:session::Turns) {
         let Some(n)=self.find_key(key) else { return };
+        // 派出去的活还没做完：页签不换，结果照样回到这里。原来那条另编一个号，收进会话列表。
+        if self.slot(n).relay.live() {
+            let dir=self.directory.clone();
+            let fresh=self.next_number();
+            let own=std::mem::replace(&mut self.slot_mut(n).number,fresh);
+            let _=workspace::restore::catalog::remember(self,self.slot(n));
+            let c=self.slot_mut(n);
+            c.number=own;
+            c.follow_id(&id,path,&dir);
+            if let Some(t)=&mut c.terminal { t.screen.new_session(); t.unseen=true; }
+            workspace::notify();
+            return
+        }
         let back=(n!=self.sessions.active).then_some(self.chat.key);
         if back.is_some() { self.select_slot_quietly(n); }
         let dir=self.directory.clone();
@@ -664,6 +679,7 @@ impl App {
         let (agent,access,number)=(self.chat.agent(),self.chat.access,self.chat.number);
         let (flow,next,settings)=(self.chat.flow,self.chat.meter.next.clone(),self.chat.cli_settings());
         let Some(mut t)=self.chat.terminal.take() else { return };
+        t.screen.new_session();
         // 内容要等看聊天时再读，先记下还没读过。
         if t.unseen { self.chat.read_again(); }
         if !self.create_slot() { self.chat.follow_id(&id,path,&dir); self.chat.terminal=Some(t); return }
@@ -766,11 +782,11 @@ impl App {
             l.screen.draw(p,area,false);
             p.veil(x,top,width,height,7.,screen::BACK,0.45);
             let going=opening || self.chat.terminal.is_some();
-            let text=if going { tr("正在重开 {n} CLI，没发的字会放回输入框","Reopening the {n} CLI. Unsent text comes back.").replace("{n}",l.agent) } else { l.note.clone() };
+            let text=if going { tr("正在重开 {n} CLI…","Reopening the {n} CLI…").replace("{n}",l.agent) } else { l.note.clone() };
             let [bx,by,bw,bh]=left_card(area,going);
             p.bubble(bx,by,bw,bh,6.);
             p.line(bx+14.,by+8.,bw-28.,&text,&p.fonts.single_bold,PAL.text);
-            if !going { p.line(bx+14.,by+32.,bw-28.,tr("回车或点这里重开 · Ctrl+` 看聊天","Enter or click to reopen · Ctrl+` for chat"),&p.fonts.single,PAL.link); }
+            if !going { p.line(bx+14.,by+32.,bw-28.,tr("重新打开 · Enter","Reopen · Enter"),&p.fonts.single,PAL.link); }
             self.cli_footer(p,w,h);
             return Ok(())
         }
@@ -794,7 +810,7 @@ impl App {
             _ if self.chat.cli_wait=>(tr("正在重开…","Reopening…").to_owned(),PAL.muted),
             None=>(tr("CLI 已关","CLI closed").into(),PAL.muted),
             // 忙着时换过型号之类的，写明什么时候生效。
-            Some(t) if t.setup!=self.chat.cli_setup() && !t.idle()=>(tr("新选的等这轮答完生效","Applies after this turn").into(),PAL.link),
+            Some(t) if t.setup!=self.chat.cli_setup() && !t.idle()=>(tr("下一轮生效","Applies next turn").into(),PAL.link),
             Some(t)=>(if short { t.short().into() } else { t.label().into() },match t.now() { State::Busy=>PAL.link,State::Waiting=>PAL.gold,State::Idle|State::Menu=>PAL.pos,State::Opening=>PAL.muted }),
         };
         p.fill(0.,h-FOOT,w,FOOT,PAL.panel);
@@ -966,7 +982,7 @@ impl App {
         self.show_header_info();
     }
 
-    /// 把一段文字放进 CLI 的输入框，不提交。CLI 还没准备好，或不认整段粘贴（换行会被当成提交）时返回假。
+    /// 把一段文字放进 CLI 的输入框，不提交。CLI 还没准备好，或不认整段粘贴时返回假。
     pub(super) fn type_into_cli(&mut self,text:&str)->bool {
         let Some(t)=self.chat.terminal.as_mut().filter(|t|!t.closing && t.state!=State::Opening && t.screen.takes_paste()) else { return false };
         t.screen.bottom();

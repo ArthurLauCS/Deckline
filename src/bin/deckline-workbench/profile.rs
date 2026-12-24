@@ -25,17 +25,17 @@ impl Flow {
     pub fn about(self)->&'static str {
         match self {
             Self::Auto=>tr("小事自己做，大事按任务分工","Solo for small work, split the rest"),
-            Self::Build=>tr("主对话定方案，队友实现，另一位审查","Plan, build, then review"),
-            Self::Research=>tr("两位队友分头查，主对话合并结论","Two look into it, lead merges"),
-            Self::Review=>tr("主对话自己做，队友独立挑错","Lead builds, a peer checks"),
-            Self::Compare=>tr("两位队友各出方案，主对话比较","Two proposals, lead compares"),
-            Self::Debate=>tr("拿不定主意时两位当面争，主对话裁决","For hard calls: two argue, lead decides"),
+            Self::Build=>tr("队长定方案，一位实现，一位审查","Plan, build, then review"),
+            Self::Research=>tr("两位分头查，队长汇总","Two look into it, lead merges"),
+            Self::Review=>tr("队长做，队友挑错","Lead builds, a peer checks"),
+            Self::Compare=>tr("两位各出方案，队长比较","Two proposals, lead compares"),
+            Self::Debate=>tr("两位当面争，队长裁决","Two argue, lead decides"),
         }
     }
     /// 交给队长的流程说明。
     fn steps(self)->&'static str {
         match self {
-            Self::Auto=>"按任务自己选分工。要读大量资料或代码时用 parallel 分头查；要找全的，例如查错，用 parallel 让两位各自完整查一遍，再由你核实合并；改动较大时用 chain 先实现再审查；结论影响大时用 one 请一位队友独立复核；方案有争议、选错代价大时用 debate 让两位当面争，它要花好几倍的时间和额度，读代码或跑一下就能确定的不用争。简单提问和小改动自己做完，不派单。",
+            Self::Auto=>"按任务自己选分工。要读大量资料或代码时用 parallel 分头查；要找全的，例如查错，用 parallel 让两位各自完整查一遍，再由你核实合并；改动较大时用 chain 先实现再审查；结论影响大时用 one 请一位队友独立复核；两条可行路线各有明显得失、没有明显优胜者，又无需互相反驳时，用 parallel 让两位按同一任务书只读、独立出方案，由你列出两案得失并推荐一个；方案有争议、选错代价大时用 debate 让两位当面争，它要花好几倍的时间和额度，读代码或跑一下就能确定的不用争。简单提问和小改动自己做完，不派单。",
             Self::Build=>"先由你读代码、定方案并写好任务书，再用 chain 派给两位队友：第一位按任务书实现，第二位对照任务书审查实际改动。收到结果后由你处理审查意见并收尾。",
             Self::Research=>"把问题拆成两块互不重叠的调查，用 parallel 派给两位队友，都只读不改。收齐后由你核对证据，合并成一份结论。",
             Self::Review=>"先由你自己完成并验证，再用 one 派一位队友独立复核。任务书只写目标、改动范围和验收办法，不写你的结论和怀疑。收到结果后由你修正再答复。",

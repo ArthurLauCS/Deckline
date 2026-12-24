@@ -24,7 +24,7 @@ enum Message {
     Shutdown,
 }
 
-// 规则 27：完整权限与受守卫（只读、审批）的会话分属两个独立的服务进程。
+// 完整权限与受守卫的会话分属两个独立的服务进程。
 // 完整权限进程启动时不装 Git 守卫入口；受守卫进程的每条高危 Git 命令都确认。
 // 权限是进程属性，不靠共享标记文件或命令继承的线程编号区分，换权限即换进程，没有残留授权。
 struct Service {
@@ -87,7 +87,7 @@ impl Client {
         })
     }
 
-    /// 测试用：读回发出的一轮随消息显式带上的模型与推理档位（阶段 1 规则 8）。
+    /// 测试用：读回发出的一轮随消息显式带上的模型与推理档位。
     #[cfg(test)]
     pub(crate) fn local_settings() -> (Self,impl Fn()->Option<Option<Settings>>) {
         let (tx,rx)=mpsc::channel();
@@ -151,7 +151,7 @@ impl Client {
 
     pub fn full(&self)->bool { self.service.full==Some(true) }
 
-    // 规则 27：本轮权限与所在进程不符时，在同一池里换到对应层级的进程，原线程在新进程里恢复。
+    // 本轮权限与所在进程不符时，在同一池里换到对应层级的进程，原线程在新进程里恢复。
     // 旧连接随之断开并卸载线程。调用方只在空闲时调用。
     pub fn bind(&mut self,access:Access,dir:&std::path::Path,thread:&str)->bool {
         let full=access==Access::Full;
@@ -379,7 +379,7 @@ impl Hub {
                 if let Some(lane)=self.lanes.remove(&key) { lane.emit(Event::Closed("会话已在其他位置打开，消息未发送".into())); }
                 continue
             }
-            // 规则 27：进程层级与本轮权限不符时拒收，绝不在受守卫进程里跑完整权限，也不在免守卫进程里跑审批或只读。
+            // 进程层级与本轮权限不符时拒收，绝不在受守卫进程里跑完整权限，也不在免守卫进程里跑审批或只读。
             if !self.admits(&input) {
                 if let Some(lane)=self.lanes.get(&key) { lane.emit(Event::Closed(crate::language::tr("会话权限与服务进程不符，消息未发送","Access does not match the service. Message not sent.").into())); }
                 self.detach(key,out)?;
@@ -410,7 +410,7 @@ impl Hub {
 mod tests {
     use super::*;
 
-    // 规则 27：完整权限与受守卫的轮次分属两个进程。进程只收同层级的轮次；换权限时换到对应进程并恢复原线程，旧连接断开。
+    // 完整权限与受守卫的轮次分属两个进程。进程只收同层级的轮次；换权限时换到对应进程并恢复原线程，旧连接断开。
     #[test]
     fn full_and_guarded_turns_never_share_a_service_process() {
         let prompt=|access|Input::Prompt("hi".into(),false,access,None);

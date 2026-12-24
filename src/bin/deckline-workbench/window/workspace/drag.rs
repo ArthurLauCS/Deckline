@@ -117,11 +117,8 @@ pub(in crate::window) fn draw(p:&Paint,a:&App,w:f32,h:f32) {
         if let Some((_,zone))=d.over.filter(|o|o.0==a.hwnd) {
             let top=a.header_height();
             let area=match zone {
-                Zone::Side(right)=>Some(([if right { w*0.5 } else { 0. },top,w*0.5,h-top],match (team,right) {
-                    (true,true)=>tr("主对话放右边","Lead on the right"),(true,false)=>tr("主对话放左边","Lead on the left"),
-                    (_,true)=>tr("放到右边","Open on the right"),_=>tr("放到左边","Open on the left"),
-                })),
-                Zone::Column=>Some(([0.,top,w,h-top],if team { tr("主对话换到这边","Move the lead here") } else { tr("移到这一栏","Move to this column") })),
+                Zone::Side(right)=>Some(([if right { w*0.5 } else { 0. },top,w*0.5,h-top],if right { tr("放到右边","Open on the right") } else { tr("放到左边","Open on the left") })),
+                Zone::Column=>Some(([0.,top,w,h-top],if team { tr("换到这边","Move here") } else { tr("移到这一栏","Move to this column") })),
                 Zone::Narrow=>Some(([0.,top,w,h-top],tr("窗口太窄，放不下两栏","The window is too narrow for two columns"))),
                 Zone::Place(i)=>{
                     let [x,y,width,height]=a.header_layout(w).tab(i);

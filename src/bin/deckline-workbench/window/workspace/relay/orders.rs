@@ -170,14 +170,14 @@ impl App {
             else {
                 let offer=Offer { repo:crate::guard::Scope::stamp(&self.directory),source:Address::at(self,c),tree:self.directory.clone(),epoch:POWER_EPOCH.get(),continuation:true,targets:crate::dispatch::named(question) };
                 let mask=crate::dispatch::read_only(question) | if order.read_only { 7 } else { 0 };
-                self.order(offer,order.proposal,Some((order.id,mask)))
+                self.order(offer,order.proposal,Some((order.id,mask,order.files)))
             };
         if let Some(i)=other { std::mem::swap(&mut self.chat,&mut self.sessions.others[i]); }
         result
     }
 
-    /// `cli` 是 CLI 里派的单：任务号，和必须只读的几家。聊天那一轮留下的限制和它无关。
-    fn order(&mut self,offer:Offer,proposal:Proposal,cli:Option<(String,u8)>)->Check<()> {
+    /// `cli` 是 CLI 里派的单：任务号、必须只读的几家，和要读的项目外文件。聊天那一轮留下的限制和它无关。
+    fn order(&mut self,offer:Offer,proposal:Proposal,cli:Option<(String,u8,Vec<String>)>)->Check<()> {
         if cli.is_none() { self.check_adjustment(&proposal)?; }
         if !crate::dispatch::matches_targets(offer.targets,&proposal) { return Err(Failure::Target.message()) }
         let (desk,side)=owner(self.hwnd).ok_or("原项目已关闭")?;
@@ -191,9 +191,17 @@ impl App {
         let mut carry=Vec::new();
         let mut renewal=None;
         let read_only=cli.as_ref().map_or(self.chat.tasks.read_only_order,|c|c.1) | crate::dispatch::read_only(&proposal.body) | crate::roles::read_only();
+        // Claude 只读时自己限定只看项目目录，没法单独放行一个文件，派出去也是白跑。
+        let blind=|agent:&str,mode:Permission|agent=="Claude" && mode==Permission::Read && cli.as_ref().is_some_and(|c|!c.2.is_empty());
+        const BLIND:&str="只读的 Claude 读不到项目外的文件。把要用的内容写进 task，或者不派给它";
+        // 上一版后台收不了文件清单，只有 Gemini 要靠它放行。
+        if cli.as_ref().is_some_and(|c|!c.2.is_empty()) && [Some(proposal.first),proposal.second].contains(&Some("Gemini")) && crate::bridge::handshake().is_ok_and(|c|c&crate::wire::caps::FILES==0) {
+            return Err("正在运行的后台是旧版，Gemini 读不了项目外的文件。请用户等任务都结束后彻底退出工作台，再重新打开")
+        }
         let follow=proposal.follow && offer.continuation && !crate::dispatch::independent(&proposal.body);
         for agent in [Some(proposal.first),proposal.second].into_iter().flatten() {
             let limit=if read_only & crate::dispatch::agent_bit(agent)!=0 { Permission::Read } else { offer.source.access() };
+            if blind(agent,limit) { return Err(BLIND) }
             let prior=if follow { self.chat.relay.previous(proposal.task.as_deref(),agent) } else { None };
             if follow && proposal.task.is_some() && prior.is_none() { return Err("未找到该任务的原答复者，未改派新会话") }
             let mut next=None;
@@ -204,6 +212,7 @@ impl App {
                     .ok_or(crate::language::tr("原接单会话已变化，请核对后重新派单","The original worker changed. Review before sending."))?;
                 let old=Address::at(&dst,c);
                 let mode=old.access().capped(limit);
+                if blind(agent,mode) { return Err(BLIND) }
                 let reason=archive::rollover(c.meter.context(),c.relay.followups,proposal.body.len()+REPORT_RULE.len()+512);
                 if mode==old.access() && reason.is_none() && !(c.cold && proposal.parallel) {
                     people.push(old);
@@ -222,10 +231,13 @@ impl App {
             fresh.push(c);
         }
         let ask=cli.is_some();
-        let id=match cli { Some((id,_))=>id,None=>format!("{:?}",unsafe { CoCreateGuid() }.map_err(|_|"无法建立派单编号")?) };
+        let (id,files)=match cli { Some((id,_,files))=>(id,files),None=>(format!("{:?}",unsafe { CoCreateGuid() }.map_err(|_|"无法建立派单编号")?),Vec::new()) };
         arm(self.hwnd)?;
         let route=proposal.route();
-        let mut j=Job::new(id[..8].into(),people,proposal.body);
+        let mut body=proposal.body;
+        if !files.is_empty() { body+=&format!("\n\n〔项目外可以读的文件，只有这几个，只能读〕\n{}",files.join("\n")); }
+        let mut j=Job::new(id[..8].into(),people,body);
+        j.files=files;
         if self.chat.task.done() { self.chat.task=Default::default(); self.chat.patch_seen=0; }
         j.task=self.chat.task.clone();
         j.direct=true;
@@ -272,9 +284,7 @@ impl Job {
     fn report(&self)->String {
         let mut text=String::new();
         for (seat,reply) in &self.answers { append_reply(&mut text,seat,reply); }
-        for (p,b) in self.people[1..].iter().zip(self.parallel.iter().flatten()) {
-            if let Branch::Failed(reason)=b { text.push_str(&format!("\n\n〔{} 没有答完〕\n{reason}",p.seat())); }
-        }
+        text.push_str(&self.gaps());
         text.push_str(&self.debate_extra());
         text.push_str(&self.extra());
         if self.debate.is_some() { text.push_str(&self.debate_rule("")); }
@@ -282,13 +292,49 @@ impl Job {
         text.trim_start().into()
     }
 
+    /// 队友这一轮没算完成：记下原因和已经写出来的正文。
+    pub(super) fn keep_partial(&mut self,key:u64,turn:u64,why:String,text:String) {
+        let Some(i)=self.people[1..].iter().position(|p|(p.key,p.turn)==(key,turn)).filter(|_|self.ask) else { return };
+        if matches!(self.branch(key),Some(Branch::Pending {..})) || matches!(self.state,State::Sent|State::Received) && self.step.role()==i+1 { self.partial[i]=Some((why,text)); }
+    }
+    /// 正文已经算进答复里了，只留原因，不重复交。
+    pub(super) fn keep_reason(&mut self,key:u64) {
+        if let Some(i)=self.people[1..].iter().position(|p|p.key==key) && let Some((_,text))=&mut self.partial[i] { text.clear(); }
+    }
+
+    /// 没答完的队友各写一段：具体原因，和已经写出来的正文。
+    pub(super) fn gaps(&self)->String {
+        let mut text=String::new();
+        // 讨论到后面几轮才断的，前面几轮的说法是完整的，写清楚是哪一轮。
+        let round=self.debate.as_ref().filter(|d|!d.rounds.is_empty()).map_or_else(String::new,|d|format!("第 {} 轮",d.rounds.len()+1));
+        for (i,p) in self.people[1..].iter().enumerate() {
+            match (&self.partial[i],self.parallel.as_ref().map(|pair|&pair[i])) {
+                (Some((why,said)),_) if !said.is_empty()=>append_reply(&mut text,&format!("{} · {round}没有答完，可能不全",p.seat()),&format!("原因：{why}\n\n{said}")),
+                (Some((why,_)),_)=>text+=&format!("\n\n〔{} {round}没有答完〕\n原因：{why}",p.seat()),
+                (None,Some(Branch::Failed(reason)))=>text+=&format!("\n\n〔{} 没有答完〕\n原因：{reason}",p.seat()),
+                (None,Some(Branch::Ready|Branch::Pending { .. }))=>text+=&format!("\n\n〔{} 还没答完，没有等它〕",p.seat()),
+                _=>{}
+            }
+        }
+        text
+    }
+
+    /// 没做完时交给 CLI。手里已经有正文的照普通结果交，太长也能分段取。
+    pub(super) fn hand_broken(&self,reason:&str) {
+        let text=self.broken(reason);
+        let said=!self.answers.is_empty() || self.partial.iter().flatten().any(|p|!p.1.is_empty()) || self.parallel.iter().flatten().any(|b|matches!(b,Branch::Done(s) if !s.is_empty()));
+        if said { crate::ask::done(&self.id,text) } else { crate::ask::fail(&self.id,&text) }
+    }
+
     /// 没做完时交给 CLI 的话，带上已经收到的部分。
-    pub(super) fn broken(&self,reason:&str)->String {
-        let mut text=format!("队友没做完：{reason}");
+    fn broken(&self,reason:&str)->String {
+        // 只派了一位时，具体原因就写在它那一段里。
+        let mut text=if self.people.len()==2 && self.partial[0].is_some() { "队友没做完，原因写在下面。".into() } else { format!("队友没做完：{reason}") };
         for (seat,reply) in &self.answers { append_reply(&mut text,seat,reply); }
         for (p,b) in self.people[1..].iter().zip(self.parallel.iter().flatten()) {
             if let Branch::Done(reply)=b && !reply.is_empty() { append_reply(&mut text,&p.seat(),reply); }
         }
+        text+=&self.gaps();
         text
     }
 }

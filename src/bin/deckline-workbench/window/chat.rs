@@ -62,7 +62,7 @@ pub(super) struct Chat {
     #[cfg(not(test))]
     pub remote:remote::Resume,
     pub(super) terminal:Option<super::terminal::Terminal>,
-    /// 等这轮结束（或会话接回）后再做：切到 CLI、到了以后替用户输入的命令、发送草稿。
+    /// 等这轮结束后再做：切到 CLI、到了以后替用户输入的命令、发送草稿。
     pub(super) cli_wait:bool,
     /// CLI 关了、还停在那一面时留着的画面。
     pub(super) cli_left:Option<terminal::Left>,
@@ -86,9 +86,9 @@ pub(super) struct Chat {
     pub(super) pulse:u128,
     /// 本轮最近一次真实事件与当前工具的计时，用于工作提示和静默心跳。
     pub(super) work:super::working::Clock,
-    /// 规则 19–20：正在接收 Host 重放的旧事件。期间旧事件不算新进度，收到后台记录的真实最近事件时刻后结束。
+    /// 正在接收 Host 重放的旧事件。期间旧事件不算新进度，收到后台记录的真实最近事件时刻后结束。
     pub(super) replaying:bool,
-    /// 规则 27：本轮失败的具体原因（含 Host 在本地入队后异步拒收的原因），协作收尾时原样带进发起方的协作记录。
+    /// 本轮失败的具体原因，协作收尾时原样带进发起方的协作记录。
     pub(super) failed_reason:Option<String>,
     /// 上次重绘时工作提示显示的秒数，动效关闭时按秒刷新。
     pub(super) work_second:u64,
@@ -102,12 +102,12 @@ pub(super) struct Chat {
     pub(super) reviews:workspace::changes::Reviews,
     pub(super) patch_large:bool,
     pub(super) last_time:String,
-    /// 07：本会话收到任务轮的轮次 → 收到任务轮序号（正文内定位交接标记用，只在内存里）。
+    /// 本会话收到任务轮的轮次 → 收到任务轮序号。
     pub(super) turn_notes:Vec<(u64,usize)>,
     steering:Option<Draft>,
-    /// 规则 11–13：三态发送的模式、各模式暂存的草稿、接收对象与待确认的中断。
+    /// 三态发送的模式、各模式暂存的草稿、接收对象与待确认的中断。
     pub(super) compose:super::steer::Compose,
-    /// 测试用：模拟不支持运行中追加的模型（Claude 旧后台、Gemini），走中断并改发。
+    /// 测试用：模拟不支持运行中追加的模型，走中断并改发。
     #[cfg(test)]
     pub(super) no_steer:bool,
     pub subject:String,
@@ -137,6 +137,8 @@ pub(super) struct Chat {
     pub(super) gemini:Option<crate::gemini::Session>,
     pub(super) agents:usize,
     pub(super) last_reply:Option<String>,
+    /// 当队友时，这一轮调用工具之前写的话。没答完时连同最后一段一起交给队长。
+    pub(super) earlier:String,
     pub(super) complete:bool,
     pub(super) explicit:bool,
     pub(super) parked: Reader,
@@ -150,37 +152,37 @@ pub(super) struct Chat {
     pub(super) selection:(u32,u32),
     pub(super) files: attachments::Attachments,
     pub(super) spare: VecDeque<Draft>,
-    /// 规则 11/14–17：没发出的顺便问草稿。始终保持 BTW 身份，不进普通暂存或主草稿；
+    /// 没发出的顺便问草稿。始终保持 BTW 身份，不进普通暂存或主草稿；
     /// 打开本会话的 BTW 抽屉时移入 BTW 输入框，现场快照单独保存。
     pub(super) btw_draft: String,
     pub(super) query: String,
     pub(super) follow: bool,
-    /// 阶段 1 规则 4/6：最近活动时刻（Unix 秒）。发送、收到回复和状态变化时更新，用于排序和自动归档。
+    /// 最近活动时刻（Unix 秒）。发送、收到回复和状态变化时更新，用于排序和自动归档。
     pub activity:std::cell::Cell<u64>,
-    /// 阶段 1 规则 7：用户最后一次真正看到本会话时正文的行数。只在阅读时更新。
+    /// 用户最后一次真正看到本会话时正文的行数。只在阅读时更新。
     pub(super) seen_rows:usize,
-    /// 阶段 1 规则 7：离开期间新增内容的起点（正文行号）。返回时据此画未读分割线并定位。
+    /// 离开期间新增内容的起点。返回时据此画未读分割线并定位。
     pub(super) unread_from:Option<usize>,
     /// 恢复时还没读到正文的会话：未读起点按「第几问之后第几行」暂存，正文重建后再换算成行号。
     pub(super) pending_unread:Option<(usize,usize)>,
-    /// 恢复时暂存的阅读位置（第几问之后第几行，行内偏移）。正文重建后放回原处。
+    /// 恢复时暂存的阅读位置。正文重建后放回原处。
     pub(super) position:Option<(usize,usize,f32)>,
-    /// 阶段 1 规则 5：这条会话在已关闭目录里固定使用的正文文件名。重开后仍记着，下次关闭覆盖写同一个文件，删除时一并移除。
+    /// 这条会话在已关闭目录里固定使用的正文文件名。重开后仍记着，下次关闭覆盖写同一个文件，删除时一并移除。
     pub(super) closed_file:String,
-    /// 阶段 1 规则 5：没有服务编号的 Gemini 本地问答在会话目录里的工作台编号。关闭、撤销、重开与删除都认这一个编号。
+    /// 没有服务编号的 Gemini 本地问答在会话目录里的工作台编号。关闭、撤销、重开与删除都认这一个编号。
     pub(super) local_id:String,
-    /// 阶段 1 规则 7：本次打开后第一条未读已经真正显示过。用户显式离开时据此清未读；没看到过的离开不清。
+    /// 本次打开后第一条未读已经真正显示过。用户显式离开时据此清未读；没看到过的离开不清。
     pub(super) unread_seen:bool,
-    /// 阶段 1 规则 5：从「已归档」发出的新消息或协作，等后台确认受理（开始处理或回传正文）后才回到活跃列表；被拒收或失败时仍在已归档里。
+    /// 从「已归档」发出的新消息或协作，等后台确认受理后才回到活跃列表；被拒收或失败时仍在已归档里。
     pub(super) unarchive_pending:bool,
 }
 
-/// 新会话的模型面板。正式运行时为空，首屏再读本机配置（prime_settings）。
+/// 新会话的模型面板。正式运行时为空，首屏再读本机配置。
 #[cfg(not(test))]
 fn initial_meter()->super::meter::Meter { Default::default() }
 
-/// 测试夹具：相当于本机配置里已设好默认模型与档位（正式运行由 prime_settings 读取）。首发确认（规则 8）照常生效、
-/// 没有任何跳过开关；核对规则 8 的用例会清掉这份默认值，验证读不到时确实拦截。
+/// 测试夹具：相当于本机配置里已设好默认模型与档位。首发确认照常生效、
+/// 没有任何跳过开关；核对首发拦截的用例会清掉这份默认值，验证读不到时确实拦截。
 #[cfg(test)]
 pub(super) fn initial_meter()->super::meter::Meter {
     let mut m=super::meter::Meter::default();
@@ -195,7 +197,7 @@ pub(super) fn initial_flow()->Option<Flow> { workspace::flow() }
 #[cfg(test)]
 pub(super) fn initial_flow()->Option<Flow> { workspace::flow().or(Some(Flow::Auto)) }
 
-/// 阶段 1 规则 7：用户显式离开这条会话（切到别的页签、切走项目）。第一条未读已真正显示过的随之读掉并收起分割线；
+/// 用户显式离开这条会话。第一条未读已真正显示过的随之读掉并收起分割线；
 /// 没看到的保留未读与起点，生成中途记下的起点也保留到用户真正看到。
 pub(super) fn leave_unread(c:&mut Chat) {
     if c.unread_seen {
@@ -271,7 +273,7 @@ impl Chat {
     }
     pub fn agent(&self)->&'static str { self.provider().name() }
 
-    /// 规则 19–20：收到一条后端事件。重放旧事件期间不把它算成新进度。
+    /// 收到一条后端事件。重放旧事件期间不把它算成新进度。
     pub(super) fn heard(&mut self,progress:bool,now:Instant) {
         if progress && !self.replaying { self.work.touch(now); }
     }
@@ -287,7 +289,7 @@ impl Chat {
         if let Some(at)=now.checked_sub(age) { self.work.touch(at); }
     }
 
-    /// 规则 19–20：旧后台不报最近事件时刻。本轮积压的旧增量（含待核对的恢复帧与本地重放队列）全部取完、
+    /// 旧后台不报最近事件时刻。本轮积压的旧增量全部取完、
     /// 连接上暂时没有更多数据时，才结束重放保护；某一批只是用完了处理预算时不结束，余下的旧事件仍不算新进度。
     pub(in crate::window) fn legacy_drained(&mut self,legacy:bool) {
         #[cfg(not(test))]
@@ -297,7 +299,7 @@ impl Chat {
         if legacy && self.replaying && !backlog { self.replaying=false; }
     }
 
-    /// 规则 19：连接重建或后台从头重放：之后到达的旧事件不算新进度，直到 Host 报来最近事件时刻。
+    /// 连接重建或后台从头重放：之后到达的旧事件不算新进度，直到 Host 报来最近事件时刻。
     pub(super) fn replay_again(&mut self) { self.replaying=true; }
 
     /// 开始接回后台任务：静默计时先按接回时刻，等 Host 重放完再校正。
@@ -361,27 +363,27 @@ impl Chat {
     pub(super) fn backup_drafts(&self)->impl Iterator<Item=&Draft> {
         self.unsent.iter().chain(self.manual_drafts())
     }
-    /// 普通草稿（主发送方式）。顺便问的草稿不在其中，见 `btw_pending`。
+    /// 普通草稿。顺便问的草稿不在其中，见 `btw_pending`。
     pub(super) fn manual_drafts(&self)->impl Iterator<Item=&Draft> {
         let btw=super::steer::Mode::Btw as usize;
         self.steering.iter().chain(self.queued.iter().map(|q|&q.draft)).chain(&self.spare)
             .chain(self.compose.drafts.iter().enumerate().filter(move |(i,d)|*i!=btw && (!d.0.is_empty() || !d.1.empty())).map(|(_,d)|d)).chain(&self.compose.held)
     }
 
-    /// 未发出的顺便问草稿（隐藏的 BTW 方式草稿与已移出的 BTW 草稿）。不含当前输入框里的文字。
+    /// 未发出的顺便问草稿。不含当前输入框里的文字。
     pub(super) fn btw_pending(&self)->String {
         let hidden=&self.compose.drafts[super::steer::Mode::Btw as usize].0;
         join_btw(&self.btw_draft,hidden)
     }
 
-    /// 规则 11：当前发送方式。顺便问优先，其余沿用本会话的「立即调整 / 稍后发送」偏好。
+    /// 当前发送方式。顺便问优先，其余沿用本会话的「立即调整 / 稍后发送」偏好。
     pub(super) fn send_mode(&self)->super::steer::Mode {
         use super::steer::Mode;
         if self.compose.btw { Mode::Btw } else if self.redirect() { Mode::Steer } else { Mode::Later }
     }
 
-    /// 规则 13：运行中追加不中断。Codex 原生 turn/steer；Claude 的 stream-json 运行中消息不会中断当前回合，
-    /// 需要后台支持（能力位 STEER）；Gemini（agy acp）新的提示会结束当前回合，只能中断后改发。
+    /// 运行中追加不中断。Codex 原生 turn/steer；Claude 的 stream-json 运行中消息不会中断当前回合，
+    /// 需要后台支持；Gemini新的提示会结束当前回合，只能中断后改发。
     pub(super) fn native_steer(&self)->bool {
         #[cfg(test)]
         if self.no_steer { return false }
@@ -439,7 +441,7 @@ impl Chat {
     #[cfg(test)]
     pub fn generating(&self) -> bool { self.busy && self.unsent.is_none() }
 
-    /// 正在等用户审批（工具请求或 Git 确认）。
+    /// 正在等用户审批。
     pub(super) fn awaiting(&self)->bool { self.tasks.pending().is_some() || self.git_request().is_some() }
 
     pub fn polling(&self) -> bool {
@@ -451,7 +453,7 @@ impl Chat {
             else { text.lines().next().unwrap_or("").trim().chars().take(80).collect::<String>().replace("**","").replace('`',"") };
     }
 
-    /// 规则 17：输入框处于顺便问模式时不提供「换草稿」：暂存全是主草稿，换进来就成了 BTW 文字；BTW 文字也不能换进主暂存。
+    /// 输入框处于顺便问模式时不提供「换草稿」：暂存全是主草稿，换进来就成了 BTW 文字；BTW 文字也不能换进主暂存。
     /// 只有用户在抽屉里点「带回主对话草稿 / 引用到草稿」才把 BTW 内容放进主草稿。
     pub fn can_swap(&self) -> bool { self.active && !self.menu && !self.busy && !self.compose.btw && !self.spare.is_empty() }
 
@@ -473,7 +475,7 @@ impl Chat {
             draft_origin:None,draft_present:false,
             queued:None,redirect:None,
             active:false, busy:false, stopping:false, status:"等待发送".into(), meter:initial_meter(), client:None,
-            access:Permission::Read,tasks:Default::default(),claude:None,gemini:None,agents:0,last_reply:None,complete:false,
+            access:Permission::Read,tasks:Default::default(),claude:None,gemini:None,agents:0,last_reply:None,earlier:String::new(),complete:false,
             unsent:None,spare:Default::default(),btw_draft:String::new(),files:Default::default(),parked:Reader::new(History::welcome_at(false,dir)), edits:Default::default(),draft:String::new(), selection:(0,0),query:String::new(), follow:false,
             listing:false,unread:false,temporary:false,flow:initial_flow(),menu:false,loading:false,rollout:None,woken:false,entries:Vec::new(),top:0,id:String::new(),notes:HashMap::new(),disconnected:false,
             activity:std::cell::Cell::new(0),seen_rows:0,unread_from:None,pending_unread:None,position:None,closed_file:String::new(),local_id:String::new(),unread_seen:false,unarchive_pending:false,
@@ -611,11 +613,11 @@ impl App {
             }
             if let Some(i)=self.sessions.others.iter().position(|c|&c.id==key) {
                 self.select_slot(i+usize::from(i>=self.sessions.active));
-                // 阶段 1 规则 5：已按更高权限打开的页不冒充只读，切回时明确说明仍按原权限继续。
+                // 已按更高权限打开的页不冒充只读，切回时明确说明仍按原权限继续。
                 self.note_open_access();
                 return
             }
-            // 阶段 1 规则 5：这条会话关闭后仍在会话列表里时，与从列表打开走同一份工作台记录，保留协作关系、草稿与阅读位置。
+            // 这条会话关闭后仍在会话列表里时，与从列表打开走同一份工作台记录，保留协作关系、草稿与阅读位置。
             if let Some(entry)=workspace::restore::catalog::take_session(&self.space,"Codex",key) {
                 if let Err(e)=self.reopen_listed(entry,true) { self.info=e.into(); }
                 return
@@ -683,7 +685,7 @@ impl App {
         self.search.replace(&std::mem::replace(&mut chat.query,self.search.text()));
         self.info.clear();
         chat.active = live;
-        // 阶段 1 规则 7：从本地预览回到会话与切回页签同一判断：离开前停在末尾的定位到第一条未读，不核对视口就不清未读。
+        // 从本地预览回到会话与切回页签同一判断：离开前停在末尾的定位到第一条未读，不核对视口就不清未读。
         if live && !chat.cold && !self.reader.overlay_open() { self.revisit(); }
         if !live && self.name.is_empty() { self.preview_example(); }
         if focus && unsafe { IsWindowVisible(self.hwnd).as_bool() } { self.draft.focus(false); }
@@ -691,7 +693,7 @@ impl App {
 
     pub(super) fn swap_draft(&mut self) {
         if self.chat.compose.btw {
-            self.info=crate::language::tr("顺便问模式下不能换草稿：顺便问的文字不会放进主草稿暂存，请先切回主发送方式","Drafts can't be swapped in BTW mode: BTW text never goes into saved main drafts. Switch back to a main send mode first.").into();
+            self.info=crate::language::tr("先退出顺便问，再换草稿","Leave BTW first, then switch drafts").into();
             return
         }
         if !self.chat.can_swap() { return }
@@ -715,7 +717,7 @@ impl App {
     }
 
     pub(super) fn toggle_queue(&mut self) {
-        // 规则 11：协作期的「稍后发送」随交接送达，不进普通排队。
+        // 协作期的「稍后发送」随交接送达，不进普通排队。
         if self.chat.relay.live() {
             if self.chat.send_mode()!=super::steer::Mode::Later { self.set_mode(super::steer::Mode::Later); }
             self.send_compose();
@@ -765,8 +767,8 @@ impl App {
             self.info=crate::language::tr("正在等待接收确认，稍后再追加","Waiting for receipt. Steer again later").into();
             return
         }
-        // 规则 13：普通单会话与协作一样按目标真实能力处理。Codex 原生 turn/steer、Claude 的 stream-json 运行中追加都不中断；
-        // Gemini（或缺追加能力的旧后台下的 Claude）不能无中断注入，先在状态条给出完整影响说明，确认后才停止并改发。
+        // 普通单会话与协作一样按目标真实能力处理。Codex 原生 turn/steer、Claude 的 stream-json 运行中追加都不中断；
+        // Gemini不能无中断注入，先在状态条给出完整影响说明，确认后才停止并改发。
         if !self.chat.native_steer() {
             if self.draft.text().trim().is_empty() && self.files.empty() { self.info=crate::language::tr("先写下要发送的内容","Write something first").into(); return }
             self.ask_plain_interrupt();
@@ -788,10 +790,10 @@ impl App {
         self.chat.wait_for_steer((draft,std::mem::take(&mut self.files)));
         self.draft.clear();
         self.info.clear();
-        self.chat.status=format!("{} · {}",crate::language::tr("运行中追加（不中断），等待确认","Steering without stopping, waiting for confirmation"),self.chat.agent());
+        self.chat.status=format!("{} · {}",crate::language::tr("已追加，等待确认","Added, waiting for confirmation"),self.chat.agent());
     }
 
-    /// 规则 13：把一段调整发给本会话（可能是借到当前位置的协作成员）正在运行的这一轮。
+    /// 把一段调整发给本会话正在运行的这一轮。
     /// 能原生追加的直接追加；否则 `interrupt` 为真时登记改发并中断本轮，为假时只报告需要确认。
     pub(super) fn steer_now(&mut self,text:String,interrupt:bool,from:u64)->std::result::Result<super::steer::Sent,&'static str> {
         use super::steer::Sent;
@@ -826,7 +828,7 @@ impl App {
         Ok(Sent::Interrupting)
     }
 
-    /// 规则 13：用户已确认「中断并改发」后，把刚排队的这一条标为改发，停止本轮；确认停止后自动发出。
+    /// 用户已确认「中断并改发」后，把刚排队的这一条标为改发，停止本轮；确认停止后自动发出。
     pub(super) fn interrupt_for_queued(&mut self) {
         let Some(q)=&mut self.chat.queued else { return };
         q.redirect=true;
@@ -879,11 +881,11 @@ impl App {
 }
 
 impl App {
-    /// 阶段 1 规则 5（#5）：断开页再次发送时的说明。有可恢复记录的，关闭后能从会话列表重新打开；
-    /// 没有的（内存撤销取回的页、原始记录读不到的）如实说明无法续聊，不引导去列表找不存在的条目。
+    /// 断开页再次发送时的说明。有可恢复记录的，关闭后能从会话列表重新打开；
+    /// 没有的如实说明无法续聊，不引导去列表找不存在的条目。
     pub(super) fn disconnected_note(&self)->&'static str {
         if self.recoverable(&self.chat) { crate::language::tr("连接已断开 · 关闭此页后可从会话列表重新打开续聊，或新建会话","Disconnected · close this tab and reopen it from the chat list to continue, or start a new chat") }
-        else { crate::language::tr("连接已断开 · 这条会话没有可恢复的记录，无法直接续聊；可复制需要的内容后新建会话","Disconnected · this chat has no recoverable record, so it can't continue. Copy what you need into a new chat.") }
+        else { crate::language::tr("连接已断开 · 没有可恢复的记录，无法直接续聊，请新建会话","Disconnected · no recoverable record. Start a new chat.") }
     }
 
     pub(super) fn submit(&mut self, hwnd: HWND) {
@@ -896,6 +898,10 @@ impl App {
         if self.chat.loading || self.chat.cold { self.send_when_ready(crate::language::tr("记录读完就发送","Sends once the chat has loaded")); return }
         self.info.clear();
         if self.chat.busy {
+            if self.chat.relay.live() {
+                let said=workspace::relay::written(&mut self.chat,false);
+                self.chat.relay.keep_partial(self.chat.key,self.chat.turn,"用户停止了这一轮",said);
+            }
             self.chat.relay.cancel();
             if let Some(q)=self.chat.queued.take() { self.return_queued(q.draft,"排队已取消"); }
             if let Some(client)=&self.chat.client {
@@ -921,7 +927,7 @@ impl App {
         // 后台还没有就绪时，保留草稿，不误开模型选择面板。
         if let Some(reason)=old_host() { self.info=reason.into(); self.show_header_info(); return }
         if let Some(reason)=super::updates::replacing(self.chat.agent()) { self.chat.send_later=Some(crate::bridge::host_pid()); self.info=reason.into(); self.show_header_info(); return }
-        // 阶段 1 规则 8：新会话首发前必须确认具体模型与推理档位。读不到准确默认值时不发送，打开模型面板请用户选定，草稿原样保留。
+        // 新会话首发前必须确认具体模型与推理档位。读不到准确默认值时不发送，打开模型面板请用户选定，草稿原样保留。
         if let Some(reason)=self.first_problem() {
             // 点过发送就算数：配置一读完自动发出。期间改动草稿就取消，仍以再次点击为准。
             self.chat.send_later=self.chat.meter.waiting_models().then(crate::bridge::host_pid);
@@ -963,7 +969,7 @@ impl App {
     }
 
     // 后续步骤直接发给绑定的会话，不读取输入框，也不切换用户正在看的页面。
-    /// 发不出时返回具体原因（例如旧 Host、后台未连接、会话无法启动），不再换成笼统的「未能启动」。
+    /// 发不出时返回具体原因，不再换成笼统的「未能启动」。
     pub(super) fn send_relay(&mut self,text:String,summary:&str,original:Option<String>)->std::result::Result<(),String> {
         if unsafe { SetTimer(Some(self.hwnd),POLL,16,None) }==0 { return Err("接收回复失败，未发送".into()) }
         if old_host().is_none() { self.connect(); }
@@ -972,7 +978,7 @@ impl App {
         let reason=std::mem::replace(&mut self.info,info);
         if !sent {
             return Err(if reason.trim().is_empty() { crate::language::tr("会话未能启动，请检查连接，未自动重发","The chat could not start. Check the connection. Not resent.").into() }
-                else { format!("{reason}{}",crate::language::tr("（未自动重发）"," (not resent)")) })
+                else { format!("{reason}{}",crate::language::tr(" · 未自动重发"," · not resent")) })
         }
         if let Some(draft)=original {
             self.chat.unsent=Some((draft,std::mem::take(&mut self.files)));
@@ -986,9 +992,9 @@ impl App {
     #[cfg_attr(not(test),allow(unused_mut))]
     fn start_turn(&mut self,mut prompt:crate::codex::Prompt,summary:&str) -> bool {
         if !self.reclaim_cli() { return false }
-        // 阶段 1 规则 8：首轮显式带上的配置（显示值），发出后与手选一样进入核对。
+        // 首轮显式带上的配置，发出后与手选一样进入核对。
         let first_choice=self.first_turn().then(||self.first_settings().ok()).flatten();
-        // 规则 27：新发、排队续发与接力续发统一先核对后台能力；旧 Host 不发新轮，草稿保留。
+        // 新发、排队续发与接力续发统一先核对后台能力；旧 Host 不发新轮，草稿保留。
         if let Some(reason)=old_host() {
             self.info=reason.into();
             self.show_header_info();
@@ -1005,7 +1011,7 @@ impl App {
         self.chat.guard_title=format!("#{} · {title}",self.chat.number);
         self.chat.guard_label=None;
         self.chat.git_wait=None;
-        // 规则 27：本机 Codex 执行规则含放行规则时照常发送，在顶栏提示放行范围；高危 Git 仍由受守卫进程逐条确认。
+        // 本机 Codex 执行规则含放行规则时照常发送，在顶栏提示放行范围；高危 Git 仍由受守卫进程逐条确认。
         let rules_notice=(self.chat.agent()=="Codex" && self.chat.access==Permission::Review).then(||crate::codex::rules::review_notice(&self.directory)).flatten();
         let usage_model=self.send_settings().model;
         let prompt_bytes=prompt.text.len();
@@ -1025,6 +1031,7 @@ impl App {
             } else { self.chat.project().map_or(self.chat.id.as_str(),|p|&p.id) };
             self.chat.guard_label=publish_guard(agent,id,&self.chat.guard_title,&self.directory,workspace::main_frame(),self.hwnd);
             if let Some(session)=&mut self.chat.gemini {
+                session.files=self.chat.relay.files(self.chat.key);
                 if let Err(e)=session.submit_message(&self.directory,prompt.text,summary,chosen.clone(),prompt.images) {
                     self.chat.guard_label=None;
                     self.info=e.into();
@@ -1056,7 +1063,7 @@ impl App {
         let fresh=self.chat.id.is_empty() && self.chat.turn==0;
         self.chat.meter.track(self.chat.task.report.clone(),agent,usage_model,fresh,history.text_bytes(),prompt_bytes,relay_step);
         self.chat.patch_seen=0;
-        // 规则 28：通用对话里发出的会话登记归它，主工作树的历史列表不再列出。
+        // 通用对话里发出的会话登记归它，主工作树的历史列表不再列出。
         if !self.chat.temporary {
             // Gemini 以内层存档编号为准，与启动、存档和接回核对用的是同一个编号。
             let id=if let Some(g)=&self.chat.gemini { g.id().to_owned() } else { self.chat.project().map_or_else(||self.chat.id.clone(),|p|p.id.clone()) };
@@ -1065,6 +1072,7 @@ impl App {
         let first = self.chat.turn==0 && self.chat.id.is_empty();
         if !self.chat.relay.live() { self.chat.relay.manual(); }
         self.chat.last_reply=Some(String::new());
+        self.chat.earlier.clear();
         self.chat.complete=false;
         self.chat.meter.begin();
         self.meter_submitted();
@@ -1078,12 +1086,12 @@ impl App {
         if !self.chat.temporary { self.chat.relay.remember_task(&mut self.chat.tasks,summary); }
         self.chat.turn=turn;
         self.bind_dispatch(channel,targets);
-        // 规则 5：从「已归档」打开只是查看；发出新消息、后台确认受理后才自动回到活跃列表（被拒收或失败不提前解除）。
+        // 从「已归档」打开只是查看；发出新消息、后台确认受理后才自动回到活跃列表。
         if self.chat.marks.archived { self.chat.unarchive_pending=true; }
         self.chat.outcome=None;
         self.chat.finished=None;
         self.chat.draft_origin=None;
-        // 阶段 1 规则 7：用户正看着这条会话时发出新消息，旧的未读随之读掉；后台自动续跑的新一轮不清，最早的未读起点留到用户真正看到。
+        // 用户正看着这条会话时发出新消息，旧的未读随之读掉；后台自动续跑的新一轮不清，最早的未读起点留到用户真正看到。
         let watching=self.chat.active && self.shows_reply() && workspace::reading(self.hwnd,&self.chat);
         if watching { self.chat.unread=false; }
         self.chat.set_subject(summary);
@@ -1096,7 +1104,7 @@ impl App {
         self.chat.busy = true;
         self.chat.stopping = false;
         self.chat.failed_reason=None;
-        // 阶段 1 规则 4/7：发出新消息即为最近活动；用户正看着时旧的未读分割线随之收起。
+        // 发出新消息即为最近活动；用户正看着时旧的未读分割线随之收起。
         self.chat.activity.set(workspace::restore::catalog::now());
         if watching { self.chat.unread_from=None; }
         workspace::restore::changed();
@@ -1114,13 +1122,13 @@ impl App {
             self.return_queued(draft,crate::language::tr("追加未获确认，请先核对记录","Steer not confirmed. Check the conversation first."));
         }
         let chat=&mut self.chat;
-        // 没被受理（拒收、断开、初始化失败）：仍留在已归档里。
+        // 没被受理：仍留在已归档里。
         chat.unarchive_pending=false;
         let Some((draft,files))=chat.unsent.take() else { return };
         // 输入框处于顺便问模式时，退回的主消息只进暂存，不进 BTW 输入框。
         if chat.compose.btw {
             chat.spare.push_front((draft,files));
-            chat.status=crate::language::tr("上条未发出，已放进暂存草稿（顺便问模式下不放回输入框）","Last message not sent; kept in saved drafts (not put into the BTW box).").into();
+            chat.status=crate::language::tr("上条未发出，已放进暂存草稿","Last message not sent. Kept in saved drafts.").into();
             return
         }
         if chat.active && self.files.empty() && self.draft.text().is_empty() {
@@ -1188,10 +1196,10 @@ impl App {
         let animate=motion::enabled() && workspace::shown(hwnd);
         let tick=if animate { super::working::clock() } else { 0 };
         let last=self.chat.pulse;
-        // 规则 22：计时跨秒只让会动的位置（标签行、工作行、状态条、底栏计时）失效；等待审批时静止，不重画。
+        // 计时跨秒只让会动的位置失效；等待审批时静止，不重画。
         let second=self.chat.polling() && self.chat.active && self.chat.meter.tick();
         let mut changed=self.poll_chat(64,animate,tick);
-        // 规则 22：只有动效相位变化时，只重画会动的位置，不整窗重绘。
+        // 只有动效相位变化时，只重画会动的位置，不整窗重绘。
         let phase=last!=self.chat.pulse && self.chat.active;
         let mut ticked=second && !self.chat.awaiting() && workspace::shown(hwnd);
         // 动效关闭或静止时，工作提示里的秒数只在整秒变化且窗口在前台可见时重绘一次。等待审批时文案不含秒数，不重绘。
@@ -1217,7 +1225,7 @@ impl App {
             }
             std::mem::swap(&mut self.chat,&mut self.sessions.others[i]);
         }
-        // 规则 22：动效相位变了才连标签行一起重画；只跨秒时只重画秒数所在的位置。
+        // 动效相位变了才连标签行一起重画；只跨秒时只重画秒数所在的位置。
         if phase && !changed { self.pulse_redraw(hwnd); }
         else if ticked && !changed { self.second_redraw(hwnd); }
         if !self.chat.polling() && !self.sessions.others.iter().any(Chat::polling) {
@@ -1231,7 +1239,7 @@ impl App {
         #[cfg(not(test))]
         if !self.remote_history() { return false }
         let pending=self.chat.tasks.pending();
-        // 规则 22：计时的整秒变化不在这里算作整窗格更新，由 poll 只重画会动的位置（含底栏计时）。
+        // 计时的整秒变化不在这里算作整窗格更新，由 poll 只重画会动的位置。
         let mut update=false;
         // 等待审批是静止状态：点环和标签圆点都不动，不发脉冲。相位变化只记下，由 poll 只重画会动的位置。
         if visible && self.chat.started.is_some() && self.chat.busy && !self.chat.awaiting()
@@ -1319,7 +1327,7 @@ impl App {
                 }
                 Event::Plan(plan) => { chat.tasks.plan(plan); workspace::notify(); }
                 Event::Listed(mut entries) => {
-                    // 规则 28：同一实际目录下，主工作树和通用对话各列各的会话。
+                    // 同一实际目录下，主工作树和通用对话各列各的会话。
                     entries.retain(|e|workspace::restore::owns(&self.space,"Codex",&e.id));
                     if chat.active {
                         other_pane(self.hwnd,|peer|entries.retain(|e|!peer.has_thread(&e.id)));
@@ -1341,7 +1349,7 @@ impl App {
                     let path=entry.path().to_owned();
                     let receipt=client.read_receipt(entry.clone());
                     let (tx,rx)=mpsc::channel();
-                    // 07：从列表重开同样补回保存的成员交接标记。
+                    // 从列表重开同样补回保存的成员交接标记。
                     let notes=workspace::restore::turn_notes("Codex",&entry.id);
                     chat.rollout=Some((entry,rx));
                     std::thread::spawn(move ||{
@@ -1378,7 +1386,7 @@ impl App {
                     record(self.hwnd,chat,Change::Running,&chat.subject);
                 }
                 Event::Denied(s)=>{
-                    chat.tasks.record(history::operation::State::Declined);
+                    chat.tasks.refuse(&s);
                     if chat.pause_queue() && chat.active { self.info=crate::language::tr("请求未获授权，排队已暂停","Request not approved. Queue paused").into(); }
                     chat.status=s;
                 }
@@ -1454,7 +1462,8 @@ impl App {
                     if chat.native_gemini() { workspace::restore::changed(); }
                     if !chat.tasks.final_received && op.state==history::operation::State::Running {
                         // 工具之前的说明保留在主对话，交给另一栏的只有最终回答。
-                        chat.last_reply=Some(String::new());
+                        let said=chat.last_reply.replace(String::new()).unwrap_or_default();
+                        if !said.trim().is_empty() && chat.relay.live() { chat.earlier+=said.trim(); chat.earlier+="\n\n"; }
                     }
                     chat.tasks.record_operation(&op);
                     if !chat.tasks.can_continue() && chat.pause_queue() && chat.active {
@@ -1489,7 +1498,7 @@ impl App {
                     text.push_str(crate::language::tr("\n〔本轮已停止〕","\n〔Turn stopped〕"));
                 }
                 Event::Failed(error) => {
-                    // 阶段 1 规则 5：还没受理就失败（拒收）的，仍留在已归档里。
+                    // 还没受理就失败的，仍留在已归档里。
                     chat.unarchive_pending=false;
                     chat.failed_reason=Some(error.clone());
                     chat.meter.count_claude();
@@ -1552,7 +1561,7 @@ impl App {
         }
         update|=self.chat.sync_guard(self.hwnd);
         if self.chat.busy { update|=self.poll_dispatch(false); }
-        // 阶段 1 规则 7：新内容到达时用户没在底部看着（切走、窗口在后台或正在上翻），从用户最后看到的位置起记下未读起点，
+        // 新内容到达时用户没在底部看着，从用户最后看到的位置起记下未读起点，
         // 多轮回复保留最早的起点；同一行继续变长的首段文字也落在分割线之后。
         let watching=self.chat.active && self.follow && self.shows_reply() && workspace::reading(self.hwnd,&self.chat);
         if !text.is_empty() {
@@ -1628,7 +1637,7 @@ impl App {
             self.chat.last_time=layer.text(elapsed,(t.wHour,t.wMinute,t.wSecond),&changes);
             let reader=if self.chat.active { &mut self.reader } else { &mut self.chat.parked };
             if completed && let Some(s)=&mut self.chat.gemini { s.stamp(&self.chat.last_time); }
-            // 07：收到任务轮的结束标记按轮次记下，重开或改写交接结果时都定位到这一轮，不靠「最近一条同步号」猜。
+            // 收到任务轮的结束标记按轮次记下，重开或改写交接结果时都定位到这一轮，不靠「最近一条同步号」猜。
             if let Some(ordinal)=reader.turn_note(&self.chat.last_time,follow) {
                 let turn=self.chat.turn;
                 self.chat.turn_notes.retain(|&(t,_)|t!=turn);
@@ -1642,10 +1651,10 @@ impl App {
             let patch=self.chat.task.patch().filter(|_|self.chat.patch.is_empty() || reporting);
             reader.keep_patch(patch.as_ref().unwrap_or(&self.chat.patch));
             let no_answer=self.chat.native_gemini() && !self.chat.tasks.can_continue() && self.chat.last_reply.as_ref().is_some_and(|s|s.trim().is_empty());
-            // 阶段 1 规则 7：窗口在前台、正文可见还不够，用户正在上翻读旧内容（没跟随到底）时新回复仍是未读。
+            // 窗口在前台、正文可见还不够，用户正在上翻读旧内容时新回复仍是未读。
             let seen=self.shows_reply() && workspace::reading(self.hwnd,&self.chat) && (self.follow || self.reader.following());
             self.chat.unread=!advance && !late && completed && !stopped && !no_answer && (!seen || self.chat.unread);
-            // 阶段 1 规则 7：离开期间收到回复，从用户最后看到的位置起标出未读起点。用户还没看过这条会话时不猜。
+            // 离开期间收到回复，从用户最后看到的位置起标出未读起点。用户还没看过这条会话时不猜。
             if self.chat.unread { self.mark_unread_start(); }
             if completed && let Some((key,label,question))=self.chat.tasks.items().next() {
                 record(self.hwnd,&self.chat,Change::Request(key,label),question);
@@ -1725,9 +1734,9 @@ impl Layer {
                 else { format!("第 {step}/{total} 步已收到回复 · 尚未交接 · 用时 {elapsed:.1}s{changes}") },
             Self::Undelivered(reason)=>format!("{} · {} · {} {elapsed:.1}s{changes}",tr("未交接","Not handed off"),workspace::relay::reason_label(reason),tr("用时","took")),
             Self::Late=>format!("{} · {} {elapsed:.1}s{changes}",tr("协作已结束 · 回复未回传，可在此查阅","Team task ended · reply not returned, kept here"),tr("用时","took")),
-            Self::Delivered(None)=>format!("{}{changes}",tr("协作完成 · 总用时未记录（重启前开始）","Team task complete · total time not recorded (started before restart)")),
+            Self::Delivered(None)=>format!("{}{changes}",tr("协作完成 · 总用时未记录","Team task complete · total time not recorded")),
             Self::Delivered(Some(total))=>{
-                // 规则 21：保留一位小数秒，不足 1 分钟写「0 分 Y 秒」。
+                // 保留一位小数秒，不足 1 分钟写「0 分 Y 秒」。
                 let tenths=(total.max(0.)*10.).round() as u64;
                 let (minutes,seconds)=(tenths/600,(tenths%600) as f32/10.);
                 if crate::language::is_en() { format!("Team task complete · total {minutes}m {seconds:.1}s{changes}") }
@@ -2065,7 +2074,7 @@ fn failed_send_keeps_both_drafts() {
     unsafe { DestroyWindow(hwnd).unwrap(); }
 }
 
-// 规则 27（2026-12-17 拍板）：本机 Codex 规则里有放行规则时，审批模式不再拒发，照常发出，
+// 本机 Codex 规则里有放行规则时，审批模式不再拒发，照常发出，
 // 并在顶栏与状态条提示「本机 Codex 规则已放行部分常规命令，高危 Git 仍由工作台逐条弹窗确认」。没有放行规则时不提示。
 #[cfg(test)]
 #[test]
@@ -2100,11 +2109,11 @@ fn ask_first_codex_sends_and_names_the_local_allow_rules() {
 #[cfg(test)]
 thread_local! { pub(super) static OLD_HOST:std::cell::Cell<bool>=const { std::cell::Cell::new(false) }; }
 
-/// 规则 27：连到缺少新能力的旧 Host，或断线重连握手尚未就绪时的原因。新发、运行中追加、确认中断与自动续发都先过这一道，
+/// 连到缺少新能力的旧 Host，或断线重连握手尚未就绪时的原因。新发、运行中追加、确认中断与自动续发都先过这一道，
 /// 一律以本次已就绪连接确认的能力为准，不沿用上一次连接；旧任务的正常结束、审批与用户主动停止不经过这里。
 pub(super) fn old_host()->Option<&'static str> {
     #[cfg(test)]
-    { if RECONNECTING.get() { return Some(crate::language::tr("后台正在重新连接，尚未确认本次连接的能力。草稿已保留，没有中断任何任务；可以照常停止或审批","The host is reconnecting and this connection's abilities are not confirmed yet. Draft kept and nothing was interrupted; you can still stop or approve.")) }
+    { if RECONNECTING.get() { return Some(crate::language::tr("后台正在重新连接，草稿已保留，任务没有中断","The host is reconnecting. Draft kept, nothing was interrupted.")) }
       OLD_HOST.get().then(crate::bridge::legacy_hint) }
     #[cfg(not(test))]
     { crate::bridge::handshake().err() }

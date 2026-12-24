@@ -93,11 +93,11 @@ impl Layout {
             Solo|Team=>return [self.mode[0]+if hit==Team { self.mode[1]*0.5 } else { 0. },if self.compact { 6. } else { 42. },self.mode[1]*0.5,24.],
             Swap|Fold=>return [self.seat[0],if self.compact { 6. } else { 42. },self.seat[1],24.],
             Prev=>return [self.add-54.,4.,25.,28.],Next=>return [self.add-28.,4.,25.,28.],
-            Back=>(if self.compact { self.seat[0].min(self.view)-34. } else { 6. },28.),View=>return [self.view,if self.compact { 6. } else { 42. },VIEW,24.],
+            Back=>(if self.compact { self.seat[0].min(self.view)-34. } else { 8. },28.),View=>return [self.view,if self.compact { 6. } else { 42. },VIEW,24.],
             Search=>(self.tools,28.),More=>(self.tools+32.,28.),
             Clear=>(self.tools-42.,26.),
         };
-        [left,if self.compact { 4. } else { 40. },width,28.]
+        [left,if self.compact { 6. } else { 42. },width,24.]
     }
 }
 
@@ -174,17 +174,15 @@ impl App {
         let width=if compact { self.sessions.tab_width } else { width };
         // 团队分栏展开时，主对话能换边，队友栏能收起。只放一栏时两边都用「队友 / 主对话」来回切。
         let member=self.sessions.role==workspace::columns::Role::Member;
-        let long=crate::language::is_en();
-        let span=if self.sessions.role==workspace::columns::Role::Plain || self.sessions.search_open || self.sessions.peer.is_some() { 0. } else if member { if long { 78. } else { 82. } } else if long { 104. } else { 92. };
+        let span=if self.sessions.role==workspace::columns::Role::Plain || self.sessions.search_open || self.sessions.peer.is_some() { 0. } else { 28. };
         // 队友听队长的，没有自己的单人和团队。
         let faces=self.view_switch() && !self.board();
         let talk=self.chat.relay.in_talk(self.chat.key);
         let mode=if faces && !self.sessions.search_open && (talk || !member && !self.chat.relay.background()) { MODE } else { 0. };
-        let next=if faces { view+VIEW+8. } else { view-12. };
+        let next=if faces { view+VIEW+8. } else { view-6. };
         let mode=[if compact { view-mode-8. } else { next },mode];
         let next=if mode[1]>0. { mode[0]+MODE+8. } else { next };
-        // 栏太窄时换边只留箭头。
-        let span=if span==0. || compact || next+span<=tools-6. { span } else if member && next+44.<=tools-4. { 44. } else if next+28.<=tools-4. { 28. } else { 0. };
+        let span=if compact || next+span<=tools-4. { span } else { 0. };
         let seat=[if compact { if mode[1]>0. { mode[0]-span-8. } else { view-span-8. } } else { next },span];
         let confirm=slots.iter().copied().find(|&i|self.confirming(self.slot(i).key));
         let add=if overflow { w-36. } else { 10.+width*count as f32 }.max(if member && count==0 { 64. } else { 0. });
@@ -256,7 +254,7 @@ impl App {
         if !l.search { self.search.hide(); return Ok(()) }
         let t=self.sessions.search_start.map_or(1.,|at|(at.elapsed().as_secs_f32()/0.12).min(1.));
         let shift=if motion::enabled() && self.motion.progress()<1. { 48.*(1.-t).powi(3) } else { 0. };
-        self.search.place(dpi,16.+shift,44.,(l.area(Hit::Clear)[0]-174.-shift).max(32.),21.)
+        self.search.place(dpi,16.+shift,44.,(super::search_area(w).0-20.-shift).max(32.),21.)
     }
 
     pub(super) fn show_search(&mut self) {
@@ -398,8 +396,7 @@ impl App {
         let tip=if area==l.close(i) { crate::language::tr("关闭对话","Close chat").into() }
             else {
                 let draft=self.slot_draft(c);
-                let hint=if draft { crate::language::tr(" · 有未发文字或附件"," · Unsent text or attachments") } else { "" };
-                format!("{} #{} · {}\n{}{hint}\n{}",c.agent(),c.number,c.mode(),c.display(draft).hint(),self.slot_title(c))
+                format!("{}\n{} #{} · {}",self.slot_title(c),c.agent(),c.number,c.display(draft).hint())
             };
         let width=(w-24.).min(410.);
         let x=area[0].min(w-width-10.);

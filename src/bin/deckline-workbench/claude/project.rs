@@ -48,7 +48,7 @@ impl Project {
         Json::parse(&header).is_some_and(|v|self.matches_header(&v))
     }
 
-    /// 阶段 1 规则 5：记录能否按重开时的方式完整恢复——文件头匹配，且至少有一轮有效问答（与 replay 的判断一致）。
+    /// 记录能否按重开时的方式完整恢复——文件头匹配，且至少有一轮有效问答。
     /// 只有文件头、后面全是残缺行的记录不算，关闭时不承诺能从会话列表找回。
     pub fn complete(&self)->bool {
         let Ok(file)=fs::File::open(self.file()) else { return false };

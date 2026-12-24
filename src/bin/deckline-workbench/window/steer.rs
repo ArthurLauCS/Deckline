@@ -1,4 +1,4 @@
-//! 规则 11–13：运行中与协作期的三态发送（立即调整 / 稍后发送 / 顺便问 BTW）、接收对象与中断前确认。
+//! 运行中与协作期的三态发送、接收对象与中断前确认。
 //! 三种方式各自保留草稿；协作期的消息只走既有的追加、停止与接力派单通道，不绕过审批、目录核对与派单令牌。
 use super::*;
 use workspace::relay::{Target,Seat};
@@ -22,11 +22,11 @@ impl Mode {
 }
 
 /// 待确认的「中断并改发」：记下当时的接收对象和会话轮次，确认前若已变化就不中断。
-/// later 是确认条上「改为稍后」会送达的对象、会话与任务步骤（确有下次接收机会时才有），点击时再核对，不随换步改人。
+/// later 是确认条上「改为稍后」会送达的对象、会话与任务步骤，点击时再核对，不随换步改人。
 #[derive(Clone,Debug)]
 pub(super) struct Pending { pub target:Target, pub seat:Seat, pub later:Option<Later> }
 
-/// 「改为稍后」的具体去向。plain 为普通单会话排队（本轮结束后发给同一会话），否则是协作中的后续执行人或发起人。
+/// 「改为稍后」的具体去向。plain 为普通单会话排队，否则是协作中的后续执行人或发起人。
 #[derive(Clone,Debug)]
 pub(super) struct Later { pub target:Target, pub key:u64, pub step:Step, pub label:String, pub plain:bool }
 
@@ -50,10 +50,10 @@ pub(super) struct Compose {
     pub drafts:[Draft;3],
     /// 用户选过的接收对象；不可达时退回默认。
     pub target:Option<Target>,
-    /// 规则 12：选定对象时绑定的具体会话与它将接收的任务步骤。换人或换步后原选对象失效，保留草稿提示重选。
+    /// 选定对象时绑定的具体会话与它将接收的任务步骤。换人或换步后原选对象失效，保留草稿提示重选。
     pub bound:Option<(u64,Step)>,
     pub confirm:Option<Pending>,
-    /// 改选稍后发送时让位的原有草稿。协作中不放进暂存（暂存会让发起会话无法接收汇总），结束后再放回。
+    /// 改选稍后发送时让位的原有草稿。协作中不放进暂存，结束后再放回。
     pub held:Vec<Draft>,
 }
 
@@ -78,7 +78,7 @@ impl App {
             && (c.relay.live() || c.busy && c.compose.btw)
     }
 
-    /// 切换发送方式。当前草稿（含附件）存进原模式，换出新模式自己的草稿。
+    /// 切换发送方式。当前草稿存进原模式，换出新模式自己的草稿。
     pub(super) fn set_mode(&mut self,mode:Mode) {
         use crate::language::tr;
         let old=self.chat.send_mode();
@@ -98,15 +98,15 @@ impl App {
             if !self.commands.more { self.command_changed(); }
         }
         self.info=match mode {
-            Mode::Steer=>tr("已切换为立即调整","Steer now"),
-            Mode::Later=>if self.chat.relay.live() { tr("已切换为稍后发送：本步完成后随交接送达","Send later: delivered with the next hand-off") } else { tr("已切换为排队发送","Queue messages") },
-            Mode::Btw=>tr("已切换为顺便问：单独回答，不改变任务","Ask BTW: answered separately, the task is unchanged"),
+            Mode::Steer=>tr("立即调整","Steer now"),
+            Mode::Later=>if self.chat.relay.live() { tr("稍后发送，下一步开始时送达","Send later, with the next step") } else { tr("排队发送","Queue messages") },
+            Mode::Btw=>tr("顺便问，不影响任务","Ask BTW, the task is unchanged"),
         }.into();
         self.draft.focus(false);
     }
 
     /// 某个接收对象在指定发送方式下能否接收；不能时给出原因。
-    /// 规则 12：发起人只能「稍后」（附在汇总轮，已进入汇总则不可选），当前执行人只能「立即调整」，后续执行人两种都附在下一步。
+    /// 发起人只能「稍后」，当前执行人只能「立即调整」，后续执行人两种都附在下一步。
     pub(super) fn target_for(&self,t:Target,mode:Mode)->std::result::Result<Seat,&'static str> {
         use crate::language::tr;
         let c=&self.chat;
@@ -114,7 +114,7 @@ impl App {
         // 并行成员只列实际可用的操作：不能原生追加的成员既不能追加也不能中断改发，「当前执行人」不出现在立即调整的列表里。
         if t==Target::Current && mode==Mode::Steer && c.relay.parallel_now()
             && workspace::relay::peek(self,&seat,chat::Chat::native_steer)!=Some(true) {
-            return Err(tr("两位成员并行执行中，这位成员不支持不中断追加，也不能中断改发；可改为稍后发送（汇总时交给发起人）","Members run in parallel; this one cannot be steered or interrupted. Use Send later (to the owner with the summary)."))
+            return Err(tr("两位成员并行执行中，这位现在收不了补充，可改为稍后发送","Members run in parallel and this one cannot take additions now. Use Send later."))
         }
         match (t,mode) {
             (Target::Current,Mode::Later)=>Err(tr("当前执行人只支持立即调整，稍后的补充请发给后续执行人或发起人","The current member only takes Steer now. Send later notes to Next or Owner.")),
@@ -124,19 +124,19 @@ impl App {
         }
     }
 
-    /// 当前发送方式下可选的接收对象（已按方式过滤，去掉不可达的）。
+    /// 当前发送方式下可选的接收对象。
     pub(super) fn targets(&self)->Vec<Target> {
         let mode=self.chat.send_mode();
         [Target::Owner,Target::Current,Target::Next].into_iter().filter(|&t|self.target_for(t,mode).is_ok()).collect()
     }
 
-    /// 实际使用的接收对象。用户选过的对象失效时返回 Err（保留草稿、提示重选），绝不自动替用户改选；
+    /// 实际使用的接收对象。用户选过的对象失效时返回 Err，绝不自动替用户改选；
     /// 从没选过时按当前方式取第一个可选对象。
     pub(super) fn target_choice(&self)->std::result::Result<Target,&'static str> {
         use crate::language::tr;
         let mode=self.chat.send_mode();
         match self.chat.compose.target {
-            // 选定时绑定的会话或任务步骤变了（例如执行人已交给复核人、发起轮切到执行轮）：不按角色改投，提示重选。
+            // 选定时绑定的会话或任务步骤变了：不按角色改投，提示重选。
             Some(t)=>match self.target_for(t,mode) {
                 Ok(seat) if self.chat.compose.bound.is_some_and(|b|b!=(seat.key,seat.step))=>
                     Err(tr("原选的接收对象已换人或换步，草稿已保留，请点「发给」重新选择","The chosen recipient changed (another member or step). Draft kept; pick again with To.")),
@@ -148,7 +148,7 @@ impl App {
         }
     }
 
-    /// 界面显示用的接收对象：失效时仍显示用户原选的对象（标为需重选），不偷偷换人。
+    /// 界面显示用的接收对象：失效时仍显示用户原选的对象，不偷偷换人。
     pub(super) fn target(&self)->Target {
         self.target_choice().unwrap_or_else(|_|self.chat.compose.target.unwrap_or(Target::Owner))
     }
@@ -177,7 +177,7 @@ impl App {
         let c=&self.chat;
         let mode=c.send_mode();
         if mode==Mode::Btw { return Plan::Btw }
-        // 规则 27：旧 Host 不接受追加、改发或续发，确认前就说明。
+        // 旧 Host 不接受追加、改发或续发，确认前就说明。
         if let Some(reason)=chat::old_host() { return Plan::Blocked(reason) }
         if !c.relay.live() { return self.plain_plan() }
         if self.speaking() { return Plan::Speak }
@@ -188,13 +188,13 @@ impl App {
         let state=workspace::relay::peek(self,&seat,|c|(c.busy && !c.stopping && c.turn==seat.turn || c.busy && !c.stopping && target==Target::Owner,c.native_steer(),c.awaiting(),c.steering()));
         match state {
             None=>Plan::Blocked(tr("暂时读不到对方会话，请稍后再试","That chat is not reachable right now")),
-            Some((false,..)) if target==Target::Owner=>Plan::Blocked(tr("发起人正在等成员回复，没有运行中的回合；可改为稍后发送（汇总时一并送达）","The owner is waiting for members. Use Send later (delivered with the summary).")),
+            Some((false,..)) if target==Target::Owner=>Plan::Blocked(tr("发起人正在等成员回复，可改为稍后发送","The owner is waiting for members. Use Send later.")),
             Some((false,..))=>Plan::Blocked(tr("当前执行人还没开始运行或已结束；可改为稍后发送","The current member is not running. Use Send later.")),
             Some((_,_,true,_))=>Plan::Blocked(tr("对方正在等你审批，请先处理审批再调整","Waiting for your approval there. Handle it first.")),
             Some((_,_,_,true))=>Plan::Blocked(tr("上一条追加还在等待确认","The previous steer is still waiting")),
             Some((true,true,..))=>Plan::Steer(seat.agent),
             // 并行分支只支持原生追加：在点确认之前就说明，不先给中断确认再报错。
-            Some((true,false,..)) if target==Target::Current && c.relay.parallel_now()=>Plan::Blocked(tr("两位成员并行执行中，这位成员不支持不中断追加，也不能中断改发；可改为稍后发送（汇总时交给发起人）","Members run in parallel; this one cannot be steered or interrupted. Use Send later (to the owner with the summary).")),
+            Some((true,false,..)) if target==Target::Current && c.relay.parallel_now()=>Plan::Blocked(tr("两位成员并行执行中，这位现在收不了补充，可改为稍后发送","Members run in parallel and this one cannot take additions now. Use Send later.")),
             Some((true,false,..))=>Plan::Interrupt(seat.agent),
         }
     }
@@ -205,7 +205,7 @@ impl App {
         match self.plan() {
             Plan::Speak=>if wide { tr("插话给两位","Tell both") } else { tr("插话","Tell both") },
             Plan::Btw=>tr("顺便问","Ask BTW"),
-            Plan::Steer(_)=>if wide { tr("运行中追加（不中断）","Steer (no stop)") } else { tr("追加·不中断","Steer") },
+            Plan::Steer(_)=>if wide { tr("运行中追加","Steer") } else { tr("追加","Steer") },
             Plan::Interrupt(_)=>if wide { tr("中断并改发","Stop & resend") } else { tr("中断并改发","Interrupt") },
             Plan::Later(Target::Next)=>if wide { tr("附加到下一步","Add to next step") } else { tr("附加下一步","Add next") },
             Plan::Later(_)=>tr("稍后发送","Send later"),
@@ -240,8 +240,8 @@ impl App {
             Plan::Later(target)=>match self.chat.relay.queue_note(self.chat.key,target,text,self.chat.compose.bound.filter(|_|self.chat.compose.target==Some(target))) {
                 Ok(seat)=>{
                     self.draft.clear();
-                    self.info=if target==Target::Owner { format!("{} · {seat}",tr("已加入稍后发送，汇总时一并送达","Queued; delivered with the summary")) }
-                        else { format!("{} · {seat}",tr("已附加到下一步任务，交接时一并送达","Added to the next step; delivered with the hand-off")) };
+                    self.info=if target==Target::Owner { format!("{} · {seat}",tr("已排队，汇总时送达","Queued for the summary")) }
+                        else { format!("{} · {seat}",tr("已附到下一步","Added to the next step")) };
                 }
                 Err(e)=>self.info=e.into(),
             },
@@ -254,7 +254,7 @@ impl App {
                 match result {
                     Ok(Sent::Steered)=>{
                         self.draft.clear();
-                        self.info=format!("{} · {}",tr("已运行中追加（不中断），等待确认","Steered without stopping; waiting for confirmation"),seat.label);
+                        self.info=format!("{} · {}",tr("已追加，等待确认","Added, waiting for confirmation"),seat.label);
                     }
                     Ok(Sent::Confirm)=>{
                         let later=self.defer_seat();
@@ -299,7 +299,7 @@ impl App {
         self.draft.focus(false);
     }
 
-    /// 普通单会话（没有协作）时的主按钮计划。三态控件在普通运行中只用于顺便问，主按钮仍走 send_busy。
+    /// 普通单会话时的主按钮计划。三态控件在普通运行中只用于顺便问，主按钮仍走 send_busy。
     fn plain_plan(&self)->Plan { Plan::Blocked(crate::language::tr("没有进行中的协作","No team task running")) }
 
     /// 普通单会话：草稿排到本轮结束后发出。
@@ -308,7 +308,7 @@ impl App {
         self.toggle_queue();
     }
 
-    /// 普通单会话的立即调整。confirmed 为假时与按 Enter 相同（能原生追加就追加，否则先出影响说明）；
+    /// 普通单会话的立即调整。confirmed 为假时与按 Enter 相同；
     /// 为真时是用户已确认「中断并改发」：排队这段草稿，停止本轮，确认停止后自动发出。
     pub(super) fn steer_plain(&mut self,confirmed:bool) {
         if !confirmed { self.send_busy(false); return }
@@ -318,7 +318,7 @@ impl App {
         self.chat.redirect=Some(true);
     }
 
-    /// 普通单会话里不能无中断注入的目标（Gemini，或缺追加能力的旧后台下的 Claude）：先在状态条给出完整影响说明。
+    /// 普通单会话里不能无中断注入的目标：先在状态条给出完整影响说明。
     pub(super) fn ask_plain_interrupt(&mut self) {
         let c=&self.chat;
         let seat=Seat { key:c.key,turn:c.turn,pane:self.hwnd,agent:c.agent(),label:format!("{} #{}",c.agent(),c.number),step:Step::Work };
@@ -337,7 +337,7 @@ impl App {
         [Target::Next,Target::Owner].into_iter().find_map(|t|self.target_for(t,Mode::Later).ok().map(|s|Later { target:t,key:s.key,step:s.step,label:s.label,plain:false }))
     }
 
-    /// 一键改选「稍后发送（本步完成后发给下一阶段）」：只送到确认条出现时说明的那个对象；
+    /// 一键改选「稍后发送」：只送到确认条出现时说明的那个对象；
     /// 若这期间换了步、对象变了或已没有下次接收机会，不改投他人，草稿保留并提示重选。
     pub(super) fn defer_interrupt(&mut self) {
         use crate::language::tr;
@@ -386,7 +386,7 @@ impl App {
         self.draft.focus(false);
     }
 
-    /// 规则 14 的入口：主输入框以「顺便问」发送。打开 BTW 抽屉并经只读通道直接发出，不发给本会话或任何协作成员；
+    /// 主输入框以「顺便问」发送。打开 BTW 抽屉并经只读通道直接发出，不发给本会话或任何协作成员；
     /// 发不出时草稿留在主输入框。附件不随顺便问发送。
     pub(super) fn open_btw(&mut self,question:String) {
         use crate::language::tr;
@@ -398,8 +398,8 @@ impl App {
         }
     }
 
-    /// 三态控件只在运行中或协作中出现。之后其他主发送方式的草稿放进暂存（可「换草稿」取回），协作结束时没交接的补充也放回来。
-    /// 规则 11/14–16：顺便问的草稿（无论在输入框里还是隐藏着）始终保持 BTW 身份，移进本会话的 BTW 草稿，
+    /// 三态控件只在运行中或协作中出现。之后其他主发送方式的草稿放进暂存，协作结束时没交接的补充也放回来。
+    /// 顺便问的草稿始终保持 BTW 身份，移进本会话的 BTW 草稿，
     /// 输入框换回主发送方式自己的草稿；绝不留在主输入框里等着被 Enter 发给主任务。
     pub(super) fn settle_compose(&mut self) {
         for i in 0..=self.sessions.others.len() {
@@ -443,7 +443,7 @@ impl App {
             self.poll_files();
             self.sync_draft_badge();
             if !text.trim().is_empty() {
-                self.info=crate::language::tr("任务已结束，未发的顺便问已移到 BTW 输入框（Ctrl+B 打开），不会发给主对话","Task ended. Your unsent BTW question moved to the BTW box (Ctrl+B); it will not go to the chat.").into();
+                self.info=crate::language::tr("任务已结束，没发的问题移到了顺便问 · Ctrl+B","Task ended. Your unsent question moved to BTW · Ctrl+B").into();
             }
         } else {
             let c=self.slot_mut(i);
@@ -452,7 +452,7 @@ impl App {
         }
     }
 
-    /// 输入框处于顺便问模式时的 Enter 与主按钮：不论主任务处于什么状态（审批、排队、停止中、已结束），都只发往 BTW。
+    /// 输入框处于顺便问模式时的 Enter 与主按钮：不论主任务处于什么状态，都只发往 BTW。
     pub(super) fn send_btw_draft(&mut self) {
         let text=self.draft.text();
         if text.trim().is_empty() { self.info=crate::language::tr("先写下要问的内容","Write a question first").into(); self.draft.focus(false); return }
@@ -468,7 +468,7 @@ impl App {
         if self.speaking() { return Vec::new() }
         let small=self.fonts.metrics.small;
         let width=|s:&str|(mono_width(s,small)*0.86+16.).round();
-        let mut right=w-12.;
+        let mut right=w-16.;
         match self.request_target() {
             Some(0) if relay && !c.busy=>right=w-104.-6.,
             Some(_)=>return Vec::new(),
@@ -487,10 +487,10 @@ impl App {
             let wide=w>=900.;
             let mut items=vec![(Ctl::Confirm,tr("确认中断并改发","Interrupt & resend").into())];
             // 「改为稍后」只在确有下次接收机会时出现。
-            // 按钮上写明稍后具体交给谁（后续执行人或发起人），不再含糊写「下一阶段」。
+            // 按钮上写明稍后具体交给谁，不再含糊写「下一阶段」。
             if let Some(l)=&p.later {
                 let defer=if l.plain { tr("改为排队","Queue").to_string() }
-                    else if wide { format!("{}（{}）",tr("改为稍后","Send later"),l.describe()) }
+                    else if wide { format!("{} · {}",tr("改为稍后","Send later"),l.describe()) }
                     else { format!("{}{}",tr("稍后给","Later→"),l.target.short()) };
                 items.push((Ctl::Defer,defer));
             }
@@ -511,12 +511,12 @@ impl App {
         if target {
             let t=self.target();
             let stale=self.target_choice().is_err() && c.compose.target.is_some();
-            let label=if compact { format!("→ {}{}",t.label(),if stale { "?" } else { "" }) } else { format!("{} {}{} ⇄",tr("发给","To"),t.label(),if stale { tr("（需重选）"," (pick again)") } else { "" }) };
+            let label=if compact { format!("→ {}{}",t.label(),if stale { "?" } else { "" }) } else { format!("{} {}{} ⇄",tr("发给","To"),t.label(),if stale { tr(" · 需重选"," · pick again") } else { "" }) };
             items.push((Ctl::Target,label));
         }
         let start=right;
         push(items.clone(),&mut right,&mut out);
-        // 极窄时把三种方式收成一个轮换按钮，接收对象仍保留（不再拿掉对象入口）。
+        // 极窄时把三种方式收成一个轮换按钮，接收对象仍保留。
         if right<40. {
             out.clear();
             right=start;
@@ -529,7 +529,7 @@ impl App {
         out
     }
 
-    /// 内联影响说明按可用宽度完整换行（中英文都按字符折行，不截断）。measure 返回一段文字的显示宽度。
+    /// 内联影响说明按可用宽度完整换行。measure 返回一段文字的显示宽度。
     pub(super) fn wrap_notice(text:&str,room:f32,measure:impl Fn(&str)->f32)->Vec<String> {
         let mut lines=Vec::new();
         let mut line=String::new();
@@ -548,7 +548,7 @@ impl App {
         lines
     }
 
-    /// 内联影响说明（待确认中断时显示在状态条左侧）。
+    /// 内联影响说明。
     pub(super) fn interrupt_notice(&self)->Option<String> {
         use crate::language::tr;
         let p=self.chat.compose.confirm.as_ref()?;

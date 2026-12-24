@@ -59,8 +59,8 @@ fn current_tick_fits_at_every_stop_without_touching_the_scrollbar() {
 }
 
 impl Meter {
-    /// 阶段 1 规则 8：滑条上可选的档位。首条消息前，有具体档位的模型不给空的「默认」档，只能选具体档位；
-    /// 本身没有档位列表的模型保留唯一的「标准/默认」。之后各轮照旧可选空档（沿用本机会话设置）。
+    /// 滑条上可选的档位。首条消息前，有具体档位的模型不给空的「默认」档，只能选具体档位；
+    /// 本身没有档位列表的模型保留唯一的「标准/默认」。之后各轮照旧可选空档。
     pub(super) fn levels<'a>(&self,model:&'a Model)->Vec<&'a str> {
         let all=model.efforts.iter().map(String::as_str);
         if self.first && model.efforts.iter().any(|e|!e.is_empty()) { all.filter(|e|!e.is_empty()).collect() } else { all.collect() }
@@ -117,10 +117,7 @@ impl Meter {
         let full=format!("{hint} · {shown}");
         let caption=if mono_width(&full,f.metrics.small)+2.<=left-44. { &full } else { hint };
         p.line(26.,y+28.,left-44.,caption,&f.single,if selected { tone } else { PAL.muted });
-        if levels.len()<2 {
-            p.line(left,y+16.,w-left-20.,effort(levels.first().copied().unwrap_or("")),&f.single,PAL.muted);
-            return
-        }
+        if levels.len()<2 { return }
         let step=length/(levels.len()-1) as f32;
         let chosen=levels.iter().position(|s|s==value);
         let width=levels.iter().map(|e|mono_width(effort(e),f.metrics.small)).fold(0.,f32::max).ceil()+4.;
@@ -164,9 +161,7 @@ impl Meter {
         if undo_shown { button(undo,cancel,false); }
         else if !usage_tab && w>=630. && self.locked.is_none() {
             let note=if busy { crate::language::tr("本轮结束后可切换","Switch after this turn") }
-                else if self.gemini.is_some() && self.first && w>=688. { crate::language::tr("有档位的模型选具体档位，无档位的按标准/默认","Pick a level; models without levels use standard/default") }
-                else if self.gemini.is_some() && w>=688. { crate::language::tr("标准/默认沿用本机会话设置","Standard/default uses local settings") }
-                else { crate::language::tr("拖动选档 · 下轮生效","Drag to set next turn") };
+                else { crate::language::tr("下一轮生效","Applies next turn") };
             p.line(248.,HEADER+12.,refresh.start-252.,note,&f.single,PAL.muted);
         }
         if !usage_tab && let Some(reason)=self.locked {
@@ -263,8 +258,8 @@ impl App {
             return
         }
         if y>=h-FOOT {
-            let target=if (12. ..model_end(w)).contains(&x) { Tab::Models }
-                else if (w-usage_width(w)..w-12.).contains(&x) { Tab::Usage } else { Tab::Closed };
+            let target=if (16. ..model_end(w)).contains(&x) { Tab::Models }
+                else if (w-usage_width(w)..w-16.).contains(&x) { Tab::Usage } else { Tab::Closed };
             if target!=Tab::Closed && self.chat.meter.tab!=target { self.open_meter(hwnd,target,false); return }
         }
         self.chat.meter.close();
@@ -302,8 +297,8 @@ impl App {
             meter.drag(x,w);
             unsafe { SetCapture(hwnd); }
         } else if x<left-16. || levels.len()<2 {
-            // 阶段 1 规则 8：模型没有已知默认档时，首轮不替用户沿用上一个模型的档位（Gemini 无默认档不代选），留给用户在滑条上选定；
-            // 之后各轮沿用当前已选的具体档位（该模型支持时），不退回含糊的「默认」。
+            // 模型没有已知默认档时，首轮不替用户沿用上一个模型的档位，留给用户在滑条上选定；
+            // 之后各轮沿用当前已选的具体档位，不退回含糊的「默认」。
             let current=meter.effective(meter.next.as_ref().unwrap_or_else(||meter.current())).effort;
             let value=if levels.len()==1 { levels[0].clone() }
                 else if !m.default.is_empty() { m.default.clone() }

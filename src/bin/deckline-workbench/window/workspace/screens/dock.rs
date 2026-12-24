@@ -234,7 +234,7 @@ pub(super) fn forget() { save(Dock { reopen:false,..PREF.get() }); }
 
 pub(super) fn remember() { save(Dock { reopen:locked(),..PREF.get() }); }
 
-pub(super) fn toggle() {
+pub(in crate::window::workspace) fn toggle() {
     if locked() {
         detach(false);
         save(Dock { enabled:false,reopen:false,..PREF.get() });
@@ -247,7 +247,7 @@ pub(super) fn toggle() {
     sidebar::changed();
 }
 
-pub(super) fn reset() {
+pub(in crate::window::workspace) fn reset() {
     if !locked() { return }
     PREF.set(Dock::default());
     attach();

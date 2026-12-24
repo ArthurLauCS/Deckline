@@ -66,7 +66,7 @@ fn free_memory()->u64 {
     if unsafe { GlobalMemoryStatusEx(&mut m) }.is_ok() { m.ullAvailPageFile } else { u64::MAX }
 }
 
-/// 合成器的进程号，和占用内存最多的程序（同名进程合计）。
+/// 合成器的进程号，和占用内存最多的程序。
 fn processes()->(u32,(String,u64)) {
     let mut composer=0;
     let mut used=std::collections::HashMap::<String,u64>::new();

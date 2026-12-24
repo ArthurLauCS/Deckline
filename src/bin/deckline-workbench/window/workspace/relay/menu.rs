@@ -63,7 +63,7 @@ impl Job {
 }
 
 impl Job {
-    /// 详情抽屉里的过程记录：英文界面翻译工作台自己写的记录，认不出的保持原样（模型原文从不进这里）。
+    /// 详情抽屉里的过程记录：英文界面翻译工作台自己写的记录，认不出的保持原样。
     pub(super) fn display_log(&self,line:&str)->String {
         if !crate::language::is_en() { return line.into() }
         if let Some(text)=self.menu_event(line).or_else(||self.direct_event(line)) { return text }
@@ -108,8 +108,8 @@ fn english_route(route:&str)->String {
     route.into()
 }
 
-/// 重启后只剩文字的过程记录：英文界面下只翻译能逐字认定为工作台自产的固定原因（含 Git 暂停），
-/// 其余（模型回复、任务原文、守卫原始决定）原样显示。
+/// 重启后只剩文字的过程记录：英文界面下只翻译能逐字认定为工作台自产的固定原因，
+/// 其余原样显示。
 pub(super) fn restored_log(line:&str)->String {
     if !crate::language::is_en() { return line.into() }
     english_reason(line).map_or_else(||line.into(),Into::into)
@@ -327,7 +327,7 @@ pub(super) fn follow(start:Start,prior:&Shared,peer:Address)->Check<Shared> {
         arm(from.pane)?;
         if clean || reason.is_some() || peer.access().capped(limit)!=peer.access() {
             let previous=if clean {None} else {c.last_reply.clone()};
-            // 换页接替原答复者：沿用原页权限与模型档位（#2）。
+            // 换页接替原答复者：沿用原页权限与模型档位。
             let mut heir=heir(&mut a,peer)?;
             heir.access=heir.access.capped(limit);
             let next=succeed(&mut a,heir)?;
@@ -377,7 +377,7 @@ pub(super) fn follow(start:Start,prior:&Shared,peer:Address)->Check<Shared> {
         }
     };
     job.borrow_mut().sent(turn);
-    // 阶段 1 规则 5：发起会话这次不自己发消息，等原答复者确认受理追问才移出归档；对方拒收时仍留在已归档里。
+    // 发起会话这次不自己发消息，等原答复者确认受理追问才移出归档；对方拒收时仍留在已归档里。
     hold_archive(&job,from,peer.key);
     let mut a=d.apps[side].borrow_mut();
     a.chat.relay.bind(&job,"追问");
@@ -421,10 +421,10 @@ fn third_choices(start:&Start,second:Address)->Check<Vec<Row>> {
                 let mut row=Row::label(format!("{} {} · {title}",third.seat(),start.member_label(third)));
                 row.children.push(Row::label(format!("1 · {chosen}")));
                 row.children.push(Row::label(format!("2 · {}",row.title)));
-                row.children.push(Row::label(format!("{} {} {}",start.source.seat(),start.source.mode_label(),crate::language::tr("发起并接收结果","starts and receives the results"))));
-                row.children.push(Row::action(crate::language::tr("依次处理 · 先 1 再 2","In turn · 1 then 2"),from,Command::Chain(start.clone(),second,third)));
-                row.children.push(Row::action(crate::language::tr("同时请两位回答 · 收齐后回传","Ask both at once · return when both reply"),from,Command::Parallel(start.clone(),second,third)));
-                row.children.push(Row::label(crate::language::tr("共享提示词和技能，避免同时改同一文件","Shares prompt and skills. Avoid editing the same file at once.")));
+                row.children.push(Row::label(format!("{} {} {}",start.source.seat(),start.source.mode_label(),crate::language::tr("发起，收结果","starts and receives"))));
+                row.children.push(Row::action(crate::language::tr("依次处理 · 1 → 2","In turn · 1 → 2"),from,Command::Chain(start.clone(),second,third)));
+                row.children.push(Row::action(crate::language::tr("同时回答 · 收齐后回传","Both at once · return when both reply"),from,Command::Parallel(start.clone(),second,third)));
+                row.children.push(Row::label(crate::language::tr("避免同时改同一个文件","Avoid editing the same file at once")));
                 rows.push(row);
             }
         }).ok_or(crate::language::tr("窗口正在切换，请重新选择","Window is switching. Choose again."))?;
@@ -442,12 +442,12 @@ fn presets(a:&App,start:&Start)->Vec<Row> {
         // 两边是同一家 AI 时，用「主对话」分清谁是谁。
         let main=crate::language::tr("主对话","This chat");
         let route=if owner==name {
-            if crate::language::is_en() { format!("Start · {main} plans → {name} works → {main} sums up") } else { format!("开始 · {main}分析 → {name} 执行 → {main}汇总") }
-        } else if crate::language::is_en() { format!("Start · {owner} plans → {name} works → {owner} sums up") } else { format!("开始 · {owner} 分析 → {name} 执行 → {owner} 汇总") };
+            if crate::language::is_en() { format!("{main} plans → {name} works → {main} sums up") } else { format!("{main}分析 → {name} 执行 → {main}汇总") }
+        } else if crate::language::is_en() { format!("{owner} plans → {name} works → {owner} sums up") } else { format!("{owner} 分析 → {name} 执行 → {owner} 汇总") };
         row.children.push(Row::action(route,from,Command::Begin(start.clone(),worker,false)));
         if owner!="Claude" && name=="Codex" {
-            let label=if owner=="Codex" { crate::language::tr("开始 · 主对话发起 → Codex 执行 → Claude 复核","Start · This chat starts → Codex works → Claude reviews").into() }
-            else if crate::language::is_en() { format!("Start · {owner} starts → Codex works → Claude reviews") } else { format!("开始 · {owner} 发起 → Codex 执行 → Claude 复核") };
+            let label=if owner=="Codex" { crate::language::tr("主对话发起 → Codex 执行 → Claude 复核","This chat starts → Codex works → Claude reviews").into() }
+            else if crate::language::is_en() { format!("{owner} starts → Codex works → Claude reviews") } else { format!("{owner} 发起 → Codex 执行 → Claude 复核") };
             row.children.push(Row::action(label,from,Command::Begin(start.clone(),worker,true)));
         }
         rows.push(row);
@@ -617,7 +617,7 @@ pub(in crate::window) fn open(from:HWND) {
     } else if unread {
         rows.push(Row::label(crate::language::tr("请先查看新回复","Read the new reply first")));
     } else if blocked {
-        rows.push(Row::label(crate::language::tr("仅文字和技能 · 64 KB 内","Text and skills only · up to 64 KB")));
+        rows.push(Row::label(crate::language::tr("文字和技能，64 KB 内","Text and skills, up to 64 KB")));
     } else if lines.is_empty() && recover.is_none() {
         rows.push(Row::label(crate::language::tr("请先输入任务","Type a task first")));
     }
@@ -675,7 +675,7 @@ pub(in crate::window) fn open(from:HWND) {
             rows.push(Row::label(text));
         }
     }
-    let mut draft=Row::label(crate::language::tr("复制到草稿，不发送","Copy to draft without sending"));
+    let mut draft=Row::label(crate::language::tr("复制到草稿","Copy to draft"));
     draft.children.push(Row::action(crate::language::tr("复制到另一栏","Copy to other pane"),from,Command::Draft(source,false)));
     draft.children.push(Row::action(crate::language::tr("选择会话和要求…","Choose chat and instructions…"),from,Command::Draft(source,true)));
     rows.insert(0,draft);
@@ -780,7 +780,7 @@ impl Action {
     }
 }
 
-/// 阶段 1 规则 8（#2）：需另开一页接替用户选定的已有成员时（独立评审、追问换页），记下原页的 AI、权限和下一条将实发的模型与档位。
+/// 需另开一页接替用户选定的已有成员时，记下原页的 AI、权限和下一条将实发的模型与档位。
 pub(super) struct Heir { agent:&'static str, pub(super) access:Permission, settings:crate::codex::usage::Settings, models:Vec<crate::codex::usage::Model>, strict:bool }
 
 pub(super) fn heir(a:&mut App,addr:Address)->Check<Heir> {
@@ -863,19 +863,19 @@ pub(super) fn launch(start:Start,worker:Worker,review:bool,file:Option<PathBuf>,
     let source=start.source;
     let job=reserve(start,worker,review,file,direct)?;
     if let Err(e)=dispatch(&job) { failed(&job,e); return Err(e) }
-    // 阶段 1 规则 5：协作受理后才解除归档。发起会话自己发第一条的，等它的后台确认受理；
-    // 自己不发的（单文件协作换出的新发起页），等实际发第一步的会话确认受理。拒收、失败都仍留在已归档里。
+    // 协作受理后才解除归档。发起会话自己发第一条的，等它的后台确认受理；
+    // 自己不发的，等实际发第一步的会话确认受理。拒收、失败都仍留在已归档里。
     unarchive_source(&job,source);
     Ok(job)
 }
 
-/// 阶段 1 规则 8：从协作菜单发起时，由用户主动发出第一条消息的主会话（发起会话本身，或直接交给的已打开会话）
+/// 从协作菜单发起时，由用户主动发出第一条消息的主会话
 /// 与普通发送走同一道首发确认：读不到准确的模型或推理档位时不发起，打开该会话的模型面板请用户选定，输入框原样保留。
-/// 协作自动新建的成员会话不在此拦截（见 send_step）。
+/// 协作自动新建的成员会话不在此拦截。
 fn first_gate(start:&Start,worker:&Worker)->Check<()> {
     let check=|addr:Address|with_app(addr.pane,|a|{
         let n=addr.locate(a)?;
-        // 协作自动新建的专用成员页不在这里拦（见 send_step）；用户自己打开、直接指派的页不论是否在前台都核对。
+        // 协作自动新建的专用成员页不在这里拦；用户自己打开、直接指派的页不论是否在前台都核对。
         if a.slot(n).relay.background() { return None }
         let reason=a.slot_first_gate(n)?;
         if n==a.sessions.active {
@@ -889,7 +889,7 @@ fn first_gate(start:&Start,worker:&Worker)->Check<()> {
         Some(crate::language::tr("指定的已打开会话尚未确认首轮模型与推理档位：请先切到该会话在底栏选定，再重新发起，未发送",
             "The chosen chat hasn't confirmed its first-turn model and effort. Switch to it, pick them below, then start again. Not sent."))
     }).flatten();
-    // 发起会话自己先发第一条（分析或把问题交给对方前的首发），任何协作方式都核对；用户指派的已有成员（直接协作或分工预设里选的）同样核对。
+    // 发起会话自己先发第一条，任何协作方式都核对；用户指派的已有成员同样核对。
     let mut targets=vec![start.source];
     match worker {
         Worker::Existing(addr)=>targets.push(*addr),
@@ -899,7 +899,7 @@ fn first_gate(start:&Start,worker:&Worker)->Check<()> {
     match targets.into_iter().find_map(check) { Some(reason)=>Err(reason), None=>Ok(()) }
 }
 
-/// 阶段 1 规则 5：从「已归档」打开的会话发起协作，等同发送新消息，自动回到活跃列表。
+/// 从「已归档」打开的会话发起协作，等同发送新消息，自动回到活跃列表。
 fn unarchive_source(job:&Shared,source:Address) {
     let busy=with_app(source.pane,|a|source.locate(a).map(|n|{
         let c=a.slot_mut(n);
@@ -955,7 +955,7 @@ pub(super) fn reserve(start:Start,worker:Worker,review:bool,file:Option<PathBuf>
         }
     };
     let clean=crate::dispatch::independent(start.expanded.as_ref().map_or(&*start.draft,|p|&p.0));
-    // 独立评审换成没有上下文的新页时，新页沿用所选成员的权限与模型档位（#2），不放宽为完整权限。
+    // 独立评审换成没有上下文的新页时，新页沿用所选成员的权限与模型档位，不放宽为完整权限。
     let check=|a:&App,addr:Address|->Check<()> {
         let n=addr.locate(a).ok_or(crate::language::tr("指定会话已切换或关闭，未发送","The selected chat changed or closed. Not sent."))?;
         let c=a.slot(n);
@@ -1009,7 +1009,7 @@ pub(super) fn reserve(start:Start,worker:Worker,review:bool,file:Option<PathBuf>
     let new_source=if dev.is_some() && src.chat.access!=Permission::Read {
         if src.details.is_some() { return Err("请等待发起栏加载完成") }
         let mut c=prepare(&mut src,start.source.agent,Permission::Read)?;
-        // 阶段 1 规则 8：真正发出第一条消息的是这张新的只读发起页。把原页底栏显示、已确认的模型与档位原样带过去，
+        // 真正发出第一条消息的是这张新的只读发起页。把原页底栏显示、已确认的模型与档位原样带过去，
         // 再按这张新页重新核对；仍确认不了就不发起，绝不以待选值或空配置提交。
         c.meter.next=Some(src.send_settings());
         if c.meter.models.is_empty() { c.meter.models=src.chat.meter.models.clone(); }
@@ -1058,7 +1058,7 @@ pub(super) fn reserve(start:Start,worker:Worker,review:bool,file:Option<PathBuf>
 
 #[test]
 fn relay_menu_rows_are_translated_for_the_english_interface() {
-    // 协作菜单里直接写成中文字面量的行（未经 tr 或英文分支）会在英文界面漏翻。
+    // 协作菜单里直接写成中文字面量的行会在英文界面漏翻。
     let cjk=|s:&str|s.chars().any(|c|('\u{4e00}'..='\u{9fff}').contains(&c));
     for (n,line) in include_str!("menu.rs").lines().enumerate() {
         if line.trim_start().starts_with("//") || line.contains("include_str!") { continue }

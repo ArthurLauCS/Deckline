@@ -258,7 +258,7 @@ fn weekday_word(day:i32)->&'static str {
 
 fn legend_labels()->[&'static str;2] { [crate::language::tr("少","Less"),crate::language::tr("多","More")] }
 
-/// 一、三、五（周一为第 0 行）。
+/// 一、三、五。
 fn weekday_marks()->[(usize,&'static str);3] {
     use crate::language::tr;
     [(0,tr("一","Mon")),(2,tr("三","Wed")),(4,tr("五","Fri"))]

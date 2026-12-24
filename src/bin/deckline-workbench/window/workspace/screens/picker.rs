@@ -15,55 +15,57 @@ thread_local! { static MENU:RefCell<Option<Picker>>=const {RefCell::new(None)}; 
 
 const ROWS:usize=4;
 
-/// 名称和一句说明。第一项是默认布局。
-fn options()->[(&'static str,&'static str);ROWS] {
+/// 第一项是默认布局。
+pub(in crate::window::workspace) fn options()->[&'static str;ROWS] {
     use crate::language::tr;
-    [
-        (tr("一栏会话","One column"),tr("左边项目，中间会话，右边改动","Projects, chat, changes")),
-        (tr("两栏会话并排","Two columns"),tr("同一个项目左右各开一条会话","Two chats of one project side by side")),
-        (tr("项目放到第二块屏幕","Projects on second screen"),tr("主屏只留会话，两个窗口一起移动","The main screen keeps the chats")),
-        (tr("会话分到两个窗口","Chats in two windows"),tr("左右两栏各占一个窗口，可放两块屏幕","Each column gets its own window")),
-    ]
+    [tr("一栏会话","One column"),tr("两栏会话并排","Two columns"),tr("项目放到第二块屏幕","Projects on second screen"),tr("会话分到两个窗口","Chats in two windows")]
 }
 
 /// 现在用的是哪一项。
-fn active()->usize {
+pub(in crate::window::workspace) fn active()->usize {
     match mode() { Mode::Joined=>!single() as usize,Mode::Overview=>2,Mode::Chats=>3 }
 }
 
-pub(super) fn name()->&'static str { options()[active()].0 }
+pub(super) fn name()->&'static str { options()[active()] }
 
-const FIRST:f32=55.;
-/// 选项按钮高与行距随字号增长：标准 61 / 65，偏大 65 / 69。
-fn button_h()->f32 { 61.+(SIZE.get().body-15.).max(0.)*2. }
-fn row_h()->f32 { button_h()+4. }
-/// 「全屏看改动」一行的高度，偏大字号同样加高。
-fn zen_h()->f32 { 42.+(SIZE.get().body-15.).max(0.) }
-/// 副屏总览时「锁定两窗」按钮的顶边。
-fn lock_y()->f32 { side_y()+zen_h()+5. }
-/// 「全屏看改动」一行的顶边。
-fn zen_y()->f32 { FIRST+ROWS as f32*row_h() }
-/// 「团队分栏时主对话放哪边」一行的顶边，和上一行一样高。
-fn side_y()->f32 { zen_y()+zen_h() }
-/// 浮窗总高：选项、全屏改动行、主对话位置行，总览时再加锁定按钮。
-fn height()->f32 { side_y()+zen_h()+10.+if mode()==Mode::Overview { 46. } else { 0. } }
-/// 「已锁定 · 解锁」在偏大字号下也放得下。
-const LOCK:f32=128.;
-/// 副屏总览时「主屏改两栏」按钮的左边界和宽度。
-const COLUMNS:[f32;2]=[152.,160.];
-
-fn choose(row:usize) {
-    if row<ROWS {
-        dismiss();
-        if row<2 { set_single(row==0); }
-        apply([Mode::Joined,Mode::Joined,Mode::Overview,Mode::Chats][row]);
-    } else if row>ROWS {
-        dismiss();
-        columns::set_main_right(!columns::main_right());
-    } else {
-        dismiss();
-        if changes::from_layout().is_err() { sidebar::error(crate::language::tr("无法全屏打开改动","Unable to open full-window changes")); }
+/// 28×18 的小图照着实际样子画：一个窗口、窗口分两栏、两个窗口。`back` 是底色。
+pub(in crate::window::workspace) fn sketch(p:&Paint,index:usize,x:f32,y:f32,ink:u32,back:u32) {
+    let frame=|dx:f32,w:f32|{ p.fill(x+dx,y,w,18.,ink); p.fill(x+dx+1.5,y+1.5,w-3.,15.,back); };
+    let chat=|dx:f32,w:f32|p.fill(x+dx,y+4.,w,10.,ink);
+    match index {
+        0=>{ frame(0.,28.); chat(8.,12.); }
+        1=>{ frame(0.,28.); chat(5.,8.); chat(15.,8.); }
+        2=>{ frame(0.,9.); frame(11.,17.); chat(15.,9.); }
+        _=>for dx in [0.,15.] { frame(dx,13.); chat(dx+3.5,6.); }
     }
+}
+
+const FIRST:f32=50.;
+/// 选项按钮高与行距随字号增长：标准 36 / 40，偏大 40 / 44。
+fn button_h()->f32 { 36.+(SIZE.get().body-15.).max(0.)*2. }
+fn row_h()->f32 { button_h()+4. }
+/// 「全屏看改动」一行的顶边，和选项一样高。
+fn zen_y()->f32 { FIRST+ROWS as f32*row_h()+8. }
+/// 副屏总览时「锁定两窗」按钮的顶边。
+fn lock_y()->f32 { zen_y()+button_h()+8. }
+/// 浮窗总高：选项、全屏改动行，总览时再加锁定按钮。
+fn height()->f32 { zen_y()+button_h()+10.+if mode()==Mode::Overview { 44. } else { 0. } }
+/// 副屏总览时最下面两个按钮的左边界和宽度，偏大字号下也放得下。
+const LOCK:[f32;2]=[13.,160.];
+const COLUMNS:[f32;2]=[181.,166.];
+/// 标题栏右边的「还原尺寸」和关闭。
+fn tools(width:f32)->[[f32;4];2] { [[width-141.,10.,94.,30.],[width-43.,10.,30.,30.]] }
+
+/// 换成第几种布局。前两种都是一个窗口，差在一栏还是两栏。
+pub(in crate::window::workspace) fn choose(row:usize) {
+    if row<2 { set_single(row==0); }
+    apply([Mode::Joined,Mode::Joined,Mode::Overview,Mode::Chats][row]);
+}
+
+fn pick(row:usize) {
+    dismiss();
+    if row<ROWS { choose(row); }
+    else if changes::from_layout().is_err() { sidebar::error(crate::language::tr("无法全屏打开改动","Unable to open full-window changes")); }
 }
 
 pub(in crate::window::workspace) fn menu_input(msg:&MSG) -> bool {
@@ -100,7 +102,7 @@ pub(super) fn open(parent:HWND) -> Result<()> {
     };
     let rc=bounds(parent)?;
     let scale=unsafe { GetDpiForWindow(parent) } as f32/96.;
-    let w=((490.*scale) as i32).min(rc.right);
+    let w=((360.*scale) as i32).min(rc.right);
     let h=(height()*scale) as i32;
     unsafe {
         let wc=WNDCLASSW { lpfnWndProc:Some(proc_menu),hInstance:GetModuleHandleW(None)?.into(),hCursor:LoadCursorW(None,IDC_ARROW)?,
@@ -132,48 +134,35 @@ impl Picker {
         let p=Paint { gfx:&self.gfx,fonts:&self.fonts,press:None };
         let f=&self.fonts;
         p.round(1.,1.,width-2.,height()-2.,8.,PAL.popup);
-        if width>=422. { p.line(20.,12.,135.,crate::language::tr("窗口布局","Layout"),&f.single_bold,PAL.text); }
-        for (x,text) in [(width-283.,if motion::enabled() { crate::language::tr("动效已开","Motion on") } else { crate::language::tr("动效已关","Motion off") }),(width-181.,crate::language::tr("还原尺寸","Reset size"))] {
-            p.round(x,12.,94.,30.,5.,PAL.hover);
-            p.paragraph(rect(x,12.,94.,30.),text,&f.action,PAL.muted);
-        }
-        p.round(width-79.,12.,60.,30.,5.,PAL.hover);
-        p.paragraph(rect(width-79.,12.,60.,30.),crate::language::tr("关闭","Close"),&f.action,PAL.text);
-        for (index,(title,note)) in options().iter().enumerate() {
-            let y=FIRST+index as f32*row_h();
-            let active=index==self::active();
+        let [reset,close]=tools(width);
+        p.line(20.,13.,reset[0]-24.,crate::language::tr("窗口布局","Layout"),&f.single_bold,PAL.text);
+        p.round(reset[0],reset[1],reset[2],reset[3],5.,PAL.hover);
+        p.paragraph(rect(reset[0],reset[1],reset[2],reset[3]),crate::language::tr("还原尺寸","Reset size"),&f.action,PAL.muted);
+        p.paragraph(rect(close[0],close[1],close[2],close[3]),"\u{e711}",&f.icons,PAL.muted);
+        let line=|y:f32,row:usize,text:&str,on:bool|{
             let hot=self.motion.hovered().is_some_and(|area|area[1]==y);
-            let bg=self.motion.menu_color(active,hot);
-            p.round(13.,y,width-26.,button_h(),7.,bg);
-            if index==self.row { p.round(13.,y+15.,3.,button_h()-30.,2.,PAL.accent); }
-            let c=if active || hot { PAL.text } else { PAL.muted };
-            // 小图照着实际样子画：一个窗口、窗口分两栏、两个窗口。
-            let top=y+(button_h()-18.)/2.;
-            let frame=|x:f32,w:f32|{ p.fill(x,top,w,18.,c); p.fill(x+1.5,top+1.5,w-3.,15.,bg); };
-            match index {
-                0=>{ frame(32.,28.); p.fill(40.,top+4.,12.,10.,c); }
-                1=>{ frame(32.,28.); p.fill(39.,top+4.,8.,10.,c); p.fill(49.,top+4.,8.,10.,c); }
-                2=>{ frame(32.,9.); frame(43.,17.); p.fill(47.,top+4.,9.,10.,c); }
-                _=>{ for x in [32.,47.] { frame(x,13.); p.fill(x+3.5,top+4.,6.,10.,c); } }
-            }
-            let line=(f.metrics.action*1.55).ceil();
-            let y=y+(button_h()-line*2.)/2.;
-            p.line(74.,y,width-150.,title,&f.single_bold,c);
-            p.line(74.,y+line,width-92.,note,&f.single,PAL.muted);
-            if active { p.line(width-74.,y,56.,crate::language::tr("当前","Active"),&f.single,PAL.link); }
+            let bg=self.motion.menu_color(on,hot);
+            p.round(13.,y,width-26.,button_h(),5.,bg);
+            if row==self.row { p.round(13.,y+9.,3.,button_h()-18.,1.5,PAL.accent); }
+            let c=if on || hot { PAL.text } else { PAL.muted };
+            p.line(70.,y+(button_h()-23.)/2.,width-110.,text,if on { &f.single_bold } else { &f.single_body },c);
+            (c,bg)
+        };
+        for (index,title) in options().iter().enumerate() {
+            let y=FIRST+index as f32*row_h();
+            let on=index==active();
+            let (c,bg)=line(y,index,title,on);
+            sketch(&p,index,28.,y+(button_h()-18.)/2.,c,bg);
+            if on { p.line(width-38.,y+(button_h()-23.)/2.,20.,"✓",&f.single_bold,PAL.accent); }
         }
-        let y=zen_y();
-        for (row,y) in [(ROWS,y),(ROWS+1,side_y())] { if self.row==row { p.round(13.,y,width-26.,zen_h(),5.,self.motion.menu_color(true,self.motion.hovered().is_some_and(|a|a[1]==y))); } }
-        let side=if columns::main_right() { crate::language::tr("团队分栏时主对话在右边 · 点击换到左边","Team lead sits on the right · Click for left") } else { crate::language::tr("团队分栏时主对话在左边 · 点击换到右边","Team lead sits on the left · Click for right") };
-        p.line(32.,side_y()+(zen_h()-23.)/2.,width-64.,side,&f.single,PAL.muted);
-        p.fill(19.,y,width-38.,1.,PAL.line);
-        p.line(32.,y+(zen_h()-23.)/2.,width-64.,if changes::zen() { crate::language::tr("退出全屏改动","Exit full-window changes") } else { crate::language::tr("全屏看改动","Full-window changes") },&f.single_bold,PAL.text);
+        p.fill(19.,zen_y()-6.,width-38.,1.,PAL.line);
+        line(zen_y(),ROWS,if changes::zen() { crate::language::tr("退出全屏改动","Exit full-window changes") } else { crate::language::tr("全屏看改动","Full-window changes") },false);
         if mode()==Mode::Overview {
-            let locked=dock::locked();
-            p.round(16.,lock_y(),LOCK,34.,6.,if locked { PAL.surface } else { PAL.hover });
-            p.paragraph(rect(16.,lock_y(),LOCK,34.),if locked { crate::language::tr("已锁定 · 解锁","Unlock") } else { crate::language::tr("锁定两窗","Lock pair") },&f.action,PAL.muted);
-            p.round(COLUMNS[0],lock_y(),COLUMNS[1],34.,6.,PAL.hover);
-            p.paragraph(rect(COLUMNS[0],lock_y(),COLUMNS[1],34.),if single() { crate::language::tr("主屏改两栏会话","Two columns here") } else { crate::language::tr("主屏改一栏会话","One column here") },&f.action,PAL.muted);
+            for ([x,w],text) in [(LOCK,if dock::locked() { crate::language::tr("解锁两窗","Unlock pair") } else { crate::language::tr("锁定两窗","Lock pair") }),
+                (COLUMNS,if single() { crate::language::tr("主屏改两栏会话","Two columns here") } else { crate::language::tr("主屏改一栏会话","One column here") })] {
+                p.round(x,lock_y(),w,34.,5.,PAL.hover);
+                p.paragraph(rect(x,lock_y(),w,34.),text,&f.action,PAL.muted);
+            }
         }
         if let Some([x,y,w,h])=self.motion.hovered() && (y<FIRST || y==lock_y()) {
             p.veil(x,y,w,h,5.,PAL.text,0.13*self.motion.hover_ease());
@@ -207,11 +196,12 @@ fn menu_event(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
                         else if (0. ..row_h()*ROWS as f32).contains(&row) && row%row_h()<button_h() {
                             m.row=(row/row_h()) as usize;
                             Some([13.,FIRST+m.row as f32*row_h(),w-26.,button_h()])
-                        } else if (zen_y()..zen_y()+2.*zen_h()).contains(&y) {
-                            m.row=ROWS+usize::from(y>=side_y());
-                            Some([13.,if y>=side_y() { side_y() } else { zen_y() },w-26.,zen_h()])
+                        } else if (zen_y()..zen_y()+button_h()).contains(&y) {
+                            m.row=ROWS;
+                            Some([13.,zen_y(),w-26.,button_h()])
                         } else {
-                            [[w-283.,12.,94.,30.],[w-181.,12.,94.,30.],[w-79.,12.,60.,30.],[16.,lock_y(),LOCK,34.],[COLUMNS[0],lock_y(),COLUMNS[1],34.]]
+                            let [reset,close]=tools(w);
+                            [reset,close,[LOCK[0],lock_y(),LOCK[1],34.],[COLUMNS[0],lock_y(),COLUMNS[1],34.]]
                                 .into_iter().find(|&a|(a[1]!=lock_y() || mode()==Mode::Overview) && tabs::inside(a,x,y))
                         };
                     if m.motion.hover(hwnd,area) { let _=InvalidateRect(Some(hwnd),None,false); }
@@ -219,13 +209,13 @@ fn menu_event(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
             }
             WM_KEYDOWN if wp.0==27=>dismiss(),
             WM_KEYDOWN if matches!(wp.0,38|40)=>{
-                let count=ROWS+2;
+                let count=ROWS+1;
                 MENU.with_borrow_mut(|m|if let Some(m)=m { m.motion.hover(hwnd,None); m.row=(m.row+if wp.0==38 { count-1 } else { 1 })%count; });
                 let _=InvalidateRect(Some(hwnd),None,false);
             }
             WM_KEYDOWN if wp.0==13=>{
                 let choice=MENU.with_borrow(|m|m.as_ref().map(|m|m.row));
-                if let Some(row)=choice { choose(row); }
+                if let Some(row)=choice { pick(row); }
             }
             WM_LBUTTONDOWN=>{
                 let y=(lp.0>>16) as i16 as f32;
@@ -233,23 +223,13 @@ fn menu_event(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
                 let scale=GetDpiForWindow(hwnd) as f32/96.;
                 let w=bounds(hwnd).unwrap_or_default().right as f32/scale;
                 let (x,y)=(x/scale,y/scale);
-                if (12. ..42.).contains(&y) && (w-79. ..w-19.).contains(&x) { dismiss(); }
-                else if (12. ..42.).contains(&y) && (w-283. ..w-189.).contains(&x) {
-                    sidebar::toggle_motion();
-                    let _=InvalidateRect(Some(hwnd),None,false);
-                }
-                else if (12. ..42.).contains(&y) && (w-181. ..w-87.).contains(&x) {
-                    dismiss();
-                    splitter::reset();
-                    dock::reset();
-                }
-                else if mode()==Mode::Overview && (lock_y()..lock_y()+34.).contains(&y) && (16. ..16.+LOCK).contains(&x) {
-                    dismiss();
-                    dock::toggle();
-                }
+                let [reset,close]=tools(w);
+                if tabs::inside(close,x,y) { dismiss(); }
+                else if tabs::inside(reset,x,y) { dismiss(); splitter::reset(); dock::reset(); }
+                else if mode()==Mode::Overview && tabs::inside([LOCK[0],lock_y(),LOCK[1],34.],x,y) { dismiss(); dock::toggle(); }
                 else if mode()==Mode::Overview && tabs::inside([COLUMNS[0],lock_y(),COLUMNS[1],34.],x,y) { dismiss(); set_single(!single()); }
-                else if x>=13. && x<w-13. && (zen_y()..zen_y()+2.*zen_h()).contains(&y) { choose(ROWS+usize::from(y>=side_y())); }
-                else if x>=13. && x<w-13. && (FIRST..zen_y()).contains(&y) && (y-FIRST)%row_h()<button_h() { choose(((y-FIRST)/row_h()) as usize); }
+                else if tabs::inside([13.,zen_y(),w-26.,button_h()],x,y) { pick(ROWS); }
+                else if x>=13. && x<w-13. && (FIRST..FIRST+ROWS as f32*row_h()).contains(&y) && (y-FIRST)%row_h()<button_h() { pick(((y-FIRST)/row_h()) as usize); }
             }
             WM_KILLFOCUS=>{ let _=PostMessageW(Some(hwnd),WM_CLOSE,WPARAM(0),LPARAM(0)); }
             WM_CLOSE=>dismiss(),
@@ -262,13 +242,15 @@ fn menu_event(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
 #[test]
 fn layout_rows_grow_with_the_font_size_and_stay_inside_the_picker() {
     let standard=(button_h(),row_h(),height());
-    assert_eq!((standard.0,standard.1),(61.,65.));
+    assert_eq!((standard.0,standard.1),(36.,40.));
     SIZE.set(crate::style::Metrics::for_size(true));
     let large=(button_h(),row_h(),height());
     assert!(large.0>standard.0 && large.1>standard.1 && large.2>standard.2);
-    // 偏大字号下标题行高 (17×1.55 取整) 在按钮内上下留白；禅模式行与锁定按钮都在浮窗内。
+    // 偏大字号下文字行 (17×1.55 取整) 上下仍有留白；全屏改动行和锁定按钮都在浮窗内。
     let line=(SIZE.get().action*1.55).ceil();
-    assert!(button_h()-line>=30. && zen_h()>=line+16.);
-    assert!(side_y()+zen_h()<=height() && lock_y()+34.<=height()+46.);
+    assert!(button_h()-line>=8.);
+    assert!(zen_y()+button_h()<=height() && lock_y()+34.<=height()+44.);
+    let [reset,close]=tools(360.);
+    assert!(reset[0]+reset[2]<=close[0] && LOCK[0]+LOCK[1]<=COLUMNS[0] && COLUMNS[0]+COLUMNS[1]<=360.-13.);
     SIZE.set(crate::style::METRICS);
 }

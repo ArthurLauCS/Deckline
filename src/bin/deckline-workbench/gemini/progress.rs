@@ -54,8 +54,9 @@ impl Tool {
     pub(super) fn state(&self)->State {
         match self.state.as_str() {
             "completed"=>State::Passed,
-            "failed"|"error"=>State::Failed,
-            "denied"|"rejected"|"readonly"=>State::Declined,
+            // 只读规则拦下的是模型自己的尝试，不是用户拒绝。它还会接着答完，答复照常交付。
+            "failed"|"error"|"readonly"=>State::Failed,
+            "denied"|"rejected"=>State::Declined,
             "cancelled"|"canceled"=>State::Stopped,
             "running"=>State::Running,
             _=>State::Unknown,
@@ -66,8 +67,8 @@ impl Tool {
     pub(super) fn operation(&self,tree:&str)->Operation {
         let (state,label)=match self.state() {
             State::Passed=>(State::Passed,"已完成"),
+            State::Failed if self.state=="readonly"=>(State::Failed,"只读已拦截"),
             State::Failed=>(State::Failed,"失败"),
-            State::Declined if self.state=="readonly"=>(State::Declined,"只读已拦截"),
             State::Declined=>(State::Declined,"已拒绝"),
             State::Stopped=>(State::Stopped,"已取消"),
             _=>(State::Unknown,"结果待核对"),

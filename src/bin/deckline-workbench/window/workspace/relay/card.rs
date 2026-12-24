@@ -40,12 +40,12 @@ impl Job {
             || self.step.role()==i && matches!(self.state,State::Sent|State::Received))
     }
 
-    /// 有成员正在这一轮里运行（直接协作或分析复核接力），发起栏据此刷新工作提示。
+    /// 有成员正在这一轮里运行，发起栏据此刷新工作提示。
     pub(super) fn members_running(&self)->bool {
         (1..self.people.len()).any(|i|self.running(i))
     }
 
-    /// 阶段 1 规则 8：自动新建、首发时读不到准确默认档位而沿用服务端默认的成员，在协作卡片与详情里注明。
+    /// 自动新建、首发时读不到准确默认档位而沿用服务端默认的成员，在协作卡片与详情里注明。
     pub(super) fn default_note(&self,i:usize)->&'static str {
         if self.defaults.contains(&self.people[i].key) { crate::language::tr(" · 服务端默认"," · server default") } else { "" }
     }
@@ -90,12 +90,12 @@ impl Job {
         let done=self.state==State::Ended;
         let title=if done {
             if self.delivered && self.parallel.is_some() && self.handed.as_ref().is_some_and(|h|h.len()==1) {
-                tr("已汇总 1/2 份 · 可查看原文","1/2 summarized · View replies")
+                tr("已汇总 1/2 份","1/2 summarized")
             } else if self.delivered { tr("协作已完成","Team task complete") } else { tr("协作已停止","Team task stopped") }
         } else if !self.awake() { tr("已暂停后续步骤","Next steps paused") } else if self.state==State::Partial { tr("待选择回传内容","Select a reply") }
             else if self.step==Step::Report { tr("正在汇总","Summarizing") } else { tr("协作进度","Team progress") };
         let state=app.chat.display(app.slot_draft(&app.chat));
-        let status=if let Some(reason)=self.failure { reason } else if state.priority()<=2 { state.label().0 } else if done { title } else { self.git_pause.map(shown).or(self.renewal.as_deref()).unwrap_or(title) };
+        let status=if let Some(reason)=self.failure { reason } else if done { title } else if state.priority()<=2 { state.label().0 } else { self.git_pause.map(shown).or(self.renewal.as_deref()).unwrap_or(title) };
         (status,if self.failure.is_some() { PAL.neg } else if self.git_pause.is_some() || self.pending.iter().any(Option::is_some) { PAL.gold } else if done && self.delivered { PAL.pos } else { PAL.text })
     }
 
@@ -103,7 +103,7 @@ impl Job {
     fn view_key(&self,h:&mut impl std::hash::Hasher) {
         use std::hash::Hash;
         (self.id.as_str(),self.state,self.step as u8,self.awake(),self.git_pause,self.failure,self.delivered,self.ended,self.warned).hash(h);
-        // 末行可能被原地改写（已发出 → 已接收 → 已回复），行数不变也要算变化。
+        // 末行可能被原地改写，行数不变也要算变化。
         (self.log.len(),self.log.last(),self.pending,self.renewal.as_deref(),self.direct,self.ordered,self.confirming.is_some(),self.development.as_ref().map(|d|d.pending.is_some())).hash(h);
         for (seat,text) in &self.answers { (seat.len(),text.len()).hash(h); }
         for p in &self.people { (p.key,p.turn).hash(h); }
@@ -118,7 +118,7 @@ impl Job {
         }
     }
 
-    /// 抽屉内容是否需要重建：过程记录的实际文字（含末行原地改写和进行中摘要的待接收 / 处理中 / 等待响应）、
+    /// 抽屉内容是否需要重建：过程记录的实际文字、
     /// 成员状态、回复与汇总长度、语言任一变化时才重建。只在显示版本变化时计算，不逐帧拼接。
     fn signature(&self)->String {
         use std::hash::{Hash,Hasher};
@@ -233,21 +233,21 @@ impl Ticket {
     }
 }
 
-/// 底部单行协作条的布局：左侧状态区（点开进度），右侧「原文 / 进度」与两个按钮。
+/// 底部单行协作条的布局：左侧状态区，右侧「原文 / 进度」与两个按钮。
 pub(in crate::window) struct Bar { pub status:[f32;4], pub task:Option<[f32;4]>, pub progress:Option<[f32;4]>, pub pause:Option<[f32;4]>, pub cancel:Option<[f32;4]> }
 
 /// widths 依次为「原文」「进度」「暂停」「取消后续」按实测字宽加内边距。
 /// 窄栏按「进度 → 原文 → 取消后续 → 暂停」的顺序保留入口：原文和进度在任何宽度都可达，暂停另可在正文协作块里操作。
 pub(in crate::window) fn bar_layout(w:f32,top:f32,row:f32,done:bool,widths:[f32;4])->Bar {
-    let y=top+3.+(row-24.)/2.;
-    let mut free=w-24.-28.;
+    let y=top+3.+(row-26.)/2.;
+    let mut free=w-32.-28.;
     let mut keep=[false;4];
     for i in [1,0,3,2] {
         if i==2 && done { continue }
-        if widths[i]+6.<=free { keep[i]=true; free-=widths[i]+6.; }
+        if widths[i]+4.<=free { keep[i]=true; free-=widths[i]+4.; }
     }
-    let mut right=w-12.;
-    let mut place=|i:usize|keep[i].then(||{ let r=[right-widths[i],y,widths[i],24.]; right-=widths[i]+6.; r });
+    let mut right=w-16.;
+    let mut place=|i:usize|keep[i].then(||{ let r=[right-widths[i],y,widths[i],26.]; right-=widths[i]+4.; r });
     let (cancel,pause,progress,task)=(place(3),place(2),place(1),place(0));
     Bar { status:[12.,top+3.,(right-12.).max(24.),row-2.],task,progress,pause,cancel }
 }
@@ -325,12 +325,12 @@ impl App {
         let middle=|fmt:&windows::Win32::Graphics::DirectWrite::IDWriteTextFormat|y+3.+(row-(unsafe { fmt.GetFontSize() }*1.55).ceil().max(23.))/2.;
         let (status,tone)=j.headline(self);
         let running=(1..j.people.len()).find(|&i|j.running(i)).map(|i|j.member(i,done).tone);
-        p.round(17.,y+3.+row/2.-4.,6.,6.,3.,running.unwrap_or(if tone==PAL.text { PAL.muted } else { tone }));
+        p.round(16.,y+3.+row/2.-3.,6.,6.,3.,running.unwrap_or(if tone==PAL.text { PAL.muted } else { tone }));
         let space=bar.status[0]+bar.status[2]-32.;
         if space>=24. {
             let status_width=text_width(p.fonts,&p.fonts.single_bold,status).min(space*0.55);
             p.line(32.,middle(&p.fonts.single_bold),status_width,status,&p.fonts.single_bold,tone);
-            let members=(1..j.people.len()).map(|i|format!("{} #{} {}{}",j.people[i].agent,j.people[i].number,j.member(i,done).short,j.default_note(i))).collect::<Vec<_>>().join("  ");
+            let members=(1..j.people.len()).map(|i|format!("{} #{} {}",j.people[i].agent,j.people[i].number,j.member(i,done).short)).collect::<Vec<_>>().join("  ");
             if space-status_width-10.>=24. { p.line(32.+status_width+10.,middle(&p.fonts.single),space-status_width-10.,&members,&p.fonts.single,PAL.muted); }
         }
         let open=self.drawer.as_ref().filter(|d|d.owner==self.chat.key).map(|d|d.section);
@@ -439,7 +439,7 @@ impl App {
         }
     }
 
-    /// 当前会话有正在显示的协作条（抽屉可继续打开）。
+    /// 当前会话有正在显示的协作条。
     pub(in crate::window) fn relay_card_open(&self)->bool { self.card().is_some() }
 
     /// 协作详情抽屉的签名，内容不变时不必重建。
@@ -447,7 +447,7 @@ impl App {
         Some(self.card()?.borrow().signature())
     }
 
-    /// 协作详情：路线与记录、成员进度（可点去处理或打开会话）、任务原文、各步原始回复和汇总。
+    /// 协作详情：路线与记录、成员进度、任务原文、各步原始回复和汇总。
     pub(in crate::window) fn relay_details(&self)->Option<crate::window::drawer::Content> {
         use crate::language::tr;
         let job=self.card()?;

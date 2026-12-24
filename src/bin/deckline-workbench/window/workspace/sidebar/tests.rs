@@ -417,7 +417,7 @@ fn chat_search_keeps_room_and_buttons_fit_both_languages_and_sizes() {
         }
         for text in ["确定","OK"] { assert!(span(text,m.action)+1.>=measured(&fonts,&fonts.action,text),"{text}"); }
         let width=|a:&str,b:&str|(span(a,m.small).max(span(b,m.small))+18.).ceil();
-        // #15：窄栏仍保留一键切换范围的按钮（短标签），归档收进「⋯」菜单。
+        // 窄栏仍保留一键切换范围的按钮，归档收进「⋯」菜单。
         for (lead,full,short) in [(library::SEARCH_LEAD,[(ChatButton::Scope,width("当前工作树","本项目全部").max(width("全部项目","全部项目"))),(ChatButton::Archive,width("返回列表","已归档"))],width("当前","项目").max(width("全部","全部"))),
             (library::SEARCH_LEAD,[(ChatButton::Scope,width("This worktree","All worktrees").max(width("All projects","All projects"))),(ChatButton::Archive,width("Back","Archived"))],width("Tree","Repo").max(width("All","All")))] {
             for pane in [278.,312.,420.,640.] {

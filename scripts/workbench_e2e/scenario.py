@@ -27,7 +27,7 @@ ui=release/'deckline-workbench.exe'
 host=release/'deckline-host.exe'
 os.environ['LAB_HOST']=str(host)
 adjusting=case.startswith(('restrict','withdraw'))
-agents=not adjusting and case not in ('native','late','quota','restart','restarthalf','delay','rapid','tour','tourcli','toursmall','split','image','stress','scroll','ask','queue','swap','layout','quit','wrong','crash','taskbar','skills')
+agents=not adjusting and case not in ('native','late','quota','restart','restarthalf','delay','rapid','tour','tourcli','toursmall','split','image','stress','scroll','ask','queue','swap','layout','quit','wrong','crash','reboot','taskbar','skills')
 # 只给开发时看效果用。skills 改用本机真实的技能目录和客户端，全部只读，不发消息；teamcli 让真的三家协作一次，会用掉一点额度。
 real=case in ('skills','teamcli') and os.environ.get('LAB_REAL')=='1'
 home,paths=os.environ['USERPROFILE'],os.environ['PATH']
@@ -850,6 +850,93 @@ def relay():
         time.sleep(1.6)
         stop(p,h)
         assert calls().count('REPORT')==1 and calls().count('claude WORK')==1
+def reboot():
+    """断电和关机后重开，再误开旧版、换回新版，会话都要在。
+
+    LAB_OLD 指向旧版的编译目录时用真的旧版，否则照旧版的做法改文件：读不懂的存档挪成 desk.damaged，另起一份空白的。
+    """
+    def titles():return [v['title'] for d in snapshot()['desks'] for pane in d['panes'] for v in pane if v and v.get('title')]
+    def drafts():return [v['draft']['text'] for d in snapshot()['desks'] for pane in d['panes'] for v in pane if v and v['draft']['text']]
+    def typing(h,s):
+        # 逐字敲入。直接换掉输入框文字时，工作台收不到内容变化的通知。
+        u.SendMessageW(h,0xB1,0,-1)
+        for ch in s:u.SendMessageW(h,0x102,ord(ch),0)
+    def poweroff():
+        for q in procs:
+            if q.poll() is None:
+                q.terminate()
+                q.wait(3)
+    livehost()
+    p,h,d=start()
+    initial_config()
+    submit(d,'断电前聊的会话')
+    wait(lambda:'codex RUNNING' in calls())
+    touch('codex')
+    wait(desk.exists,14)
+    wait(lambda:'断电前聊的会话' in titles(),14)
+    time.sleep(2)
+    before=snapshot()
+    poweroff()
+
+    # 正常关机：系统先问能不能关，再通知结束。前一刻刚打的字也要存下来。
+    livehost()
+    p,h,d=start()
+    typing(d,'关机前一刻写的草稿')
+    assert u.SendMessageW(h,0x11,0,0)==1
+    u.PostMessageW(h,0x16,1,0)
+    assert p.wait(5)==0
+    assert '关机前一刻写的草稿' in drafts()
+    poweroff()
+
+    livehost()
+    p,h,d=start()
+    assert text(d)=='关机前一刻写的草稿'
+    time.sleep(1)
+    grab(h,'after-power-off')
+    typing(d,'断电后写的草稿')
+    wait(lambda:'断电后写的草稿' in drafts(),14)
+    assert '断电前聊的会话' in titles()
+    known=lambda:[v['id'] for pane in rows() for v in pane if v and v['id']]
+    ids=known()
+    assert ids and ids==[v['id'] for pane in before['desks'][0]['panes'] for v in pane if v and v['id']]
+    poweroff()
+
+    aside=desk.with_suffix('.damaged')
+    old=os.environ.get('LAB_OLD')
+    if old:
+        old=pathlib.Path(old)
+        procs.append(Process(old/host.name))
+        time.sleep(.3)
+        p,h,d=start(old/ui.name)
+        typing(d,'误开旧版时写的草稿')
+        time.sleep(.5)
+        grab(h,'old-build')
+        # 旧版关闭时会报错退出，只看它写下的文件。
+        u.SendMessageW(h,16,1,0)
+        p.wait(12)
+        poweroff()
+        assert aside.exists() and '误开旧版时写的草稿' in drafts()
+    else:
+        home=snapshot()['desks'][0]['dir']
+        desk.rename(aside)
+        seed({'format':2,'selected':home,'desks':[{'dir':home,'panes':[[{'number':1,'current':True,'draft':{'text':'误开旧版时写的草稿','files':[]}}],[]]}]})
+    assert '断电前聊的会话' not in titles()
+
+    livehost()
+    p,h,d=start()
+    wait(desk.with_suffix('.rejoined').exists,14)
+    grab(h,'rejoined')
+    assert not aside.exists()
+    assert known()==ids,(known(),ids)
+    assert titles().count('断电前聊的会话')==1
+    assert {'断电后写的草稿','误开旧版时写的草稿'}<=set(drafts()),drafts()
+    numbers=[v['number'] for pane in rows() for v in pane if v]
+    assert len(set(numbers))==len(numbers),numbers
+    stop(p,h)
+    p,h,d=start()
+    time.sleep(1)
+    assert known()==ids and len(list(wb.glob('*.rejoined')))==1
+    stop(p,h)
 def late_host():
     # 主窗口已经画过首屏时再接入后台。配置就绪后必须能直接发送，不能要求手动刷新。
     isolated=root/ui.name
@@ -1034,11 +1121,17 @@ def field(p,parent):
         if n.lower()=='edit':found.append((client(hw)[1],hw))
     return max(found)[1] if found else None
 def titlebar(p,h,name):
-    """标题栏右侧的按钮：布局、改动、技能、侧边栏。点在按钮中间。"""
+    """标题栏右侧的按钮：设置、布局、改动、侧边栏。点在按钮中间。"""
     bar=child(p,h,'DecklineTitle')
-    wide,skill=(88,56) if os.environ.get('LAB_LANGUAGE')=='en' else (70,50)
-    x=client(bar)[0]-138-52-dict(layout=17,changes=34+wide//2,skills=34+wide+skill//2,sidebar=34+wide+skill+17)[name]
+    wide=88 if os.environ.get('LAB_LANGUAGE')=='en' else 70
+    x=client(bar)[0]-138-52-dict(settings=17,layout=51,changes=68+wide//2,sidebar=68+wide+17)[name]
     click(bar,x,17)
+TABS=('look','layout','general','roles','skills','context','about')
+def settings_tab(m,at,to):
+    """设置页里按 Tab 键换标签，返回换到的那个。"""
+    for _ in range((TABS.index(to)-TABS.index(at))%len(TABS)):u.PostMessageW(m,0x100,9,1);time.sleep(.12)
+    time.sleep(.4)
+    return to
 def columns(p,h):
     """现在看得见的会话栏，从左到右。"""
     found=[]
@@ -1105,6 +1198,15 @@ def split():
         check(name+' 整条都点得到',all(u.ChildWindowFromPointEx(h,w.POINT(top.x+dx,top.y+y),1)==bar for dx in (-4,0,3) for y in range(20,r.bottom-r.top-20,60)))
     pull('聊天和聊天之间能拖')
     left,right=columns(p,h)
+    # 点哪一栏，哪一栏的发送按钮就是强调色，另一栏退成普通按钮
+    def lit(name):
+        im=grab(h,name);out=[]
+        for pane in columns(p,h):
+            wide,tall=client(pane);at=w.POINT(wide-36,tall-94);u.ClientToScreen(pane,c.byref(at));u.ScreenToClient(h,c.byref(at))
+            rgb=im.getpixel((at.x,at.y));out.append(max(rgb)-min(rgb)>80)
+        return out
+    for pane,want in ((left,[True,False]),(right,[False,True]),(left,[True,False])):
+        click(pane,200,300);time.sleep(.3);now=lit('send-'+('left' if want[0] else 'right'));check(f'只有正在用的一栏发送按钮是强调色 {now}',now==want)
     click(right,*narrow(right)['cli']);wait(lambda:calls().count('CLI-READY')==1,10);time.sleep(.6);grab(h,'04-chat-cli')
     pull('聊天和 CLI 之间能拖')
     click(left,*narrow(left,24)['cli']);wait(lambda:calls().count('CLI-READY')==2,10);time.sleep(.6);grab(h,'05-cli-cli')
@@ -1141,7 +1243,7 @@ def library():
     write('.codex/AGENTS.md','# 规则\n用简体中文回答。\n')
     write('work/.agents/skills/build/SKILL.md',skill('build','这个项目怎么编译'))
 def skills():
-    """技能页：打开、筛选、搜索、看详情和更新记录、分工、上下文，宽窗窄窗各看一遍。"""
+    """设置页：每个标签都看一遍，技能能筛选、搜索、看详情和更新记录，宽窗窄窗各看一遍。"""
     sample()
     if real:os.chdir(os.environ.get('LAB_DIR',here.parents[1]))
     else:library()
@@ -1151,17 +1253,20 @@ def skills():
     page=lambda:child(p,h,'DecklineSkillCenter')
     pane=u.GetParent(d)
     u.SetWindowPos(h,0,0,0,1500,940,0x16);time.sleep(.6)
-    titlebar(p,h,'skills');m=wait(page);time.sleep(18 if real else 1.6)
-    check('会话让位给技能页',not u.IsWindowVisible(pane));grab(h,'01-skills')
-    tab=lambda n:click(m,(30,82,150)[n],23)
+    titlebar(p,h,'settings');m=wait(page);time.sleep(18 if real else 1.6)
+    check('会话让位给设置页',not u.IsWindowVisible(pane))
+    at=['look']
+    def tab(name):at[0]=settings_tab(m,at[0],name)
+    for name in ('look','layout','general','about'):tab(name);grab(h,'00-'+name)
+    tab('skills');grab(h,'01-skills')
     def size(wide,name):u.SetWindowPos(h,0,0,0,wide,820,0x16);time.sleep(.5);grab(h,name)
     if real:
-        for n,name in ((1,'02-roles'),(2,'03-context')):tab(n);time.sleep(.4);grab(h,name)
-        tab(0)
+        for t,name in (('roles','02-roles'),('context','03-context')):tab(t);grab(h,name)
+        tab('skills')
         for wide in (1180,900,600):size(wide,'04-skills-%d'%wide)
         for wide in (900,600):
             u.SetWindowPos(h,0,0,0,wide,820,0x16)
-            for n,name in ((1,'roles'),(2,'context')):tab(n);time.sleep(.4);grab(h,'05-%s-%d'%(name,wide))
+            for t in ('roles','context'):tab(t);grab(h,'05-%s-%d'%(t,wide))
         stop(p,h);return
     asked=calls()
     check('三家都问过',all(s in asked for s in ('CONTROL get_context_usage','skills/list','session/new')))
@@ -1176,29 +1281,30 @@ def skills():
         if panel():break
     time.sleep(.8);check('点更新记录打开那一次的改动',panel() and page());grab(h,'03-diff')
     if panel():difftool(panel(),'close')
-    check('关掉改动后还在技能页',page() and not panel())
+    check('关掉改动后还在设置页',page() and not panel())
     # 上下键能换技能
     u.PostMessageW(m,0x100,40,1);time.sleep(.4);grab(h,'04-next')
-    for n,name in ((1,'05-roles'),(2,'06-context')):tab(n);time.sleep(.5);grab(h,name)
-    tab(1);time.sleep(.3)
+    for t,name in (('roles','05-roles'),('context','06-context')):tab(t);grab(h,name)
+    tab('roles')
     settext(next(hw for hw,n in windows(p.pid,m) if n.lower()=='edit' and u.IsWindowVisible(hw)),'只改 src 目录')
-    tab(0);time.sleep(.4)
+    tab('skills')
     saved=json.loads((root/'Deckline/Workbench/Team/分工.json').read_text(encoding='utf8'))
     check('补充要求存下来了',saved['codex']['note']=='只改 src 目录')
     settext(box,'');time.sleep(.3)
     for wide in (1100,820,560):size(wide,'07-skills-%d'%wide)
-    tab(1);size(560,'08-roles-560');tab(2);size(560,'09-context-560')
+    for t in TABS:
+        if t!='skills':tab(t);size(560,'08-%s-560'%t)
     # 按 Esc 回到会话，输入框照常能用
     u.PostMessageW(m,0x100,27,1);time.sleep(.6)
     check('退出后会话回来了',not page() and u.IsWindowVisible(pane));grab(h,'10-back')
-    titlebar(p,h,'skills');wait(page);click(child(p,h,'DecklineTitle'),client(child(p,h,'DecklineTitle'))[0]-138-52-34-70-25,17)
+    titlebar(p,h,'settings');wait(page);titlebar(p,h,'settings');time.sleep(.4)
     check('再点一次按钮也能收起',not page())
     stop(p,h)
     assert not wrong,wrong
 def narrow(a,back=0):
     """并排两栏时按钮在第二行。最左一栏有返回箭头时「聊天 | CLI」右移 24。"""
     width,_=client(a)
-    return dict(chat=(39+back,54),cli=(85+back,54),solo=(139+back,54),team=(185+back,54),swap=(16+92+8+92+8+14,54),fold=(16+92+8+41,54),search=(width-54,54),more=(width-22,54))
+    return dict(chat=(39+back,54),cli=(85+back,54),solo=(139+back,54),team=(185+back,54),swap=(16+92+8+92+8+14,54),fold=(16+92+8+14,54),search=(width-54,54),more=(width-22,54))
 def teamwork():
     """团队会话：选好分工就分栏，队友开工出现、做完留到下一轮，主对话能换边、能收起。"""
     bg=livehost()
@@ -1266,6 +1372,9 @@ def leadcli():
     wait(lambda:'agy WORK' in calls() and 'codex WORK' in calls());time.sleep(.8);grab(h,'02-working')
     check('任务书原样送到，引号和换行都在',calls().count('LAB-WORK 查清 "引号" 和 换行')==2)
     check('CLI 里看得到队友的进度','CLI-PROGRESS' in calls())
+    wait(desk.exists,10);before=[[r['number'] for r in x] for x in rows()]
+    wait(lambda:'NESTED' in calls(),10);time.sleep(1.5)
+    check('命令里又开一个 Claude，标签没有换',[[r['number'] for r in x] for x in rows()]==before)
     touch('agy');wait(lambda:'agy DONE' in calls());time.sleep(.6);grab(h,'03-first')
     touch('codex');wait(lambda:'CLI-SAVED' in calls());time.sleep(.8);grab(h,'04-done')
     got=next(l for l in calls().splitlines() if 'CLI-GOT' in l)
@@ -1350,7 +1459,7 @@ def tour():
     title=child(p,h,'DecklineTitle')
     def layout(row,name):
         titlebar(p,h,'layout')
-        click(layouts(),200,55+65*row+30)
+        click(layouts(),200,50+40*row+18)
         time.sleep(.6)
         grab(h,name)
     initial_config()
@@ -1367,6 +1476,8 @@ def tour():
         diff();check('± 改动收起',not panel())
         diff();check('± 改动打开',panel())
         head('search');check('查找打开',len([1 for hw,n in windows(p.pid,a) if n.lower()=='edit'])>=2)
+        find=next(hw for hw,n in windows(p.pid,a) if n.lower()=='edit' and u.IsWindowVisible(hw) and client(hw)[1]<30)
+        settext(find,'RESULT');time.sleep(.5);grab(h,'01-find-hits');settext(find,'')
         u.SendMessageW(a,0x100,27,0)
         head('more');grab(h,'02-more');head('more')
         # 标题栏
@@ -1413,10 +1524,11 @@ def tour():
             click(side(),x,height-32);time.sleep(.3);grab(h,name);click(side(),x,height-32)
         check('看完进度和额度还在原会话',shown(d))
         # 设置
-        click(side(),width-40,height-20);check('设置菜单',menu());grab(h,'18-settings')
-        for i in (0,3,4,5,6):
-            click(menu(),60,40+32*i+16);grab(h,'19-settings-'+str(i));click(menu(),60,40+32*i+16)
-        dismiss(p,h)
+        page=lambda:child(p,h,'DecklineSkillCenter')
+        click(side(),width-40,height-20);m=wait(page);time.sleep(.5);check('侧边栏齿轮打开设置页',m)
+        at='look'
+        for name in TABS:at=settings_tab(m,at,name);grab(h,'18-settings-'+name)
+        u.PostMessageW(m,0x100,27,1);time.sleep(.4);check('Esc 退出设置页',not page() and shown(d))
     elif case=='toursmall':
         frames=lambda:len([1 for hw,n in windows(p.pid) if n in ('DecklineWorkbench','DecklineSecond')])
         check('旧的双屏设置回到一个窗口',frames()==1 and panes()==1)
@@ -1485,6 +1597,29 @@ def tour():
         check('仍停在 CLI',not shown(d));grab(h,'13-cli-note')
         head('chat');check('回到聊天',shown(d));check('聊天草稿没被改',not text(d))
         head('cli');check('再进 CLI 立刻显示',not shown(d));grab(h,'14-cli-again')
+        # 全屏程序自己管滚动：滑块跟着滚轮走，滚到开头顶到最上面，滚回来停在最下面
+        def wheel(ticks):
+            for _ in range(abs(ticks)):
+                pos=w.POINT(200,300);u.ClientToScreen(a,c.byref(pos))
+                u.SendMessageW(a,0x20a,((120 if ticks>0 else -120)&65535)<<16,((pos.y&65535)<<16)|(pos.x&65535));time.sleep(.03)
+            time.sleep(.4)
+        def thumb(name):
+            im=grab(a,name);x=client(a)[0]-16-6
+            ys=[y for y in range(80,im.height-30) if im.getpixel((x,y))==(0x4d,0x48,0x41)]
+            return (ys[0],ys[-1]) if ys else None
+        def rolled():return int([s for s in calls().splitlines() if 'CLI-FULL' in s][-1].split()[-1])
+        for ch in 'FULL':u.SendMessageW(a,0x102,ord(ch),0)
+        wait(lambda:'CLI-FULL' in calls(),6);time.sleep(.4)
+        low=thumb('14-full-end');wheel(8);some=rolled();mid=thumb('14-full-some')
+        for _ in range(12):wheel(8)
+        top=thumb('14-full-top');most=rolled()
+        for _ in range(12):wheel(-9)
+        back=thumb('14-full-back');print('滑块',low,mid,top,back,'程序滚到',some,most,rolled())
+        check('全屏程序里滑块先停在最下面',low and low[1]>client(a)[1]-60)
+        check('往上滚，滑块跟着上去',some>0 and mid and mid[0]<low[0]-10)
+        check('滚到开头，滑块顶到最上面',top and most>some and top[0]<mid[0] and top[0]<125)
+        check('滚回来，滑块回到最下面',rolled()==0 and back and abs(back[1]-low[1])<4)
+        u.SendMessageW(a,0x102,ord('q'),0);time.sleep(.4)
         head('search');check('CLI 里点查找仍停在 CLI',not shown(d));grab(h,'15-find')
         click(a,client(a)[0]-68-29,54);time.sleep(.3)
         head('more');check('CLI 里点更多仍停在 CLI',not shown(d));grab(h,'15-more')
@@ -1585,6 +1720,7 @@ try:
     elif case.startswith('terminal') or case in ('wrong','quit','crash','layout','image','queue','ask','native','providers'):extras()
     elif case in ('late','lateagy','restart','restarthalf','restartagy','quota'):late_host()
     elif adjusting:adjust()
+    elif case=='reboot':reboot()
     elif case=='taskbar':taskbar()
     elif case=='scroll':scroll()
     elif case=='split':split()
@@ -1599,8 +1735,9 @@ try:
 except:
     # 留一张失败时的画面。
     for win,name in windows(procs[-1].pid) if procs else []:
-        if name=='DecklineWorkbench':grab(win,'failed')
+        if name in ('DecklineWorkbench','DecklineSecond'):grab(win,'failed'+name[8:])
     print(calls()[-1600:])
+    print([(f.name,f.stat().st_size) for f in sorted(wb.iterdir()) if f.is_file()])
     if desk.exists():print(str(rows())[:1300])
     for f in root.glob('err*'):
         if f.stat().st_size:print(f.read_text(encoding='utf8')[-500:])

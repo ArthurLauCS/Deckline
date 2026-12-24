@@ -22,7 +22,7 @@ fn live_cold_configuration() {
         let (tx,rx)=mpsc::channel();
         let mut turn=Turn { tx,clicks:mpsc::channel().1,title:None,submitted:false,link:Default::default(),cancel:Default::default(),state:Default::default() };
         let choice=Session::direct().settings();
-        let mut pipe=Pipe::open(&dir.0,Access::Read,&gate::scope().unwrap(),&Default::default(),None,false).unwrap();
+        let mut pipe=Pipe::open(&dir.0,Access::Read,&gate::scope().unwrap(),&Default::default(),None,false,Vec::new()).unwrap();
         let session=turn.configure(&mut pipe,&dir.0,&choice,false).unwrap();
         assert!(!turn.submitted);
         let Update::Configured(link,actual)=rx.try_recv().unwrap() else { panic!("未收到配置回执") };
@@ -155,9 +155,9 @@ fn live_gemini_separate_modes() {
                         use crate::operation::State;
                         eprintln!("{policy:?} {:?} {}",o.state,o.title);
                         read|=o.state==State::Passed && o.title.contains("读取文件");
-                        assert_ne!(o.state,State::Failed);
-                        if policy==Access::Read && o.state==State::Declined { assert!(o.title.contains("只读已拦截")); }
-                        denied|=o.state==State::Declined;
+                        let blocked=policy==Access::Read && o.state==State::Failed && o.title.contains("只读已拦截");
+                        assert!(blocked || o.state!=State::Failed);
+                        denied|=blocked || o.state==State::Declined;
                     }
                     Ok(Event::Denied(_))=>denied=true,
                     Ok(Event::Patch(_))=>panic!("不应写入"),
@@ -249,7 +249,7 @@ fn live_interrupted_permission() {
     let path=dir.join("sample.txt");
     std::fs::write(&path,"BLUE-986").unwrap();
     let scope=gate::scope().unwrap();
-    let pipe=Pipe::open(&dir,Access::Review,&scope,&Default::default(),None,false).unwrap();
+    let pipe=Pipe::open(&dir,Access::Review,&scope,&Default::default(),None,false,Vec::new()).unwrap();
     let handle=pipe.child.as_handle().try_clone_to_owned().unwrap();
     let mut s=Session::with_access(Access::Review);
     s.native.scope=scope;

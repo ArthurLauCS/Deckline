@@ -20,7 +20,7 @@ CASES = (
     ("terminal", "terminal-ink", "terminal-paper", "terminalclaude", "terminalagy", "terminalclear", "terminalclear-ink", "terminalclear-paper"),
     ("native", "native-paper", "native-ink", "providers", "providers-ink"),
     ("swap", "late", "lateagy", "restart", "restarthalf", "restartagy", "quota"), ("rapid",), ("delay", "image"), ("wrong", "wrong-en"),
-    ("quit", "crash"), ("during",), ("nowindow",), ("parallel", "partial"),
+    ("quit", "crash"), ("reboot",), ("during",), ("nowindow",), ("parallel", "partial"),
     ("chain", "deny"), ("cold", "coldcodex", "coldgemini", "incomplete", "tamper", "changed"),
     ("mixed",), ("ask", "ask-ink", "ask-paper"), ("git",), ("queue",), ("taskbar",),
     ("layout", "layout-paper", "layout-ink"), ("stress",), ("scroll",), ("tour", "tour-ink", "tour-paper", "tourcli", "tourcli-ink", "tourcli-paper", "toursmall", "toursmall-paper", "toursmall-ink"), ("split", "split-ink", "split-paper"), ("skills", "skills-ink", "skills-paper"), ("teamchain", "teamchain-ink", "teampair", "teampair-paper", "teamtalk", "teamtalk-ink", "teamtalk-paper", "teamcli", "teamcli-ink", "teamcli-paper"), ("restrict", "withdraw", "restrictlate", "withdrawlate"),

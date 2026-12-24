@@ -12,8 +12,8 @@ use windows::{core::{w, Result, PWSTR}, Win32::{
     UI::{Controls::Dialogs::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 }};
 
-/// 规则 6：本栏是否独占所在窗口（单栏）。按分栏器的真实布局判断，不按宽度比例猜：
-/// 两栏合在一个窗口里并排时一律是双栏（分隔条拖得再偏也不限宽），左右对话分屏时每栏各占一个窗口才是单栏。
+/// 本栏是否独占所在窗口。按分栏器的真实布局判断，不按宽度比例猜：
+/// 两栏合在一个窗口里并排时一律是双栏，左右对话分屏时每栏各占一个窗口才是单栏。
 fn single_column(hwnd:HWND)->bool { workspace::single_column(hwnd) }
 
 #[cfg(test)]
@@ -73,7 +73,7 @@ const PERMISSIONS:u32=WM_APP+175;
 const TEAM:u32=WM_APP+176;
 const CHANGES:u32=WM_APP+16;
 const COPY_DRAFT:u32=WM_APP+17;
-/// 原生多行输入框被鼠标按下（不论是否已有焦点）。父窗口据此收起覆盖式抽屉，输入框照常定位光标。
+/// 原生多行输入框被鼠标按下。父窗口据此收起覆盖式抽屉，输入框照常定位光标。
 pub(super) const EDIT_PRESS:u32=WM_APP+18;
 /// BTW 输入框按 Enter：只发给 BTW 的只读通道，与主输入框的 SUBMIT 分开。
 const BTW_SUBMIT:u32=WM_APP+19;
@@ -156,7 +156,7 @@ struct App {
     /// 底部协作条固定按钮的实测字宽，按 (字体, 字号, 语言) 缓存。
     bar_cache:std::cell::Cell<Option<((usize,u32,bool),[f32;4])>>,
     drawer:Option<drawer::Drawer>,
-    /// 规则 14–17：各会话的 BTW 记录（只在内存里）与 BTW 自己的输入框。
+    /// 各会话的 BTW 记录与 BTW 自己的输入框。
     btw:std::collections::HashMap<u64,btw::Log>,
     btw_edit:edit::Edit,
     /// BTW 输入框当前装的是哪个会话的草稿。
@@ -166,15 +166,15 @@ struct App {
     shown_request:std::cell::Cell<Option<u64>>,
     /// 本帧正文末尾是否完整画出了工作提示。为真时底部状态条不再重复同样的文案和第二份动效。
     work_shown:std::cell::Cell<bool>,
-    /// 规则 22：脉冲局部重绘的上一帧、失效区域与会动的位置。
+    /// 脉冲局部重绘的上一帧、失效区域与会动的位置。
     pulse:pulse::Pulse,
-    /// 启动页上次按紧凑排版布局（矮窗或窄窗），点击与绘制共用。
+    /// 启动页上次按紧凑排版布局，点击与绘制共用。
     starter_compact:std::cell::Cell<bool>,
     commands:commands::Menu,
     painted:Option<ComposerState>,
     motion:motion::Motion,
     directory:PathBuf,
-    /// 规则 28：稳定工作区身份。主工作树与实际目录相同；通用对话是 `<根>\<general>` 虚拟路径，
+    /// 稳定工作区身份。主工作树与实际目录相同；通用对话是 `<根>\<general>` 虚拟路径，
     /// 与主工作树共用实际目录，但历史归属、关闭后命名和后台接回都按它区分。
     space:PathBuf,
     git:bool,
@@ -389,8 +389,8 @@ impl App {
             && !self.chat.tasks.open() && !self.files.open() && !self.reader.overlay_open()
     }
 
-    /// 阶段 1 规则 7：视口是否真的到了新内容。有未读起点（用户看过这条会话、知道读到哪里）时要看到起点这一行，
-    /// 用户正在上翻读旧内容时为否，新回复不会被误判为已读；没有起点（从没看过这条会话）时正文一显示即算看到。
+    /// 视口是否真的到了新内容。有未读起点时要看到起点这一行，
+    /// 用户正在上翻读旧内容时为否，新回复不会被误判为已读；没有起点时正文一显示即算看到。
     pub(super) fn sees_unread(&self)->bool {
         let rows=self.reader.history.rows.len();
         match self.chat.unread_from {
@@ -399,14 +399,14 @@ impl App {
         }
     }
 
-    /// 阶段 1 规则 7：把这条会话记为已读。返回是否刚记为已读。
-    /// 有未读起点（用户看过这条会话、知道读到哪里）时，要用户真正滚到底部看完最新内容才算；刚定位到第一条未读
-    /// （超过一屏的新内容）时不清，用户往上翻仍能看到「回到未读」；显式离开时另由 leave_unread 处理。
-    /// 没有起点（从没看过这条会话）时以实际看到正文为准，正文一显示即算。
+    /// 把这条会话记为已读。返回是否刚记为已读。
+    /// 有未读起点时，要用户真正滚到底部看完最新内容才算；刚定位到第一条未读
+    /// 时不清，用户往上翻仍能看到「回到未读」；显式离开时另由 leave_unread 处理。
+    /// 没有起点时以实际看到正文为准，正文一显示即算。
     pub(super) fn acknowledge(&mut self)->bool {
         // 接回后台任务、正文还在重放或未读起点尚未放回时不判断，免得先清标记、后放起点。
         if self.chat.replaying || self.chat.pending_unread.is_some() { return false }
-        // 跟随到底的阅读器在用户离开期间已滚过第一条未读（跨项目从侧栏直达、窗口回到前台、生成中途切回）：
+        // 跟随到底的阅读器在用户离开期间已滚过第一条未读：
         // 先定位到第一条未读，不把末屏当作看过。
         if self.shows_reply() && self.skipped_unread() { self.revisit(); return false }
         let start=self.chat.unread_from.is_some_and(|r|r<self.reader.history.rows.len());
@@ -418,7 +418,7 @@ impl App {
         true
     }
 
-    /// 阶段 1 规则 7：回到有新回复的会话（切回页签、切回项目、窗口恢复显示、从本地预览返回）。离开前停在末尾的
+    /// 回到有新回复的会话。离开前停在末尾的
     /// 从第一条未读接着看；离开前上翻过的保持原处，由顶部「回到未读」带回。这里只定位，不清未读。
     pub(super) fn revisit(&mut self) {
         if !self.follow { return }
@@ -427,19 +427,19 @@ impl App {
         self.follow=false;
     }
 
-    /// 阶段 1 规则 7：第一条未读所在行。已标为未读，或长回复仍在生成、用户离开期间已记下起点（尚未标为未读）时都算。
+    /// 第一条未读所在行。已标为未读，或长回复仍在生成、用户离开期间已记下起点时都算。
     pub(super) fn unread_start(&self)->Option<usize> {
         if !self.chat.unread && !self.chat.busy { return None }
         self.chat.unread_from.filter(|&r|r<self.reader.history.rows.len())
     }
 
-    /// 阶段 1 规则 7：用户没看到第一条未读，阅读器却因跟随到底已经越过它（起点在视口上方）。
+    /// 用户没看到第一条未读，阅读器却因跟随到底已经越过它。
     fn skipped_unread(&self)->bool {
         if !self.follow || self.chat.unread_seen { return false }
         self.unread_start().is_some_and(|r|self.reader.passed(r))
     }
 
-    /// 阶段 1 规则 7：接回后台任务的会话，等 Host 重放完正文再放回保存的阅读位置与未读起点，不被重放拉到底。
+    /// 接回后台任务的会话，等 Host 重放完正文再放回保存的阅读位置与未读起点，不被重放拉到底。
     pub(super) fn settle_replayed(&mut self) {
         let c=&mut self.chat;
         if c.replaying || c.cold || c.loading { return }
@@ -447,7 +447,7 @@ impl App {
         if workspace::restore::settle(c,&mut self.reader) { self.follow=false; }
     }
 
-    /// 阶段 1 规则 7：用户正在看的位置在第一条未读之上，顶部显示「回到未读」。
+    /// 用户正在看的位置在第一条未读之上，顶部显示「回到未读」。
     pub(super) fn unread_hint(&self)->bool {
         self.unread_start().is_some() && self.shows_reply() && !self.sees_unread()
     }
@@ -462,14 +462,14 @@ impl App {
         true
     }
 
-    /// 阶段 1 规则 7：记下未读起点（已有更早的起点时保留）。用户还没看过这条会话时不猜。
+    /// 记下未读起点。用户还没看过这条会话时不猜。
     pub(super) fn mark_unread_start(&mut self) {
         if self.chat.unread_from.is_some() || self.chat.seen_rows==0 { return }
         let rows=if self.chat.active { self.reader.history.rows.len() } else { self.chat.parked.history.rows.len() };
         if self.chat.seen_rows<rows { self.chat.unread_from=Some(self.chat.seen_rows); }
     }
 
-    /// 阶段 1 规则 7：记下真实看到的位置（只增不减）。生成中的末行还会继续变长，不算看完，
+    /// 记下真实看到的位置。生成中的末行还会继续变长，不算看完，
     /// 新回复的第一段即使续写在这一行里也会落在未读分割线之后。
     /// 长段落只露出开头时，这一行后面的内容不算看过。
     fn note_seen(&mut self) {
@@ -488,7 +488,7 @@ impl App {
         self.settle_replayed();
         workspace::relay::release_archived(self);
         self.prime_settings();
-        // 阶段 1 规则 7：只有真实在看（前台、正文可见）时才记录读到哪一行；视口到了新内容才算已读。未读分割线随会话画出。
+        // 只有真实在看时才记录读到哪一行；视口到了新内容才算已读。未读分割线随会话画出。
         let reading=self.shows_reply() && workspace::reading(hwnd,&self.chat) && !self.chat.replaying && self.chat.pending_unread.is_none();
         let scrolling=self.reader.scrolling();
         if self.cli_visible() && workspace::reading(hwnd,&self.chat) { self.acknowledge(); }
@@ -562,14 +562,14 @@ impl App {
             self.chat.tasks.input(&mut self.answer,dpi as u32,w,h-composer-FOOT)?;
         } else {
             self.answer.hide();
-            self.draft.place(dpi as u32,left+32.,h-composer-FOOT+19.,(w-left-input.width-78.).max(60.),composer-37.)?;
+            self.draft.place(dpi as u32,left+28.,h-composer-FOOT+19.,(w-left-input.width-66.).max(60.),composer-37.)?;
         }
         if self.chat.menu { self.scroll_sessions(h,0); }
         self.gfx.bind(&swap,dpi)?;
         let (gfx,fonts)=(self.gfx.clone(),self.fonts.clone());
         let dc = &gfx.dc;
         let reveal=if self.chat.meter.open() { 0. } else { self.motion.page_offset() };
-        // 规则 22：脉冲触发的这一帧只重画会动的位置，其余沿用上一帧。
+        // 脉冲触发的这一帧只重画会动的位置，其余沿用上一帧。
         let mut dirty=self.pulse.take(size,self.buffer_width,self.scale,dragging || reveal>0.);
         let batch=if dirty.is_some() { gfx.begin_dirty(&self.pulse.frame)? } else { None };
         let partial=batch.is_some();
@@ -679,8 +679,8 @@ impl App {
             self.chat.tasks.controls(&p,w,y,&input);
         } else {
             if left>0. && !live { p.line(16.,y+14.,left-20.,crate::language::tr("本地试发","Offline preview"),&f.single_bold,PAL.muted); }
-            p.field(left+20.,y+9.,w-left-input.width-54.,composer-18.,focus==self.draft.hwnd);
-            if focus==self.draft.hwnd { self.motion.focus(&p,left+28.,y+composer-10.,w-left-input.width-70.); }
+            p.field(left+16.,y+9.,w-left-input.width-42.,composer-18.,focus==self.draft.hwnd);
+            if focus==self.draft.hwnd { self.motion.focus(&p,left+24.,y+composer-10.,w-left-input.width-58.); }
             self.draw_input(&p,&input);
         }
         p.fill(0.,h-FOOT,w,FOOT,PAL.panel);
@@ -702,7 +702,7 @@ impl App {
         } else if live {
             let tip=self.chat.terminal.as_ref().and_then(|t|t.note()).unwrap_or(&tip);
             self.meter_footer(&p,w,h,tip,color);
-            // 规则 22：运行中底栏的计时按秒变化，记为会动的位置，跨秒时只重画这一条。
+            // 运行中底栏的计时按秒变化，记为会动的位置，跨秒时只重画这一条。
             if self.chat.busy { areas.push([0.,h-FOOT,w,FOOT]); }
         } else if w<590. {
             p.line(16.,h-28.,w-32.,if self.replay.is_some() || searching || reading.searching() { &tip } else { &stats },&f.single,color);
@@ -781,19 +781,19 @@ impl App {
     }
 
     fn control_at(&self,w:f32,h:f32,x:f32,y:f32)->Option<[f32;4]> {
+        let contains=|&[l,t,width,height]:&[f32;4]|(l..l+width).contains(&x) && (t..t+height).contains(&y);
+        if (42. ..66.).contains(&y) && self.sessions.search_open && self.found().is_some() {
+            let (l,r)=search_area(w);
+            if let Some(hit)=[[l,42.,32.,24.],[r-32.,42.,32.,24.]].into_iter().find(contains) { return Some(hit) }
+        }
         if y<self.header_height() { return self.header_hit(w,x,y).map(|hit|self.header_layout(w).area(hit)) }
         if let Some((area,choice))=self.pending_hit(w,x,y) { return choice.map(|_|area) }
         let composer=self.composer(h);
         if let Some(frame)=self.drawer_frame(w,self.drawer_bottom(h)) && frame.contains(x,y) {
             return self.drawer.as_ref().and_then(|d|d.control(&frame,x,y))
         }
-        let contains=|&[l,t,width,height]:&[f32;4]|(l..l+width).contains(&x) && (t..t+height).contains(&y);
-        if (42. ..66.).contains(&y) && self.sessions.search_open && self.found().is_some() {
-            let (l,r)=search_area(w,self.chat.active);
-            if let Some(hit)=[[l,42.,32.,24.],[r-32.,42.,32.,24.]].into_iter().find(contains) { return Some(hit) }
-        }
         if self.chat.active && !self.chat.menu && y>=h-FOOT {
-            return [[12.,h-28.,meter::model_end(w)-12.,24.],[w-meter::usage_width(w),h-28.,meter::usage_width(w)-12.,24.],toolbar::access_area(w,h),self.team_area(w,h),
+            return [[16.,h-28.,meter::model_end(w)-16.,24.],[w-meter::usage_width(w),h-28.,meter::usage_width(w)-16.,24.],toolbar::access_area(w,h),self.team_area(w,h),
                 [meter::model_end(w),h-FOOT,w-meter::usage_width(w)-meter::model_end(w),FOOT]].into_iter().find(contains)
         }
         if self.chat.meter.open() { return self.meter_control(w,h,x,y) }
@@ -1246,8 +1246,8 @@ impl App {
                         return true
                     }
                     if tabs::inside(self.team_area(w,h),x,y) { unsafe { let _=PostMessageW(Some(hwnd),TEAM,WPARAM(0),LPARAM(self.chat.key as isize)); } return true }
-                    if (12. ..model_end).contains(&x) { self.open_meter(hwnd,meter::Tab::Models,false); }
-                    if (w-usage ..w-12.).contains(&x) { self.open_meter(hwnd,meter::Tab::Usage,false); }
+                    if (16. ..model_end).contains(&x) { self.open_meter(hwnd,meter::Tab::Models,false); }
+                    if (w-usage ..w-16.).contains(&x) { self.open_meter(hwnd,meter::Tab::Usage,false); }
                 }
             }
             WM_MOUSEMOVE if self.nav_drag=>{
@@ -1356,7 +1356,7 @@ impl App {
 
     fn search_buttons(&mut self,w:f32)->Option<(f32,f32)> {
         self.found()?;
-        Some(search_area(w,self.chat.active))
+        Some(search_area(w))
     }
 
     /// 查找到第几处、共几处：正看着的是 CLI 就在 CLI 里数，否则在聊天或打开的面板里数。
@@ -1374,12 +1374,12 @@ impl App {
 
     fn draw_find(&self,p:&Paint,w:f32) {
         let Some((index,total))=self.found().filter(|_|self.sessions.search_open) else { return };
-        let (x,right)=search_area(w,self.chat.active);
+        let (x,right)=search_area(w);
         for (l,mark) in [(x,"↑"),(right-32.,"↓")] {
             p.button(l,42.,32.,24.,false);
             p.paragraph(rect(l,42.,32.,24.),mark,&p.fonts.action,PAL.link);
         }
-        p.paragraph(rect(x+32.,42.,right-x-64.,24.),&format!("{index} / {total}"),&p.fonts.caption,PAL.text);
+        if right-x>100. { p.paragraph(rect(x+32.,42.,right-x-64.,24.),&format!("{index} / {total}"),&p.fonts.caption,PAL.text); }
     }
 }
 
@@ -1401,7 +1401,8 @@ fn offline_stats_use_single_separators_and_follow_the_language() {
     assert_eq!(en,"3 prompts · 4 calls · 1 paired");
 }
 
-fn search_area(w:f32,_live:bool)->(f32,f32) { (w-296.,w-144.) }
+/// 查找框右边两个箭头和中间「第几处」的左右边界。窄栏放不下数字时只留箭头。
+fn search_area(w:f32)->(f32,f32) { (w-if w<400. { 178. } else { 264. },w-112.) }
 
 fn copy(hwnd: HWND, text: &str) -> Result<()> {
     let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
@@ -1518,7 +1519,7 @@ fn pane_event(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         }
         return LRESULT(0)
     }
-    // 规则 14：正文有选区时右键是轻量菜单（顺便问 / 复制 / 引用到草稿）。链接、标签与抽屉的右键已在前面各自处理。
+    // 正文有选区时右键是轻量菜单。链接、标签与抽屉的右键已在前面各自处理。
     if msg==WM_RBUTTONUP && let Some((key,text))=with_app(hwnd,|a|a.selection_at(lp.0 as i16 as f32/a.scale,(lp.0>>16) as i16 as f32/a.scale)).flatten() {
         let _=workspace::text_menu(hwnd,key,text,lp);
         return LRESULT(0)

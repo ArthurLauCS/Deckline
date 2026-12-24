@@ -7,6 +7,7 @@ mod view;
 pub(super) use view::icons::file_icon;
 pub(super) mod shelf;
 pub(super) mod open_with;
+pub(super) mod settings;
 mod organize;
 pub(super) mod menu;
 pub(super) mod monitor;
@@ -138,9 +139,6 @@ struct Sidebar {
 }
 
 enum Action {
-    Diagnostics,
-    DefaultRedirect(bool),
-    Shutdown,
     ChatOptions(Target,(f32,f32)),
     RenameChat(bool),
     Monitor,
@@ -151,8 +149,6 @@ enum Action {
     Sound,
     Options(Key,(f32,f32)),
     Organize(Command),
-    Displays,
-    Refresh,
     Visit(Target),
     Back,
     Next,
@@ -161,30 +157,17 @@ enum Action {
     Open(PathBuf),
     OpenIn(PathBuf,usize),
     Pick,
-    AddRoot,
     Editors,
     Toggle,
     Editor(Editor),
     OpenEditor,
-    DefaultEditor(Editor),
-    OpenWith,
-    Copy,
     More,
-    Language(bool),
-    Appearance(Theme,bool),
-    SystemTheme,
-    FontSize(bool),
-    /// 规则 5：true 为阅读双字体（默认），false 为纯等宽。
-    ReadingFont(bool),
-    Forget(PathBuf),
     ChatFilters,
     ChatFilter(library::ChatButton),
-    /// 阶段 1 规则 1：窄栏筛选菜单直接选归属范围。
+    /// 窄栏筛选菜单直接选归属范围。
     ChatScope(feed::Scope),
-    /// 阶段 1 规则 5：从会话列表重新打开已关闭的主会话（会话目录里的列表身份）。
+    /// 从会话列表重新打开已关闭的主会话。
     Reopen(u64),
-    /// 阶段 1 规则 6：自动归档期限（天），0 为关闭。
-    AutoArchive(u8),
 }
 
 fn access<T>(f:impl FnOnce(&mut Sidebar)->T) -> Option<T> {
@@ -308,7 +291,7 @@ pub(in crate::window) fn redirect()->bool {
     access(|b|b.shelf.redirect).unwrap_or_default()
 }
 
-/// 阶段 1 规则 6：全局自动归档期限（天），0 为关闭（仅手动）。对所有项目、所有主会话统一生效。
+/// 全局自动归档期限（天），0 为关闭。对所有项目、所有主会话统一生效。
 pub(in crate::window) fn archive_days()->u8 {
     access(|b|b.shelf.archive_days).unwrap_or_default()
 }
@@ -1013,7 +996,7 @@ impl Sidebar {
         entries.push((tr("进度","Tasks"),Action::Monitor));
         if !self.docked() || self.usage.height(self.size.1 as f32/self.scale)<=0. { entries.push((tr("额度","Usage"),Action::Quota)); }
         entries.push(("\u{e713}",Action::More));
-        let width=(self.project_width()-20.)/entries.len() as f32;
+        let width=(self.project_width()-20.+METRICS.gap)/entries.len() as f32;
         entries.into_iter().enumerate().map(|(i,(label,action))|(10.+i as f32*width,width-METRICS.gap,label,action)).collect()
     }
 
@@ -1375,7 +1358,6 @@ fn appearance(theme:Theme,large:bool,save:bool)->Result<()> {
 fn run_action(action:Action) {
     let Some((frame,path))=access(|b|(b.frame,projects::real(&b.selected).to_owned())) else { return };
     match action {
-        Action::Shutdown=>unsafe { let _=PostMessageW(Some(main_frame()),crate::bridge::QUIT,WPARAM(0),LPARAM(0)); },
         Action::ChatOptions(t,point)=>library::options(t,point),
         Action::RenameChat(save)=>library::finish(save),
         Action::ChatFilters=>{ let _=menu::chat_filters(); }
@@ -1385,11 +1367,6 @@ fn run_action(action:Action) {
             if let Err(e)=feed::reopen(key) { error(e); }
             redraw();
         }
-        Action::AutoArchive(days)=>{
-            access(|b|{ b.shelf.archive_days=days; b.save_later(); });
-            auto_archive();
-            note(if days==0 { crate::language::tr("自动归档已关闭，仅手动归档","Auto-archive off. Archive manually.") } else { crate::language::tr("自动归档已开启，对所有项目生效","Auto-archive on for all projects") },Tone::Good);
-        }
         Action::Bell=>{ let _=menu::bell(); }
         Action::Reminder(mode)=>monitor::reminder(mode),
         Action::Sound=>monitor::sound(),
@@ -1398,8 +1375,6 @@ fn run_action(action:Action) {
         Action::Quota=>if monitor::show_panel(true).is_err() { error(crate::language::tr("无法打开额度","Cannot open quota")) },
         Action::Options(id,point)=>organize::menu(id,point),
         Action::Organize(cmd)=>organize::apply(cmd),
-        Action::Displays=>if let Some(hwnd)=window() { pick_layout(hwnd); },
-        Action::Refresh=>refresh(),
         Action::Next=>next_item(),
         Action::Visit(t)=>{
             if let Err(e)=feed::visit(t,None) { error(e); } else { fulltext::locate(t,t.session); }
@@ -1424,84 +1399,15 @@ fn run_action(action:Action) {
                 b.feed.filter=Some((project,rank));
             });
         }
-        Action::More=>if menu::settings().is_err() { error(crate::language::tr("无法打开设置","Cannot open settings")); },
-        Action::Appearance(theme,large)=>if appearance(theme,large,true).is_err() { error(crate::language::tr("无法更新显示设置","Cannot update display settings")); },
-        Action::SystemTheme=>{
-            access(|b|{ b.shelf.reserved.insert("theme".into(),"system".into()); b.save_later(); });
-            sync_theme();
-        }
-        Action::FontSize(large)=>{
-            if appearance(PAL.theme(),large,false).is_ok() {
-                access(|b|{ b.shelf.reserved.insert("font_size".into(),if large { "large" } else { "standard" }.into()); b.save_later(); });
-            }
-        }
-        Action::ReadingFont(prose)=>{
-            let previous=crate::style::PROSE.replace(prose);
-            if appearance(PAL.theme(),SIZE.get().body>METRICS.body,false).is_ok() {
-                access(|b|{ b.shelf.reserved.insert("reading_font".into(),if prose { "prose" } else { "mono" }.into()); b.save_later(); });
-                refresh_panes();
-            } else {
-                crate::style::PROSE.set(previous);
-                error(crate::language::tr("无法更新显示设置","Cannot update display settings"));
-            }
-        }
-        Action::Language(en)=>{
-            crate::language::set(en);
-            crate::bridge::control(crate::wire::Action::Language(en));
-            let _=appearance(PAL.theme(),SIZE.get().body>16.,false);
-            access(|b|{ b.shelf.english=en; b.save_later(); });
-            refresh_panes();
-            unsafe {
-                for h in [frame,screens::diff_host()] {
-                    chrome::resize(h);
-                    let _=RedrawWindow(Some(h),None,None,RDW_INVALIDATE|RDW_FRAME|RDW_ALLCHILDREN);
-                }
-            }
-        }
-        Action::Forget(dir)=>{
-            access(|b|{
-                b.shelf.roots.retain(|p|key(p)!=key(&dir));
-                b.save_later();
-                b.refresh();
-            });
-        }
-
+        Action::More=>center::toggle(),
         Action::Editors=>{ let _=menu::editors(); }
-        Action::DefaultEditor(editor)=>{
-            if access(|b|{
-                let old=std::mem::replace(&mut b.shelf.editor,editor);
-                if b.shelf.save().is_ok() { return true }
-                b.shelf.editor=old;
-                false
-            })!=Some(true) { error(crate::language::tr("无法保存默认编辑器","Could not save default editor")); }
-        }
-        Action::OpenWith=>if open_with::show().is_err() { error(crate::language::tr("无法打开应用设置","Could not open app settings")); },
-        Action::Pick|Action::AddRoot=>{
-            let add=matches!(action,Action::AddRoot);
+        Action::Pick=>{
             let parent=window().map(|h|unsafe { GetAncestor(h,GA_ROOT) }).unwrap_or(frame);
-            if let Some(dir)=pick(parent,add) {
-                if !add { return run_action(Action::Open(dir)) }
-                access(|b|{
-                    if !b.shelf.roots.iter().any(|p|key(p)==key(&dir)) {
-                        b.shelf.roots.push(dir.clone());
-                        b.save_later();
-                    }
-                });
-                refresh();
-            }
+            if let Some(dir)=pick(parent,false) { run_action(Action::Open(dir)); return }
         }
         Action::Open(dir)=>open_in(dir,None),
         Action::OpenIn(dir,i)=>open_in(dir,Some(i)),
         Action::Toggle=>fold(),
-        Action::Diagnostics=>{
-            use crate::language::tr;
-            let recent=access(|b|b.feed.log.iter().find(|r|r.kind.priority()==1).map(|r|r.kind)).flatten();
-            let available=[crate::claude_exe::find().is_some(),crate::codex::executable().is_some(),crate::gemini::acp::executable().is_some()];
-            let text=diagnostic_summary(unsafe { GetDpiForWindow(frame) } as f32/96.,crate::bridge::online(),available,recent);
-            error(if copy(frame,&text).is_ok() { tr("已复制脱敏诊断摘要","Redacted diagnostics copied") } else { tr("复制失败，请重试","Copy failed. Try again.") });
-        }
-        Action::DefaultRedirect(value)=>set_redirect(value),
-        Action::Copy=>error(if copy(frame,&path.display().to_string()).is_ok() { crate::language::tr("已复制当前工作树路径","Worktree path copied") } else { crate::language::tr("无法复制，请重试","Copy failed. Try again.") }),
         Action::OpenEditor=>{
             if !path.is_dir() { return error(crate::language::tr("目录不存在，请刷新列表","Folder missing. Refresh the list.")) }
             let message=links::open_file(&path,None);

@@ -153,7 +153,7 @@ const H:f32=80.;
 const DISMISS:[f32;4]=[W-40.,8.,30.,30.];
 const BAR_INSET:f32=12.;
 
-/// 通知左侧色条：失败红、待确认金（各主题一致）、完成绿。
+/// 通知左侧色条：失败红、待确认金、完成绿。
 fn notice_tone(failed:bool,urgent:bool)->u32 { if failed { PAL.neg } else if urgent { PAL.gold } else { PAL.pos } }
 struct Card {
     hwnd:HWND,target:Option<Target>,gfx:Rc<Gfx>,fonts:Rc<Fonts>,surface:Surface,scale:f32,
@@ -259,7 +259,7 @@ fn show(target:Option<Target>,title:&str,summary:&str,tone:u32)->Result<()> {
         let wc=WNDCLASSW { lpfnWndProc:Some(proc),hInstance:GetModuleHandleW(None)?.into(),hCursor:LoadCursorW(None,IDC_HAND)?,
             lpszClassName:w!("DecklineNotice"),..Default::default() };
         RegisterClassW(&wc);
-        // 跟随主窗所在屏；主窗最小化（位于 -32000）或已失效时回到主显示器，不落到最近的副屏边角。
+        // 跟随主窗所在屏；主窗最小化或已失效时回到主显示器，不落到最近的副屏边角。
         let host=screens::host(0);
         let monitor=if IsWindow(Some(host)).as_bool() && !IsIconic(host).as_bool() { MonitorFromWindow(host,MONITOR_DEFAULTTONEAREST) }
             else { MonitorFromPoint(POINT::default(),MONITOR_DEFAULTTOPRIMARY) };

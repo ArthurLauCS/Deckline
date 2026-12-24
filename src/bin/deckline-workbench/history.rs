@@ -61,7 +61,7 @@ pub struct History {
     pub outputs: HashMap<usize, Output>,
     pub tools:HashMap<usize,operation::Edits>,
     active: HashMap<String,usize>,
-    /// 规则 18：运行中工具行的真实类别与对象，由服务的条目类型或工具名决定。
+    /// 运行中工具行的真实类别与对象，由服务的条目类型或工具名决定。
     activity: HashMap<usize,(operation::Activity,String)>,
     pub agents:HashMap<String,(usize,String,std::time::Instant)>,
     pub agent_rows:HashMap<usize,(String,Option<u64>)>,
@@ -76,26 +76,26 @@ pub struct History {
     pub paired: usize,
     pub invalid: usize,
     protocol: Option<Protocol>,
-    /// 内容在展开后又有变化的派单折叠块（主题收齐或结束定稿），阅读器据此刷新已展开的明细。
+    /// 内容在展开后又有变化的派单折叠块，阅读器据此刷新已展开的明细。
     pub stale: Vec<usize>,
-    /// 文字或类型发生变化的旧行（折叠续行、流式表头），阅读器需重排。
+    /// 文字或类型发生变化的旧行，阅读器需重排。
     pub reflow: Vec<usize>,
-    /// 07：已开始的收到任务轮数（含汇总回传）。现场与重开同样计数，用来把成员的交接标记放回原轮次。
+    /// 已开始的收到任务轮数。现场与重开同样计数，用来把成员的交接标记放回原轮次。
     pub received_turns: usize,
-    /// 07：重开时要补回的成员轮次标记（收到任务轮的序号 → 标记文字），在该轮结束、下一轮开始前写入。
+    /// 重开时要补回的成员轮次标记，在该轮结束、下一轮开始前写入。
     notes: std::collections::BTreeMap<usize,String>,
-    /// 07：补回或现场写下的成员轮次标记所在行（收到任务轮的序号 → 行号），改写交接结果时按轮次定位。
+    /// 补回或现场写下的成员轮次标记所在行，改写交接结果时按轮次定位。
     pub note_rows: HashMap<usize,usize>,
     noted: Option<usize>,
-    /// 07：收到任务轮所属的手动协作编号（序号 → 编号）。现场在接收时记下，重开时从成员约束里读出，两边一致；
-    /// 补回保存的标记前核对编号，对不上的不放（不改另一轮）。
+    /// 收到任务轮所属的手动协作编号。现场在接收时记下，重开时从成员约束里读出，两边一致；
+    /// 补回保存的标记前核对编号，对不上的不放。
     pub received_jobs: HashMap<usize,String>,
 }
 
-/// 07：保存的轮次标记文字后可附「所属协作编号」，用这个分隔符隔开（标记文字本身不含控制字符）。
+/// 保存的轮次标记文字后可附「所属协作编号」，用这个分隔符隔开。
 pub const NOTE_JOB:char='\u{1f}';
 
-/// 发起回复里的派单协议（含一次性编号）在阅读区折叠成一行「协作任务」。
+/// 发起回复里的派单协议在阅读区折叠成一行「协作任务」。
 /// 只改显示：实际派单仍解析会话收到的完整原文，展开只给出任务正文。
 /// 同一条回复里有多条独立指令时与执行一致以最后一条为准：前面的各自折叠并标明已被替换，摘要和原文只取实际生效的那条。
 struct Protocol {
@@ -121,7 +121,7 @@ impl Protocol {
     fn title(&self)->String {
         use crate::language::tr;
         let topic=self.topic.clone().or_else(||topic_of(&self.body)).map_or(String::new(),|t|format!(" · {t}"));
-        let label=if self.superseded { tr("协作任务（已被后续指令替换）","Team task (replaced by a later one)") } else { tr("协作任务","Team task") };
+        let label=if self.superseded { tr("协作任务 · 已被替换","Team task · replaced") } else { tr("协作任务","Team task") };
         format!("{label} · {}{topic}",dispatch_route(&self.header))
     }
 }
@@ -132,9 +132,9 @@ fn topic_of(body:&str)->Option<String> {
 
 const TOKEN:&[u8]=b"DECKLINE_DISPATCH";
 
-/// 逐字判断当前行能否构成派单指令头，与 dispatch::candidate_line 逐行结果一致（测试逐条对照）：
+/// 逐字判断当前行能否构成派单指令头，与 dispatch::candidate_line 逐行结果一致：
 /// 去掉任意 Unicode 前导空白后以指令名开头并紧跟空白或行尾；四个空格或制表符开头、执行端围栏内的不算；
-/// 围栏按符号种类与长度匹配（三个及以上反引号或波浪号开启，同种且不短于开头、其后只有空白才结束）。
+/// 围栏按符号种类与长度匹配。
 /// 每个字只做常数次工作，长空白行不会被反复扫描。
 #[derive(Clone,Copy,Default)]
 struct LineScan {
@@ -153,7 +153,7 @@ struct LineScan {
 }
 
 impl LineScan {
-    /// 读入一个字；读到指令名后的第一个空白（含换行）时返回 true，表示当前行正是执行端认可的指令头。
+    /// 读入一个字；读到指令名后的第一个空白时返回 true，表示当前行正是执行端认可的指令头。
     fn push(&mut self,c:char)->bool {
         let hit=!self.dead && self.token==TOKEN.len() && c.is_whitespace() && self.fence.is_none() && !self.tab && self.spaces<4;
         if c=='\n' { self.end_line(); return hit }
@@ -379,7 +379,7 @@ impl History {
         Self::project_noted(project,Default::default())
     }
 
-    /// 07：重开 Claude 记录时把保存的成员交接标记放回各自轮次。
+    /// 重开 Claude 记录时把保存的成员交接标记放回各自轮次。
     pub fn project_noted(project:&crate::claude::project::Project,notes:std::collections::BTreeMap<usize,String>)->std::io::Result<Self> {
         let mut h=Self::claude_project(&project.dir,project.access);
         h.notes=notes;
@@ -393,12 +393,12 @@ impl History {
         let mut h=History::default();
         let access=session.access();
         h.line(Kind::Heading,&format!("Gemini / {}",access.label()));
-        // 阶段 1 #16：正文与欢迎页搜索看到的权限说明随界面语言显示。
+        // 正文与欢迎页搜索看到的权限说明随界面语言显示。
         use crate::language::tr;
         h.line(Kind::Text,match access {
-            Access::Read=>tr("允许 Gemini 读取项目文件。工具钩子会阻止写入和命令。点底栏权限可切换为改动前询问。","Gemini can read project files. Tool hooks block writes and commands. Use the access button below to switch to ask-first."),
-            Access::Review=>tr("读取项目文件沿用本机检查。修改文件或运行命令前逐次确认，命令可能访问项目外的文件和网络。","Reading project files follows local checks. Each file change or command asks first; commands may reach files outside the project or the network."),
-            Access::Full=>tr("仅此会话可直接执行命令、联网和修改项目内外文件。点底栏权限可切回只读或改动前询问。","This chat can run commands, use the network and change files inside and outside the project. Use the access button below to switch back to read-only or ask-first."),
+            Access::Read=>tr("只读取项目文件，不改动，不运行命令。","Reads project files only. No changes, no commands."),
+            Access::Review=>tr("改文件、运行命令前逐次询问。获准的命令可以访问项目外的文件和网络。","Asks before each file change or command. Allowed commands may reach files outside the project and the network."),
+            Access::Full=>tr("可以运行命令、联网、修改项目内外的文件。","Can run commands, use the network and change files in or outside the project."),
         });
         h.line(Kind::Label,&format!("{} · {}",crate::language::tr("工作目录","Folder"),dir.display()));
         h.welcome=session.usage().0==0 && session.id().is_empty();
@@ -413,9 +413,9 @@ impl History {
 
     pub fn full() -> Self {
         let mut h=Self::default();
-        // 阶段 1 #16：开始页文字随界面语言显示，英文界面不残留中文。
+        // 开始页文字随界面语言显示，英文界面不残留中文。
         h.line(Kind::Heading,crate::language::tr("Codex / 完整权限","Codex / Full access"));
-        h.line(Kind::Text,crate::language::tr("仅此会话可直接运行命令、联网和修改项目内外的文件。点底栏权限可切回只读或改动前询问。","This chat can run commands, use the network and change files inside and outside the project. Use the access button below to switch back to read-only or ask-first."));
+        h.line(Kind::Text,crate::language::tr("可以运行命令、联网、修改项目内外的文件。","Can run commands, use the network and change files in or outside the project."));
         h.welcome=true;
         h
     }
@@ -423,8 +423,7 @@ impl History {
     pub fn review() -> Self {
         let mut h=Self::default();
         h.line(Kind::Heading,crate::language::tr("Codex / 改动前询问","Codex / Ask first"));
-        h.line(Kind::Text,crate::language::tr("默认在只读沙箱中工作。申请执行沙箱外的命令或应用补丁时，先由你核对。本次允许不会自动批准下一次请求。","Works in a read-only sandbox. Commands outside the sandbox and patches wait for your review. Allowing one request doesn't approve the next."));
-        h.line(Kind::Text,crate::language::tr("沙箱外命令可能修改其他目录或访问网络。只允许你能确认用途的命令。重新打开历史时恢复为只读。","Commands outside the sandbox may change other folders or use the network. Only allow commands you understand. Reopening from history restores read-only."));
+        h.line(Kind::Text,crate::language::tr("每次改文件前都先问。本机规则放行的命令直接运行，其余的先问。","Asks before every file change. Commands allowed by local rules run directly, others ask first."));
         h.welcome=true;
         h
     }
@@ -434,7 +433,7 @@ impl History {
         read(path,&std::sync::atomic::AtomicBool::new(false))
     }
 
-    /// 07：重开 Codex 记录时把保存的成员交接标记放回各自轮次。
+    /// 重开 Codex 记录时把保存的成员交接标记放回各自轮次。
     pub fn from_rollout_noted(path: &Path,notes:std::collections::BTreeMap<usize,String>) -> Result<Self,String> {
         let file = File::open(path).map_err(|e| format!("无法打开文件 · {e}"))?;
         let stop=std::sync::atomic::AtomicBool::new(false);
@@ -450,14 +449,13 @@ impl History {
         let mut h=Self::default();
         if access==crate::codex::Access::Full {
             h.push(Kind::Heading,crate::language::tr("Claude / 完整权限","Claude / Full access"));
-            h.push(Kind::Text,crate::language::tr("仅此会话可直接执行命令、联网和修改项目内外文件。手动从历史打开时恢复只读。","This chat can run commands, use the network and change files inside and outside the project. Opening it from history restores read-only."));
+            h.push(Kind::Text,crate::language::tr("可以运行命令、联网、修改项目内外的文件。","Can run commands, use the network and change files in or outside the project."));
         } else if access==crate::codex::Access::Review {
             h.push(Kind::Heading,crate::language::tr("Claude / 改动前询问","Claude / Ask first"));
-            h.push(Kind::Text,crate::language::tr("可直接读取项目。写入文件和运行命令前会逐次询问，确认后仅允许这一次。","Reads the project directly. Asks before each file write or command; each approval covers that one action."));
-            h.push(Kind::Text,crate::language::tr("命令以本机权限运行，可能访问项目外文件和网络。请先核对完整命令。","Commands run with your local permissions and may reach files outside the project or the network. Check the full command first."));
+            h.push(Kind::Text,crate::language::tr("改文件、运行命令前逐次询问。获准的命令可以访问项目外的文件和网络。","Asks before each file change or command. Allowed commands may reach files outside the project and the network."));
         } else {
             h.push(Kind::Heading,crate::language::tr("Claude / 项目只读","Claude / Read-only"));
-            h.push(Kind::Text,crate::language::tr("可读取文件、查找文件和搜索内容。不会执行命令或修改项目。","Can read, find and search files. Won't run commands or change the project."));
+            h.push(Kind::Text,crate::language::tr("只读取项目文件，不改动，不运行命令。","Reads project files only. No changes, no commands."));
         }
         h.push(Kind::Label,format!("{} · {}",crate::language::tr("保存到本机","Saved locally"),dir.display()));
         h.welcome=true;
@@ -492,7 +490,7 @@ impl History {
         self.open_question(prompt,label,images);
     }
 
-    /// 07：运行中追加仍属于原任务轮。保留原任务的待标记序号，本轮结束时交接结果仍写在原任务名下。
+    /// 运行中追加仍属于原任务轮。保留原任务的待标记序号，本轮结束时交接结果仍写在原任务名下。
     pub fn steered_with_images(&mut self,prompt:&str,label:&str,images:Vec<Arc<str>>) {
         self.open_question(prompt,label,images);
     }
@@ -547,15 +545,15 @@ impl History {
         }
     }
 
-    /// 07：重开前交给构建过程的成员轮次标记。只在重建 Claude/Codex 原始记录时使用。
+    /// 重开前交给构建过程的成员轮次标记。只在重建 Claude/Codex 原始记录时使用。
     pub fn with_notes(notes:std::collections::BTreeMap<usize,String>)->Self { Self { notes,..Default::default() } }
 
-    /// 07：刚开始的这一轮收到任务属于哪个手动协作。
+    /// 刚开始的这一轮收到任务属于哪个手动协作。
     pub fn tag_received(&mut self,job:&str) {
         if let Some(n)=self.received_turns.checked_sub(1) { self.received_jobs.insert(n,job.into()); }
     }
 
-    /// 上一个收到任务轮结束：把它保存的交接标记补在原位置（下一轮开始前）。
+    /// 上一个收到任务轮结束：把它保存的交接标记补在原位置。
     /// 标记带了所属协作编号、这一轮也读得到编号时，两者必须一致；对不上说明序号已错位，不放，免得改到另一轮。
     fn flush_note(&mut self) {
         let Some(n)=self.noted.take() else { return };
@@ -576,7 +574,7 @@ impl History {
         self.notes.clear();
     }
 
-    /// 07：改写一行标记文字；已封存的行记在页内改写表里，读取时以新文字为准。
+    /// 改写一行标记文字；已封存的行记在页内改写表里，读取时以新文字为准。
     pub fn rewrite(&mut self,row:usize,text:String) {
         if row<self.pages.sealed() { self.pages.rewrite(row,text); } else { self.rows[row].text=text; }
     }
@@ -661,7 +659,7 @@ impl History {
         }
     }
 
-    /// 流式协议块逐字处理。每个字只做常数次工作：不在每次换行时重扫或复制整段正文（原文在展开或结束时才同步）。
+    /// 流式协议块逐字处理。每个字只做常数次工作：不在每次换行时重扫或复制整段正文。
     fn protocol_char(&mut self,c:char) {
         let hit=self.scan.push(c);
         let p=self.protocol.as_mut().unwrap();
@@ -673,7 +671,7 @@ impl History {
             } else { p.header.push(c); }
             return
         }
-        // 正文里又出现一条独立指令（执行端以最后一条为准）：前一块定稿为已替换，从这里另起一块。
+        // 正文里又出现一条独立指令：前一块定稿为已替换，从这里另起一块。
         if hit {
             let header=p.body.split_off(p.line).trim_start().to_owned();
             p.superseded=true;
@@ -697,7 +695,7 @@ impl History {
         }
     }
 
-    /// 当前逻辑行刚好构成指令头（前导空白 + 指令名）：并入一行折叠块。
+    /// 当前逻辑行刚好构成指令头：并入一行折叠块。
     /// 超长空白会按 4,096 字节拆成续行，指令名可能跨在拆分处：把这些续行一并收掉，不留半截指令名。
     /// 已封存进压缩块的续行不能改写，读取时当作空行。返回用作折叠块的行。
     fn command_row(&mut self)->usize {
@@ -726,7 +724,7 @@ impl History {
 
     /// 把流式中的协议块原文同步到可展开的输出。展开、复制和结束时调用，一次复制一份。
     /// 展开时主题首行可能还没收完，只作临时预览；收齐整行或结束时再定稿，不会卡在半句。
-    /// 原文与执行端同一边界：去掉首尾空白（执行端 Proposal::parse 对正文 trim）。
+    /// 原文与执行端同一边界：去掉首尾空白。
     pub fn flush_protocol(&mut self) {
         let Some(p)=&mut self.protocol else { return };
         let (row,title)=(p.row,p.title());
@@ -833,8 +831,8 @@ impl History {
         self.active.values().filter_map(|row|self.tools.get(row)).flat_map(|edit|edit.paths.iter().map(String::as_str))
     }
 
-    /// 最近开始、仍在运行的工具行（不含子代理，子代理有自己的状态胶囊）。供运行中工作提示使用。
-    /// 返回行号、真实类别和对象（文件名、查询词等）。
+    /// 最近开始、仍在运行的工具行。供运行中工作提示使用。
+    /// 返回行号、真实类别和对象。
     pub fn running_tool(&self)->Option<(usize,operation::Activity,&str)> {
         let i=self.active.values().copied().filter(|i|!self.agent_rows.contains_key(i)).max()?;
         let (kind,target)=self.activity.get(&i).map_or((operation::Activity::Command,""),|(k,t)|(*k,t.as_str()));
@@ -1139,7 +1137,7 @@ fn embedded(url:&str)->bool {
     url.len()<=IMAGE_LIMIT && (url.starts_with("data:image/png;base64,") || url.starts_with("data:image/jpeg;base64,"))
 }
 
-/// 阶段 1 规则 5（#5）：这条 Codex 用户消息去掉环境说明、AGENTS 说明和空内容后仍有可读内容（重开时会显示成一条提问）。
+/// 这条 Codex 用户消息去掉环境说明、AGENTS 说明和空内容后仍有可读内容。
 pub fn readable_user(message: &Json) -> bool { !user_text(message).trim().is_empty() }
 pub fn user_text(message: &Json) -> String { content(message.get("content"), true) }
 
@@ -1281,7 +1279,7 @@ pub(super) fn parse_noted(mut input: impl BufRead, source: Option<(Arc<PathBuf>,
                     _ => continue,
                 };
                 let text=content(p.get("content"),kind==Kind::User);
-                // 工作台派给下游的任务（末尾带固定接力约束）：任务与上游答复各折成一行，与现场一致。
+                // 工作台派给下游的任务：任务与上游答复各折成一行，与现场一致。
                 if kind==Kind::User && let Some(relay)=crate::relay_text::relay_prompt(&text) {
                     h.received_rows(relay.task.as_deref(),&relay.replies);
                     if let Some(job)=&relay.job { h.tag_received(job); }
@@ -1542,7 +1540,7 @@ mod tests {
         let check=|h:&mut History|{
             let tools=(0..h.rows.len()).filter(|&i|h.rows[i].kind==Kind::Tool).collect::<Vec<_>>();
             assert_eq!(tools.len(),2,"每条指令各折一块");
-            assert_eq!(h.rows[tools[0]].text,"协作任务（已被后续指令替换） · 单独 · Codex · 旧题：检查 A");
+            assert_eq!(h.rows[tools[0]].text,"协作任务 · 已被替换 · 单独 · Codex · 旧题：检查 A");
             assert_eq!(h.rows[tools[1]].text,"协作任务 · 单独 · Claude · 新题：检查 B");
             // 展示与实际派单一致：生效那块的原文就是实际收件内容，重试头不混进前一块。
             assert_eq!(h.outputs[&tools[1]].original(),Some(p.body.trim_end()));
@@ -1701,7 +1699,7 @@ mod dispatch_display {
         h
     }
 
-    /// 折叠块（标题, 原文）。
+    /// 折叠块。
     fn folds(h:&mut History)->Vec<(String,String)> {
         (0..h.rows.len()).filter(|&i|h.rows[i].kind==Kind::Tool && h.rows[i].text.starts_with("协作任务"))
             .map(|i|(h.rows[i].text.clone(),h.outputs[&i].original().unwrap_or_default().to_owned())).collect()
@@ -1789,7 +1787,7 @@ mod dispatch_display {
         assert_eq!(h.rows[h.rows.len()-1].text,"协作任务 · 单独 · Codex · 核对接口");
     }
 
-    /// 正文行里不应残留指令名或它的半截（不论是否已封存进压缩块）。
+    /// 正文行里不应残留指令名或它的半截。
     fn no_command_text(h:&mut History)->bool {
         let rows=(0..h.rows.len()).filter(|&i|h.rows[i].kind!=Kind::Tool).collect::<Vec<_>>();
         rows.into_iter().all(|i|{
@@ -1801,7 +1799,7 @@ mod dispatch_display {
     #[test]
     fn stream_end_and_long_blank_splits_fold_exactly_like_the_reopened_reply() {
         let nonce="A1B2C3D4E5F6";
-        // 末行刚好写完指令名就结束（没有换行）：执行端认作候选，现场与重开一样折叠，前一条标为已替换。
+        // 末行刚好写完指令名就结束：执行端认作候选，现场与重开一样折叠，前一条标为已替换。
         for text in [format!("说明\nDECKLINE_DISPATCH {nonce} one Codex\n检查\nDECKLINE_DISPATCH"),"前言\nDECKLINE_DISPATCH".to_owned(),format!("\u{3000}DECKLINE_DISPATCH")] {
             assert_eq!(crate::dispatch::candidates(&text).len(),text.matches("DECKLINE_DISPATCH").count(),"{text:?}");
             for size in [1,2,5,17,text.len()] {
@@ -1828,7 +1826,7 @@ mod dispatch_display {
         }
     }
 
-    // 04：指令名被超长空白推过 4,096 字节分段，前段续行已封存且已进入阅读顺序（可能已绘制）：
+    // 指令名被超长空白推过 4,096 字节分段，前段续行已封存且已进入阅读顺序：
     // 收拢时这些行读作空行，阅读器同步丢掉它们的排版，屏幕上不留半截指令名。
     #[test]
     fn sealed_front_rows_cleared_by_a_fold_drop_their_painted_layout() {
@@ -1940,7 +1938,7 @@ mod dispatch_display {
 mod note_tests {
     use super::*;
 
-    /// 07：重开 Codex 原始记录时，保存的成员交接标记按「收到任务轮」的序号回到各自那一轮的末尾。
+    /// 重开 Codex 原始记录时，保存的成员交接标记按「收到任务轮」的序号回到各自那一轮的末尾。
     #[test]
     fn saved_member_marks_return_to_their_own_received_turns_on_reopen() {
         let relay=|task:&str|format!("{task}{}",crate::relay_text::SINGLE_HOP);
@@ -1962,8 +1960,8 @@ mod note_tests {
         assert_eq!(plain.rows.len()+2,h.rows.len());
     }
 
-    /// 07：手动协作成员轮带协作编号，重开时按「收到任务」计数，不当作普通提问展开；与正文派单轮混在一起、
-    /// 同一会话反复参与相同步号时，标记仍回到各自那一轮。编号对不上（序号错位）时不放，不改另一轮。
+    /// 手动协作成员轮带协作编号，重开时按「收到任务」计数，不当作普通提问展开；与正文派单轮混在一起、
+    /// 同一会话反复参与相同步号时，标记仍回到各自那一轮。编号对不上时不放，不改另一轮。
     #[test]
     fn manual_member_turns_align_with_live_ordinals_and_never_borrow_another_rounds_mark() {
         use crate::relay_text::{member_task,SINGLE_HOP};
@@ -1993,7 +1991,7 @@ mod note_tests {
         assert!((0..h.rows.len()).all(|i|!h.text(i).contains("用时 9.0s")) && h.note_rows.is_empty());
     }
 
-    /// 07：没有轮次定位的旧现场只在恰好一条候选时改写；同一会话反复参与相同步号、有多条候选时不猜。
+    /// 没有轮次定位的旧现场只在恰好一条候选时改写；同一会话反复参与相同步号、有多条候选时不猜。
     #[test]
     fn without_a_turn_position_only_a_single_unambiguous_mark_is_rewritten() {
         let change=|t:&str|t.contains("第 1/2 步已收到回复 · 尚未交接").then(||t.replace("尚未交接","已交接"));
@@ -2017,7 +2015,7 @@ mod note_tests {
         assert!(g.notes().iter().all(|n|n.contains("尚未交接")),"两轮都不改");
     }
 
-    /// 07：已封存进压缩页的标记行也能改写，读取以新文字为准。
+    /// 已封存进压缩页的标记行也能改写，读取以新文字为准。
     #[test]
     fn sealed_label_rows_can_still_be_rewritten() {
         let mut h=History::default();

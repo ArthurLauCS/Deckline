@@ -57,7 +57,7 @@ fn button(p:&Paint,x:f32,y:f32,width:f32,label:&str,accent:bool) {
     p.paragraph(rect(x,y,width,29.),label,&p.fonts.caption,if accent { PAL.accent } else { PAL.muted });
 }
 
-/// 收起窄边条上第 i 项（待办、未读、运行）的顶边。绘制、悬停与点击共用。
+/// 收起窄边条上第 i 项的顶边。绘制、悬停与点击共用。
 pub(super) fn rail_item(i:usize)->f32 { 100.+i as f32*46. }
 
 /// 进度按钮的提示点：异常红优先，其次待确认金、未读绿。
@@ -174,7 +174,7 @@ impl Sidebar {
             p.fill(0.,0.,RAIL,2.,PAL.muted);
             p.paragraph(rect(0.,6.,RAIL,34.),"››",&self.fonts.action,PAL.muted);
             for (i,s) in (if crate::language::is_en(){["Proj",""]}else{["项","目"]}).iter().enumerate() { p.paragraph(rect(0.,46.+i as f32*20.,RAIL,20.),s,&self.fonts.action,PAL.text); }
-            for (i,s) in (if crate::language::is_en(){["Use",""]}else{["额","度"]}).iter().enumerate() { p.paragraph(rect(0.,h-54.+i as f32*20.,RAIL,20.),s,&self.fonts.action,PAL.link); }
+            for (i,s) in (if crate::language::is_en(){["Use",""]}else{["额","度"]}).iter().enumerate() { p.paragraph(rect(0.,h-54.+i as f32*20.,RAIL,20.),s,&self.fonts.action,PAL.muted); }
             for (i,label) in (if crate::language::is_en(){["Ask","New","Run"]}else{["待办","未读","运行"]}).iter().enumerate() {
                 let y=rail_item(i);
                 if y+42.>h-56. { break }
@@ -200,7 +200,7 @@ impl Sidebar {
         let pw=self.project_width();
         let dx=pw-WIDTH;
         if self.overview() { p.fill(pw-1.,0.,1.,h,PAL.line); }
-        p.paragraph(rect(10.,9.,dx+85.,29.),crate::language::tr("项目","Projects"),&f.project,PAL.text);
+        p.line(13.,12.,dx+85.,crate::language::tr("项目","Projects"),&f.single_bold,PAL.text);
         for (x,width,label,_) in self.header() { button(p,x,9.,width,label,false); }
         p.field(10.,48.,pw-20.,35.,unsafe { GetFocus()==self.search.hwnd || GetFocus()==self.rename.hwnd });
         if self.naming.is_some() {
@@ -425,13 +425,13 @@ impl Sidebar {
                 hovered=Some(row.kind.hint());
             }
         }
-        let hint=if !self.notice.is_empty() { &self.notice } else if matches!(self.naming,Some(Key::Project(_))) { crate::language::tr("仅修改显示，清空恢复原名","Clear to reset the display name") }
+        let hint=if !self.notice.is_empty() { &self.notice } else if matches!(self.naming,Some(Key::Project(_))) { crate::language::tr("清空恢复原名","Clear to reset the name") }
             else if self.naming.is_some() { crate::language::tr("正在改名","Renaming") }
             else if self.tab()!=Tab::Inbox && !self.docked() && let Some((_,label,_))=&self.alert { label.as_str() }
             else if let Some((_,target))=landing { match target {
-                DropTo::Merge(_)=>crate::language::tr("松开后将两个项目合并成组","Drop to group projects"),
-                DropTo::Into { .. }=>crate::language::tr("松开后放入这个分组","Drop into this group"),
-                DropTo::Root { .. }=>crate::language::tr("松开后移到标记位置","Drop to move"),
+                DropTo::Merge(_)=>crate::language::tr("合并成组","Group projects"),
+                DropTo::Into { .. }=>crate::language::tr("放入分组","Add to group"),
+                DropTo::Root { .. }=>crate::language::tr("移到这里","Move here"),
             } }
             else if self.loading.is_some() && self.list.is_empty() { crate::language::tr("正在读取本地工作树…","Loading worktrees…") }
             else if let Some(text)=&hovered { text.as_str() }
@@ -457,6 +457,7 @@ impl Sidebar {
             let selected=match action {
                 Action::Monitor=>self.docked() || monitor::selected(false),
                 Action::Quota=>monitor::selected(true),
+                Action::More=>center::is_open(),
                 _=>false,
             };
             let tone=if selected { PAL.accent } else { PAL.muted };
@@ -496,15 +497,15 @@ impl Sidebar {
             if asks>0 {
                 p.round(x+w-span-23.,y+3.,span+11.,22.,5.,PAL.gold);
                 p.paragraph(rect(x+w-span-23.,y+3.,span+11.,22.),state,&f.action,PAL.bg);
-            } else { p.line(x+w-span-17.,y+5.,span,state,&f.single,c); }
+            } else { p.line_end(x+w-22.,y+5.,span,state,&f.single,c); }
             if busy>0 { self.runner(p,x+21.,y+SIZE.get().tree-8.,w-42.); }
             let count=sessions.get(&(i,j));
             let width=w-if count.is_some() { 112. } else { 48. };
             let lost=self.missing.contains(&key(&t.dir));
-            let detail=if t.general() && !lost { crate::language::tr("项目根目录 · 独立会话","Repo root · separate chats") }
+            let detail=if t.general() && !lost { crate::language::tr("项目根目录","Repo root") }
                 else if t.branch.is_empty() { crate::language::tr("本地目录","Folder") } else { &t.branch };
             p.line(x+21.,y+25.,width,detail,&f.single,if lost { PAL.neg } else { PAL.muted });
-            if let Some(n)=count { p.line(x+w-82.,y+25.,68.,&format!("{n} {}",crate::language::tr("条会话",if n==&1 { "chat" } else { "chats" })),&f.single,PAL.link); }
+            if let Some(n)=count { p.line_end(x+w-22.,y+25.,86.,&format!("{n} {}",crate::language::tr("条会话",if n==&1 { "chat" } else { "chats" })),&f.single,PAL.link); }
         }
         scrollbar(p,x+w,y,SIZE.get().tree,self.tree_top,self.tree_capacity(),trees.len());
         total
@@ -561,13 +562,13 @@ impl Sidebar {
                     if !chat.temporary && !chat.subject.is_empty() && chat.subject!=title {
                         text.push_str(&format!("\n\n{}\n{}",crate::language::tr("最近动态","Recent activity"),chat.subject));
                     }
-                    if a.slot_draft(chat) || chat.has_spare() { text.push_str(&format!("\n\n{}",crate::language::tr("有未发送的草稿，打开会话查看","Unsent draft. Open the chat to review."))); }
+                    if a.slot_draft(chat) || chat.has_spare() { text.push_str(&format!("\n\n{}",crate::language::tr("有没发的草稿","Unsent draft"))); }
                     Some(text)
                 }).unwrap_or_else(||crate::language::tr("这条会话已关闭或已更换","Chat closed or replaced").into())
             } else if let Some(request)=row.target.request {
                 d.apps[side].try_borrow().ok().and_then(|a| {
                     let chat=(0..=a.sessions.others.len()).map(|i|a.slot(i)).find(|c|c.key==row.target.session)?;
-                    if chat.temporary { return Some(crate::language::tr("临时对话，请打开会话查看请求","Open the temporary chat to view this request").into()) }
+                    if chat.temporary { return Some(crate::language::tr("临时对话，打开后查看","Temporary chat. Open to review").into()) }
                     if let Some((id,_,summary))=&chat.git_wait && request==*id { return Some(summary.clone()) }
                     chat.tasks.preview(request)
                 }).unwrap_or_else(||crate::language::tr("这条请求已处理或撤回","Request resolved or withdrawn").into())
@@ -598,7 +599,7 @@ impl Sidebar {
             p.line(x+16.,y+12.,w-38.,if chats { empty } else if log { crate::language::tr("还没有会话动态","No activity yet") } else if self.feed.filter.is_some() { crate::language::tr("没有符合筛选条件的会话","No matching chats") } else { crate::language::tr("暂无待办和未读回复","No pending requests or unread messages") },&f.single_body,PAL.muted);
         }
         for (i,row) in rows.iter().enumerate() {
-            // 阶段 1：会话页里已关闭的主会话没有窗格，卡片文字全部取自行本身。
+            // 会话页里已关闭的主会话没有窗格，卡片文字全部取自行本身。
             let owned=owner(row.target.pane);
             if owned.is_none() && !row.closed { continue }
             let side_index=owned.as_ref().map_or(0,|v|v.1);
@@ -629,16 +630,16 @@ impl Sidebar {
             if request {
                 p.round(x+w-94.,top+3.,79.,21.,5.,PAL.gold);
                 p.paragraph(rect(x+w-94.,top+3.,79.,21.),crate::language::tr("去确认 ›","Review ›"),&f.action,PAL.bg);
-            } else { p.line(x+w-15.-tag,top+4.,tag,label,&f.single,c); }
+            } else { p.line_end(x+w-20.,top+4.,tag,label,&f.single,c); }
             let (view,vw)=view_button();
             let location=if chats && !row.location.is_empty() { row.location.clone() }
                 else { slot.map_or_else(||format!("{side}{}",crate::language::tr("已关闭","Closed")),|number|format!("{side}{} #{number}",row.agent)) };
             let stamp=stamp_width(&row.stamp,f.metrics.small);
             p.line(x+19.,top+24.+(f.metrics.item-70.),w-44.-stamp,&location,&f.single,Agent::ALL.into_iter().find(|a|a.name()==row.agent).map_or(PAL.muted,Agent::tone));
-            p.line(x+w-15.-stamp,top+24.+(f.metrics.item-70.),stamp,&row.stamp,&f.single,PAL.muted);
+            p.line_end(x+w-20.,top+24.+(f.metrics.item-70.),stamp,&row.stamp,&f.single,PAL.muted);
             let shift=if chats { 34. } else { 0. };
-            // 阶段 1 规则 3/4：待审批与协作子项的提示和所属项目、工作树（含失效目录）排在同一行，归属不被替换掉。
-            // 阶段 1 规则 4：窄栏放不下时提示与归属（项目、工作树）分成左右两段各自省略，不把工作树名挤成一串被截掉。
+            // 待审批与协作子项的提示和所属项目、工作树排在同一行，归属不被替换掉。
+            // 窄栏放不下时提示与归属分成左右两段各自省略，不把工作树名挤成一串被截掉。
             let third=top+43.+(f.metrics.item-70.);
             let split=|head:&str,room:f32,tone:u32|match third_split(head,context,room,f.metrics.small) {
                 None=>p.line(x+19.,third,room,&format!("{head} · {context}"),&f.single,tone),
@@ -655,22 +656,22 @@ impl Sidebar {
                 if chats { split(&head,w-46.-vw-shift,PAL.link); } else { p.line(x+19.,third,w-46.-vw-shift,&head,&f.single,PAL.link); }
             } else { p.line(x+19.,top+43.+(f.metrics.item-70.),w-46.-vw-shift,&if chats { fit_place(context,w-46.-vw-shift,f.metrics.small) } else { row.detail.clone() },&f.single,if matches!(row.kind,Change::Request(..)) { PAL.gold } else { PAL.text }); }
             let view=if row.closed { crate::language::tr("打开 ›","Open ›") } else { view };
-            if !git { p.line(x+w-14.-vw-shift,top+43.+(f.metrics.item-70.),vw,view,&f.single,PAL.link); }
+            if !git { p.line_end(x+w-20.-shift,top+43.+(f.metrics.item-70.),vw,view,&f.single,PAL.link); }
             if chats { p.paragraph(rect(x+w-40.,top+37.+(f.metrics.item-70.),26.,28.),"⋯",&f.caption,PAL.muted); }
         }
         scrollbar(p,x+w,y,SIZE.get().item,self.feed.top,self.item_capacity(),count);
     }
 }
 
-/// 阶段 1 规则 4：会话卡第三行「提示 · 归属」放不下时左右两段的宽度（提示，归属），两段之间留 8 像素。
-/// 归属（项目、工作树）至少留 40 像素、最多占四成半，各自省略；放得下或没有归属时为 None，整行照常画。
+/// 会话卡第三行「提示 · 归属」放不下时左右两段的宽度，两段之间留 8 像素。
+/// 归属至少留 40 像素、最多占四成半，各自省略；放得下或没有归属时为 None，整行照常画。
 pub(super) fn third_split(head:&str,context:&str,room:f32,size:f32)->Option<(f32,f32)> {
     if context.is_empty() || super::library::span(&format!("{head} · {context}"),size)<=room { return None }
     let tail=(super::library::span(context,size)+4.).min((room*0.45).max(40.)).ceil();
     Some(((room-tail-8.).max(1.),tail))
 }
 
-/// 阶段 1 规则 4：第三行的归属（项目 / 工作树 · 分支）放不下时，先省略项目名的末段，工作树名保留在后面仍可辨认；
+/// 第三行的归属放不下时，先省略项目名的末段，工作树名保留在后面仍可辨认；
 /// 只剩工作树也放不下时，再由绘制按末尾省略。
 pub(super) fn fit_place(context:&str,room:f32,size:f32)->String {
     let span=|s:&str|super::library::span(s,size);

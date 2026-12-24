@@ -1,11 +1,12 @@
-//! 「技能」页：有哪些技能、放在电脑哪里、哪个 AI 能用、每次更新是为什么，以及团队里三家各干什么、上下文被什么占着。
-//! 占用会话区的位置，侧边栏和改动栏照常在两边，更新记录可以直接在改动栏里看改了什么。
+//! 设置页：外观、窗口、通用、团队、技能、上下文和关于各一个标签，工作台能改的都在这里。
+//! 占用会话区的位置，侧边栏和改动栏照常在两边，技能的更新记录可以直接在改动栏里看改了什么。
 use super::*;
 use crate::{language::tr,profile::Flow,roles::{Duty,Reading,Roles}};
 use std::{collections::HashSet,sync::Arc};
 mod inventory;
 mod history;
 mod context;
+mod settings;
 mod view;
 use history::Log;
 use inventory::{Inventory,Load,Reports};
@@ -15,7 +16,21 @@ pub(super) use history::{start as watch_skills,turn_ended};
 const READY:u32=WM_APP+61;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(in crate::window) enum Tab { Skills, Roles, Context }
+pub(in crate::window) enum Tab { Look, Layout, General, Roles, Skills, Context, About }
+
+impl Tab {
+    const ALL:[Self;7]=[Self::Look,Self::Layout,Self::General,Self::Roles,Self::Skills,Self::Context,Self::About];
+    fn label(self)->&'static str {
+        match self {
+            Self::Look=>tr("外观","Appearance"),Self::Layout=>tr("窗口","Window"),Self::General=>tr("通用","General"),Self::Roles=>tr("团队","Team"),
+            Self::Skills=>tr("技能","Skills"),Self::Context=>tr("上下文","Context"),Self::About=>tr("关于","About"),
+        }
+    }
+    /// 内容跟着项目目录走、可以重新读的几页。
+    fn follows_folder(self)->bool { matches!(self,Self::Roles|Self::Skills|Self::Context) }
+    /// 用哪一个滚动位置。
+    fn slot(self)->usize { match self { Self::Skills=>0,Self::Roles=>2,Self::Context=>3,_=>4 } }
+}
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum Filter { All, Agent(usize), Team, Off, Twins }
@@ -26,6 +41,7 @@ enum Act {
     Close, Refresh, Tab(Tab), Filter(Filter), Fold(usize), Pick(usize), Back,
     Folder(PathBuf), File(PathBuf), Isolate(String,bool), Lead(usize), Quiet, Diff(usize),
     Duty(usize,Duty), ReadOnly(usize), Unread(usize,usize), Flow(Option<Flow>), Rules, Skills(usize), Shared(PathBuf),
+    Set(sidebar::settings::Setting),
 }
 
 enum Answer { Codex(crate::json::Json), Claude(crate::json::Json), Gemini(Vec<(String,String)>), Failed(usize) }
@@ -62,13 +78,17 @@ struct Page {
     logs:std::collections::HashMap<PathBuf,Log>,
     quiet:bool,
     shown:Option<usize>,
-    /// 列表、详情、分工、上下文各自滚到哪里，和各自的总高。
-    top:[f32;4],
-    tall:[f32;4],
+    /// 技能列表、技能详情、团队、上下文和其余设置各自滚到哪里，和各自的总高。
+    top:[f32;5],
+    tall:[f32;5],
     drag:Option<(usize,f32,f32)>,
     hits:Vec<([f32;4],Act)>,
     bars:Vec<(usize,[f32;4],f32)>,
     press:Option<Act>,
+    /// 移除目录和彻底退出要点两下，这里是点过一下的那个。
+    armed:Option<Act>,
+    /// 电脑上装了哪些编辑器，切到「通用」时找一次。
+    editors:Vec<links::Editor>,
     roles:Roles,
     notes:[edit::Edit;3],
     hint:String,
@@ -81,7 +101,7 @@ thread_local! {
     static PAGE:RefCell<Option<Page>>=const { RefCell::new(None) };
     /// 问过的结果留着，再打开时先显示，后台再问一遍。
     static CACHE:RefCell<Option<(PathBuf,Inventory,Reports)>>=const { RefCell::new(None) };
-    static LAST:Cell<Tab>=const { Cell::new(Tab::Skills) };
+    static LAST:Cell<Tab>=const { Cell::new(Tab::Look) };
 }
 
 fn access<T>(f:impl FnOnce(&mut Page)->T)->Option<T> { PAGE.with(|s|Some(f(s.try_borrow_mut().ok()?.as_mut()?))) }
@@ -90,10 +110,10 @@ fn repaint() { if let Some(h)=window() { unsafe { let _=InvalidateRect(Some(h),N
 pub(super) fn window()->Option<HWND> { access(|p|p.hwnd) }
 pub(super) fn is_open()->bool { PAGE.with(|s|s.try_borrow().is_ok_and(|p|p.is_some())) }
 
-/// 这一栏会话正被「技能」页挡着。
+/// 这一栏会话正被设置页挡着。
 pub(super) fn over(hwnd:HWND)->bool { is_open() && unsafe { GetAncestor(hwnd,GA_ROOT)==screens::frame() } }
 
-pub(super) fn toggle() { if is_open() { close(); } else if open(LAST.get()).is_err() { sidebar::error(tr("暂时打不开技能页","Could not open the skills page")); } }
+pub(super) fn toggle() { if is_open() { close(); } else if open(LAST.get()).is_err() { sidebar::error(tr("暂时打不开设置","Could not open settings")); } }
 
 /// 直接看某一家能用的技能。
 pub(in crate::window) fn open_skills(agent:usize)->Result<()> { open(Tab::Skills)?; act(Act::Skills(agent)); Ok(()) }
@@ -102,7 +122,7 @@ pub(in crate::window) fn open_skills(agent:usize)->Result<()> { open(Tab::Skills
 pub(in crate::window) fn counts(hwnd:HWND,dir:&Path)->Option<[usize;3]> {
     static COUNTS:std::sync::Mutex<Option<(PathBuf,Option<[usize;3]>)>>=std::sync::Mutex::new(None);
     let count=|all:&Inventory|std::array::from_fn(|i|all.skills.iter().filter(|s|s.path.is_some() && (s.loads[i].usable() || s.loads[i]==Load::Asking)).count());
-    // 打开过技能页的，用三家自己报的结果，两边数字一致。
+    // 打开过设置页的，用三家自己报的结果，两边数字一致。
     if let Some(n)=CACHE.with_borrow(|c|c.as_ref().filter(|c|c.0==dir).map(|(_,disk,reports)|{ let mut all=disk.clone(); all.apply(&std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default(),reports); count(&all) })) { return Some(n) }
     let mut saved=COUNTS.lock().ok()?;
     if let Some((d,n))=&*saved && d==dir { return *n }
@@ -126,25 +146,26 @@ pub(in crate::window) fn open(tab:Tab)->Result<()> {
     unsafe {
         let wc=WNDCLASSW { style:CS_DBLCLKS,lpfnWndProc:Some(page_proc),hInstance:GetModuleHandleW(None)?.into(),hCursor:LoadCursorW(None,IDC_ARROW)?,lpszClassName:w!("DecklineSkillCenter"),..Default::default() };
         RegisterClassW(&wc);
-        let hwnd=CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP,wc.lpszClassName,w!("技能"),WS_CHILD|WS_CLIPSIBLINGS|WS_CLIPCHILDREN,0,0,1,1,Some(frame),None,Some(wc.hInstance),None)?;
+        let hwnd=CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP,wc.lpszClassName,w!("设置"),WS_CHILD|WS_CLIPSIBLINGS|WS_CLIPCHILDREN,0,0,1,1,Some(frame),None,Some(wc.hInstance),None)?;
         let init=||->Result<_>{ Ok((gfx.pane_surface(hwnd)?,edit::Edit::new(hwnd,false)?,[edit::Edit::new(hwnd,true)?,edit::Edit::new(hwnd,true)?,edit::Edit::new(hwnd,true)?])) };
         let (surface,query,notes)=match init() { Ok(v)=>v,Err(e)=>{ let _=DestroyWindow(hwnd); return Err(e) } };
         let (tx,rx)=mpsc::channel();
         let roles=crate::roles::load();
-        for (n,r) in notes.iter().zip(&roles) { n.replace(&r.note.replace('\n',"\r\n")); n.hint("补充要求，可以不填","Extra instructions, optional"); }
-        query.hint("搜技能名或介绍","Search name or description");
+        for (n,r) in notes.iter().zip(&roles) { n.replace(&r.note.replace('\n',"\r\n")); }
         let mut page=Page { hwnd,gfx,fonts,surface,size:(1,1),scale:GetDpiForWindow(frame).max(1) as f32/96.,motion:Default::default(),tab,dir,home:std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default(),
             serial:0,tx,rx,disk:Default::default(),all:Default::default(),reports:Default::default(),failed:[false;3],waiting:[false;3],loaded:false,query,filter:Filter::All,folded:HashSet::new(),rows:vec![],picked:None,detail:false,
-            logs:Default::default(),quiet:false,shown:None,top:[0.;4],tall:[0.;4],drag:None,hits:vec![],bars:vec![],press:None,roles,notes,hint:String::new(),team:team_skills(),flow:flow(),chats:vec![] };
+            logs:Default::default(),quiet:false,shown:None,top:[0.;5],tall:[0.;5],drag:None,hits:vec![],bars:vec![],press:None,armed:None,editors:vec![],roles,notes,hint:String::new(),team:team_skills(),flow:None,chats:vec![] };
         CACHE.with_borrow_mut(|c|if let Some((dir,disk,reports))=c.take() && dir==page.dir { (page.disk,page.reports,page.loaded)=(disk,reports,true); });
+        page.name_inputs();
         page.merge();
-        page.load();
+        page.show(tab);
         PAGE.set(Some(page));
         if let Err(e)=screens::resize() { close(); return Err(e) }
         let _=SetFocus(Some(hwnd));
     }
     chrome::refresh();
     chrome::redraw();
+    sidebar::redraw();
     access(|p|p.motion.start(p.hwnd));
     Ok(())
 }
@@ -159,12 +180,13 @@ pub(super) fn close() {
     let _=screens::resize();
     chrome::refresh();
     chrome::redraw();
+    sidebar::redraw();
     if let Some(pair)=panes::visible() { for pane in pair { unsafe { let _=InvalidateRect(Some(pane.hwnd),None,false); } } }
     panes::locate(panes::side());
 }
 
-pub(super) fn shutdown() { if let Some(p)=PAGE.take() { unsafe { let _=DestroyWindow(p.hwnd); } } }
-pub(super) fn restyle(fonts:&Rc<Fonts>) { access(|p|p.fonts=fonts.clone()); repaint(); }
+pub(super) fn shutdown() { if let Some(mut p)=PAGE.take() { p.keep_roles(); unsafe { let _=DestroyWindow(p.hwnd); } } }
+pub(super) fn restyle(fonts:&Rc<Fonts>) { access(|p|{ p.fonts=fonts.clone(); p.name_inputs(); }); repaint(); }
 
 pub(super) fn revive(gfx:&Rc<Gfx>,fonts:&Rc<Fonts>)->Result<()> {
     access(|p|{ gfx.adopt(&mut p.gfx,&mut p.surface,p.hwnd)?; p.fonts=fonts.clone(); p.size=(1,1); Ok(()) }).unwrap_or(Ok(()))
@@ -189,6 +211,25 @@ pub(super) fn place(area:RECT,show:bool)->Result<()> {
 pub(super) fn take_focus()->bool { window().is_some_and(|h|unsafe { SetFocus(Some(h)).is_ok() }) }
 
 impl Page {
+    /// 输入框里的淡色提示，换了语言要重写一遍。
+    fn name_inputs(&self) {
+        for n in &self.notes { n.hint("补充要求","Extra instructions"); }
+        self.query.hint("搜技能名或介绍","Search name or description");
+    }
+
+    /// 换到某个标签。几个设置标签共用一个滚动位置，换过去从头看。
+    fn show(&mut self,tab:Tab) {
+        if self.tab==Tab::Roles { self.keep_roles(); }
+        (self.tab,self.armed,self.top[4])=(tab,None,0.);
+        LAST.set(tab);
+        if tab==Tab::General && self.editors.is_empty() {
+            self.editors=links::installed();
+            if self.editors.is_empty() { self.editors.push(links::Editor::Notepad); }
+        }
+        // 只看外观这些不用去问三家，第一次用到时才问。
+        if tab.follows_folder() && self.serial==0 { self.load(); }
+    }
+
     fn send(&self,news:impl FnOnce()->News+Send+'static) {
         let (tx,id,target)=(self.tx.clone(),self.serial,self.hwnd.0 as usize);
         std::thread::spawn(move ||if tx.send((id,news())).is_ok() { unsafe { let _=PostMessageW(Some(HWND(target as _)),READY,WPARAM(0),LPARAM(0)); } });
@@ -199,6 +240,7 @@ impl Page {
         self.serial+=1;
         (self.failed,self.waiting)=([false;3],[true;3]);
         self.logs.clear();
+        self.read_log();
         let (dir,home)=(self.dir.clone(),self.home.clone());
         self.send(move ||News::Disk(Box::new(Inventory::scan(&dir,&home,crate::profile::folder().as_deref()))));
         if cfg!(test) { self.waiting=[false;3]; return }
@@ -254,7 +296,12 @@ impl Page {
         if i==self.picked { return }
         self.picked=i;
         (self.top[1],self.quiet,self.shown)=(0.,false,None);
-        let Some(folder)=i.and_then(|i|self.all.skills.get(i)).and_then(|s|s.folder()).map(Path::to_owned) else { return };
+        self.read_log();
+    }
+
+    /// 读选中那个技能的更新记录，读过的不再读。
+    fn read_log(&self) {
+        let Some(folder)=self.picked.and_then(|i|self.all.skills.get(i)).and_then(|s|s.folder()).map(Path::to_owned) else { return };
         if !self.logs.contains_key(&folder) { self.send(move ||{ let log=history::log(&folder); News::Log(folder,log) }); }
     }
 
@@ -274,6 +321,9 @@ impl Page {
         if crate::roles::load()!=self.roles && let Err(e)=crate::roles::save(&self.roles) { self.hint=format!("{} · {e}",tr("分工没存上","Could not save roles")); }
     }
 
+    /// 「团队」那一页改的是哪条会话：正在用的那一栏，队友栏算它的主对话。每次画之前现取。
+    fn look_flow(&mut self) { self.flow=target().and_then(|h|with_app(h,|a|a.chat.flow)).flatten(); }
+
     /// 打开着的会话各用了多少上下文。每次画之前现取，不另外记。
     fn look(&mut self) {
         let Some(desk)=current() else { return };
@@ -286,15 +336,21 @@ impl Page {
     }
 }
 
+/// 「这条会话的模式」说的是哪一栏。
+fn target()->Option<HWND> { panes::visible().map(|pair|columns::home(pair[panes::side()].hwnd)) }
+
 /// 点了哪一项。要动别的窗口的，先放开这一页再做。
 fn act(action:Act) {
     let outside=access(|p|{
         p.hint.clear();
+        use sidebar::settings::Setting;
+        if matches!(action,Act::Set(Setting::Forget(_)|Setting::Quit)) && p.armed.as_ref()!=Some(&action) { p.armed=Some(action.clone()); return None }
+        p.armed=None;
         match &action {
-            Act::Tab(t)=>{ if p.tab==Tab::Roles { p.keep_roles(); } p.tab=*t; LAST.set(*t); p.motion.change_page(p.hwnd); }
+            Act::Tab(t)=>{ p.show(*t); p.motion.change_page(p.hwnd); }
             Act::Refresh=>p.load(),
             Act::Filter(f)=>{ p.filter=if p.filter==*f { Filter::All } else { *f }; p.top[0]=0.; p.picked=None; p.rebuild(); }
-            Act::Skills(i)=>{ p.keep_roles(); p.tab=Tab::Skills; LAST.set(p.tab); p.filter=Filter::Agent(*i); p.top[0]=0.; p.picked=None; p.rebuild(); }
+            Act::Skills(i)=>{ p.show(Tab::Skills); p.filter=Filter::Agent(*i); p.top[0]=0.; p.picked=None; p.rebuild(); }
             Act::Fold(i)=>{ if !p.folded.remove(i) { p.folded.insert(*i); } p.rebuild(); }
             Act::Pick(i)=>{ p.pick(Some(*i)); p.detail=true; }
             Act::Back=>p.detail=false,
@@ -327,17 +383,17 @@ fn act(action:Act) {
             Act::Isolate(name,team)=>{
                 sidebar::set_team_skill(name,*team);
                 access(|p|{ p.team=team_skills(); p.rebuild(); });
-                if *team { format!("{name} · {}",tr("以后只在团队会话里出现，下一轮生效","Team chats only, from the next turn")) } else { format!("{name} · {}",tr("所有会话都能用，下一轮生效","All chats, from the next turn")) }
+                if *team { format!("{name} · {}",tr("仅团队，下一轮生效","Team only, from the next turn")) } else { format!("{name} · {}",tr("全部会话，下一轮生效","All chats, from the next turn")) }
             }
             Act::Flow(f)=>{
                 let f=*f;
-                let main=panes::visible().map(|pair|columns::home(pair[panes::side()].hwnd));
-                if let Some(h)=main { with_app(h,|a|a.set_flow(f)); }
-                access(|p|p.flow=f);
+                let done=target().and_then(|h|with_app(h,|a|{ if !a.chat.temporary { a.set_flow(f); } !a.chat.temporary }));
+                restore::changed();
                 notify();
-                String::new()
+                if done==Some(false) && f.is_some() { tr("临时会话不能用团队","Temporary chats cannot use a team").into() } else { String::new() }
             }
             Act::Rules=>crate::window::team::edit_rules(),
+            Act::Set(s)=>sidebar::settings::set(s.clone()),
             _=>String::new(),
         };
         access(|p|p.hint=hint);
@@ -375,8 +431,9 @@ pub(super) fn input(msg:&MSG)->bool {
             0x41 if ctrl && msg.hwnd!=hwnd=>{ SendMessageW(msg.hwnd,0xb1,Some(WPARAM(0)),Some(LPARAM(-1))); }
             38|40 if tab==Tab::Skills && !editing=>{ access(|p|p.step(if msg.wParam.0==38 { -1 } else { 1 })); repaint(); }
             9 if ctrl || msg.hwnd==hwnd=>{
-                let next=match tab { Tab::Skills=>Tab::Roles,Tab::Roles=>Tab::Context,Tab::Context=>Tab::Skills };
-                act(Act::Tab(next));
+                let n=Tab::ALL.len();
+                let step=if GetKeyState(VK_SHIFT.0 as i32)<0 { n-1 } else { 1 };
+                act(Act::Tab(Tab::ALL[(tab as usize+step)%n]));
             }
             _=>return false,
         }
@@ -394,7 +451,7 @@ fn page_event(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
             WM_PAINT=>{
                 let mut ps=PAINTSTRUCT::default();
                 BeginPaint(hwnd,&mut ps);
-                if access(|p|{ if p.tab==Tab::Context { p.look(); } p.draw().is_err() })==Some(true) { revive::request(); }
+                if access(|p|p.draw().is_err())==Some(true) { revive::request(); }
                 let _=EndPaint(hwnd,&ps);
             }
             READY=>{
@@ -403,7 +460,8 @@ fn page_event(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
             }
             WM_TIMER if wp.0==motion::TICK=>{ if access(|p|p.motion.tick(hwnd))==Some(true) { repaint(); } }
             WM_COMMAND if wp.0>>16==0x300 && access(|p|p.query.hwnd.0 as isize==lp.0)==Some(true)=>{ access(|p|{ p.top[0]=0.; p.picked=None; p.rebuild(); }); repaint(); }
-            WM_COMMAND if wp.0>>16==0x200=>{ access(|p|p.keep_roles()); repaint(); }
+            // 输入框滚出画面时，是在画的过程中失去焦点的，这时还借着这一页，画完再存。
+            WM_COMMAND if wp.0>>16==0x200=>{ if access(|p|p.keep_roles()).is_none() { let _=PostMessageW(Some(hwnd),msg,wp,lp); } repaint(); }
             WM_SIZE=>repaint(),
             WM_LBUTTONDOWN=>{
                 let _=SetFocus(Some(hwnd));

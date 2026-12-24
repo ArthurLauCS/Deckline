@@ -90,10 +90,10 @@ impl Pending {
         let mut text=if self.again { crate::language::tr("风险已变化，请重新确认。","Risks changed. Confirm again. ").to_owned() } else { String::new() };
         if crate::language::is_en() { text+=&format!("{} tabs can't be fully restored after closing: {kinds}",self.keys.len()) }
         else { text+=&format!("{} 个页签关闭后无法完整恢复：{kinds}",self.keys.len()) }
-        // 阶段 1 规则 5：没有可恢复记录的会话如实说明撤销范围，不暗示能从会话列表找回。
+        // 没有可恢复记录的会话如实说明撤销范围，不暗示能从会话列表找回。
         if self.kinds.iter().any(|(r,_)|*r==Risk::Incomplete) {
             text.push('\n');
-            text+=crate::language::tr("记录无法完整恢复的不进会话列表：仅本次运行可用 Ctrl+Shift+T 撤销最后关闭的 1 个，其余关闭后无法找回，重启后都不保留","Incomplete records stay out of the chat list: Ctrl+Shift+T can undo only the last one closed, until restart; the others can't be recovered");
+            text+=crate::language::tr("记录无法完整恢复的关闭后找不回，重启前可用 Ctrl+Shift+T 撤销最后 1 个","Incomplete records can't be reopened. Ctrl+Shift+T undoes the last one until restart");
         }
         if !self.note.is_empty() { text.push('\n'); text+=&self.note; }
         text
@@ -102,14 +102,14 @@ impl Pending {
         if crate::language::is_en() { format!("Close these {}",self.keys.len()) } else { format!("一并关闭这 {} 个",self.keys.len()) }
     }
 }
-pub(super) const CLOSE_TIMER:usize=86;
+pub(super) const CLOSE_TIMER:usize=88;
 
-/// 阶段 1 规则 5：Ctrl+Shift+T 可撤销的最近关闭。留在会话列表里的主会话记下列表身份，
+/// Ctrl+Shift+T 可撤销的最近关闭。留在会话列表里的主会话记下列表身份，
 /// 撤销时以会话列表为准：已删除或已从别处重新打开的不再恢复，关闭后在列表里改过的名称、置顶、归档原样保留。
 #[derive(Clone,Debug)]
 pub(super) struct Recent {
     pub key:u64,
-    /// (工作区身份, AI, 会话编号)。没有进会话列表的页签（例如只有草稿）为 None，只能用内存里的副本撤销。
+    /// (工作区身份, AI, 会话编号)。没有进会话列表的页签为 None，只能用内存里的副本撤销。
     pub listed:Option<(std::path::PathBuf,String,String)>,
 }
 
@@ -247,19 +247,19 @@ impl App {
     /// 聊过、写了草稿或正替别的会话干活，不是空白页签。
     pub(super) fn filled(&self,c:&chat::Chat)->bool { c.relay.background() || self.conversed(c) || self.slot_draft(c) }
 
-    /// 阶段 1 规则 2：已发生实际对话的主会话（有真实消息或任务记录）。空白页签、只有草稿的页签和协作专用会话不算。
+    /// 已发生实际对话的主会话。空白页签、只有草稿的页签和协作专用会话不算。
     /// 只决定侧栏会话列表与会话目录，不影响页签本身和工作现场里草稿的保存。
     pub(super) fn conversed(&self,c:&chat::Chat)->bool {
         if c.relay.background() { return false }
         let reader=if c.active { &self.reader } else { &c.parked };
-        // 只看内存里的状态，不读文件：侧栏每次重画都会调用。已保存过的 Claude 项目会话一定有提问或处于待恢复（resume）。
+        // 只看内存里的状态，不读文件：侧栏每次重画都会调用。已保存过的 Claude 项目会话一定有提问或处于待恢复。
         c.turn!=0 || c.busy || c.unread || c.cold || !c.id.is_empty() || !reader.history.questions.is_empty() || c.last_reply.is_some()
             || c.tasks.pending().is_some() || c.relay.present()
             || c.project().is_some_and(|p|p.resume)
             || c.gemini.as_ref().is_some_and(|g|!g.id().is_empty() || g.usage().0>0)
     }
 
-    /// 阶段 1 规则 5：关闭后能否按工作台记录完整重开。Gemini 的正文就在记录里；Claude 项目会话要有可读的原始记录；
+    /// 关闭后能否按工作台记录完整重开。Gemini 的正文就在记录里；Claude 项目会话要有可读的原始记录；
     /// Codex 要有工作台建立、目录与编号都匹配的原始记录。临时会话与拿不到服务编号的 Codex/Claude 会话不能。
     pub(super) fn recoverable(&self,c:&chat::Chat)->bool {
         if c.temporary { return false }
@@ -268,8 +268,8 @@ impl App {
         workspace::restore::codex_record(&self.directory,&c.id,&c.path).is_some()
     }
 
-    /// 阶段 1 规则 6：自动归档不收的会话——运行中、待审批或待回答、有任何未发草稿（含未提交的 Diff 批注）、已置顶，
-    /// 以及正在显示的当前页签（窗口最小化不算离开）。
+    /// 自动归档不收的会话——运行中、待审批或待回答、有任何未发草稿、已置顶，
+    /// 以及正在显示的当前页签。
     pub(super) fn keeps_open(&self,c:&chat::Chat)->bool {
         c.marks.pinned || c.busy || c.stopping || c.loading || c.terminal.is_some() || c.agents>0 || c.queued() || c.relay.live()
             || c.tasks.pending().is_some() || c.git_wait.is_some() || c.relay.attention(c.key).is_some() || c.relay.needs_decision(c.key)
@@ -277,7 +277,7 @@ impl App {
             || c.key==self.slot(self.sessions.active).key && workspace::displayed(self.hwnd)
     }
 
-    /// 阶段 1 规则 6：本栏超期的主会话自动归档，返回归档条数。协作专用会话与空白页签不在会话列表里，不处理。
+    /// 本栏超期的主会话自动归档，返回归档条数。协作专用会话与空白页签不在会话列表里，不处理。
     pub(super) fn auto_archive(&mut self,days:u8,now:u64)->usize {
         let mut n=0;
         for i in 0..=self.sessions.others.len() {
@@ -394,7 +394,7 @@ impl App {
 
     pub(super) fn init_gemini(&mut self,session:crate::gemini::Session) {
         self.chat.meter.gemini=Some(session.usage());
-        // 测试夹具：相当于已读到 Gemini 模型目录（该模型本身没有档位列表，按「标准/默认」发送）。首发确认照常生效。
+        // 测试夹具：相当于已读到 Gemini 模型目录。首发确认照常生效。
         #[cfg(test)]
         if self.chat.meter.models.is_empty() {
             let model=session.settings().model;
@@ -427,7 +427,7 @@ impl App {
         #[cfg(test)]
         let subscription=crate::events::Subscription::new(BackendWake { handle:self.hwnd.0 as usize,session:self.chat.key });
         self.chat.claude=Some(crate::claude::Session::new(subscription));
-        // 测试夹具：相当于本机 Claude 设置里已写好模型与推理档位（正式运行由 claude::Session::new 读取）。首发确认照常生效。
+        // 测试夹具：相当于本机 Claude 设置里已写好模型与推理档位。首发确认照常生效。
         #[cfg(test)]
         { self.chat.claude.as_mut().unwrap().settings=crate::codex::usage::Settings { model:"opus".into(),effort:"high".into() }; }
         self.chat.temporary=project.is_none();
@@ -520,7 +520,7 @@ impl App {
 
     pub(super) fn load_saved(&mut self,item:Option<Project>) {
         if let Some(p)=&item && self.select_existing(p) { return }
-        // 阶段 1 规则 5：这条会话关闭后仍在会话列表里时，从历史打开与从列表打开走同一份工作台记录，
+        // 这条会话关闭后仍在会话列表里时，从历史打开与从列表打开走同一份工作台记录，
         // 协作关系、草稿、阅读位置和关闭后改过的标记都一起回来；权限按历史入口的承诺恢复为只读，绝不放宽。
         if let Some(p)=&item && self.reopen_from_list("Claude",&p.id) { return }
         let (tx,rx)=mpsc::channel();
@@ -529,7 +529,7 @@ impl App {
         self.sessions.loading=Some(rx);
         self.sessions.confirm=None;
         if item.is_none() { self.sessions.saved=Some(Vec::new()); self.chat.top=0; }
-        // 07：从列表重开同样补回保存的成员交接标记。
+        // 从列表重开同样补回保存的成员交接标记。
         let notes=item.as_ref().map(|p|workspace::restore::turn_notes("Claude",&p.id)).unwrap_or_default();
         std::thread::spawn(move ||{
             let result=match item {
@@ -560,7 +560,7 @@ impl App {
         true
     }
 
-    /// 阶段 1 规则 5：历史入口按只读承诺打开；同一会话已在本栏以更高权限打开时，切回原页并明确说明仍按原权限继续，
+    /// 历史入口按只读承诺打开；同一会话已在本栏以更高权限打开时，切回原页并明确说明仍按原权限继续，
     /// 不在用户不知情下按完整权限续发，也不改动正在运行的任务。历史列表里这一行事先已标出「已开 · 权限」。
     pub(super) fn note_open_access(&mut self) {
         let access=self.chat.access;
@@ -572,7 +572,7 @@ impl App {
         };
     }
 
-    /// 阶段 1 规则 5：历史列表行左侧的标签。已在本栏打开的写明「已打开」与实际权限，不对仍开着的页给出「只读」承诺。
+    /// 历史列表行左侧的标签。已在本栏打开的写明「已打开」与实际权限，不对仍开着的页给出「只读」承诺。
     pub(super) fn history_badge(&self,open:Option<usize>,fallback:&'static str)->(String,bool) {
         use crate::language::tr;
         let Some(i)=open else { return (fallback.into(),false) };
@@ -601,7 +601,7 @@ impl App {
             Saved::Open(p,h)=>{
                 if self.select_existing(&p) || self.reopen_from_list("Claude",&p.id) { return }
                 if self.open_claude(Some(p),*h) {
-                    // 阶段 1：从历史重新打开的会话以页签为准，会话列表里的已关闭条目随之移除，不重复列出。
+                    // 从历史重新打开的会话以页签为准，会话列表里的已关闭条目随之移除，不重复列出。
                     let space=self.space.clone();
                     workspace::restore::catalog::forget_open(&space,&mut self.chat);
                 }
@@ -640,7 +640,7 @@ impl App {
             self.slot_mut(n).marks.archived=false;
         }
         if n==active {
-            // 阶段 1 规则 7：只有正文里真的看到了新内容才算已读；用户正在上翻时保留未读与顶部「回到未读」。
+            // 只有正文里真的看到了新内容才算已读；用户正在上翻时保留未读与顶部「回到未读」。
             self.acknowledge();
             if focus { self.focus_input(); }
             return
@@ -676,7 +676,7 @@ impl App {
         self.search.replace(&std::mem::replace(&mut old.query,self.search.text()));
         old.active=false;
         next.active=true;
-        // 阶段 1 规则 7：显式离开。看到过第一条未读的随之读掉并收起分割线；没看到的保留未读与起点。
+        // 显式离开。看到过第一条未读的随之读掉并收起分割线；没看到的保留未读与起点。
         chat::leave_unread(old);
         let previous=std::mem::replace(old,next);
         self.sessions.others.insert(active-usize::from(n<active),previous);
@@ -720,7 +720,7 @@ impl App {
         let empty=c.turn==0 && c.id.is_empty() && !c.cold && reader.history.questions.is_empty() && c.last_reply.is_none() && !c.project().is_some_and(|p|p.resume);
         if empty && !c.relay.present() { return Direct }
         if c.temporary { return Confirm(crate::language::tr("临时会话","temporary chat")) }
-        // 阶段 1 规则 5：先如实判断能否完整找回，再说协作记录，带协作记录又不能找回的明确写出。
+        // 先如实判断能否完整找回，再说协作记录，带协作记录又不能找回的明确写出。
         if !self.recoverable(c) {
             return Confirm(if c.relay.present() { crate::language::tr("记录无法完整恢复，含协作记录","incomplete record with team history") } else { crate::language::tr("记录无法完整恢复","incomplete record") })
         }
@@ -729,19 +729,19 @@ impl App {
         Direct
     }
 
-    /// 阶段 1 规则 5：单个页签等待第二次点击确认时的说明。没有可恢复记录的如实说明撤销范围，绝不暗示能从列表找回。
+    /// 单个页签等待第二次点击确认时的说明。没有可恢复记录的如实说明撤销范围，绝不暗示能从列表找回。
     fn confirm_note(&self,c:&chat::Chat,decision:&Decision)->String {
         use crate::language::tr;
         let reason=match decision { Decision::Confirm(r)=>*r, Decision::Draft=>tr("有未发草稿","unsent draft"), _=>return String::new() };
         let detail=if c.temporary { tr("关闭后不保留","not kept after closing") }
-            else if self.conversed(c) && !self.recoverable(c) && c.relay.present() { tr("记录无法完整恢复，协作记录也不能持久保留；关闭后仅本次运行可用 Ctrl+Shift+T 撤销最近关闭的这 1 个，重启后不保留","No full record and team history isn't kept; Ctrl+Shift+T can undo only this latest close, until restart") }
-            else if self.conversed(c) && !self.recoverable(c) { tr("关闭后仅本次运行可用 Ctrl+Shift+T 撤销最近关闭的这 1 个，重启后不保留","Ctrl+Shift+T can undo only this latest close, until restart") }
+            else if self.conversed(c) && !self.recoverable(c) && c.relay.present() { tr("记录无法完整恢复，协作记录也不能保留，重启前可用 Ctrl+Shift+T 撤销","incomplete record, team history not kept, Ctrl+Shift+T undoes until restart") }
+            else if self.conversed(c) && !self.recoverable(c) { tr("关闭后找不回，重启前可用 Ctrl+Shift+T 撤销","Ctrl+Shift+T undoes until restart") }
             else if self.conversed(c) { tr("关闭后可从会话列表重新打开","reopen it from the chat list later") }
-            else { tr("关闭后仅本次运行可用 Ctrl+Shift+T 撤销最近关闭的这 1 个","Ctrl+Shift+T can undo only this latest close, until restart") };
+            else { tr("重启前可用 Ctrl+Shift+T 撤销","Ctrl+Shift+T undoes until restart") };
         format!("{reason} · {detail} · {}",tr("再点一次关闭确认","click close again to confirm"))
     }
 
-    // 批量整理：先判全部硬保留项（含带草稿的协作预览），再判未提交批注与无法完整恢复的记录，最后才是普通关闭或预览收起。
+    // 批量整理：先判全部硬保留项，再判未提交批注与无法完整恢复的记录，最后才是普通关闭或预览收起。
     fn sort(&self,c:&chat::Chat)->Sort {
         if self.btw_running(c) { return Sort::Keep(crate::language::tr("顺便问正在回答","BTW in progress")) }
         if let Decision::Block(reason)=self.decision(c) { return Sort::Keep(reason) }
@@ -763,7 +763,7 @@ impl App {
         let empty=c.turn==0 && c.id.is_empty() && !c.cold && reader.history.questions.is_empty() && c.last_reply.is_none() && !c.project().is_some_and(|p|p.resume);
         if empty || self.recoverable(c) { return risks }
         risks.push(if c.temporary { Risk::Temporary } else { Risk::Incomplete });
-        // 阶段 1 规则 5：没有可恢复记录又带协作记录的，单独写明协作不能持久保留，不与「记录无法完整恢复」混成一项。
+        // 没有可恢复记录又带协作记录的，单独写明协作不能持久保留，不与「记录无法完整恢复」混成一项。
         if !c.temporary && c.relay.present() { risks.push(Risk::Team); }
         risks
     }
@@ -870,7 +870,7 @@ impl App {
         if folded>0 { summary+=&format!(" · {} {folded}",tr("已收起协作预览","Folded team previews")); }
         if changed>0 { summary+=&format!(" · {} {changed}",tr("状态已变化未关闭","changed, kept")); }
         // 保存失败而保留的页签如实写出原因，不混进「状态已变化」。
-        if unsaved>0 { summary+=&format!(" · {} {unsaved}（{}）",tr("暂时无法保存，页签已保留","not saved, tabs kept"),reason.unwrap_or_default()); }
+        if unsaved>0 { summary+=&format!(" · {} {unsaved} · {}",tr("暂时无法保存，页签已保留","not saved, tabs kept"),reason.unwrap_or_default()); }
         if again.keys.is_empty() { self.info=summary; return }
         again.note=summary;
         self.info.clear();
@@ -878,7 +878,7 @@ impl App {
         self.sessions.pending=Some(again);
     }
 
-    /// 阶段 1 规则 5：删除会话。关闭页签并从工作台的会话列表与自有记录里移除；三家 CLI 的原始会话文件不动。
+    /// 删除会话。关闭页签并从工作台的会话列表与自有记录里移除；三家 CLI 的原始会话文件不动。
     /// 运行中、待审批、协作进行中或加载中的会话不删。
     pub(super) fn delete_session(&mut self,key:u64)->std::result::Result<&'static str,&'static str> {
         use crate::language::tr;
@@ -891,16 +891,16 @@ impl App {
         self.sessions.confirm=None;
         self.remove_slot(n,false);
         if self.find_key(key).is_some() { return Err(tr("会话尚未关闭，请重试","Chat still open. Try again.")) }
-        // 关闭时收进列表用的编号（本地 Gemini 问答在关闭时才拿到本地编号）为准，删除、撤销与列表认同一条记录。
+        // 关闭时收进列表用的编号为准，删除、撤销与列表认同一条记录。
         let listed=self.sessions.recent.iter().rev().find(|r|r.key==key).and_then(|r|r.listed.clone());
         let id=listed.as_ref().map_or(id,|l|l.2.clone());
         let space=self.space.clone();
-        // 阶段 1 规则 5：目录索引先落盘「已删除」，成功后才移除正文文件；任何一步失败都原样保留，不报告已删除。
+        // 目录索引先落盘「已删除」，成功后才移除正文文件；任何一步失败都原样保留，不报告已删除。
         if !id.is_empty() && workspace::restore::catalog::delete(&space,agent,&id,&file).is_err() {
             if listed.is_some() {
                 return Err(tr("删除未能写入本地记录，会话仍留在会话列表里，请稍后重试","Could not save the deletion. The chat stays in the list; try again."))
             }
-            // #4：没进列表的（有编号但原文读不到）只有刚留下的内存副本，把它放回页签，不让会话凭空消失。
+            // 没进列表的只有刚留下的内存副本，把它放回页签，不让会话凭空消失。
             if let Some(i)=self.sessions.closed.iter().position(|c|c.key==key) {
                 let c=self.sessions.closed.remove(i);
                 self.sessions.recent.retain(|r|r.key!=key);
@@ -912,13 +912,13 @@ impl App {
         // 删除后不再从「重新打开刚关闭」里找回，两栏的撤销记录与内存副本一并清掉。
         self.sessions.closed.retain(|c|c.key!=key);
         self.sessions.recent.retain(|r|r.key!=key);
-        if id.is_empty() { return Ok(tr("已从会话列表删除，CLI 原始记录未改动","Removed from the list. CLI files kept.")) }
+        if id.is_empty() { return Ok(tr("已从会话列表删除，CLI 记录保留","Removed from the list. CLI files kept.")) }
         self.forget_recent(&space,agent,&id);
         workspace::forget_recent(&space,agent,&id);
-        Ok(tr("已从会话列表删除，CLI 原始记录未改动","Removed from the list. CLI files kept."))
+        Ok(tr("已从会话列表删除，CLI 记录保留","Removed from the list. CLI files kept."))
     }
 
-    /// 阶段 1 规则 5：删除会话后清掉本栏撤销关闭记录与内存副本里的同一会话，快捷键不会再找回它。
+    /// 删除会话后清掉本栏撤销关闭记录与内存副本里的同一会话，快捷键不会再找回它。
     pub(super) fn forget_recent(&mut self,space:&std::path::Path,agent:&str,id:&str) {
         let same=|s:&std::path::Path|crate::projects::key(s)==crate::projects::key(space);
         self.sessions.recent.retain(|r|r.listed.as_ref().is_none_or(|(s,a,i)|!(same(s) && a==agent && i==id)));
@@ -926,7 +926,7 @@ impl App {
         self.sessions.closed.retain(|c|!(here && c.agent()==agent && workspace::restore::catalog::session_id(c)==id));
     }
 
-    /// 阶段 1 规则 5：同一会话有了更新的关闭结果，本栏内存里的旧副本作废。listed 为真表示已收进会话列表：
+    /// 同一会话有了更新的关闭结果，本栏内存里的旧副本作废。listed 为真表示已收进会话列表：
     /// 原来指向这份副本的撤销记录改为从列表的最新记录重开，绝不再拿出过期副本。
     pub(super) fn forget_copies(&mut self,space:&std::path::Path,agent:&str,id:&str,listed:bool) {
         if id.is_empty() || crate::projects::key(space)!=crate::projects::key(&self.space) { return }
@@ -941,8 +941,8 @@ impl App {
     }
 
     /// Ctrl+Shift+T：撤销最近一次关闭。进过会话列表的会话以列表为准——已删除、已从别处重新打开的跳过，
-    /// 关闭后在列表里改过的名称、置顶、归档照旧（归档的仍在已归档里，发送新消息后才回到列表）。
-    /// 留在列表里的一律从列表的最新记录重开（另一栏重开、续聊、改草稿后再关闭的，以那份最新记录为准），绝不拿本栏的旧副本顶替。
+    /// 关闭后在列表里改过的名称、置顶、归档照旧。
+    /// 留在列表里的一律从列表的最新记录重开，绝不拿本栏的旧副本顶替。
     pub(super) fn reopen_tab(&mut self) {
         if !self.chat.active || self.chat.loading || self.details.is_some() { return }
         while let Some(r)=self.sessions.recent.pop() {
@@ -952,7 +952,7 @@ impl App {
                 let id=workspace::restore::catalog::session_id(&c);
                 let same=|a:&App|(0..=a.sessions.others.len()).any(|i|{ let s=a.slot(i); s.agent()==c.agent() && workspace::restore::catalog::session_id(s)==id });
                 if !id.is_empty() && (same(self) || other_pane(self.hwnd,|peer|same(peer))==Some(true)) { continue }
-                // 阶段 1 规则 5：这条会话后来已从别处重开并收进会话列表：以列表的最新记录为准，内存旧副本作废。
+                // 这条会话后来已从别处重开并收进会话列表：以列表的最新记录为准，内存旧副本作废。
                 if !id.is_empty() && let Some(entry)=workspace::restore::catalog::take_session(&self.space,c.agent(),&id) {
                     if let Err(e)=self.reopen_listed(entry,false) { self.info=e.into(); }
                     return
@@ -960,9 +960,9 @@ impl App {
                 let offline=c.disconnected;
                 self.sessions.others.push(c);
                 self.select_slot(self.sessions.others.len());
-                // 撤销取回的页已断开：如实说明无法直接续聊，不引导去会话列表找（它本来就不在列表里）。
+                // 撤销取回的页已断开：如实说明无法直接续聊，不引导去会话列表找。
                 if offline {
-                    let note=crate::language::tr("已取回页签 · 这条会话已断开且没有可恢复的记录，无法直接续聊；可复制需要的内容后新建会话","Tab restored · this chat is disconnected and has no recoverable record, so it can't continue. Copy what you need into a new chat.");
+                    let note=crate::language::tr("已取回页签 · 没有可恢复的记录，无法直接续聊，请新建会话","Tab restored · no recoverable record. Start a new chat.");
                     self.chat.status=note.into();
                     self.info=note.into();
                 }
@@ -975,7 +975,7 @@ impl App {
         self.info=crate::language::tr("没有可撤销关闭的会话","Nothing to reopen").into();
     }
 
-    /// 阶段 1 规则 5：从会话目录重新打开一条已关闭的主会话（在本栏新建页签装回）。失败时原样留在列表里。
+    /// 从会话目录重新打开一条已关闭的主会话。失败时原样留在列表里。
     /// history 为真表示从 Claude 项目历史或 Codex 历史入口打开：协作关系、草稿与阅读位置照旧回来，
     /// 权限按入口承诺恢复为只读，绝不沿用或放宽成关闭前的完整权限、改动前询问。
     pub(super) fn reopen_listed(&mut self,entry:workspace::restore::catalog::Entry,history:bool)->std::result::Result<(),&'static str> {
@@ -1002,10 +1002,10 @@ impl App {
 
     /// 打开的是已归档会话：只是查看，不自动移出归档；说明发送新消息后会回到会话列表。
     fn note_archived(&mut self,archived:bool) {
-        if archived { self.info=crate::language::tr("已归档会话 · 仅查看不改变归档，发送新消息后回到会话列表","Archived chat · viewing keeps it archived; sending a message restores it").into(); }
+        if archived { self.info=crate::language::tr("已归档 · 发新消息后回到会话列表","Archived · sending a message restores it").into(); }
     }
 
-    /// 从历史菜单等其他入口打开时，会话若仍在会话列表里（已关闭），按列表记录重新打开。返回是否已处理。
+    /// 从历史菜单等其他入口打开时，会话若仍在会话列表里，按列表记录重新打开。返回是否已处理。
     /// 这里只服务历史入口，权限一律按只读恢复。
     fn reopen_from_list(&mut self,agent:&str,id:&str)->bool {
         let Some(entry)=workspace::restore::catalog::take_session(&self.space,agent,id) else { return false };
@@ -1040,7 +1040,7 @@ impl App {
     }
 
     /// 收起或关闭一个页签，返回是否已离开标签栏。
-    /// 阶段 1 规则 5：主会话先收进会话列表（整条记录写好）再移除页签；暂时存不下（附件仍在读取、磁盘写入失败）时
+    /// 主会话先收进会话列表再移除页签；暂时存不下时
     /// 保留原页、输入与草稿并说明原因，绝不出现「提示已关闭但列表里找不到」。
     pub(super) fn remove_slot(&mut self,n:usize,fold:bool)->bool {
         use crate::language::tr;
@@ -1073,7 +1073,7 @@ impl App {
         let conversed=self.conversed(self.slot(n));
         let temporary=self.slot(n).temporary;
         let team=self.slot(n).relay.present();
-        // 阶段 1 规则 5：同一会话以这次关闭为最新——收进列表的，两栏留在内存里的旧副本作废（撤销改从列表最新记录重开）；
+        // 同一会话以这次关闭为最新——收进列表的，两栏留在内存里的旧副本作废；
         // 没进列表的，两栏更早的内存副本同样作废，撤销只会取回这一份。
         let (agent,id)=(self.slot(n).agent(),workspace::restore::catalog::session_id(self.slot(n)));
         if !id.is_empty() {
@@ -1089,7 +1089,7 @@ impl App {
         closed.client=None;
         workspace::seen(closed.key);
         // Ctrl+Shift+T：留在列表里的只记列表身份，撤销时从列表的最新记录重开，不留可能过期的内存副本；
-        // 不在列表里的（只有草稿、没有可恢复记录的已聊会话，含带协作记录的）用内存副本撤销，仅本次运行有效、只留最近 1 份。临时会话不保留。
+        // 不在列表里的用内存副本撤销，仅本次运行有效、只留最近 1 份。临时会话不保留。
         if !temporary {
             if listed.is_none() {
                 closed.btw_draft=chat::join_btw(&panel,&closed.btw_draft);
@@ -1105,8 +1105,8 @@ impl App {
         self.sessions.confirm=None;
         self.chat.menu=false;
         self.info=if listed.is_some() { tr("已关闭，可从会话列表重新打开","Closed. Reopen it from the chat list.") }
-            else if conversed && !temporary && team { tr("已关闭 · 没有可恢复的记录，未留在会话列表；仅本次运行可用 Ctrl+Shift+T 撤销（含协作记录），重启后不保留","Closed · no recoverable record, so it is not in the chat list. Ctrl+Shift+T can undo (with team history) only until restart") }
-            else if conversed && !temporary { tr("已关闭 · 没有可恢复的记录，未留在会话列表；仅本次运行可用 Ctrl+Shift+T 撤销，重启后不保留","Closed · no recoverable record, so it is not in the chat list. Ctrl+Shift+T can undo only until restart") }
+            else if conversed && !temporary && team { tr("已关闭 · 没有可恢复的记录，重启前可用 Ctrl+Shift+T 连同协作记录一起撤销","Closed · no recoverable record. Ctrl+Shift+T undoes it with team history until restart") }
+            else if conversed && !temporary { tr("已关闭 · 没有可恢复的记录，重启前可用 Ctrl+Shift+T 撤销","Closed · no recoverable record. Ctrl+Shift+T undoes until restart") }
             else { tr("已关闭会话","Chat closed") }.into();
         true
     }
@@ -1566,8 +1566,8 @@ fn unrecoverable_tabs_wait_for_one_central_confirmation() {
 fn drafts_and_notes_come_before_folding_and_new_risks_are_explained_again() {
     let (hwnd,mut a)=tidy_setup();
     let keys=(0..6).map(|i|a.slot(i).key).collect::<Vec<_>>();
-    // #1 带暂存草稿的协作预览：硬保留；#2 带批注的协作预览：进集中确认，确认后只收起；
-    // #3 有协作记录但能完整恢复的普通会话：直接关闭，不多确认；#4 临时会话：进集中确认。
+    // 带暂存草稿的协作预览一定保留。带批注的协作预览进集中确认，确认后只收起。
+    // 有协作记录但能完整恢复的普通会话直接关闭。临时会话进集中确认。
     let drafted=preview(&mut a,1);
     a.slot_mut(1).spare.push_back(("未发".into(),Default::default()));
     let noted=preview(&mut a,2);

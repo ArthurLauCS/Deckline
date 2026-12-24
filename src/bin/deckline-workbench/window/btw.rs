@@ -1,12 +1,12 @@
 //! 顺便问跟随主会话。Claude 发问前核对零工具，Codex 和 Gemini 独立只读，遇工具或审批立即中止。
-//! - 最终发给通道的整段文字（只读说明 + 上下文摘要 + 选区 + 此前旁聊 + 问题）统一核算，总长不超过 12 KB。
+//! - 最终发给通道的整段文字统一核算，总长不超过 12 KB。
 //! - 不写主对话历史与快照、不经派单与守卫、不改主会话的运行、轮次、排队与草稿；记录只在内存里按会话保存。
 use super::*;
 use crate::codex::{Event,usage::Settings};
 #[cfg(test)]
 use std::collections::VecDeque;
 
-/// 最终合包（只读说明、上下文、选区、此前旁聊与问题）的总上限。
+/// 最终合包的总上限。
 pub(super) const LIMIT:usize=12*1024;
 const SELECTION_LIMIT:usize=4*1024;
 const QUESTION_LIMIT:usize=600;
@@ -37,8 +37,8 @@ thread_local! { pub(super) static NO_CLAUDE:std::cell::Cell<bool>=const { std::c
 
 /// 顶栏的只读说明。只有当前通道确实报告核对通过后才写「已确认」；新开或重连的通道在核对完成前写「发问前核对」。
 pub(super) fn note(verified:bool)->&'static str {
-    if verified { crate::language::tr("Claude 零工具模式 · 已确认无工具和 MCP","Claude · Verified tool-free · No MCP") }
-    else { crate::language::tr("Claude 零工具模式 · 发问前核对工具和 MCP","Claude · Tool-free · Check before sending") }
+    if verified { crate::language::tr("Claude · 不用工具","Claude · No tools") }
+    else { crate::language::tr("Claude · 不用工具 · 待确认","Claude · No tools · Not confirmed yet") }
 }
 
 #[derive(Clone,PartialEq,Debug)]
@@ -206,7 +206,7 @@ impl Log {
         neutralize(&if cut { format!("（较早的问答已截断）\n{tail}") } else { tail })
     }
 
-    /// 发出一问。首问（或通道重开后）带上只读说明与上下文快照，整段统一核算 12 KB 总上限。
+    /// 发出一问。首问带上只读说明与上下文快照，整段统一核算 12 KB 总上限。
     /// 发不出时问题不进记录，由调用方保留在输入框里。
     pub(super) fn ask(&mut self,question:String,snapshot:impl FnOnce()->String)->std::result::Result<(),String> {
         use crate::language::tr;
@@ -332,14 +332,14 @@ pub(super) fn selection(text:&str)->String {
     if cut { format!("{s}\n〔选中文字已截断〕") } else { s }
 }
 
-/// 规则 17：最终发给通道的整段文字统一核算总上限。问题本身完整保留；上下文按「选区 → 任务摘要 → 此前旁聊」的优先级
+/// 最终发给通道的整段文字统一核算总上限。问题本身完整保留；上下文按「选区 → 任务摘要 → 此前旁聊」的优先级
 /// 分配剩余额度，放不下的部分截断，并在问题前写明「已按 12 KB 总上限截断」。问题自身太长时不发出，交给用户精简。
 pub(super) fn pack(preamble:Option<&str>,snapshot:&str,selection:Option<&str>,carried:&str,question:&str)->std::result::Result<String,String> {
     let preamble=preamble.unwrap_or("");
     let question_part=format!("\n问题：{question}");
     let fixed=preamble.len()+question_part.len()+PACK_CUT.len()+1;
     if fixed>=LIMIT-256 {
-        return Err(crate::language::tr("问题太长，顺便问一次最多约 11 KB，请精简后再问（问题已保留）","The question is too long (about 11 KB max). Shorten it; your question is kept.").into())
+        return Err(crate::language::tr("问题太长，最多约 11 KB，请精简后再问","The question is too long. Keep it under about 11 KB.").into())
     }
     let mut budget=LIMIT-fixed;
     let mut cut=false;
@@ -377,9 +377,9 @@ pub(super) fn transcript(log:&Log)->(History,Vec<(usize,usize)>) {
     let mut h=History::default();
     let mut actions=Vec::new();
     if log.exchanges.is_empty() {
-        h.line(Kind::Label,tr("在下方输入问题，或在正文选中文字后右键「顺便问」。回答只在这里显示，不进入主对话。","Ask below, or select text in the chat and right-click → Ask BTW. Answers stay here and never enter the chat."));
+        h.line(Kind::Label,tr("回答只留在这里，不进入会话","Answers stay here, not in the chat"));
         if let Some(s)=&log.selection {
-            h.line(Kind::Label,tr("已带入选中文字：","Selected text attached:"));
+            h.line(Kind::Label,tr("选中的文字：","Selected text:"));
             for line in s.lines().take(6) { h.line(Kind::Text,line); }
         }
         return (h,actions)
@@ -394,7 +394,7 @@ pub(super) fn transcript(log:&Log)->(History,Vec<(usize,usize)>) {
             State::Done=>{
                 if !e.answer.trim().is_empty() {
                     actions.push((h.rows.len(),i));
-                    h.line(Kind::Label,tr("带回主对话草稿 ›","Bring back to draft ›"));
+                    h.line(Kind::Label,tr("放进草稿 ›","Add to draft ›"));
                 }
             }
             State::Failed(m)=>h.line(Kind::Label,&format!("{} · {m}",tr("未完成","Not finished"))),
@@ -402,7 +402,7 @@ pub(super) fn transcript(log:&Log)->(History,Vec<(usize,usize)>) {
         }
     }
     if let Some(s)=&log.selection {
-        h.line(Kind::Label,tr("下一问将带上选中文字：","Next question includes the selection:"));
+        h.line(Kind::Label,tr("下一问带上：","Next question includes:"));
         for line in s.lines().take(4) { h.line(Kind::Text,line); }
     }
     (h,actions)
@@ -439,7 +439,7 @@ impl App {
         self.btw.retain(|k,_|keys.contains(k));
     }
 
-    /// 打开 BTW 分区。selection 带入下一问；focus 时把键盘焦点交给 BTW 输入框（不动主输入框与排队）。
+    /// 打开 BTW 分区。selection 带入下一问；focus 时把键盘焦点交给 BTW 输入框。
     pub(super) fn open_btw_panel(&mut self,selection:Option<String>,focus:bool) {
         if !self.chat.active || self.chat.menu { self.info=crate::language::tr("请先打开一个会话","Open a chat first").into(); return }
         self.prune_btw();
@@ -518,11 +518,11 @@ impl App {
         changed
     }
 
-    /// 把一条 BTW 回答带回主对话草稿：追加到主输入框（顺便问模式下先回到主发送方式），不发送。
+    /// 把一条 BTW 回答带回主对话草稿：追加到主输入框，不发送。
     pub(super) fn btw_bring_back(&mut self,index:usize) {
         let Some(answer)=self.btw.get(&self.chat.key).and_then(|l|l.exchanges.get(index)).filter(|e|e.state==State::Done).map(|e|e.answer.trim().to_string()) else { return };
         self.append_main_draft(&answer);
-        self.info=crate::language::tr("已带回主对话草稿，未发送","Added to the chat draft. Not sent.").into();
+        self.info=crate::language::tr("已放进草稿","Added to the draft").into();
     }
 
     /// 追加到主输入框当前的主发送方式草稿。只改输入框文字，不发送、不动排队。

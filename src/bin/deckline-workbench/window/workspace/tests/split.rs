@@ -18,7 +18,7 @@ fn example_actions_only_fill_an_empty_draft_and_stay_in_their_pane() {
     for pane in &panes {
         pane.inspect(|a|{
             let [x,y,_]=a.starter(680.,800.).unwrap();
-            let (i,_)=a.example_at(680.,800.,x+20.,y+96.).unwrap();
+            let (i,_)=a.example_at(680.,800.,x+20.,y+50.).unwrap();
             a.insert_example(i);
             let before=a.draft.text();
             assert!(before.contains("希望得到的结果"));
@@ -181,7 +181,7 @@ fn seam()->impl Fn(u32,f32) {
     }
 }
 
-// 规则 6：单双栏取分栏器的真实布局。合在一个窗口里并排时，把分隔条拖到让一栏占 75% 以上也仍是双栏、不限宽；
+// 单双栏取分栏器的真实布局。合在一个窗口里并排时，把分隔条拖到让一栏占 75% 以上也仍是双栏、不限宽；
 // 左右对话分屏时每栏独占窗口，才按单栏限宽。
 #[test]
 fn dragging_the_seam_far_to_one_side_never_turns_a_pair_into_a_single_column() {

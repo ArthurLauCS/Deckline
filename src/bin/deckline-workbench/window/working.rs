@@ -8,7 +8,7 @@ use crate::operation::Activity;
 pub(super) const SILENT:Duration=Duration::from_secs(15);
 /// 正文末尾工作行的高度。
 pub(super) const ROW:f32=26.;
-/// 工作行至少露出这么宽（点环加一条简写）才算可见；否则状态条接管，避免两处都看不全或都不显示。
+/// 工作行至少露出这么宽才算可见；否则状态条接管，避免两处都看不全或都不显示。
 pub(super) const MIN_VISIBLE:f32=160.;
 
 /// 工作行未被覆盖式抽屉压住的宽度。停靠抽屉已让出正文宽度，不算遮挡。
@@ -53,10 +53,10 @@ pub(super) fn progress(event:&crate::codex::Event)->bool { event.progress() }
 pub(super) enum Work {
     Waiting(u64),
     Replying(u64),
-    /// 正在运行的工具：真实类别、对象（文件名、查询词；命令为空）、工具用时。
+    /// 正在运行的工具：真实类别、对象、工具用时。
     Tool(Activity,String,u64),
     Approval(String),
-    /// 协作状态，以及第一位已静默的运行中成员（席位、静默秒数）。
+    /// 协作状态，以及第一位已静默的运行中成员。
     Relay(String,Option<(String,u64)>),
     Silent(u64),
     /// 工具还在运行但已经静默：保留工具类别和用时，再写明多久没有新进度。
@@ -124,7 +124,7 @@ impl Work {
     }
     /// 等用户处理或静默时用提醒色，其余用运行色。
     pub(super) fn attention(&self)->bool { matches!(self,Self::Approval(_)|Self::Silent(_)|Self::Quiet(..)|Self::Relay(_,Some(_))) }
-    /// 等待审批是在等用户，只画静止标记；其余（含成员仍在运行的接力）都在转动。
+    /// 等待审批是在等用户，只画静止标记；其余都在转动。
     pub(super) fn moving(&self)->bool { !matches!(self,Self::Approval(_)) }
 }
 
@@ -153,7 +153,7 @@ pub(super) fn spinner(p:&crate::style::Paint,x:f32,y:f32,radius:f32,phase:Option
 /// 旋转相位只随动效计时推进，动效关闭时恒为 None。
 pub(super) fn phase(tick:u128,animated:bool)->Option<f32> { animated.then(||(tick%10) as f32/10.) }
 
-/// 全局动效时钟（每 100 毫秒一格）。各会话的旋转点环和标签圆点都按它取相位，
+/// 全局动效时钟。各会话的旋转点环和标签圆点都按它取相位，
 /// 发起会话空闲、只等成员时接力环也会转动。
 pub(super) fn clock()->u64 {
     static START:std::sync::OnceLock<Instant>=std::sync::OnceLock::new();
@@ -186,7 +186,7 @@ impl Work {
             Self::Tool(kind,_,t)=>(verbs(*kind).2,*t),
             Self::Approval(_)=>return tr("待审批","Approve").into(),
             Self::Relay(_,None)=>return tr("接力中","Relay").into(),
-            // 规则 20：再窄也留下是谁在静默，成员名缩成「左#3」。
+            // 再窄也留下是谁在静默，成员名缩成「左#3」。
             Self::Relay(_,Some((seat,gap)))=>return format!("{} {}",brief(seat),if *gap<60 { format!("{gap}{}",tr("秒","s")) } else { compact(*gap) }),
             Self::Silent(gap)|Self::Quiet(_,_,_,gap)=>(tr("静默","Idle"),*gap),
         };
@@ -194,7 +194,7 @@ impl Work {
     }
 }
 
-/// 成员名的最短写法：只留 AI 名的首字母和编号（「Codex #3」→「C#3」）。认不出编号时原样保留。
+/// 成员名的最短写法：只留 AI 名的首字母和编号。认不出编号时原样保留。
 fn brief(seat:&str)->String {
     match (seat.chars().next(),seat.rfind('#')) { (Some(c),Some(at))=>format!("{c}{}",&seat[at..]),_=>seat.into() }
 }
@@ -331,8 +331,8 @@ mod tests {
         assert!(Work::Relay("x".into(),None).moving() && !Work::Relay("x".into(),None).attention(),"接力进行中也转动");
     }
 
-    // 规则 18：类别取自工具事件本身。Codex 读文件、改文件、联网、搜索、跑测试各自显示，不再一律写成执行命令；
-    // 标题里没有「读取」字样的读文件（Get-Content）也认得出。
+    // 类别取自工具事件本身。Codex 读文件、改文件、联网、搜索、跑测试各自显示，不再一律写成执行命令；
+    // 标题里没有「读取」字样的读文件也认得出。
     #[test]
     fn running_tools_are_named_by_their_real_kind() {
         use crate::{history::History,json::Json,operation::Operation};
@@ -376,7 +376,7 @@ mod tests {
         assert_eq!(visible_width(40.,600.,600.,over(64.,80.,560.,false)),600.,"纵向不重叠");
     }
 
-    // 规则 20：空间再紧也留下静默成员是谁，不退成只有秒数。
+    // 空间再紧也留下静默成员是谁，不退成只有秒数。
     #[test]
     fn a_narrow_status_still_names_the_quiet_member() {
         let work=Work::Relay("等待成员".into(),Some(("Codex #3".into(),42)));

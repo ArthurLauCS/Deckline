@@ -284,7 +284,7 @@ impl Usage {
         }
     }
 
-    /// 已读到结果却没有任何额度（未登录、未安装、查询失败）的账号只占一行状态。
+    /// 已读到结果却没有任何额度的账号只占一行状态。
     fn single(a:&Account)->bool { a.stamp>0 && a.five.is_none() && a.week.is_none() }
 
     fn account_height(&self,i:usize)->f32 {

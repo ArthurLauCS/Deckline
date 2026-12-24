@@ -50,13 +50,13 @@ pub(super) struct Meter {
     /// 同一个后台只预读一次，换了后台且还没有拿到配置时可以补读。
     primed_by:u32,
     pub(super) waiting:bool,
-    /// 阶段 1 规则 8：面板是为首条消息打开的。首轮不给空的「默认」档，有具体档位的模型直接选具体档位。
+    /// 面板是为首条消息打开的。首轮不给空的「默认」档，有具体档位的模型直接选具体档位。
     pub(super) first:bool,
 }
 
 pub(super) fn effort(id:&str) -> &str {
     match id {
-        // 阶段 1 规则 8：空档只用于本身没有档位列表的模型，或之后各轮沿用本机会话设置，统一写作「标准/默认」。
+        // 空档只用于本身没有档位列表的模型，或之后各轮沿用本机会话设置，统一写作「标准/默认」。
         "" => crate::language::tr("标准/默认","Standard/default"),
         "none" => crate::language::tr("关闭","Off"),
         "minimal" => crate::language::tr("极低","Minimal"),
@@ -183,7 +183,7 @@ impl Meter {
     }
 
     pub fn begin(&mut self) { self.begin_at(Instant::now()); }
-    /// 阶段 1 规则 8：首轮自动带上的默认配置与手选一样进入核对，服务端回报不同设置时照样提醒。
+    /// 首轮自动带上的默认配置与手选一样进入核对，服务端回报不同设置时照样提醒。
     /// 测试用：将要实发或刚随首轮发出、等服务回报核对的模型与档位。
     #[cfg(test)]
     pub(super) fn chosen_for_test(&self)->Option<&Settings> { self.next.as_ref().or(self.checking.as_ref()) }
@@ -252,7 +252,7 @@ impl Meter {
         self.models.iter().find(|m|m.id==base.model).map_or("",|m|m.default.as_str())
     }
 
-    /// 阶段 1 规则 8：推理档位留空表示沿用模型默认档。模型列表已读到时换成具体档位，底栏显示的就是实际生效的档位。
+    /// 推理档位留空表示沿用模型默认档。模型列表已读到时换成具体档位，底栏显示的就是实际生效的档位。
     pub(super) fn effective(&self,base:&Settings)->Settings {
         Settings { model:base.model.clone(), effort:self.effort_for(base).into() }
     }
@@ -285,7 +285,7 @@ impl Meter {
         Some((used,size,(used.min(size) as f64*100./size as f64).round() as u64))
     }
 
-    /// #7：Claude、Codex 用量页的模型与档位行，与底栏同一口径。首轮显示将要实发的配置（手选的直接算首发值，不另列「下轮」），
+    /// Claude、Codex 用量页的模型与档位行，与底栏同一口径。首轮显示将要实发的配置，
     /// 留空的档位按模型目录补成具体档位，确认不了的写明待选；之后的轮次显示当前配置，选了下轮设置时另列一行。
     fn identity_rows(&self) -> Vec<(String,String,u32,Option<f32>)> {
         use crate::language::tr;
@@ -319,7 +319,7 @@ impl Meter {
             (crate::language::tr("当前上下文","Context").into(),format!("{} Token · {}",count(Some(used)),crate::language::tr("窗口大小待本轮结束后确认","Window size pending")),PAL.link,None)
         } else { (crate::language::tr("上下文占用","Context").into(),crate::language::tr("未知 · 未收到完整数据","Waiting for usage data").into(),PAL.muted,None) };
         if let Some((turns,tools))=self.gemini {
-            // 阶段 1 规则 8：与底栏、模型面板同一口径。首轮按将要实发的配置显示；有具体档位的模型还没选时写明待选，
+            // 与底栏、模型面板同一口径。首轮按将要实发的配置显示；有具体档位的模型还没选时写明待选，
             // 不把空档显示成「标准/默认」，只有本身没有档位列表的模型才是「标准/默认」。
             let shown=if self.first { self.effective(self.next.as_ref().unwrap_or_else(||self.current())) } else { self.current().clone() };
             let pick=self.first && shown.effort.is_empty() && !self.models.iter().find(|m|m.id==shown.model).is_some_and(|m|m.efforts.iter().all(String::is_empty));
@@ -354,7 +354,7 @@ impl Meter {
                     rows.push((label.into(),count(Some(n)),PAL.link,(t.total()>0).then(||n as f32/t.total() as f32)));
                 }
             }
-            // #7：Claude 用量页同样写明将要实发的模型与档位，与底栏、模型面板同一口径。
+            // Claude 用量页同样写明将要实发的模型与档位，与底栏、模型面板同一口径。
             for (i,row) in self.identity_rows().into_iter().enumerate() { rows.insert(1+i,row); }
             if stats.missing>0 { rows.push((crate::language::tr("缺少数据","Unavailable").into(),format!("{} {}",stats.missing,crate::language::tr("轮没有用量数据，未计入合计","turns excluded due to missing usage")),PAL.accent,None)); }
             rows.push((crate::language::tr("统计范围","Coverage").into(),crate::language::tr("统计已收到的用量，含缓存","Reported usage including cache").into(),PAL.muted,None));
@@ -379,7 +379,7 @@ impl Meter {
         if self.limits.allowed==Some(false) { rows.push((crate::language::tr("账号提示","Account").into(),crate::language::tr("服务报告常规用量暂不可用","Regular usage is unavailable").into(),PAL.neg,None)); }
         for item in [&self.limits.primary,&self.limits.secondary].into_iter().flatten() {
             let reset=item.reset.map(sessions::updated).filter(|s|!s.is_empty()).unwrap_or_else(||crate::language::tr("未知","—").into());
-            rows.push((period(item.minutes),format!("{} {} · {} {reset}{}",crate::language::tr("剩余","Left"),remaining(item),crate::language::tr("重置","Reset"),crate::language::tr("（本机时间）"," (local)")),if item.remaining<=10. { PAL.accent } else { PAL.pos },Some(item.remaining as f32/100.)));
+            rows.push((period(item.minutes),format!("{} {} · {} {reset}",crate::language::tr("剩余","Left"),remaining(item),crate::language::tr("重置","Reset")),if item.remaining<=10. { PAL.accent } else { PAL.pos },Some(item.remaining as f32/100.)));
         }
         if self.loading { rows.push((crate::language::tr("额度","Quota").into(),crate::language::tr("正在读取…","Loading…").into(),PAL.muted,None)); }
         else if self.stale { rows.push((crate::language::tr("额度","Quota").into(),crate::language::tr("未能刷新，已有数值仅供参考","Refresh failed. Values may be stale.").into(),PAL.accent,None)); }
@@ -395,22 +395,25 @@ impl Meter {
         let f=&p.fonts;
         let right=usage_width(w);
         let end=model_end(w);
-        p.button(12.,y+4.,end-12.,24.,self.open() && self.tab!=Tab::Usage);
+        p.button(16.,y+4.,end-16.,24.,self.open() && self.tab!=Tab::Usage);
         // 待生效的模型切换用强调色提示，不再变灰像是失效。
-        if self.pending().is_some() { p.round(14.,y+7.,3.,18.,1.5,PAL.link); }
-        p.paragraph(rect(18.,y+4.,end-22.,24.),if end<150. { crate::language::tr("模型 ▾","Model ▾") } else { caption },&f.caption,if self.pending().is_some() { PAL.link } else { PAL.text });
+        if self.pending().is_some() { p.round(18.,y+7.,3.,18.,1.5,PAL.link); }
+        p.paragraph(rect(24.,y+4.,end-32.,24.),if end<150. { crate::language::tr("模型 ▾","Model ▾") } else { caption },&f.caption,if self.pending().is_some() { PAL.link } else { PAL.text });
         let limit=w-right-6.;
-        if limit>left { p.line(left,y+4.,limit-left,tip,&f.single,color); }
-        p.button(w-right,y+4.,right-12.,24.,self.tab==Tab::Usage);
+        if limit>left { p.line(left+4.,y+4.5,limit-left-4.,tip,&f.single,color); }
+        let room=right-16.;
+        p.button(w-right,y+4.,room,24.,self.tab==Tab::Usage);
+        // 圆环、占用和用量入口当成一组，按实际字宽放在按钮正中。放不下时先省掉用量。
         let value=self.context().map(|v|v.2);
-        p.context_ring(w-right+15.,y+16.,value);
         let label=context_label(w,value);
-        let span=mono_width(&label,f.metrics.small).ceil()+6.;
-        p.paragraph(rect(w-right+26.,y+4.,span,24.),&label,&f.single,if value.is_some() { PAL.link } else { PAL.muted });
-        let rest=right-12.-26.-span-6.;
-        if rest>=mono_width(crate::language::tr("用量","Usage"),f.metrics.small) {
-            p.paragraph(rect(w-right+26.+span,y+4.,rest,24.),if w<600. { crate::language::tr("用量","Usage") } else { summary },&f.single,if self.stale { PAL.accent } else { PAL.text });
-        }
+        let entry=if w<600. { crate::language::tr("用量","Usage") } else { summary };
+        let (named,rest)=(f.width(&label,&f.single)+1.,f.width(entry,&f.single)+1.);
+        let rest=rest.min(room-16.-20.-named-12.);
+        let rest=if rest>=f.width(crate::language::tr("用量","Usage"),&f.single) { rest } else { 0. };
+        let x=w-right+((room-20.-named-if rest>0. { rest+12. } else { 0. })/2.).max(4.);
+        p.context_ring(x+7.,y+16.,value);
+        p.line(x+20.,y+4.5,named,&label,&f.single,if value.is_some() { PAL.link } else { PAL.muted });
+        if rest>0. { p.line(x+32.+named,y+4.5,rest,entry,&f.single,if self.stale { PAL.accent } else { PAL.text }); }
     }
 
     fn codex_caption(&self,w:f32)->String {
@@ -535,7 +538,7 @@ impl App {
         format!("{name} · {number}")
     }
 
-    /// 阶段 1 规则 8：这条会话还没发出第一条消息（新建会话的首屏）。
+    /// 这条会话还没发出第一条消息。
     pub(super) fn first_turn(&self)->bool {
         let c=&self.chat;
         let reader=if c.active { &self.reader } else { &c.parked };
@@ -544,8 +547,8 @@ impl App {
             && c.gemini.as_ref().is_none_or(|g|g.id().is_empty() && g.usage().0==0)
     }
 
-    /// 阶段 1 规则 8：首轮将实际使用的模型与推理档位。手选优先；否则为本机读到的真实默认值（Codex 读本机配置，
-    /// Claude 读本机 Claude 设置，Gemini 为工作台建会话时设定的模型），推理档位按模型目录补成具体档位。
+    /// 首轮将实际使用的模型与推理档位。手选优先；否则为本机读到的真实默认值，
+    /// 推理档位按模型目录补成具体档位。
     /// 底栏显示与首发都用这一份，首发时显式带上。缺模型或缺具体档位时返回原因，发送前要求用户选定，绝不拿泛称或猜测值发送。
     pub(super) fn first_settings(&self)->std::result::Result<Settings,&'static str> {
         use crate::language::tr;
@@ -603,7 +606,7 @@ impl App {
         } else { self.open_meter(self.hwnd,Tab::Models,false); }
     }
 
-    /// 阶段 1 规则 8：核对第 n 个页签的首条消息。不在前台的页签临时换到当前位置，只接收已返回的配置。
+    /// 核对第 n 个页签的首条消息。不在前台的页签临时换到当前位置，只接收已返回的配置。
     /// 已不是首轮、或首轮配置已确认时返回 None。
     pub(super) fn slot_first_gate(&mut self,n:usize)->Option<&'static str> {
         let other=(n!=self.sessions.active).then(||n-usize::from(n>self.sessions.active));
@@ -613,7 +616,7 @@ impl App {
         reason
     }
 
-    /// 第 n 个页签下一条消息实际会用的模型与档位（#2：换页接替时原样带过去）。不在前台的页签临时换到当前位置读取。
+    /// 第 n 个页签下一条消息实际会用的模型与档位。不在前台的页签临时换到当前位置读取。
     pub(super) fn slot_send_settings(&mut self,n:usize)->Settings {
         let other=(n!=self.sessions.active).then(||n-usize::from(n>self.sessions.active));
         if let Some(i)=other { std::mem::swap(&mut self.chat,&mut self.sessions.others[i]); }
@@ -622,7 +625,7 @@ impl App {
         s
     }
 
-    /// 阶段 1 规则 8：这一页下一条消息实际会用的模型与档位。首轮为已确认的首发配置，之后为所选或沿用的配置。
+    /// 这一页下一条消息实际会用的模型与档位。首轮为已确认的首发配置，之后为所选或沿用的配置。
     /// 单文件协作换新的只读发起页时原样带过去，底栏所见即实发。
     pub(super) fn send_settings(&self)->Settings {
         if self.first_turn() && let Ok(s)=self.first_settings() { return s }
@@ -632,7 +635,7 @@ impl App {
         m.effective(&base)
     }
 
-    /// 阶段 1 规则 8：底栏模型按钮上的文字。首轮显示将实际发送的模型与具体档位；读不到准确默认值时明确写出待选，
+    /// 底栏模型按钮上的文字。首轮显示将实际发送的模型与具体档位；读不到准确默认值时明确写出待选，
     /// 不显示「默认」「账号默认模型」这类泛称。之后的轮次照旧：选了下轮设置时显示所选。
     pub(super) fn model_caption(&self)->String {
         use crate::language::tr;
@@ -654,7 +657,7 @@ impl App {
             return format!("{} · {} ▾",m.model_name(&s.model),effort(&s.effort))
         }
         if let Some(session)=&self.chat.claude {
-            // 首轮按会话里的设置（本机 Claude 设置里的模型与推理档位）启动，底栏显示同一份。
+            // 首轮按会话里的设置启动，底栏显示同一份。
             let s=&session.settings;
             if !s.model.is_empty() { return format!("{} · {} ▾",m.model_name(&s.model),effort(m.effort_for(s))) }
             if !s.effort.is_empty() { return format!("{} · {} ▾",crate::language::tr("Claude 账号默认模型","Claude default model"),effort(&s.effort)) }
@@ -689,8 +692,8 @@ impl App {
         m.checking=None;
     }
 
-    /// 阶段 1 规则 8：新建会话首条消息前备好将实际使用的模型与推理档位，底栏不再停在空占位。
-    /// Codex 先借用同一目录下已读到的本机配置，没有时连上服务读一次配置与模型列表（与发送时同一份配置）；
+    /// 新建会话首条消息前备好将实际使用的模型与推理档位，底栏不再停在空占位。
+    /// Codex 先借用同一目录下已读到的本机配置，没有时连上服务读一次配置与模型列表；
     /// Gemini 预读模型列表，把「沿用模型默认档」换成具体档位。Claude 在建会话时已读本机设置。
     pub(super) fn prime_settings(&mut self) {
         // 首屏可能早于 Host 握手。离线时不消耗首轮预读机会，接回通知会安排重画。
@@ -713,7 +716,7 @@ impl App {
                 incomplete|=m.primed_by==host;
                 None
             });
-        // 只借用同一目录下读到的本机配置（项目级配置可能不同），别的目录的值不冒充本会话的默认值。
+        // 只借用同一目录下读到的本机配置，别的目录的值不冒充本会话的默认值。
         let dir=crate::projects::key(&self.directory);
         if let Some((defaults,models))=known(self).or_else(||other_pane(self.hwnd,|a|if crate::projects::key(&a.directory)==dir { known(a) } else { None }).flatten()) {
             self.chat.meter.primed_by=host;
@@ -758,7 +761,7 @@ impl App {
         self.chat.sync_meter();
         let meter=&mut self.chat.meter;
         if let Some(session)=&self.chat.claude {
-            // 阶段 1 规则 8：还没有服务回报时，面板按会话里将要实发的设置定位当前项，与底栏同步。
+            // 还没有服务回报时，面板按会话里将要实发的设置定位当前项，与底栏同步。
             if meter.last.settings.model.is_empty() { meter.defaults=session.settings.clone(); }
             if tab==Tab::Models && meter.catalog.is_none() && (refresh || meter.models.is_empty()) {
                 if cfg!(test) { meter.models=crate::claude::models(); }

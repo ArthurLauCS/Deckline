@@ -83,16 +83,16 @@ fn hide_tip() {
 const TOOL:f32=34.;
 /// 「± 改动」按钮。
 const DIFF:isize=7;
-/// 「技能」按钮，打开技能、分工和上下文那一页。
-const SKILLS:isize=8;
+/// 齿轮按钮，打开设置页。
+const SETTINGS:isize=8;
 
-/// 悬停的那一项在标题栏里的左边界和宽度：4 是时钟，5 是布局，6 是侧边栏，7 是改动，8 是技能。
+/// 悬停的那一项在标题栏里的左边界和宽度：4 是时钟，5 是布局，6 是侧边栏，7 是改动，8 是设置。
 fn slot(hwnd:HWND,width:i32,scale:f32,span:i32,target:isize)->(i32,i32) {
     let mut left=width-(138.*scale).round() as i32-span;
     if target==4 { return (left,span) }
     for &id in tools(hwnd) {
         let en=crate::language::is_en();
-        let w=(match id { DIFF=>if en { 88. } else { 70. },SKILLS=>if en { 56. } else { 50. },_=>TOOL }*scale).round() as i32;
+        let w=(match id { DIFF=>if en { 88. } else { 70. },_=>TOOL }*scale).round() as i32;
         left-=w;
         if id==target { return (left,w) }
     }
@@ -102,8 +102,8 @@ fn slot(hwnd:HWND,width:i32,scale:f32,span:i32,target:isize)->(i32,i32) {
 /// 这个标题栏上从右往左有哪些工具按钮。侧边栏放到副屏后，主窗口就不用管它的收放；左右分窗时两个窗口各看各的改动。
 fn tools(hwnd:HWND)->&'static [isize] {
     match (hwnd==screens::frame(),screens::mode()) {
-        (true,screens::Mode::Overview)=>&[5,DIFF,SKILLS],
-        (true,_)=>&[5,DIFF,SKILLS,6],
+        (true,screens::Mode::Overview)=>&[SETTINGS,5,DIFF],
+        (true,_)=>&[SETTINGS,5,DIFF,6],
         (false,screens::Mode::Chats)=>&[DIFF],
         _=>&[],
     }
@@ -124,7 +124,7 @@ pub(super) fn refresh() {
     }
 }
 
-/// 技能页开合后，两个窗口的标题栏都跟着变。
+/// 设置页开合后，两个窗口的标题栏都跟着变。
 pub(super) fn redraw() {
     for hwnd in [screens::frame(),screens::diff_host()] {
         unsafe { if let Ok(bar)=FindWindowExW(Some(hwnd),None,w!("DecklineTitle"),PCWSTR::null()) { let _=InvalidateRect(Some(bar),None,false); } }
@@ -150,7 +150,7 @@ fn tip_lines(bar:HWND)->[String;2] {
             [if !state.ready { tr("当前目录不是 Git 仓库","Not a Git repository") } else if state.turn { tr("这次任务的改动","Changes from this task") } else { tr("工作区改动","Workspace changes") }.into(),
                 tr("右键选择来源","Right-click for source").into()]
         }
-        SKILLS=>[tr("技能、分工和上下文","Skills, roles and context").into(),tr("放在哪、谁能用、每次更新是为什么","Where they live, who can use them, why they changed").into()],
+        SETTINGS=>[tr("设置","Settings").into(),"Ctrl+,".into()],
         6=>[if sidebar::folded() { tr("展开侧边栏","Show sidebar") } else { tr("收起侧边栏","Hide sidebar") }.into(),"Ctrl+B".into()],
         _=>time::tip(),
     }
@@ -309,9 +309,9 @@ fn paint(bar:HWND,dc:HDC) {
                 if state.unseen { fill(x+span-px(9.),px(7.),px(5.),px(5.),PAL.neg); }
                 continue
             }
-            if id==SKILLS {
+            if id==SETTINGS {
                 let open=center::is_open();
-                label(x,span,crate::language::tr("技能","Skills"),crate::fonts::FAMILY,SIZE.get().action,if open || target==id { PAL.text } else { PAL.muted },DT_CENTER);
+                label(x,span,"\u{e713}",icon_face(),14.,if open || target==id { PAL.text } else { PAL.muted },DT_CENTER);
                 if open { fill(x+px(8.),bottom-px(2.)-1,span-px(16.),px(2.),PAL.accent); }
                 continue
             }
@@ -407,8 +407,7 @@ fn painted_title_stores_its_exact_hover_area() {
             SelectObject(dc,old);
             let tool=(TOOL*scale).round() as i32;
             let diff=slot(frame,r.right,scale,span,DIFF).1;
-            let skills=slot(frame,r.right,scale,span,SKILLS).1;
-            for (x,expected) in [(edge,3),(edge-1,4),(edge-span,4),(edge-span-1,5),(edge-span-tool-1,DIFF),(edge-span-tool-diff-1,SKILLS),(edge-span-tool-diff-skills-1,6),(edge-span-2*tool-diff-skills-1,0)] {
+            for (x,expected) in [(edge,3),(edge-1,4),(edge-span,4),(edge-span-1,SETTINGS),(edge-span-tool-1,5),(edge-span-2*tool-1,DIFF),(edge-span-2*tool-diff-1,6),(edge-span-3*tool-diff-1,0)] {
                 SendMessageW(bar,WM_MOUSEMOVE,None,Some(LPARAM((10<<16)|x as isize)));
                 assert_eq!(GetWindowLongPtrW(bar,GWLP_USERDATA),expected);
                 SendMessageW(bar,WM_PRINTCLIENT,Some(WPARAM(dc.0 as usize)),None);
@@ -527,7 +526,7 @@ fn title_event(bar:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
                 if pressed==4 { time::choose(bar); return LRESULT(0) }
                 if pressed==5 { screens::command(hwnd,screens::PICK); return LRESULT(0) }
                 if pressed==DIFF { changes::toggle(hwnd); return LRESULT(0) }
-                if pressed==SKILLS { center::toggle(); return LRESULT(0) }
+                if pressed==SETTINGS { center::toggle(); return LRESULT(0) }
                 if pressed==6 { sidebar::fold(); let _=InvalidateRect(Some(bar),None,false); return LRESULT(0) }
                 let cmd=match pressed {
                     1=>SC_CLOSE,2 if IsZoomed(hwnd).as_bool()=>SC_RESTORE,2=>SC_MAXIMIZE,3=>SC_MINIMIZE,

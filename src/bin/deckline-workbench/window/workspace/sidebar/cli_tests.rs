@@ -62,7 +62,7 @@ fn an_answer_nobody_saw_is_marked_and_seeing_the_cli_clears_it() {
         let n=a.find_key(key).unwrap();
         assert!(a.slot(n).unread && activity(a)==[0,1,0]);
         assert!(desktop::queued().contains(&Change::Done));
-        // 自己又接着答了一轮（后台任务有了结果）：没看过的和正在跑的都要看得到。
+        // 自己又接着答了一轮：没看过的和正在跑的都要看得到。
         cli.ask(a,"三");
         assert_eq!(activity(a),[0,1,1]);
         cli.finish(a);

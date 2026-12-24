@@ -89,6 +89,10 @@ struct Job {
     ordered:bool,
     /// CLI 里的队长派的，答复交回 CLI，不发到聊天里。
     ask:bool,
+    /// 派单时列出的项目外文件，队友这一单里可以读。
+    files:Vec<String>,
+    /// CLI 派的单里没答完的队友：具体原因，和已经写出来的正文。
+    partial:[Option<(String,String)>;2],
     pending:[Option<(u64,&'static str)>;3],
     direct:bool,
     followup:bool,
@@ -111,7 +115,7 @@ struct Job {
     warned:bool,
     /// 结束时还没实际交到发起会话的并行成员及其最终结果，等改写成员正文里的「尚未交接」。
     unsettled:Vec<(usize,chat::Retag)>,
-    /// 07：并行成员真正交到发起会话的分支序号（0 起）。新建与已有会话共用这一份事实；None 只出现在旧现场。
+    /// 并行成员真正交到发起会话的分支序号（0 起）。新建与已有会话共用这一份事实；None 只出现在旧现场。
     handed:Option<Vec<usize>>,
     question:String,
     answers:Vec<(String,String)>,
@@ -121,36 +125,36 @@ struct Job {
     log:Vec<String>,
     failure:Option<&'static str>,
     loading:Option<Receiver<Option<History>>>,
-    /// 规则 12：用户在协作中留给发起人或后续执行人的补充，交接到对应一步时附在任务末尾。
+    /// 用户在协作中留给发起人或后续执行人的补充，交接到对应一步时附在任务末尾。
     notes:Vec<Note>,
-    /// 本次派单附上的用户补充（随本步原文一起显示和发送）。在对方确认接收前保留原文与写入者，
+    /// 本次派单附上的用户补充。在对方确认接收前保留原文与写入者，
     /// 发送失败、长度或目录检查不通过而结束时退回写下它的会话；确认接收后才算送达。
     attached:Vec<Note>,
-    /// attached 已随某一次派单被对方确认接收（下一次准备派单时清掉）。
+    /// attached 已随某一次派单被对方确认接收。
     attached_received:bool,
     /// 已发出的步数；extra 对应的派单序号，避免等待重试时重复取补充。
     sends:usize,
     prepared:Option<usize>,
-    /// 规则 13：用户确认「中断并改发」后，被中断的这一轮（会话、轮次）与要改发的调整。
+    /// 用户确认「中断并改发」后，被中断的这一轮与要改发的调整。
     redirect:Option<(u64,u64,String,u64)>,
     /// 中断已生效、待改发给同一位执行人的调整原文。
     resend:Option<(String,u64)>,
-    /// 规则 13：本步（步骤、角色）已确认中断改发的次数。正文派单的投递凭据据此换成新的一次性凭据，
+    /// 本步已确认中断改发的次数。正文派单的投递凭据据此换成新的一次性凭据，
     /// 原凭据不复用、不删除；同一次改发重复点击或断线重放仍用同一凭据，Host 防重照常拒收。
     redo:Option<(Step,usize,u32)>,
     /// 协作结束时仍未送达的补充：(写下它的会话, 原文)，放回该会话的暂存草稿。
     returned:Vec<(u64,String)>,
-    /// 规则 12：手动并行时绑定给某一位并行成员的后续补充，随该成员自己的任务发出；对方确认接收前保留原文与写入者。
+    /// 手动并行时绑定给某一位并行成员的后续补充，随该成员自己的任务发出；对方确认接收前保留原文与写入者。
     branch_notes:[Vec<Note>;2],
     branch_received:[bool;2],
-    /// 阶段 1 规则 8：自动新建、首发前读不到准确默认档位的成员会话。照常发出、沿用服务端默认，协作卡片与详情注明「服务端默认」。
+    /// 自动新建、首发前读不到准确默认档位的成员会话。照常发出、沿用服务端默认，协作卡片与详情注明「服务端默认」。
     defaults:Vec<u64>,
-    /// 阶段 1 规则 5：从「已归档」发起、自己不发第一步的会话（单文件协作换出新发起页、追问交给原答复者），
+    /// 从「已归档」发起、自己不发第一步的会话，
     /// 等实际发第一步的会话 (第二项) 确认受理才回到活跃列表；拒收、失败时仍留在已归档里。
     release:Option<(Address,u64)>,
 }
 
-/// 规则 12：协作期消息的接收对象。
+/// 协作期消息的接收对象。
 #[derive(Clone,Copy,PartialEq,Eq,Debug)]
 pub(in crate::window) enum Target { Owner, Current, Next }
 
@@ -166,7 +170,7 @@ impl Target {
     }
 }
 
-/// key 是选定接收对象时绑定的具体会话；交接时只附给这个会话，换了人就不附（协作结束时退回写入者）。
+/// key 是选定接收对象时绑定的具体会话；交接时只附给这个会话，换了人就不附。
 struct Note { to:Target, role:usize, key:u64, step:Step, sends:usize, from:u64, text:String }
 
 impl Note {
@@ -190,7 +194,7 @@ pub(in crate::window) struct Seat { pub key:u64, pub turn:u64, pub pane:HWND, pu
 impl Job {
     fn new(id:String,people:Vec<Address>,question:String)->Self {
         let scope=people.first().and_then(|a|owner(a.pane)).map_or(0,|(d,_)|crate::guard::Scope::stamp(crate::projects::real(&d.dir)));
-        Self { scope,task:Default::default(),token:next_key(),id,people,question,ended:0,entry:None,renewal:None,carry:Vec::new(),pending:[None;3],direct:false,ordered:false,ask:false,followup:false,delivered:false,parallel:None,debate:None,expanded:None,development:None,step:Step::Plan,state:State::Ready,paused:false,git_pause:None,epoch:POWER_EPOCH.get(),
+        Self { scope,task:Default::default(),token:next_key(),id,people,question,ended:0,entry:None,renewal:None,carry:Vec::new(),pending:[None;3],direct:false,ordered:false,ask:false,files:Vec::new(),partial:[None,None],followup:false,delivered:false,parallel:None,debate:None,expanded:None,development:None,step:Step::Plan,state:State::Ready,paused:false,git_pause:None,epoch:POWER_EPOCH.get(),
             since:Instant::now(),begun:Instant::now(),started:Some(now_ms()),warned:false,unsettled:Vec::new(),handed:None,answers:Vec::new(),log:Vec::new(),failure:None,questions:Default::default(),confirming:None,loading:None,
             notes:Vec::new(),attached:Vec::new(),attached_received:false,sends:0,prepared:None,redirect:None,resend:None,redo:None,returned:Vec::new(),branch_notes:Default::default(),branch_received:[false;2],defaults:Vec::new(),release:None }
     }
@@ -277,10 +281,10 @@ impl Job {
 
     fn message(&self,display:bool)->String { self.compose(display,"") }
 
-    /// duty 是收件人在分工页上的职责，只写进真正发出去的那一份。
+    /// duty 是收件人在设置页「团队」里的职责，只写进真正发出去的那一份。
     fn compose(&self,display:bool,duty:&str)->String {
         let mut text=self.body(display,duty);
-        // 直接协作的补充已插在工作台固定尾文之前（不破坏历史折叠识别），其余格式附在末尾。
+        // 直接协作的补充已插在工作台固定尾文之前，其余格式附在末尾。
         if !self.direct { text.push_str(&self.extra()); }
         text
     }
@@ -290,7 +294,7 @@ impl Job {
         self.attached.iter().map(Note::section).collect()
     }
 
-    /// 规则 12：这一步该带上的用户补充。发起人的补充在汇总那一步，后续执行人的补充在预计的下一步。
+    /// 这一步该带上的用户补充。发起人的补充在汇总那一步，后续执行人的补充在预计的下一步。
     fn attach_notes(&mut self) {
         if self.prepared==Some(self.sends) { return }
         self.prepared=Some(self.sends);
@@ -298,12 +302,12 @@ impl Job {
         let key=self.people[role].key;
         let (now,later):(Vec<_>,Vec<_>)=std::mem::take(&mut self.notes).into_iter().partition(|n|n.applies(step,key,sends));
         self.notes=later;
-        // 上一次附上但尚未确认接收的补充（例如等待重试）仍在 attached 里，不会丢；已确认接收的这时才清掉。
+        // 上一次附上但尚未确认接收的补充仍在 attached 里，不会丢；已确认接收的这时才清掉。
         if std::mem::take(&mut self.attached_received) { self.attached.clear(); }
         self.attached.extend(now);
     }
 
-    /// 规则 12：发给第 i 位并行成员之前，把绑定给这位成员的后续补充换到 attached（随它自己的任务发出），
+    /// 发给第 i 位并行成员之前，把绑定给这位成员的后续补充换到 attached，
     /// 返回换下来的原 attached，发完后用 `restore_branch` 换回。补充只附给选定时绑定的那个会话，不附给另一位。
     fn prepare_branch(&mut self,i:usize)->Vec<Note> {
         let key=self.people[i+1].key;
@@ -316,7 +320,7 @@ impl Job {
         self.branch_notes[i]=std::mem::replace(&mut self.attached,attached);
     }
 
-    /// 预计的下一步由谁接手（people 下标）。汇总、答疑或并行之后都回到发起人。
+    /// 预计的下一步由谁接手。汇总、答疑或并行之后都回到发起人。
     fn next_role(&self)->Option<usize> { self.next_step().map(Step::role) }
 
     /// 预计的下一步任务。
@@ -337,12 +341,14 @@ impl Job {
             let mut text=turn.as_ref().map_or_else(||prompt.clone(),|t|t.0.clone());
             // 回到原会话时只附上其他人的答复。
             let skip=usize::from(self.step==Step::Report && !self.followup && !self.ordered);
-            if self.step==Step::Report && self.parallel.is_some() && self.answers.len()==skip+1 {
+            let halves=self.step==Step::Report && self.partial.iter().flatten().any(|p|!p.1.is_empty());
+            if self.step==Step::Report && self.parallel.is_some() && self.answers.len()==skip+1 && !halves {
                 text.push_str(parallel::PARTIAL_NOTICE);
             }
             for (seat,reply) in turn.as_ref().map_or(&self.answers,|t|&t.1).iter().skip(skip) { append_reply(&mut text,seat,reply); }
+            if halves { text.push_str(&self.gaps()); }
             text.push_str(&self.debate_extra());
-            // 07：用户补充放在工作台固定尾文之前，尾文仍在末尾，重开历史时照样能识别并折叠。
+            // 用户补充放在工作台固定尾文之前，尾文仍在末尾，重开历史时照样能识别并折叠。
             text.push_str(&self.extra());
             // 职责只给队友。发起人汇总和自己先跑的那一轮不加，队长的分工说明里已经有了。
             if !display && self.debate.is_some() { text.push_str(&self.debate_rule(duty)); }
@@ -355,10 +361,10 @@ impl Job {
                     text+=crate::relay_text::CHAIN_LAST;
                 } else { text.push_str(if self.step==Step::Report { REPORT_RULE } else { crate::relay_text::SINGLE_HOP }); }
             } else if !display && self.step==Step::Report {
-                // 规则 7：菜单发起的协作送回汇总时同样附上简洁排版引导（工作台附加，用户原文不变）。
+                // 菜单发起的协作送回汇总时同样附上简洁排版引导。
                 text.push_str(REPORT_RULE);
             } else if !display && self.step!=Step::Plan {
-                // 07：手动协作的成员任务带上协作编号，原始记录重开时按同一任务轮次对齐，不被当作普通提问展开。
+                // 手动协作的成员任务带上协作编号，原始记录重开时按同一任务轮次对齐，不被当作普通提问展开。
                 text.push_str(&crate::relay_text::member_task(&self.id));
             }
             return text
@@ -375,8 +381,8 @@ impl Job {
 
     fn sent(&mut self,turn:u64) {
         self.sends+=1;
-        // 规则 13：这里只说明改发进了本地队列，Host 还可能异步拒收。改发原文、写入者与本次投递凭据（redo）
-        // 保留到对方确认接收（accept）或本轮正常回复；拒收或失联时由 end() 原样退回写入者，不自动再投。
+        // 这里只说明改发进了本地队列，Host 还可能异步拒收。改发原文、写入者与本次投递凭据
+        // 保留到对方确认接收或本轮正常回复；拒收或失联时由 end() 原样退回写入者，不自动再投。
         self.people[self.step.role()].turn=turn;
         self.state=State::Sent;
         self.since=Instant::now();
@@ -388,26 +394,26 @@ impl Job {
     fn accept(&mut self,key:u64,turn:u64) {
         if let Some(branch)=self.branch_mut(key,turn) {
             branch.accept();
-            // 规则 12：这位并行成员确认接收，随它的任务附上的补充才算送达。
+            // 这位并行成员确认接收，随它的任务附上的补充才算送达。
             if let Some(i)=self.people[1..].iter().position(|a|(a.key,a.turn)==(key,turn)) { self.branch_received[i]=true; }
             return
         }
         let a=self.current();
         if self.state!=State::Sent || (a.key,a.turn)!=(key,turn) { return }
         self.state=State::Received;
-        // 规则 13：改发已被对方确认接收，原文不再需要退回。迟到的旧轮回执对不上本轮 (key,turn)，到不了这里。
+        // 改发已被对方确认接收，原文不再需要退回。迟到的旧轮回执对不上本轮 (key,turn)，到不了这里。
         self.resend=None;
-        // 规则 12：对方确认接收后，随本步附上的补充才算送达（原文保留到下一次准备派单，重接回放仍能对上本步原文）。
+        // 对方确认接收后，随本步附上的补充才算送达。
         self.attached_received=true;
         self.since=Instant::now();
         self.warned=false;
         *self.log.last_mut().unwrap()=format!("{} {} · 已接收，处理中",self.action_name(),a.seat());
-        // 07：汇总的真实接收凭据到了，才登记并行成员已交接。
+        // 汇总的真实接收凭据到了，才登记并行成员已交接。
         self.hand_over();
     }
 
     fn end(&mut self,reason:&str) {
-        if self.ask && !self.delivered { crate::ask::fail(&self.id,&self.broken(reason)); }
+        if self.ask && !self.delivered { self.hand_broken(reason); }
         self.pending=[None;3];
         // 没来得及交接的补充不丢：放回写下它的会话。
         for n in std::mem::take(&mut self.notes) { self.returned.push((n.from,n.text)); }
@@ -481,7 +487,7 @@ impl Job {
         if let Some(branch)=self.branch_mut(key,turn) { return branch.finish(success,reply) }
         let addr=self.current();
         if !matches!(self.state,State::Sent|State::Received) || (addr.key,addr.turn)!=(key,turn) { return false }
-        // 本轮正常回复即说明改发已被接收（没收到 Running 也一样），不再退回，也不会带到下一步。
+        // 本轮正常回复即说明改发已被接收，不再退回，也不会带到下一步。
         if success { self.resend=None; }
         // 仅完整结束的复核轮可报告失败。忽略模型给出的通过标记，断线和停止仍然中止。
         if !success && self.step==Step::Review && self.development.is_some() && reply.is_some_and(|s|!s.trim().is_empty()) {
@@ -492,7 +498,7 @@ impl Job {
             _ if !success=>Some(RELAY_BROKE),
             None=>Some(EMPTY_REPLY),
             Some(text) if self.step!=Step::Report && text.len()>MAX_REPLY=>{
-                if self.ordered { self.answers.push((addr.seat(),text.into())); }
+                if self.ordered { self.answers.push((addr.seat(),text.into())); self.keep_reason(key); }
                 Some(LONG_REPLY)
             }
             _=>None,
@@ -577,7 +583,7 @@ impl Job {
     fn awake(&self)->bool { self.epoch==POWER_EPOCH.get() && !self.paused }
 }
 
-/// 工作台自产的原因与状态按当前语言显示；没有对应译文的（如模型或守卫原文）保持原样。
+/// 工作台自产的原因与状态按当前语言显示；没有对应译文的保持原样。
 fn shown(reason:&'static str)->&'static str {
     if crate::language::is_en() { menu::english_reason(reason).unwrap_or(reason) } else { reason }
 }
@@ -643,7 +649,7 @@ impl Ticket {
         self.job.as_ref().is_some_and(|job|job.try_borrow().is_ok_and(|j|j.people[0].key!=key && (j.state!=State::Ended || self.dedicated)))
     }
     pub(in crate::window) fn manual(&mut self) { self.keep(); self.title.clear(); }
-    /// 测试用：把会话标成已完成的后台协作会话（协作预览）。
+    /// 测试用：把会话标成已完成的后台协作会话。
     #[cfg(test)]
     pub(in crate::window) fn finished_background(&mut self) { self.dedicated=true; self.latest="T0000001".into(); }
     /// 测试用：发起过协作、留有协作记录的普通会话。
@@ -727,6 +733,10 @@ impl Ticket {
         }
     }
 
+    /// 这位队友在这一单里可以读的项目外文件。
+    pub(in crate::window) fn files(&self,key:u64)->Vec<String> {
+        self.job.as_ref().map(|j|j.borrow()).filter(|j|j.state!=State::Ended && j.people[1..].iter().any(|p|p.key==key)).map_or_else(Vec::new,|j|j.files.clone())
+    }
     pub(in crate::window) fn task(&self)->Option<changes::Task> {
         let j=self.job.as_ref()?.borrow();
         (j.state!=State::Ended).then(||j.task.clone())
@@ -736,7 +746,7 @@ impl Ticket {
         self.job.as_ref().is_some_and(|j|j.borrow().state!=State::Ended)
     }
 
-    /// 规则 12：协作期某个接收对象对应的会话。Err 为不可选的原因，界面据此隐藏或提示。
+    /// 协作期某个接收对象对应的会话。Err 为不可选的原因，界面据此隐藏或提示。
     pub(in crate::window) fn seat(&self,viewer:u64,target:Target)->std::result::Result<Seat,&'static str> {
         use crate::language::tr;
         let j=self.job.as_ref().filter(|_|self.live()).ok_or(tr("协作已结束","The team task has ended"))?.try_borrow().map_err(|_|tr("协作状态正在更新，请稍后再试","Team task is updating. Try again."))?;
@@ -760,8 +770,8 @@ impl Ticket {
         }
     }
 
-    /// 规则 12：留给发起人（汇总时）或后续执行人（下一步）的补充。返回接收席位。
-    /// bound 是用户选定对象时记下的（会话, 步骤）；与现在对不上（换了人或换了步）就不排入，保留文字请用户重选。
+    /// 留给发起人或后续执行人的补充。返回接收席位。
+    /// bound 是用户选定对象时记下的；与现在对不上就不排入，保留文字请用户重选。
     pub(in crate::window) fn queue_note(&self,viewer:u64,target:Target,text:String,bound:Option<(u64,Step)>)->std::result::Result<String,&'static str> {
         let seat=self.seat(viewer,target)?;
         if bound.is_some_and(|b|b!=(seat.key,seat.step)) {
@@ -782,12 +792,12 @@ impl Ticket {
         Ok(seat.label)
     }
 
-    /// 规则 12：发起人是否还有一次「汇总时」的接收机会。
+    /// 发起人是否还有一次「汇总时」的接收机会。
     pub(in crate::window) fn owner_later(&self)->bool {
         self.job.as_ref().filter(|_|self.live()).and_then(|j|j.try_borrow().ok()).is_some_and(|j|owner_later(&j))
     }
 
-    /// 两位成员正在并行执行（并行分支只支持原生追加，不支持中断改发）。
+    /// 两位成员正在并行执行。
     pub(in crate::window) fn parallel_now(&self)->bool {
         self.job.as_ref().filter(|_|self.live()).and_then(|j|j.try_borrow().ok())
             .is_some_and(|j|j.parallel.is_some() && matches!(j.state,State::Parallel|State::Partial))
@@ -798,7 +808,7 @@ impl Ticket {
         self.job.as_ref().and_then(|j|j.try_borrow().ok()).map_or(0,|j|j.notes.len())
     }
 
-    /// 规则 13：登记一次「中断并改发」。只认当前执行这一步的会话和轮次，并行分支不支持。
+    /// 登记一次「中断并改发」。只认当前执行这一步的会话和轮次，并行分支不支持。
     /// 改发正文超过 64 KB 时在中断前就拒绝，不先停掉对方。
     pub(in crate::window) fn redirect(&self,key:u64,turn:u64,text:String,from:u64)->Check<()> {
         use crate::language::tr;
@@ -846,7 +856,7 @@ impl Ticket {
         let replies=turn.as_ref().map_or(&j.answers[usize::from(returning && !j.followup && !j.ordered)..],|t|&t.1);
         if let Some(session)=gemini { session.mark_receipt(returning,j.followup,replies); }
         reader.received(task,agent,replies,follow);
-        // 07：现场同样记下这一轮所属的协作，与原始记录重开时从成员约束里读到的编号一致。
+        // 现场同样记下这一轮所属的协作，与原始记录重开时从成员约束里读到的编号一致。
         if !j.ordered && !returning { reader.history.tag_received(&j.id); }
         true
     }
@@ -924,7 +934,7 @@ impl Ticket {
             history:v.get("history").arr().iter().filter_map(archive::Record::load).collect() }
     }
 
-    /// 阶段 1 规则 5：这条会话的这一轮已确认受理。若它正替一个已归档的发起会话发第一步，此刻才让那条会话回到活跃列表。
+    /// 这条会话的这一轮已确认受理。若它正替一个已归档的发起会话发第一步，此刻才让那条会话回到活跃列表。
     pub(in crate::window) fn released(&self,key:u64) {
         let Some(job)=&self.job else { return };
         let Ok(mut j)=job.try_borrow_mut() else { return };
@@ -943,6 +953,11 @@ impl Ticket {
         }
     }
 
+    /// 这一轮不会再有结束回执了：先记下已经写出来的，随后结束派单时一起交回。
+    pub(in crate::window) fn keep_partial(&self,key:u64,turn:u64,why:&str,text:String) {
+        if let Some(job)=&self.job && self.live() { job.borrow_mut().keep_partial(key,turn,why.into(),text); }
+    }
+
     pub(in crate::window) fn cancel(&self) {
         if let Some(job)=&self.job && self.live() {
             job.borrow_mut().end("已取消后续接力，当前操作请在原会话核对");
@@ -951,13 +966,21 @@ impl Ticket {
     }
 }
 
+/// 这一轮写出来的话。写了最后答复的把它放前面，半路断掉的按先后接起来。
+pub(in crate::window) fn written(chat:&mut chat::Chat,done:bool)->String {
+    let earlier=std::mem::take(&mut chat.earlier);
+    let (before,last)=(earlier.trim(),chat.last_reply.as_deref().unwrap_or_default().trim());
+    if done && !before.is_empty() && !last.is_empty() { return format!("{last}\n\n〔答复之前它还说过〕\n{before}") }
+    format!("{earlier}{last}").trim().into()
+}
+
 pub(in crate::window) fn finish(app:&mut App,done:bool)->Check<bool> {
     let here=Address::at(app,&app.chat);
     let folder=app.directory.is_dir();
     let chat=&mut app.chat;
     let ok=done && chat.complete;
     let Some(job)=chat.relay.job.as_ref().filter(|_|chat.relay.live()).cloned() else { return Ok(false) };
-    // 规则 13：用户确认中断并改发的这一轮结束时，先核对守卫结果，再区分确实停止、自然完成、失败与失联。
+    // 用户确认中断并改发的这一轮结束时，先核对守卫结果，再区分确实停止、自然完成、失败与失联。
     // 只有确实停止、且原任务、成员、目录与权限都没变时，才回到待发送、换新的一次性投递凭据，把调整改发给同一位执行人一次；
     // 其余结局不改发，调整原文放回写下它的会话，本轮按原结局收尾。
     let redirected={
@@ -1017,7 +1040,7 @@ pub(in crate::window) fn finish(app:&mut App,done:bool)->Check<bool> {
         return Ok(ok)
     }
     let blocked=chat.guard_label.as_ref().and_then(|s|s.blocked());
-    // 规则 27：本轮失败的具体原因（例如 Host 在本地入队后异步拒收）。只认这一轮自己的失败，不笼统写成「接力中断」。
+    // 本轮失败的具体原因。只认这一轮自己的失败，不笼统写成「接力中断」。
     let detail=(!done).then(||chat.failed_reason.take()).flatten().filter(|d|!d.trim().is_empty())
         .map(|d|d.chars().filter(|c|!c.is_control()).take(240).collect::<String>());
     // 并行成员只有自己的这一轮能记下失败原因，不把迟到的回执记给新任务。
@@ -1028,7 +1051,20 @@ pub(in crate::window) fn finish(app:&mut App,done:bool)->Check<bool> {
         }
     }
     let current=job.borrow().current();
+    let text=written(chat,done);
+    if !ok {
+        let why=detail.clone().unwrap_or_else(||match blocked.filter(|&d|d!=crate::guard::Decision::Approved) {
+            Some(d)=>d.reason().into(),
+            None if done && !chat.tasks.denied() && chat.last_reply.as_deref().unwrap_or_default().trim().is_empty()=>"结束了，但没有写出最后的答复".into(),
+            None if done=>chat.tasks.shortfall(),
+            None if chat.outcome==Some(Change::Stopped)=>"这一轮被停止了".into(),
+            None=>"连接中断，没有收到结束确认".into(),
+        });
+        job.borrow_mut().keep_partial(chat.key,chat.turn,why,text);
+    }
     let advance=job.borrow_mut().finish_turn(chat.key,chat.turn,done,ok,chat.last_reply.as_deref(),blocked);
+    // 守卫拦下以后用户让它接着走的，正文已经算进答复，队长仍要知道拦过什么。
+    if advance && !ok { job.borrow_mut().keep_reason(chat.key); }
     let detail=detail.filter(|_|(current.key,current.turn)==(chat.key,chat.turn) && job.borrow().failure==Some(RELAY_BROKE));
     if let Some(d)=&detail {
         let mut j=job.borrow_mut();
@@ -1070,7 +1106,7 @@ pub(in crate::window) fn finish(app:&mut App,done:bool)->Check<bool> {
         if origin.key!=j.current().key {
             let report=|a:&mut App|if let Some(i)=origin.locate(a) {
                 let c=a.slot_mut(i);
-                c.status=match &detail { Some(d)=>format!("{} · {reason}（{d}）",j.current().seat()),None=>format!("{} · {reason}",j.current().seat()) };
+                c.status=match &detail { Some(d)=>format!("{} · {reason} · {d}",j.current().seat()),None=>format!("{} · {reason}",j.current().seat()) };
                 c.outcome=Some(Change::Failed);
                 record(origin.pane,c,Change::Failed,&c.status);
             };
@@ -1127,7 +1163,7 @@ fn available(c:&chat::Chat)->bool {
     unavailable_reason(c).is_none()
 }
 
-/// 阶段 1 规则 5：发起会话可以是从「已归档」打开的会话，发起协作时照常读取输入框并自动回到活跃列表。
+/// 发起会话可以是从「已归档」打开的会话，发起协作时照常读取输入框并自动回到活跃列表。
 fn source_available(c:&chat::Chat)->bool {
     blocker(c,false).is_none()
 }
@@ -1153,7 +1189,7 @@ fn append_reply(text:&mut String,seat:&str,reply:&str) {
     text.push_str(reply);
 }
 
-/// 规则 12：发起人是否还有一次「汇总时」的接收机会。已进入汇总（含已附好补充、待发出）就没有了。
+/// 发起人是否还有一次「汇总时」的接收机会。已进入汇总就没有了。
 fn owner_later(j:&Job)->bool {
     j.state!=State::Ended && j.step!=Step::Report && j.step!=Step::Clarify
 }
@@ -1185,14 +1221,14 @@ fn dispatch(job:&Shared)->Check<()> {
     job.borrow_mut().attach_notes();
     if job.borrow().ask && job.borrow().step==Step::Report && orders::hand_in(job) { return Ok(()) }
     if let Some(turn)=send_step(job,addr)? {
-        // 这里只说明请求进了本地队列（正式版还要等 Host 交给模型），交接在收到本轮接收凭据后才登记。
+        // 这里只说明请求进了本地队列，交接在收到本轮接收凭据后才登记。
         job.borrow_mut().sent(turn);
         repaint(job);
     }
     Ok(())
 }
 
-/// 07：一条待改写的成员交接结果。绑定任务编号与成员轮次，同一会话的不同任务、不同轮次互不覆盖。
+/// 一条待改写的成员交接结果。绑定任务编号与成员轮次，同一会话的不同任务、不同轮次互不覆盖。
 #[derive(Clone,PartialEq,Debug)]
 pub(in crate::window) struct Retarget {
     pub key:u64,
@@ -1204,11 +1240,11 @@ pub(in crate::window) struct Retarget {
 }
 
 thread_local! {
-    /// 阶段 1 规则 5：第一步已受理、待移出归档的发起会话（见 Ticket::released）。由所在栏下次重画时处理。
+    /// 第一步已受理、待移出归档的发起会话。由所在栏下次重画时处理。
     static RELEASES:RefCell<Vec<Address>>=const { RefCell::new(Vec::new()) };
 }
 
-/// 阶段 1 规则 5：把本栏中第一步已受理的已归档发起会话移回活跃列表。
+/// 把本栏中第一步已受理的已归档发起会话移回活跃列表。
 pub(in crate::window) fn release_archived(a:&mut App) {
     let hwnd=a.hwnd;
     let due=RELEASES.with_borrow_mut(|r|{ let (mine,rest)=std::mem::take(r).into_iter().partition::<Vec<_>,_>(|x|x.pane==hwnd); *r=rest; mine });
@@ -1222,7 +1258,7 @@ pub(in crate::window) fn release_archived(a:&mut App) {
     }
 }
 
-/// 阶段 1 规则 5：发起会话自己不发第一步时，登记由 sender 受理后再移出归档。
+/// 发起会话自己不发第一步时，登记由 sender 受理后再移出归档。
 fn hold_archive(job:&Shared,source:Address,sender:u64) {
     let archived=with_app(source.pane,|a|(0..=a.sessions.others.len()).any(|i|a.slot(i).key==source.key && a.slot(i).marks.archived));
     if archived==Some(true) { job.borrow_mut().release=Some((source,sender)); }
@@ -1244,7 +1280,7 @@ fn retag(job:&Shared,i:usize,outcome:chat::Retag) {
 }
 
 /// 把排队的交接结果写进对应成员正文和本地存档。由协作推进时和各栏绘制前调用。
-/// 正文（含保存的轮次标记或 Gemini 存档）真正改到才算完成；只改到底栏时间不算。
+/// 正文真正改到才算完成；只改到底栏时间不算。
 pub(in crate::window) fn apply_retags(a:&mut App) {
     a.settle_compose();
     // 结束时任务正被占用、没来得及排队的结果，在发起栏绘制时补上。
@@ -1271,9 +1307,9 @@ pub(in crate::window) fn apply_retags(a:&mut App) {
         let loading=c.cold || c.loading;
         let reader=if a.slot(n).active { &mut a.reader } else { &mut a.slot_mut(n).parked };
         let mut body=if let Some(o)=ordinal && !loading { reader.retag_note(o,change).is_some() } else { false };
-        // 正文这一轮的标记已经是保存的结果（例如重开时已按改好的标记补回）：同样算写好了。
+        // 正文这一轮的标记已经是保存的结果：同样算写好了。
         let settled=!loading && ordinal.zip(saved.as_ref()).is_some_and(|(o,f)|reader.note_text(o).is_some_and(|t|t==f.2) && change(&f.2).is_none());
-        // 旧现场没有轮次定位：只有正文里恰好一条待改写的标记时才改它；有多条（同一会话反复参与相同步号）时不猜，不改另一轮。
+        // 旧现场没有轮次定位：只有正文里恰好一条待改写的标记时才改它；有多条时不猜，不改另一轮。
         if ordinal.is_none() && !loading { body|=reader.retag_unique(change).is_some(); }
         let c=a.slot_mut(n);
         if c.turn==r.turn && let Some(new)=change(&c.last_time) { c.last_time=new; }
@@ -1283,7 +1319,7 @@ pub(in crate::window) fn apply_retags(a:&mut App) {
             unsafe { let _=InvalidateRect(Some(hwnd),None,false); }
         }
         if body || settled { return false }
-        // 正文还没载入（休眠或正在恢复）时留着，载入后再改。
+        // 正文还没载入时留着，载入后再改。
         if loading { return true }
         // 已载入却找不到这一轮的标记：不静默丢弃，在会话状态里明确报出，交接事实仍以协作记录为准。
         c.status=crate::language::tr("交接结果未能写回正文，请在协作详情核对","Hand-off result could not be written into the chat. Check team details.").into();
@@ -1317,7 +1353,7 @@ fn send_step(job:&Shared,addr:Address)->Check<Option<u64>> {
     if c.relay.dedicated && (a.slot_draft(c) || c.has_spare() || c.reviews.pending()) {
         return Err("会话有草稿，未发送")
     }
-    // 阶段 1 规则 5：从「已归档」打开的发起会话自己发第一步时照常发出，后台确认受理后才回到活跃列表（见 Chat::accepted）。
+    // 从「已归档」打开的发起会话自己发第一步时照常发出，后台确认受理后才回到活跃列表。
     let owner=c.key==job.borrow().people[0].key;
     let usable=if owner { source_available(c) } else { available(c) };
     if !usable || !c.relay.job.as_ref().is_some_and(|s|Rc::ptr_eq(job,s)) {
@@ -1335,7 +1371,7 @@ fn send_step(job:&Shared,addr:Address)->Check<Option<u64>> {
     if let Some((_,context))=job.borrow().carry.iter().find(|(k,_)|*k==addr.key) {
         append_reply(&mut text,"上次任务，仅供参考",context);
     }
-    // 规则 13：中断后改发的是用户的调整，不重发整份任务；原任务仍在该会话上下文里。
+    // 中断后改发的是用户的调整，不重发整份任务；原任务仍在该会话上下文里。
     let resend=job.borrow().resend.clone();
     let with_answers=resend.is_none() && (!job.borrow().answers.is_empty() || job.borrow().debate_turn().is_some());
     let (text,summary)=match resend {
@@ -1350,12 +1386,12 @@ fn send_step(job:&Shared,addr:Address)->Check<Option<u64>> {
     let original=first.then(||job.borrow().question.clone());
     let other=(n!=a.sessions.active).then(||n-usize::from(n>a.sessions.active));
     if let Some(i)=other { std::mem::swap(&mut a.chat,&mut a.sessions.others[i]); }
-    // 阶段 1 规则 8：用户主动发起的主会话首发已在发起前确认过；这里是协作自动派到的成员会话，读不到准确默认档位时不中途拦截，
+    // 用户主动发起的主会话首发已在发起前确认过；这里是协作自动派到的成员会话，读不到准确默认档位时不中途拦截，
     // 沿用服务端默认，并在协作卡片与详情注明「服务端默认」。
     // 只算协作自动新建的专用成员页；用户直接指派的已有成员已在发起前核对，不混算进「服务端默认」。
     let problem=a.first_problem();
     let server_default=a.chat.relay.dedicated && a.chat.key!=job.borrow().people[0].key && problem.is_some();
-    // 用户自己的会话（发起会话与直接指派的已有成员）首发时仍确认不了配置的，不以空配置代发，如实停在这一步。
+    // 用户自己的会话首发时仍确认不了配置的，不以空配置代发，如实停在这一步。
     let unconfirmed=if a.chat.relay.dedicated { None } else { problem };
     let sent=match unconfirmed { Some(reason)=>Err(reason.to_owned()), None=>a.send_relay(text,&summary,original) };
     if sent.is_ok() && server_default { job.borrow_mut().defaults.push(a.chat.key); }
@@ -1433,8 +1469,8 @@ fn drive(job:&Shared,now:Instant) {
     }
 }
 
-/// 规则 19：发起会话空闲、只等成员时，逐位核对运行中成员自己的真实事件时钟，
-/// 返回第一位超过 15 秒没有新进度的成员（正在等用户审批或回答的成员除外）（显示席位与静默秒数）。另一栏正被借用时跳过，不阻塞绘制。
+/// 发起会话空闲、只等成员时，逐位核对运行中成员自己的真实事件时钟，
+/// 返回第一位超过 15 秒没有新进度的成员。另一栏正被借用时跳过，不阻塞绘制。
 pub(in crate::window) fn quiet_member(a:&App,now:Instant)->Option<(String,u64)> {
     let job=a.chat.relay.job.as_ref()?.try_borrow().ok()?;
     if job.state==State::Ended { return None }
@@ -1459,7 +1495,7 @@ pub(in crate::window) fn tick(hwnd:HWND) {
         }).cloned()).collect::<Vec<_>>()) else { return };
     if jobs.is_empty() { unsafe { let _=KillTimer(Some(hwnd),TIMER); } }
     let now=Instant::now();
-    // 规则 22：只在真正前台可见时刷新；切到其他应用立即停。
+    // 只在真正前台可见时刷新；切到其他应用立即停。
     let shown=workspace::shown(hwnd);
     let mut pulse=false;
     for job in &jobs {
@@ -1467,7 +1503,7 @@ pub(in crate::window) fn tick(hwnd:HWND) {
         // 直接协作与分析复核接力都算：有成员在跑，发起栏的点环和协作条才会动。
         pulse|=motion::enabled() && shown && job.borrow().members_running();
     }
-    // 规则 18–20：发起会话空闲、只等成员时，成员静默秒数按整秒刷新一次。关闭动效或非直接接力同样生效，满 15 秒即可见。
+    // 发起会话空闲、只等成员时，成员静默秒数按整秒刷新一次。关闭动效或非直接接力同样生效，满 15 秒即可见。
     let quiet=with_app(hwnd,|a|(!a.chat.busy && a.chat.relay.live()).then(||quiet_member(a,now).map(|(_,gap)|gap)).flatten()).flatten();
     let seconds=QUIET_SECOND.with_borrow_mut(|m|{
         let key=hwnd.0 as isize;
@@ -1476,7 +1512,7 @@ pub(in crate::window) fn tick(hwnd:HWND) {
         if quiet.is_none() { m.remove(&key); } else { m.insert(key,quiet); }
         changed
     });
-    // 规则 22：协作条和接力点环的脉冲只重画会动的位置；只有成员静默秒数变了时只重画秒数所在的位置。
+    // 协作条和接力点环的脉冲只重画会动的位置；只有成员静默秒数变了时只重画秒数所在的位置。
     if pulse { with_app(hwnd,|a|a.pulse_redraw(hwnd)); }
     else if seconds && shown { with_app(hwnd,|a|a.second_redraw(hwnd)); }
 }
@@ -1486,7 +1522,7 @@ thread_local! {
     static QUIET_SECOND:RefCell<std::collections::HashMap<isize,Option<u64>>>=RefCell::new(std::collections::HashMap::new());
 }
 
-/// 规则 12：只读查看某个接收对象所在会话。同栏直接读，另一栏正被占用时返回 None，不阻塞绘制。
+/// 只读查看某个接收对象所在会话。同栏直接读，另一栏正被占用时返回 None，不阻塞绘制。
 pub(in crate::window) fn peek<R>(a:&App,seat:&Seat,f:impl FnOnce(&chat::Chat)->R)->Option<R> {
     let find=|app:&App|(0..=app.sessions.others.len()).map(|i|app.slot(i)).find(|c|c.key==seat.key).map(f);
     if seat.pane==a.hwnd { return find(a) }
@@ -1495,7 +1531,7 @@ pub(in crate::window) fn peek<R>(a:&App,seat:&Seat,f:impl FnOnce(&chat::Chat)->R
     find(&other)
 }
 
-/// 规则 13：在接收对象所在会话上执行操作。该会话临时换到所在栏的当前位置，操作只能动会话本身，不碰输入框。
+/// 在接收对象所在会话上执行操作。该会话临时换到所在栏的当前位置，操作只能动会话本身，不碰输入框。
 pub(in crate::window) fn operate<R>(a:&mut App,seat:&Seat,f:impl FnOnce(&mut App)->R)->Option<R> {
     let run=|app:&mut App,f:Box<dyn FnOnce(&mut App)->R+'_>|{
         let n=(0..=app.sessions.others.len()).find(|&i|app.slot(i).key==seat.key)?;

@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 #[derive(Clone,Copy,PartialEq,Eq,Default)]
 pub(super) enum Tab { #[default] Trees, Inbox, Chats, Log }
 
-/// 阶段 1 规则 1：会话页的归属范围。默认只看当前工作树；失效目录的会话只在「全部项目」里出现。
+/// 会话页的归属范围。默认只看当前工作树；失效目录的会话只在「全部项目」里出现。
 #[derive(Clone,Copy,PartialEq,Eq,Default,Debug)]
 pub(super) enum Scope { #[default] Tree, Project, All }
 
@@ -23,7 +23,7 @@ impl Scope {
     pub(super) fn next(self)->Self { match self { Self::Tree=>Self::Project,Self::Project=>Self::All,Self::All=>Self::Tree } }
 }
 
-/// 阶段 1 规则 4：会话卡上的最近活动时间。今天写时分，今年写月日，更早写年月日；未知时留空。
+/// 会话卡上的最近活动时间。今天写时分，今年写月日，更早写年月日；未知时留空。
 pub(super) fn when(activity:u64,now:u64)->String {
     if activity==0 { return String::new() }
     let (Some(t),Some(today))=(sessions::local_time(activity),sessions::local_time(now)) else { return String::new() };
@@ -125,9 +125,9 @@ impl Target {
 
 #[derive(Clone)]
 pub(super) struct Row {
-    /// 阶段 1：最近活动时刻（Unix 秒），会话页按它排序。
+    /// 最近活动时刻（Unix 秒），会话页按它排序。
     pub activity:u64,
-    /// 阶段 1 规则 5：已关闭、只在会话目录里的主会话。target.session 是目录里的列表身份，没有窗格。
+    /// 已关闭、只在会话目录里的主会话。target.session 是目录里的列表身份，没有窗格。
     pub closed:bool,
     /// 会话页卡片第二行：栏位、AI、编号与权限。
     pub location:String,
@@ -195,7 +195,7 @@ pub(in crate::window) fn record(hwnd:HWND,chat:&chat::Chat,kind:Change,detail:&s
     access(|b| {
         let mut row=Row::new(hwnd,chat,kind,detail);
         let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-        // 阶段 1 规则 4/6：真实事件（发送、执行、回复、请求）刷新最近活动时刻。
+        // 真实事件刷新最近活动时刻。
         chat.activity.set(now);
         row.activity=now;
         if let Some(time)=sessions::local_time(now) {
@@ -259,8 +259,8 @@ impl Feed {
 }
 
 impl Sidebar {
-    /// 阶段 1 规则 1：目录是否落在当前归属范围里，以及是否已失效。路径先归一化再比较。
-    /// 失效目录（被删或移走的工作树）只在「全部项目」里出现，不混进任何正常项目。
+    /// 目录是否落在当前归属范围里，以及是否已失效。路径先归一化再比较。
+    /// 失效目录只在「全部项目」里出现，不混进任何正常项目。
     pub(super) fn in_scope(&self,dir:&Path)->(bool,bool) {
         let k=key(dir);
         let lost=self.missing.contains(&k) || {
@@ -292,7 +292,7 @@ impl Sidebar {
         self.feed.search.split_whitespace().all(|q|text.contains(q) || task.as_ref().is_some_and(|s|s.to_lowercase().contains(q)))
     }
 
-    /// 阶段 1 规则 1–5：会话页只列有效主会话，每条只占一行。
+    /// 会话页只列有效主会话，每条只占一行。
     /// 已打开的页签与已关闭、留在会话目录里的主会话一起排；协作专用会话只挂在所属主会话下，不单独成行；
     /// 空白页签与只有草稿的页签不列。有多项审批时直接定位第一项，具体请求仍由待处理页列出。
     pub(super) fn chats(&self)->Vec<Row> {
@@ -315,7 +315,7 @@ impl Sidebar {
                     if !id.is_empty() { open.insert((key(&desk.dir),c.agent(),id)); }
                     if !visible { continue }
                     let background=c.relay.background();
-                    // 规则 2：临时会话只在打开期间留在标签栏，不进长期的主会话列表。
+                    // 临时会话只在打开期间留在标签栏，不进长期的主会话列表。
                     if !background && (c.temporary || c.marks.archived!=self.feed.archived || !a.conversed(c)) { continue }
                     if !background {
                         let mut children=Vec::new();
@@ -402,7 +402,7 @@ impl Sidebar {
                 row.location=format!("{source} · {} · {}",snippet.0,row.location);
             }
         }
-        // 规则 3：协作成员有待审批或异常时，先冒泡到所属主会话这一行（醒目提示并可直达处理），再按最终状态排序。
+        // 协作成员有待审批或异常时，先冒泡到所属主会话这一行，再按最终状态排序。
         let mut rows=rows.into_iter().filter_map(|mut row|{
             let key=row.target.session;
             let children=grouped.remove(&key).unwrap_or_default();
@@ -511,7 +511,7 @@ pub(in crate::window::workspace) fn next_item() {
     redraw();
 }
 
-/// 阶段 1 规则 5：从会话列表重新打开已关闭的主会话。装回原工作区原栏位的新页签并切过去，
+/// 从会话列表重新打开已关闭的主会话。装回原工作区原栏位的新页签并切过去，
 /// 正文从三家原始记录重建，协作关系、草稿与阅读位置随关闭时的记录恢复。失败时原样留在列表里。
 /// 从「已归档」打开只是查看，不改归档；发送新消息时才回到活跃列表。
 pub(super) fn reopen(key:u64)->std::result::Result<(),&'static str> {
@@ -547,12 +547,16 @@ pub(super) fn reopen(key:u64)->std::result::Result<(),&'static str> {
     Ok(())
 }
 
+/// 会话现在在哪一栏。分栏时会搬到另一栏。
+fn chase(target:&mut Target) {
+    if let Some((desk,index))=owner(target.pane) && other_pane(target.pane,|a|a.find_key(target.session).is_some())==Some(true) { target.pane=desk.panes[1-index].hwnd; }
+}
+
 // 同一槽位可重新开会话，队列也可旋转。只认原会话和原请求，失效时保持现有窗口。
 pub(super) fn visit(mut target:Target,back:Option<Place>) -> std::result::Result<(),&'static str> {
-    // 会话可能已经搬到另一栏。
-    if let Some((desk,index))=owner(target.pane) && other_pane(target.pane,|a|a.find_key(target.session).is_some())==Some(true) { target.pane=desk.panes[1-index].hwnd; }
+    chase(&mut target);
     let Some((desk,index))=owner(target.pane) else { return Err(crate::language::tr("工作区已关闭","Workspace closed")) };
-    let slot={
+    {
         let a=desk.apps[index].borrow();
         let Some(slot)=(0..=a.sessions.others.len()).find(|&i|a.slot(i).key==target.session) else { return Err(crate::language::tr("这条会话已关闭或已更换","Chat closed or replaced")) };
         let chat=a.slot(slot);
@@ -572,15 +576,18 @@ pub(super) fn visit(mut target:Target,back:Option<Place>) -> std::result::Result
         if back.is_none() && let Some(k)=target.request && (chat.turn!=target.turn || chat.stopping || !chat.tasks.items().any(|(id,_,_)|id==k)) {
             return Err(crate::language::tr("该请求已处理或已撤回","Request resolved or withdrawn"))
         }
-        slot
-    };
+    }
     let from=origin();
     let view=if let Some(place)=back { place.view } else {
         DESKS.with_borrow(|ds|ds.iter().position(|d|Rc::ptr_eq(d,&desk))).ok_or(crate::language::tr("工作区已关闭","Workspace closed"))?
     };
     if view!=panes::view() { panes::display(view,[false;2]).map_err(|_|crate::language::tr("工作树切换失败","Cannot switch worktree"))?; }
-    panes::show(index,false);
+    // 切换项目会重新分栏，会话换了栏，序号也跟着变。
+    chase(&mut target);
+    if let Some((_,index))=owner(target.pane) { panes::show(index,false); }
+    chase(&mut target);
     let (focus,acknowledged)=with_app(target.pane,|a| {
+        let slot=a.find_key(target.session)?;
         let unchanged=back.is_some_and(|p|a.chat.key==target.session && a.chat.active!=p.preview && a.chat.tasks.current_key()==target.request);
         if !unchanged {
             let unread=a.chat.unread;
@@ -597,19 +604,19 @@ pub(super) fn visit(mut target:Target,back:Option<Place>) -> std::result::Result
             a.chat.tasks.close();
             if back.is_some_and(|p|p.preview) { a.switch(false); a.chat.unread=target_unread; }
             else if let Some(k)=target.request { a.chat.tasks.show(k,&a.answer); relay::sync_request(&a.chat); }
-            // 阶段 1 规则 7：从侧栏返回与切换页签一致——离开前停在末尾的从第一条未读接着看（切换时已定位），
+            // 从侧栏返回与切换页签一致——离开前停在末尾的从第一条未读接着看，
             // 主动上翻过的留在原处，顶部提示「回到未读」；不跳底、不覆盖上次阅读位置。
         }
         a.show_waiting_cli();
         // 返回时可能仍停在菜单、用量或附件页，也可能停在上翻的位置，不能替用户读掉没看到的回复。
-        // 阶段 1 规则 7：跨项目从「全部项目 / 待办」直达原本就在显示的页签时，同一标签不经过切标签处理，这里同样先
-        // 定位到第一条未读（离开前停在末尾的），不把跟随到底的末屏当作看过。
+        // 跨项目从「全部项目 / 待办」直达原本就在显示的页签时，同一标签不经过切标签处理，这里同样先
+        // 定位到第一条未读，不把跟随到底的末屏当作看过。
         if a.shows_reply() { a.revisit(); }
         let visible=a.shows_reply() || a.cli_visible();
         a.acknowledge();
         let focus=back.map(|p|p.focus).unwrap_or(if a.chat.tasks.answering() { a.answer.hwnd } else { a.hwnd });
-        (focus,visible || target.request.is_some() && a.chat.tasks.open())
-    }).ok_or(crate::language::tr("会话正忙，请重试","Chat busy. Try again."))?;
+        Some((focus,visible || target.request.is_some() && a.chat.tasks.open()))
+    }).flatten().ok_or(crate::language::tr("会话正忙，请重试","Chat busy. Try again."))?;
     access(|b| {
         b.selected=current().unwrap().dir.clone();
         b.feed.peek=None;

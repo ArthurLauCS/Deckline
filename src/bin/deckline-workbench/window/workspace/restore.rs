@@ -10,6 +10,7 @@ const INVALID:io::ErrorKind=io::ErrorKind::InvalidData;
 #[cfg(test)]
 pub(super) mod tests;
 mod records;
+mod rejoin;
 mod preferences;
 pub(in crate::window) mod catalog;
 fn too_large()->io::Error { io::Error::new(io::ErrorKind::FileTooLarge,crate::language::tr("工作现场超过 128 MB，请减少附件或历史记录","Workspace exceeds 128 MB. Remove attachments or history.")) }
@@ -17,9 +18,9 @@ fn too_large()->io::Error { io::Error::new(io::ErrorKind::FileTooLarge,crate::la
 // 关闭单条记录只丢弃草稿。以后从历史打开时仍可识别自定义名称和归档标记。
 thread_local! {
     static CLOSED:RefCell<BTreeMap<String,chat::Marks>>=const {RefCell::new(BTreeMap::new())};
-    /// 规则 28：在通用对话里建立或使用过的会话 → 所属工作区身份。没有登记的会话归主工作树。
+    /// 在通用对话里建立或使用过的会话 → 所属工作区身份。没有登记的会话归主工作树。
     static OWNERS:RefCell<BTreeMap<String,String>>=const {RefCell::new(BTreeMap::new())};
-    /// 07：Claude/Codex 会话里收到任务轮的结束标记（会话 → [(轮次, 收到任务轮序号, 标记)]）。
+    /// Claude/Codex 会话里收到任务轮的结束标记。
     /// 原始记录里没有这些标记，重开时据此补回成员交接结果，与底栏、回执、抽屉一致。
     /// 第四项是这一轮所属的手动协作编号（没有时为空），重开时与原始记录里读到的编号核对。
     static NOTES:RefCell<BTreeMap<String,Vec<(u64,usize,String,String)>>>=const {RefCell::new(BTreeMap::new())};
@@ -28,14 +29,14 @@ thread_local! {
 /// 每条会话最多保留的轮次标记。只影响很早以前的标记能否在重开时补回，不影响交接事实本身。
 pub(in crate::window) const NOTES_PER_SESSION:usize=256;
 
-/// 07：只有 Claude 项目会话和 Codex 会话从原始记录重建正文，需要保存标记。临时对话与 Gemini（自带存档标记）除外。
+/// 只有 Claude 项目会话和 Codex 会话从原始记录重建正文，需要保存标记。临时对话与 Gemini除外。
 fn note_tag(c:&chat::Chat)->Option<String> {
     if c.temporary || c.gemini.is_some() { return None }
     let id=c.project().map_or(c.id.as_str(),|p|p.id.as_str());
     (!id.is_empty()).then(||session_tag(c.agent(),id))
 }
 
-/// 07：记下本轮（收到任务轮）的结束标记，重开时补回原位置。
+/// 记下本轮的结束标记，重开时补回原位置。
 pub(in crate::window) fn note_turn(c:&chat::Chat,turn:u64,ordinal:usize,text:&str,job:&str) {
     let Some(tag)=note_tag(c) else { return };
     NOTES.with_borrow_mut(|m|{
@@ -47,12 +48,12 @@ pub(in crate::window) fn note_turn(c:&chat::Chat,turn:u64,ordinal:usize,text:&st
     changed();
 }
 
-/// 07：会话保存的轮次标记（收到任务轮序号 → 文字），交给重建过程放回原位。
+/// 会话保存的轮次标记，交给重建过程放回原位。
 pub(in crate::window) fn turn_notes(agent:&str,id:&str)->BTreeMap<usize,String> {
     NOTES.with_borrow(|m|m.get(&session_tag(agent,id)).map(|l|l.iter().map(|(_,n,t,job)|(*n,if job.is_empty() { t.clone() } else { format!("{t}{}{job}",crate::history::NOTE_JOB) })).collect()).unwrap_or_default())
 }
 
-/// 07：按轮次改写保存的标记。返回该轮的收到任务轮序号、是否改动与改后的文字；没有这一轮的标记时返回 None。
+/// 按轮次改写保存的标记。返回该轮的收到任务轮序号、是否改动与改后的文字；没有这一轮的标记时返回 None。
 pub(in crate::window) fn retouch_note(c:&chat::Chat,turn:u64,change:impl Fn(&str)->Option<String>)->Option<(usize,bool,String)> {
     let tag=note_tag(c)?;
     let found=NOTES.with_borrow_mut(|m|{
@@ -68,14 +69,14 @@ pub(in crate::window) fn retouch_note(c:&chat::Chat,turn:u64,change:impl Fn(&str
 
 fn session_tag(agent:&str,id:&str)->String { format!("{agent}|{id}") }
 
-/// 规则 28：把会话登记到当前工作区。只有通用对话需要登记；主工作树是默认归属。
+/// 把会话登记到当前工作区。只有通用对话需要登记；主工作树是默认归属。
 pub(in crate::window) fn claim(space:&Path,agent:&str,id:&str) {
     if id.is_empty() || !crate::projects::is_general(space) { return }
     let fresh=OWNERS.with_borrow_mut(|m|m.insert(session_tag(agent,id),key(space)).is_none_or(|old|old!=key(space)));
     if fresh { changed(); }
 }
 
-/// 规则 28：这条会话是否属于当前工作区。通用对话只列登记给它的会话，主工作树不列通用对话的会话。
+/// 这条会话是否属于当前工作区。通用对话只列登记给它的会话，主工作树不列通用对话的会话。
 /// 两个槽位共用实际目录，三家服务按目录列出的历史由这里分开。
 pub(in crate::window) fn owns(space:&Path,agent:&str,id:&str)->bool {
     OWNERS.with_borrow(|m|match m.get(&session_tag(agent,id)) {
@@ -107,7 +108,7 @@ pub(in crate::window) fn remember_closed(dir:&Path,c:&chat::Chat) {
     });
 }
 
-/// 阶段 1 规则 5：会话的名称、置顶与归档标记。仍在会话列表里（已关闭）的以列表为准——关闭后在列表里改名、
+/// 会话的名称、置顶与归档标记。仍在会话列表里的以列表为准——关闭后在列表里改名、
 /// 移出归档的，历史入口同步显示最新名称；不在列表里的才用关闭时记下的标记。
 pub(in crate::window) fn marks(dir:&Path,agent:&str,id:&str)->chat::Marks {
     catalog::marks(dir,agent,id).unwrap_or_else(||CLOSED.with_borrow(|m|m.get(&identity(dir,agent,id)).cloned().unwrap_or_default()))
@@ -132,8 +133,8 @@ pub(in crate::window) fn codex_record(dir:&Path,id:&str,file:&Path)->Option<()> 
     let meta=j.get("payload");
     if value(&j,"type")!="session_meta" || value(meta,"id")!=id || value(meta,"originator")!="deckline_workbench"
         || key(Path::new(value(meta,"cwd")))!=key(dir) { return None }
-    // 阶段 1 规则 5（#5）：文件头匹配、后面还有字节都不足以证明能完整重开。至少要读到一条去掉环境说明、空内容后
-    // 仍可读的用户提问（与重开时的正文读取同一过滤），否则按不可恢复处理，不收进列表。
+    // 文件头匹配、后面还有字节都不足以证明能完整重开。至少要读到一条去掉环境说明、空内容后
+    // 仍可读的用户提问，否则按不可恢复处理，不收进列表。
     loop {
         line.clear();
         if input.read_line(&mut line).ok()?==0 { return None }
@@ -155,7 +156,7 @@ pub(in crate::window) fn local_history(c:&chat::Chat,dir:&Path,hwnd:Option<HWND>
     let project=c.project().cloned();
     let (file,id,dir)=(c.path.clone(),c.id.clone(),dir.to_owned());
     let target=hwnd.map(|h|h.0 as usize);
-    // 07：原始记录里没有成员交接标记，按保存的标记在重建时放回原轮次。
+    // 原始记录里没有成员交接标记，按保存的标记在重建时放回原轮次。
     let notes=if c.temporary { BTreeMap::new() } else { turn_notes(c.agent(),project.as_ref().map_or(id.as_str(),|p|p.id.as_str())) };
     std::thread::spawn(move || {
         let history=if let Some(p)=project { History::project_noted(&p,notes).ok() } else { codex_history(&dir,&id,&file,notes) };
@@ -203,7 +204,7 @@ impl App {
             return
         };
         self.reader=restored_reader(c,history);
-        // 阶段 1 规则 7：放回了上翻位置或未读起点时不再跟随底部，新回复不会把用户从原处拉走。
+        // 放回了上翻位置或未读起点时不再跟随底部，新回复不会把用户从原处拉走。
         self.follow=self.reader.following();
         if let Some(query)=self.chat.locate_text.take() { self.locate_body(query); }
         // 离开时停在 CLI 的，记录读好就接着开。
@@ -234,7 +235,7 @@ pub(super) fn restored_reader(c:&mut chat::Chat,mut history:History)->Reader {
     reader
 }
 
-/// 阶段 1 规则 7：正文行号换成「第几问之后第几行」。正文按原始记录重建后行号可能整体平移，按提问换算仍落在同一段。
+/// 正文行号换成「第几问之后第几行」。正文按原始记录重建后行号可能整体平移，按提问换算仍落在同一段。
 pub(in crate::window) fn anchor(reader:&Reader,row:usize)->(usize,usize) {
     let q=reader.history.questions.partition_point(|(r,_)|*r<=row);
     let base=if q==0 { 0 } else { reader.history.questions[q-1].0 };
@@ -260,7 +261,7 @@ pub(in crate::window) fn settle(c:&mut chat::Chat,reader:&mut Reader)->bool {
         let q=reader.history.questions.partition_point(|(r,_)|*r<=row);
         reader.nav_top=q.saturating_sub(3);
     }
-    // 生成中接回（这一轮结束才标为未读）的起点同样有效。
+    // 生成中接回的起点同样有效。
     let live=c.unread || c.busy;
     c.seen_rows=c.unread_from.filter(|_|live).unwrap_or(reader.history.rows.len());
     // 正文重建时已是未读：没有保存过上翻位置就从第一条未读接着看。
@@ -281,7 +282,7 @@ fn capture(a:&App,c:&chat::Chat,current:bool,images:&mut [usize;2],patches:&mut 
     let (reader,text,files,selection)=if c.active {
         (&a.reader,a.draft.text(),&a.files,a.draft.selection())
     } else { (&c.parked,c.draft.clone(),&c.files,c.selection) };
-    // 规则 11/14–17：输入框处于顺便问模式时，框里的文字是 BTW 草稿，单独存为 "btw"；主草稿取主发送方式自己的草稿。
+    // 输入框处于顺便问模式时，框里的文字是 BTW 草稿，单独存为 "btw"；主草稿取主发送方式自己的草稿。
     // BTW 抽屉输入框里没发的文字一并保存。恢复后都回到 BTW 输入框，绝不变成普通主草稿。
     let main=(if c.redirect() { super::super::steer::Mode::Steer } else { super::super::steer::Mode::Later }) as usize;
     let (body,selection,btw)=if c.compose.btw {
@@ -294,16 +295,16 @@ fn capture(a:&App,c:&chat::Chat,current:bool,images:&mut [usize;2],patches:&mut 
     let unsent=c.unsent.as_ref().map(|(s,f)|draft(s,f)).transpose()?.unwrap_or_else(||"null".into());
     let spare=c.manual_drafts().map(|(s,f)|draft(s,f)).collect::<io::Result<Vec<_>>>()?;
     let title=reader.history.questions.first().map_or(c.saved_title.as_str(),|(_,s)|s.as_str());
-    // 阶段 1 规则 7（#3）：正文尚未读入、或接回后台任务后还在重放（保存的位置与起点尚未放回）时，沿用恢复时暂存的值，
+    // 正文尚未读入、或接回后台任务后还在重放时，沿用恢复时暂存的值，
     // 不按还没重建好的正文算位置。
     let pending=c.cold || c.loading || c.replaying;
     let question=if pending { c.question } else { reader.reading_question() };
-    // 阶段 1 规则 7：阅读位置精确到行，未读起点随未读状态一起保存。
+    // 阅读位置精确到行，未读起点随未读状态一起保存。
     let position=if pending || c.position.is_some() { c.position }
         else if reader.following() { None }
         else { let row=reader.top_row().unwrap_or(0); let (q,d)=anchor(reader,row); Some((q,d,reader.top_offset())) };
     let position=position.map_or_else(||"null".into(),|(q,d,o)|format!("[{q},{d},{:.1}]",o.max(0.)));
-    // 长回复仍在生成、用户离开期间已记下起点（这一轮结束才标为未读）时同样保存起点，重启接回后仍从第一条新内容看起。
+    // 长回复仍在生成、用户离开期间已记下起点时同样保存起点，重启接回后仍从第一条新内容看起。
     let unread_at=if pending || c.pending_unread.is_some() { c.pending_unread } else if !c.unread && !c.busy { None } else { c.unread_from.map(|r|anchor(reader,r)) };
     let unread_at=unread_at.map_or_else(||"null".into(),|(q,d)|format!("[{q},{d}]"));
     let id=if let Some(p)=c.project() { if p.resume || c.cold || c.turn!=0 { &p.id } else { "" } } else { c.id.as_str() };
@@ -361,9 +362,9 @@ pub(super) fn snapshot()->io::Result<String> {
         let closed=CLOSED.with_borrow(|map|map.iter().map(|(k,v)|format!("[{},{},{},{}]",quote(k),quote(&v.name),v.pinned,v.archived)).collect::<Vec<_>>());
         let owners=OWNERS.with_borrow(|map|map.iter().map(|(k,v)|format!("[{},{}]",quote(k),quote(v))).collect::<Vec<_>>());
         let notes=NOTES.with_borrow(|map|map.iter().map(|(k,list)|format!("[{},[{}]]",quote(k),list.iter().map(|(t,n,s,job)|format!("[{t},{n},{},{}]",quote(s),quote(job))).collect::<Vec<_>>().join(","))).collect::<Vec<_>>());
-        // 阶段 1 规则 5：已关闭主会话的目录逐条单独加密，损坏一条不影响其余。
+        // 已关闭主会话的目录逐条单独加密，损坏一条不影响其余。
         let catalog=catalog::save().into_iter().map(|row|format!("\n{row}\n")).collect::<Vec<_>>().join(",");
-        // 阶段 1 规则 5：目录状态的时刻。关闭、删除时目录索引会同步单独落盘，重启时与这里比较取较新的一份。
+        // 目录状态的时刻。关闭、删除时目录索引会同步单独落盘，重启时与这里比较取较新的一份。
         data.push_str(&format!("],\"closed\":[{}],\"owners\":[{}],\"notes\":[{}],\"orders\":{},\"catalogStamp\":{},\"catalog\":[{catalog}]}}",closed.join(","),owners.join(","),notes.join(","),quote(&relay::disk()),catalog::stamp()));
         if data.len()>LIMIT { return Err(too_large()) }
         Ok(data)
@@ -374,7 +375,10 @@ pub(super) fn snapshot()->io::Result<String> {
 struct Store {
     file:PathBuf,
     previous:Option<u64>,
-    recovered:bool,
+    /// 下次保存时原文件另存的后缀。partial 是能读的已经接回，damaged 是还没接回来，换个版本也许能读。平时换名成 bak。
+    aside:Option<&'static str>,
+    /// 已经并进现场的旧存档，保存成功后改名，不再接第二次。
+    rejoined:Option<PathBuf>,
 }
 thread_local! { static STORE:RefCell<Option<Store>>=const {RefCell::new(None)}; }
 
@@ -399,18 +403,18 @@ impl Store {
 
     fn load(file:PathBuf)->io::Result<(Self,Option<Json>)> {
         let previous=Self::read(&file)?;
-        let mut recovered=false;
+        let mut aside=None;
         let backup=file.with_extension("bak");
         let state=match previous.as_deref().map(records::decode).transpose() {
-            Ok(Some((j,partial)))=>{ recovered=partial; Some(j) }
+            Ok(Some((j,partial)))=>{ aside=partial.then_some("partial"); Some(j) }
             Ok(None) if !backup.try_exists()?=>None,
             other=>{
                 let bytes=Self::read(&backup)?.ok_or_else(||other.err().unwrap_or(INVALID.into()))?;
-                recovered=true;
+                aside=Some("damaged");
                 Some(records::decode(&bytes)?.0)
             }
         };
-        Ok((Self { file,previous:previous.as_deref().map(Self::stamp),recovered },state))
+        Ok((Self { file,previous:previous.as_deref().map(Self::stamp),aside,rejoined:None },state))
     }
 
     fn save(&mut self,data:&str)->io::Result<()> {
@@ -434,13 +438,14 @@ impl Store {
             // 换加密写法前的那份单独留着，换回旧版工作台时还能用。
             if records::older(&old) { let _=fs::hard_link(file,file.with_extension("old")); }
             // 上一份只换个名字留作备份，不再整份重写。文件系统不支持时才复制。
-            let kept=file.with_extension(if self.recovered { "damaged" } else { "bak" });
-            let _=fs::remove_file(&kept);
+            let kept=self.aside.map_or_else(||file.with_extension("bak"),|ext|rejoin::free(file,ext));
+            if self.aside.is_none() { let _=fs::remove_file(&kept); }
             if fs::hard_link(file,&kept).is_err() { write(&kept,&old)?; }
         }
         write(file,&bytes)?;
-        self.recovered=false;
+        self.aside=None;
         self.previous=Some(Self::stamp(&bytes));
+        if let Some(p)=self.rejoined.take() { let _=fs::rename(p,rejoin::free(file,"rejoined")); }
         Ok(())
     }
 }
@@ -594,7 +599,7 @@ fn install(a:&mut App,rows:&[Json])->io::Result<()> {
         c.unread=true;
         if let Some(row)=c.unread_from { c.seen_rows=row; }
     }
-    // 阶段 1 规则 7：未读起点与阅读位置已在装入每条会话时放好（有上翻位置的留在原处，没有的从第一条未读开始），这里不再无条件跳转。
+    // 未读起点与阅读位置已在装入每条会话时放好，这里不再无条件跳转。
     Ok(())
 }
 
@@ -646,7 +651,7 @@ fn load_row(a:&mut App,v:&Json,n:usize,history:bool)->io::Result<u64> {
     let number=if v.get("number").num().is_none() { n as u64+1 } else { number };
     if number>100_000_000 { return Err(INVALID.into()) }
     c.number=number as u32;
-    // 阶段 1：旧现场没有活动时刻，按本次读入的时刻计，升级后不会被自动归档一次收走。
+    // 旧现场没有活动时刻，按本次读入的时刻计，升级后不会被自动归档一次收走。
     c.activity.set(if v.get("activity").num().is_some() { v.get("activity").u64() } else { catalog::now() });
     if let [q,d,o]=v.get("position").arr() { c.position=Some((q.u64() as usize,d.u64() as usize,o.num().unwrap_or(0.) as f32)); }
     if let [q,d]=v.get("unreadAt").arr() { c.pending_unread=Some((q.u64() as usize,d.u64() as usize)); }
@@ -690,25 +695,25 @@ fn load_row(a:&mut App,v:&Json,n:usize,history:bool)->io::Result<u64> {
     // 顺便问草稿保持 BTW 身份：打开本会话的 BTW 抽屉时进入 BTW 输入框，不进主输入框与暂存。
     c.btw_draft=value(v,"btw").into();
     c.draft_present=!text.is_empty() || !a.files.empty();
-    // 阶段 1 规则 7：未读状态与未读起点一起装回，后面装入其他页签切走时不会把尚未标记的分割线当作已读收起。
+    // 未读状态与未读起点一起装回，后面装入其他页签切走时不会把尚未标记的分割线当作已读收起。
     c.unread=v.get("unread").bool();
-    // 阶段 1 规则 5：同一会话固定一个正文文件、本地 Gemini 问答固定一个本地编号，重启后照旧沿用。
+    // 同一会话固定一个正文文件、本地 Gemini 问答固定一个本地编号，重启后照旧沿用。
     c.closed_file=value(v,"closedFile").into();
     if c.gemini.as_ref().is_some_and(|g|g.id().is_empty()) {
-        // #4：旧现场没记下本地编号的，按问答原文算出同一个编号，与关闭、删除时写进索引的那条对上。
+        // 旧现场没记下本地编号的，按问答原文算出同一个编号，与关闭、删除时写进索引的那条对上。
         c.local_id=if value(v,"localId").starts_with("local-") { value(v,"localId").into() }
             else if v.get("gemini").get("turns").arr().is_empty() { String::new() } else { catalog::local_id_of(v.get("gemini")) };
     }
     #[cfg(not(test))]
     c.subscribe(v.get("subscription"),&a.directory,a.hwnd);
-    // 正文已在本地（Gemini、未发过的会话）：立即放回阅读位置与未读起点；其余等正文重建后再放。
-    // 接回后台任务的会话要等 Host 重放完正文再放（见 App::settle_replayed），不在重放前的空正文上放掉。
+    // 正文已在本地：立即放回阅读位置与未读起点；其余等正文重建后再放。
+    // 接回后台任务的会话要等 Host 重放完正文再放，不在重放前的空正文上放掉。
     // 放回了上翻位置或未读起点时不再跟随底部，切换页签时不会被拉到末尾。
     if !a.chat.cold && !a.chat.replaying && settle(&mut a.chat,&mut a.reader) { a.follow=false; }
     Ok(number)
 }
 
-/// 阶段 1 规则 5：从会话目录重新打开已关闭的主会话。按关闭时的快照装进新页签，正文在显示时从原始记录重建。
+/// 从会话目录重新打开已关闭的主会话。按关闭时的快照装进新页签，正文在显示时从原始记录重建。
 pub(in crate::window) fn reopen_row(a:&mut App,row:&str,history:bool)->io::Result<()> {
     let v=Json::parse(row).filter(|v|matches!(v,Json::Obj(_))).ok_or(INVALID)?;
     if !a.chat.active { a.switch(true); }
@@ -728,17 +733,18 @@ pub(in crate::window) fn reopen_row(a:&mut App,row:&str,history:bool)->io::Resul
     Ok(())
 }
 
-fn needs_recovery(d:&Json)->bool {
-    d.get("panes").arr().iter().flat_map(Json::arr).any(|v|{
-        let draft=v.get("draft");
-        v.get("subscription").get("turn").u64()!=0 || v.get("unsent").get("text").str().is_some() || !value(draft,"text").is_empty() || !draft.get("files").arr().is_empty() || !v.get("spare").arr().is_empty() || !value(v,"btw").is_empty()
-            || !v.get("gemini").get("turns").arr().is_empty() || matches!(v.get("waiting"),Json::Obj(_)|Json::Bool(true)) || v.get("outcome").u64()>0
-            || !matches!(v.get("relay"),Json::Null) || v.get("reviews").arr().iter().any(|p|!p.get("notes").arr().is_empty())
-            || v.get("claude").bool() && !value(v,"id").is_empty() || Path::new(value(v,"path")).is_file()
-    })
+fn needs_recovery(d:&Json)->bool { d.get("panes").arr().iter().flat_map(Json::arr).any(worth) }
+
+/// 这条记录里有没有不能丢的内容。
+fn worth(v:&Json)->bool {
+    let draft=v.get("draft");
+    v.get("subscription").get("turn").u64()!=0 || v.get("unsent").get("text").str().is_some() || !value(draft,"text").is_empty() || !draft.get("files").arr().is_empty() || !v.get("spare").arr().is_empty() || !value(v,"btw").is_empty()
+        || !v.get("gemini").get("turns").arr().is_empty() || matches!(v.get("waiting"),Json::Obj(_)|Json::Bool(true)) || v.get("outcome").u64()>0
+        || !matches!(v.get("relay"),Json::Null) || v.get("reviews").arr().iter().any(|p|!p.get("notes").arr().is_empty())
+        || v.get("claude").bool() && !value(v,"id").is_empty() || Path::new(value(v,"path")).is_file()
 }
 
-/// 规则 28：早于归属登记的旧快照里，通用对话这组窗口保存的会话就是它属于通用对话的明确证据，补登记。
+/// 早于归属登记的旧快照里，通用对话这组窗口保存的会话就是它属于通用对话的明确证据，补登记。
 /// 已有登记的不改；主工作树与非通用目录的会话本来就默认归主工作树，不登记。没有快照证据的旧会话不猜。
 fn adopt(d:&Json) {
     let space=PathBuf::from(value(d,"dir"));
@@ -790,13 +796,13 @@ pub(super) fn restore(j:&Json)->io::Result<usize> {
         let [tag,list]=item.arr() else { continue };
         let Some(tag)=tag.str() else { continue };
         let list=list.arr().iter().filter_map(|v|{
-            // 旧现场没有第四项（所属协作编号），按空处理。
+            // 旧现场没有第四项，按空处理。
             let [t,n,s,rest @ ..]=v.arr() else { return None };
             Some((t.u64(),n.u64() as usize,s.str()?.to_owned(),rest.first().and_then(|j|j.str()).unwrap_or("").to_owned()))
         }).collect::<Vec<_>>();
         if !list.is_empty() { map.insert(tag.into(),list); }
     });
-    // 阶段 1 规则 5：关闭或删除后、工作现场还没来得及自动保存就退出时，单独落盘的目录索引更新。按它恢复列表，
+    // 关闭或删除后、工作现场还没来得及自动保存就退出时，单独落盘的目录索引更新。按它恢复列表，
     // 旧现场里已收进列表或已删除的会话不再装回页签，不会丢掉刚关的会话，也不会带回已删除或过期的副本。
     catalog::observe_stamp(j.get("catalogStamp").u64());
     let newer=catalog::read_index().filter(|x|x.get("stamp").u64()>j.get("catalogStamp").u64());
@@ -804,7 +810,7 @@ pub(super) fn restore(j:&Json)->io::Result<usize> {
     let filtered;
     let j=if newer.is_some() {
         filtered=superseded_removed(j);
-        // #4：已删除会话的旧名称、归档与轮次标记不随旧现场带回；重开后尚未再关的会话，旧现场里没有它的页签时放回列表。
+        // 已删除会话的旧名称、归档与轮次标记不随旧现场带回；重开后尚未再关的会话，旧现场里没有它的页签时放回列表。
         catalog::purge_gone();
         catalog::settle_open(&present_tags(&filtered));
         &filtered
@@ -834,7 +840,7 @@ pub(super) fn start(frame:HWND)->usize {
         let folder=PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or(INVALID)?);
         if !folder.is_absolute() { return Err(INVALID.into()) }
         let file=folder.join("Deckline/Workbench/desk.bin");
-        // 阶段 1 规则 5：已关闭会话的整条记录各自加密成单独文件，不占工作现场的容量上限。
+        // 已关闭会话的整条记录各自加密成单独文件，不占工作现场的容量上限。
         catalog::set_folder(Some(folder.join("Deckline/Workbench/closed")));
         let (mut store,mut data)=match Store::load(file.clone()) {
             Ok(pair)=>pair,
@@ -842,11 +848,20 @@ pub(super) fn start(frame:HWND)->usize {
                 let Some(bytes)=Store::read(&file)? else { return Err(error) };
                 // 两份均不可恢复时也能保存新草稿。第一次落盘会另存故障原件。
                 sidebar::error(&format!("{} · {error}",crate::language::tr("无法读取存档，保留原件","Unreadable workspace. Original retained")));
-                (Store { file,previous:Some(Store::stamp(&bytes)),recovered:true },None)
+                (Store { file:file.clone(),previous:Some(Store::stamp(&bytes)),aside:Some("damaged"),rejoined:None },None)
             }
         };
-        if let Some(j)=&mut data { store.recovered|=records::isolate(j); }
-        let recovered=store.recovered;
+        if let Some(j)=&mut data && records::isolate(j) { store.aside.get_or_insert("partial"); }
+        let recovered=store.aside.is_some();
+        let mut waits=false;
+        if let Some((kept,old))=rejoin::find(&file) {
+            waits=data.as_ref().is_some_and(rejoin::live);
+            if !waits {
+                data=Some(match &data { Some(now)=>rejoin::join(old,now,catalog::read_index().as_ref()),None=>old });
+                store.rejoined=Some(kept);
+            }
+        }
+        let rejoined=store.rejoined.is_some();
         STORE.set(Some(store));
         AUTO.with_borrow_mut(|a|a.window=frame);
         let initial=current().ok_or(INVALID)?;
@@ -859,13 +874,22 @@ pub(super) fn start(frame:HWND)->usize {
             relay::remember(value(&j,"orders"));
             focus
         } else {
-            // 工作现场还没保存过（或读不出）时，仍按单独落盘的目录索引找回已关闭的会话。
+            // 工作现场还没保存过时，仍按单独落盘的目录索引找回已关闭的会话。
             if let Some(x)=catalog::read_index() { catalog::load_index(&x); catalog::settle_open(&Default::default()); }
             0
         };
         if !restored { for app in &initial.apps { app.borrow_mut().preset(); } }
-        if recovered { sidebar::error(crate::language::tr("已恢复可用会话，异常记录已隔离，原文件将保留为 desk.damaged","Recovered available sessions. The original will be kept as desk.damaged.")); }
+        if recovered { sidebar::error(crate::language::tr("已恢复可用会话，异常记录已隔离，原文件已保留","Recovered available sessions. The original file is kept.")); }
+        if rejoined {
+            changed();
+            sidebar::note(crate::language::tr("已接回之前的全部会话","Your earlier chats are back."),sidebar::Tone::Good);
+        } else if waits { sidebar::error(crate::language::tr("还有任务在后台运行。等它们结束后重开工作台，就能接回之前的会话","Tasks are still running. Reopen after they finish to bring back your earlier chats.")); }
         Ok(side)
     };
-    init().unwrap_or_else(|e|{ sidebar::error(&format!("{} · {e}",crate::language::tr("工作现场未能完整恢复，原记录已保留","Workspace recovery failed. Original kept."))); 0 })
+    init().unwrap_or_else(|e|{
+        // 没能装回来的会话还在原文件里，下次保存时另存，不当成普通备份覆盖掉。
+        STORE.with_borrow_mut(|s|if let Some(s)=s { s.aside=Some("damaged"); s.rejoined=None; });
+        sidebar::error(&format!("{} · {e}",crate::language::tr("工作现场未能完整恢复，原记录已保留","Workspace recovery failed. Original kept.")));
+        0
+    })
 }

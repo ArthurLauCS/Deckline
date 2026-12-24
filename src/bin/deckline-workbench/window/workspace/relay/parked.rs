@@ -10,7 +10,7 @@ pub(in crate::window::workspace) fn writing()->bool {
 }
 
 impl Ticket {
-    /// 正文派单这一步的一次性投递凭据（任务号-令牌-步骤-角色，确认中断改发后带上改发次数）。
+    /// 正文派单这一步的一次性投递凭据。
     pub(in crate::window) fn order_tag(&self,key:u64)->Option<String> {
         let j=self.job.as_ref()?.borrow();
         if !j.ordered || j.state==State::Ended { return None }
@@ -19,7 +19,7 @@ impl Ticket {
         let base=format!("{}-{}-{}-{}",j.id,j.token,number(j.step),role);
         // 讨论的每一轮都是单独的一步。
         let base=match &j.debate { Some(d) if role>0 && !d.rounds.is_empty()=>format!("{base}-d{}",d.rounds.len()+1),_=>base };
-        // 规则 13：确认中断后的改发用新的一次性凭据（原凭据保留，Host 照常拒绝重复提交）。
+        // 确认中断后的改发用新的一次性凭据。
         Some(match j.redo { Some((s,r,n)) if s==j.step && r==role=>format!("{base}-{n:x}"),_=>base })
     }
 
@@ -43,8 +43,8 @@ fn permission(c:&chat::Chat)->u64 {
     match c.access { Permission::Read=>0,Permission::Review=>1,Permission::Full=>2 }
 }
 
-/// 规则 28：发起时交给 Host 的服务编号，Host 运行中用它和后台保存的成员编号比对。
-/// Gemini 用自己的服务会话编号（新会话为空，按通配处理），与 `service` 保存的一致。
+/// 发起时交给 Host 的服务编号，Host 运行中用它和后台保存的成员编号比对。
+/// Gemini 用自己的服务会话编号，与 `service` 保存的一致。
 pub(in crate::window) fn start_id(c:&chat::Chat)->String {
     if let Some(g)=&c.gemini { return g.id().into() }
     c.project().map_or_else(||c.id.clone(),|p|p.id.clone())
@@ -77,9 +77,9 @@ fn encode(disk:bool)->String {
                 let Some(job)=&c.relay.job else { continue };
                 let j=job.borrow();
                 if j.people[0].key!=c.key || j.state==State::Ended { continue }
-                // 旧版已支持的本地等回答和选择回传继续由加密现场恢复（补充随那份记录保存）。
+                // 旧版已支持的本地等回答和选择回传继续由加密现场恢复。
                 if !j.ordered && j.development.is_none() && matches!(j.state,State::Waiting(_)|State::Partial) { continue }
-                // 规则 12：手动协作与修改协作不能从磁盘接回（没有防重凭据），但未送达的补充与调整不能丢：
+                // 手动协作与修改协作不能从磁盘接回，但未送达的补充与调整不能丢：
                 // 只保存这些原文与写入者，重启后按写入者退回暂存草稿，不重新派单。
                 if disk && (!j.ordered || !j.direct || j.development.is_some()) {
                     if let Some(record)=held_only(&j,d) { jobs.push(record); }
@@ -108,8 +108,8 @@ fn encode(disk:bool)->String {
                     };
                     format!("[{},{}]",encode(&pair[0]),encode(&pair[1]))
                 });
-                // 规则 11–13：未交接的补充、已附上待接收的补充、待确认停止的中断改发与待改发的调整，连同写入者一起保存，
-                // 重启或接回后不丢、不重发（改发凭据次数一并保存）。写入者按「栏位、编号」保存，接回时再找回会话。
+                // 未交接的补充、已附上待接收的补充、待确认停止的中断改发与待改发的调整，连同写入者一起保存，
+                // 重启或接回后不丢、不重发。写入者按「栏位、编号」保存，接回时再找回会话。
                 let writer=|from:u64|d.apps.iter().enumerate().find_map(|(side,cell)|{
                     let a=cell.try_borrow().ok()?;
                     (0..=a.sessions.others.len()).find(|&i|a.slot(i).key==from).map(|i|format!("[{side},{}]",a.slot(i).number))
@@ -127,13 +127,15 @@ fn encode(disk:bool)->String {
                 let returned=j.returned.iter().map(|(from,text)|format!("[{},{}]",writer(*from),quote(text))).collect::<Vec<_>>().join(",");
                 let dev=j.development.as_ref().map_or("null".into(),|dev|dev.park());
                 let expanded=j.expanded.as_ref().map_or("null".into(),|p|format!("[{},{}]",quote(&p.0),quote(&p.1)));
-                // 规则 28：dir 是实际工作目录（Host 按它核对运行中的成员），space 是稳定工作区身份（通用对话为虚拟路径）。
+                // dir 是实际工作目录，space 是稳定工作区身份。
                 jobs.push(format!(concat!(r#"{{"scope":"{}","token":{},"git":{},"dir":{},"space":{},"members":[{}],"id":{},"task":{},"step":{},"state":{},"ordered":{},"direct":{},"follow":{},"paused":{},"#,
                     r#""answers":[{}],"log":[{}],"carry":[{}],"branches":{},"handed":{},"dev":{},"expanded":{},"round":{},"renewal":{},"started":{},"#,
-                    r#""ask":{},"debate":{},"notes":[{}],"attached":[{}],"attachedReceived":{},"sends":{},"prepared":{},"redirect":{},"resend":{},"redo":{},"returned":[{}],"branchNotes":[{}],"branchReceived":[{},{}]}}"#),
+                    r#""ask":{},"files":[{}],"partial":[{}],"debate":{},"notes":[{}],"attached":[{}],"attachedReceived":{},"sends":{},"prepared":{},"redirect":{},"resend":{},"redo":{},"returned":[{}],"branchNotes":[{}],"branchReceived":[{},{}]}}"#),
                     j.scope,j.token,j.git_pause.is_some(),quote(&key(crate::projects::real(&d.dir))),quote(&key(&d.dir)),members,quote(&j.id),quote(&j.question),number(j.step),state,j.ordered,j.direct,j.followup,!j.awake(),answers,log,carry,
                     branches,j.handed.as_ref().map_or("null".into(),|l|format!("[{}]",l.iter().map(usize::to_string).collect::<Vec<_>>().join(","))),dev,expanded,j.questions.park(),quote(j.renewal.as_deref().unwrap_or("")),j.started.unwrap_or(0),
-                    j.ask,j.debate.as_ref().map_or("null".into(),|d|d.park()),notes,attached,j.attached_received,j.sends,j.prepared.map_or("null".into(),|n|n.to_string()),redirect,resend,redo,returned,
+                    j.ask,j.files.iter().map(|s|quote(s)).collect::<Vec<_>>().join(","),
+                    j.partial.iter().map(|p|p.as_ref().map_or("null".into(),|(why,said)|format!("[{},{}]",quote(why),quote(said)))).collect::<Vec<_>>().join(","),
+                    j.debate.as_ref().map_or("null".into(),|d|d.park()),notes,attached,j.attached_received,j.sends,j.prepared.map_or("null".into(),|n|n.to_string()),redirect,resend,redo,returned,
                     branch_notes,j.branch_received[0],j.branch_received[1]));
             }
         }
@@ -154,7 +156,7 @@ pub(in crate::window::workspace::relay) fn encode_note(n:&Note,writer:&dyn Fn(u6
     format!("[{},{},{},{},{},{},{}]",match n.to { Target::Owner=>0,Target::Current=>1,Target::Next=>2 },n.role,number(n.step),n.sends,writer(n.from),quote(&n.text),writer(n.key))
 }
 
-/// 手动协作（或修改协作）只把未送达的补充与调整连同写入者写进磁盘记录，供重启后退回；没有时不写。
+/// 手动协作只把未送达的补充与调整连同写入者写进磁盘记录，供重启后退回；没有时不写。
 fn held_only(j:&Job,d:&Desk)->Option<String> {
     let writer=|k:u64|seat_of(d,k);
     let mut held=Vec::new();
@@ -169,7 +171,7 @@ fn held_only(j:&Job,d:&Desk)->Option<String> {
         j.token,quote(&key(crate::projects::real(&d.dir))),quote(&key(&d.dir)),quote(&j.id),writer(j.people[0].key)))
 }
 
-/// 规则 12/13：接回失败（或只保存了待退回原文的记录）时，把记录里未送达的补充、已附上待接收的补充、待改发的调整
+/// 接回失败时，把记录里未送达的补充、已附上待接收的补充、待改发的调整
 /// 退回写下它们的会话的暂存草稿，不自动再投。找不到写入者时不冒充发起人：在发起会话暂存里留一份标明「待核对」的原文；
 /// 连发起会话也找不到时只能提示。返回退回的条数。
 pub(in crate::window::workspace) fn return_held(v:&Json)->usize {
@@ -219,7 +221,7 @@ pub(in crate::window::workspace) fn return_held(v:&Json)->usize {
     count
 }
 
-/// 规则 28：按稳定工作区身份找回所在的一组窗口，并核对实际目录与之相符。旧记录没有 space 时 dir 即身份。
+/// 按稳定工作区身份找回所在的一组窗口，并核对实际目录与之相符。旧记录没有 space 时 dir 即身份。
 pub(in crate::window::workspace) fn desk_of(v:&Json)->Option<Rc<Desk>> {
     let dir=v.get("dir").str()?;
     let space=v.get("space").str().unwrap_or(dir);
@@ -345,13 +347,17 @@ fn bind(v:&Json,from_disk:bool)->Option<()> {
         }}));
     }
     j.ask=v.get("ask").bool();
+    j.files=v.get("files").arr().iter().filter_map(|s|s.str().map(str::to_owned)).collect();
+    for (slot,p) in j.partial.iter_mut().zip(v.get("partial").arr()) {
+        if let [why,said]=p.arr() { *slot=Some((why.str()?.into(),said.str()?.into())); }
+    }
     if v.get("debate")!=&Json::Null { j.parallel.as_ref()?; j.debate=Some(debate::Debate::resume(v.get("debate"))?); }
-    // 07：交接名单随现场保存；旧现场没有这一项时为 None，按旧规则推断。
+    // 交接名单随现场保存；旧现场没有这一项时为 None，按旧规则推断。
     if j.parallel.is_some() && matches!(v.get("handed"),Json::Arr(_)) {
         j.handed=Some(v.get("handed").arr().iter().map(|n|n.u64() as usize).filter(|&n|n<2).collect());
     }
     if v.get("dev")!=&Json::Null { j.development=Some(development::Development::resume(crate::projects::real(&d.dir),v.get("dev"))?); }
-    // 规则 11–13：补充与中断改发状态。旧现场没有这些字段时为空。
+    // 补充与中断改发状态。旧现场没有这些字段时为空。
     // 写入者找不到时不冒充发起人：原文作为「待核对」记进协作记录，不再投递。
     let find=|w:&Json|->Option<u64> {
         let [side,n]=w.arr() else { return None };
@@ -402,7 +408,7 @@ fn bind(v:&Json,from_disk:bool)->Option<()> {
     j.returned.extend(gone);
     for text in orphans {
         let at=j.log.len().saturating_sub(1);
-        j.log.insert(at,format!("{}{text}",crate::language::tr("待核对（写下它的会话已不在，未投递）：","Check (writer gone, not delivered): ")));
+        j.log.insert(at,format!("{}{text}",crate::language::tr("待核对 · 未送达：","Check · not delivered: ")));
     }
     j.state=match v.get("state").u64() {
         0=>State::Ready,1=>State::Sent,2=>State::Received,3=>State::Parallel,4=>State::Partial,5=>State::Waiting(next_key()),_=>return None,

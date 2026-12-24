@@ -99,7 +99,7 @@ impl Navigation {
         if self.inputs.is_some() {
             let label=if self.reply { crate::language::tr("协作原文","Original").into() } else { format!("{questions} {}",crate::language::tr("条输入","prompts")) };
             let end=bar.inputs.map_or(x-60.,|r|r[0]-GAP);
-            p.line(20.,y+2.,end-20.,&label,&p.fonts.single,PAL.muted);
+            p.line(16.,y+2.,end-16.,&label,&p.fonts.single,PAL.muted);
         }
         if let Some([l,t,w,h])=bar.fresh {
             p.round(l,t,w,h,5.,PAL.accent);
@@ -183,7 +183,7 @@ impl Reader {
         let show_fresh=self.fresh && !self.following() && !self.overlay_open() && self.select.is_none();
         let show_toggle=n.right>=404. && questions && !self.overlay_open();
         let mut widths=[show_toggle.then_some(toggle),show_fresh.then_some(fresh),questions.then_some(inputs.max(118.))];
-        let (start,end)=(12.,n.right-54.);
+        let (start,end)=(16.,n.right-54.);
         let need=|w:&[Option<f32>;3]|w.iter().flatten().map(|v|v+GAP).sum::<f32>();
         // 依次换短标签：先「输入」，再收提问按钮，最后才缩「有新内容」。
         for (slot,short) in [(2,inputs_short),(0,SHORT),(1,SHORT)] {
@@ -230,12 +230,12 @@ impl Reader {
         if dy>=self.cache.get(&i)?.height { return None }
         if self.patch_at(x,y).is_some() { return Some([right-86.,top+2.,83.,24.]) }
         if self.block_at(i) || self.order[i].1==0 && self.row(i).kind==Kind::Answer { let (sx,sw)=self.span(i); let right=sx+sw; return Some([right-74.,top+3.,68.,23.]).filter(contains) }
-        if let (row,BATCH)=self.order[i] && self.batches.contains_key(&row) { return Some([right-TOOL_INSET-51.,top+3.,47.,30.]).filter(contains) }
+        if let (row,BATCH)=self.order[i] && self.batches.contains_key(&row) { return Some([right-51.,top+3.,47.,30.]).filter(contains) }
         if self.order[i].1==0 && self.history.agent_rows.contains_key(&self.order[i].0) {
-            return Some([right-TOOL_INSET-49.,top+TOOL_GAP,45.,self.cache[&i].height-2.*TOOL_GAP]).filter(contains)
+            return Some([right-49.,top+TOOL_GAP,45.,self.cache[&i].height-2.*TOOL_GAP]).filter(contains)
         }
         if self.row(i).kind==Kind::Tool {
-            return tool_slots(self.tool_width).map(|(dx,bw)|[right-TOOL_INSET-dx,top+TOOL_BUTTON_Y,bw,24.]).into_iter().find(contains)
+            return tool_slots(self.tool_width).map(|(dx,bw)|[right-dx,top+TOOL_BUTTON_Y,bw,24.]).into_iter().find(contains)
         }
         None
     }

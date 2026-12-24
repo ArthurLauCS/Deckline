@@ -3,6 +3,7 @@ use crate::{codex::Event,protocol::Record,json::{Json,quote},projects::key};
 mod progress;
 mod receipt;
 mod archive;
+pub(crate) mod files;
 #[cfg(test)]
 pub use archive::display_note;
 pub(crate) mod gate;
@@ -45,6 +46,8 @@ enum Update {
 #[derive(Default)]
 pub struct Session {
     pub profile:crate::profile::Profile,
+    /// 派单时列出的项目外文件，下一轮可以读。
+    pub files:Vec<String>,
     dispatch:Option<crate::dispatch::Endpoint>,
     native:acp::Native,
     guard_id:String,
@@ -104,7 +107,7 @@ impl Session {
     pub fn settings(&self)->Settings {
         if self.settings.model.is_empty() { Settings { model:MODEL.into(),effort:String::new() } } else { self.settings.clone() }
     }
-    /// 各轮问答原文（没有服务编号的本地问答按它算固定的本地编号）。
+    /// 各轮问答原文。
     pub fn texts(&self)->impl Iterator<Item=(&str,&str)> { self.turns.iter().map(|(q,a,_)|(q.as_str(),a.as_str())) }
     pub fn usage(&self)->(usize,usize) { (self.turns.len(),self.turns.iter().map(|(_,_,calls)|calls.len()).sum()) }
 

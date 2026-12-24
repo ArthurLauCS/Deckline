@@ -676,7 +676,7 @@ fn live_dual_panes() {
     super::super::tests::report("dual",samples);
 }
 
-// 规则 14–17：真实窗格里，BTW 输入框的 Enter 只发给 BTW、Esc 只收起抽屉；选区菜单走同一条处理；BTW 问答不进现场快照。
+// 真实窗格里，BTW 输入框的 Enter 只发给 BTW、Esc 只收起抽屉；选区菜单走同一条处理；BTW 问答不进现场快照。
 #[test]
 fn btw_keys_route_to_its_own_input_and_answers_stay_out_of_the_snapshot() {
     use crate::codex::Event;

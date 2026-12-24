@@ -180,7 +180,7 @@ pub(super) fn choose(from:HWND,side:usize) {
         Some(Err(e))=>return feedback(from,e),
         None=>return,
     };
-    let caption=crate::language::tr("仅复制到另一栏草稿 · 不发送","Copy to other draft · No sending").to_string();
+    let caption=crate::language::tr("复制到另一栏草稿","Copy to other draft").to_string();
     let Some(rows)=with_app(to.hwnd,|a|options(source,a)) else { return };
     if sidebar::menu::handoff_menu(from,caption,rows).is_err() { feedback(from,"无法打开交接菜单，请重试"); }
 }

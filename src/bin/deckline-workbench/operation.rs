@@ -20,7 +20,7 @@ pub struct Edits {
     pub lines:Option<(usize,usize)>,
 }
 
-/// 规则 18：工具的真实类别，来自服务给出的条目类型、命令解析结果或工具名，不按显示标题猜。
+/// 工具的真实类别，来自服务给出的条目类型、命令解析结果或工具名，不按显示标题猜。
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 pub enum Activity { #[default] Command, Test, Read, Edit, Search, List, Web, Agent, Tool }
 
@@ -42,7 +42,7 @@ impl Activity {
 
 pub struct Operation {
     pub id: String,
-    /// 工具真实类别与对象（文件名、查询词或工具名；命令为空）。
+    /// 工具真实类别与对象。
     pub activity: (Activity,String),
     pub agent:Option<AgentCall>,
     pub edits:Edits,
@@ -169,7 +169,7 @@ fn tool_label(action:&str,fields:&[&str])->String {
     text
 }
 
-// 分类和用量统计使用同一套读文件参数。选项的值（例如 UTF8）不是第二个文件。
+// 分类和用量统计使用同一套读文件参数。选项的值不是第二个文件。
 fn read_arguments(args:&[String])->Vec<String> {
     let mut paths=Vec::new();
     let mut rest=args.iter();

@@ -186,7 +186,7 @@ mod tests {
                 assert!(other.is_empty());
             }
             assert_eq!(route(&folder,mode,&command(&sid),&mut result),None);
-            let verdict=decision(policy,&command(&sid));
+            let verdict=decision(policy,&[],&command(&sid));
             assert_eq!(verdict,match policy { Access::Read=>READ_ONLY,Access::Review=>ASK,Access::Full=>PASS });
             assert_eq!(g.btw,btw);
             let token=g.delivery.as_ref().unwrap().receipt.split(':').nth(1).unwrap().to_string();

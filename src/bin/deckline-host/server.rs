@@ -3,7 +3,7 @@ use crate::{codex::{self,Access,Event},claude,dispatch,gemini,guard,journal::{Fr
 use std::{collections::HashMap,sync::{Arc,mpsc,atomic::Ordering},time::{Instant,Duration},thread,path::Path};
 
 pub(crate) fn host_caps()->u64 {
-    caps::ALL|caps::STEER|caps::BUILD|(caps::current_build()<<caps::BUILD_SHIFT)
+    caps::ALL|caps::STEER|caps::FILES|caps::BUILD|(caps::current_build()<<caps::BUILD_SHIFT)
 }
 
 type Out=mpsc::SyncSender<Frame>;
@@ -50,7 +50,7 @@ struct Lane {
     /// 最近一次真实进度事件的时刻。接回时据此告诉窗口真实的静默时长。
     heard:Option<Instant>,
     pane:u64,title:String,dir:std::path::PathBuf,pid:u32,reading:bool,inspecting:bool,
-    /// 规则 28：发起这一轮的稳定工作区身份。旧工作台不带时为空，只按实际目录核对。
+    /// 发起这一轮的稳定工作区身份。旧工作台不带时为空，只按实际目录核对。
     space:String,
     /// 最近一次完整交给队长的分工说明和此后的轮数。每十轮重新给一次，压缩上下文后也不会丢。
     guide:(String,usize),
@@ -125,7 +125,7 @@ impl Host {
         lane.log.running=true;
     }
     fn start(&mut self,id:u64,turn:u64,mut s:Start)->Result<(),String> {
-        // 规则 27：本机 Codex 规则放行的常规命令照常发送，界面另行提示；高危 Git 仍由受守卫进程逐条确认。
+        // 本机 Codex 规则放行的常规命令照常发送，界面另行提示；高危 Git 仍由受守卫进程逐条确认。
         self.open_turn(id,turn);
         if self.lanes.get(&id).is_some_and(|l|l.model.is_some() && !l.dir.as_os_str().is_empty()
             && crate::projects::key(&l.dir)!=crate::projects::key(&s.dir)) {
@@ -164,7 +164,7 @@ impl Host {
             }
             "Gemini"=>{
                 let mut g=Json::parse(&s.archive).and_then(|v|gemini::Session::load(&v)).ok_or(tr("无法读取 Gemini 会话记录","Cannot load the Gemini session"))?;
-                // 规则 28：启动帧给出的编号与存档里的 Gemini 编号必须一致（新会话两者都为空），不一致就不接手，防止接错会话。
+                // 启动帧给出的编号与存档里的 Gemini 编号必须一致，不一致就不接手，防止接错会话。
                 // 带工作区身份的新启动记录必须双向一致：启动编号为空而内层已有编号，同样拒收，不当通配。
                 let access=match g.access() { gemini::Access::Read=>Access::Read,gemini::Access::Review=>Access::Review,gemini::Access::Full=>Access::Full };
                 if access!=s.access {
@@ -175,11 +175,12 @@ impl Host {
                 }
                 guard_id=g.prepare_guard().into();
                 g.profile=s.profile.clone();
-                // 规则 28：运行中就用 Gemini 自己的服务编号，接回时与后台保存的成员编号一致；新会话为空，按通配处理。
+                g.files=std::mem::take(&mut s.files);
+                // 运行中就用 Gemini 自己的服务编号，接回时与后台保存的成员编号一致；新会话为空，按通配处理。
                 lane.service=g.id().to_owned();
                 lane.model=Some(Model::Gemini(g));
             }
-            // 规则 27：完整权限与受守卫的轮次在不同进程里跑。换层级时在对应进程恢复原线程，旧连接断开。
+            // 完整权限与受守卫的轮次在不同进程里跑。换层级时在对应进程恢复原线程，旧连接断开。
             "Codex"=>if let Some(Model::Codex(c))=&mut lane.model && !c.bind(s.access,&s.dir,if s.temporary { "" } else { &s.id }) {
                 lane.model=None;
             },
@@ -227,11 +228,11 @@ impl Host {
                 let Some(j)=Json::parse(line) else { continue };
                 let members=j.get("members").arr();
                 if !matches!(members.len(),2|3) { continue }
-                // 规则 28：dir 是实际目录；带 space（稳定工作区身份）时它必须落在同一实际目录上，防止跨目录误投。
+                // dir 是实际目录；带 space时它必须落在同一实际目录上，防止跨目录误投。
                 let dir=j.get("dir").str().unwrap_or_default();
                 // 同一实际目录上的主工作树与通用对话靠稳定身份区分：成员这一轮带了身份时必须与任务的一致。
                 let space=j.get("space").str().unwrap_or(dir);
-                // 规则 28：带稳定身份的新记录里，成员服务编号必须与本轮实际编号完全一致（空只匹配空）；
+                // 带稳定身份的新记录里，成员服务编号必须与本轮实际编号完全一致；
                 // 只有不带身份的旧记录才保留「空编号通配」的兼容。
                 let legacy=j.get("space").str().is_none();
                 let valid=crate::projects::same_root(j.get("space").str(),dir) && members.iter().all(|m|{
@@ -259,7 +260,7 @@ impl Host {
                 if lane.pid!=0 { let _=tx.send(packet(&self.instance,id,turn,0,Data::Process(lane.pid))); }
                 if let Some(started)=lane.started { let _=tx.send(packet(&self.instance,id,turn,0,Data::Elapsed(started.elapsed().as_millis() as u64))); }
                 lane.log.replay(&self.instance,id,last_seq,|f|{ let _=tx.send(f); });
-                // 规则 20：报最近真实事件的绝对时刻，工作台按自己的时钟换算，排队和传输的耗时不丢。
+                // 报最近真实事件的绝对时刻，工作台按自己的时钟换算，排队和传输的耗时不丢。
                 if lane.log.running { let _=tx.send(packet(&self.instance,id,turn,0,Data::Quiet(quiet_stamp(lane.heard.or(lane.started))))); }
             }
         }
@@ -295,7 +296,7 @@ impl Host {
             Action::Start(s)=>{
                 if turn==0 || self.lanes.get(&id).is_some_and(|l|l.turns.contains(&turn) || l.log.running) { return }
                 if let Err(reason)=self.start(id,turn,s) {
-                    // 失败回报带本轮轮次（start 一开始就登记了身份），工作台按这一轮认领，原稿保留。
+                    // 失败回报带本轮轮次，工作台按这一轮认领，原稿保留。
                     self.open_turn(id,turn);
                     self.event(id,Event::Failed(reason));
                 }
@@ -333,7 +334,7 @@ impl Host {
                         if changed { self.emit(id,Data::Event(Event::Activity("未执行。仓库、分支或远端配置已变化，请重新核对目标".into()))); }
                         self.emit(id,Data::Event(Event::Resolved(key)));
                     }
-                    // 规则 13：Claude 在运行中追加不中断，回执由 Claude 回显后报回，与 Codex 共用同一套确认。
+                    // Claude 在运行中追加不中断，回执由 Claude 回显后报回，与 Codex 共用同一套确认。
                     Action::Steer(p) if l.log.running && l.steering.is_none() && matches!(l.model,Some(Model::Claude(_)))=>{
                         let Some(Model::Claude(c))=&l.model else { return };
                         let copy=codex::Prompt {text:p.text.clone(),images:p.images.clone()};
@@ -515,8 +516,8 @@ mod tests {
         assert!(matches!(Packet::decode(&rx.try_recv().unwrap()).unwrap().data,Data::Missing));
     }
 
-    // 规则 28：同一实际目录上的通用对话和主工作树靠稳定身份区分。成员这一轮带了身份，就只接回到同一身份的任务；
-    // 旧工作台发起（身份为空）时退回只按实际目录核对。
+    // 同一实际目录上的通用对话和主工作树靠稳定身份区分。成员这一轮带了身份，就只接回到同一身份的任务；
+    // 旧工作台发起时退回只按实际目录核对。
     #[test]
     fn attach_matches_the_workspace_identity_recorded_at_start() {
         let general=r"c:\project\<general>";
@@ -590,7 +591,7 @@ mod tests {
         h.command(command(3,Action::Hold(true)));
         assert!(h.busy());
     }
-    // 规则 20：静默时刻按 Unix 毫秒报，工作台据此区分新旧格式；没有记录时按当前时刻。
+    // 静默时刻按 Unix 毫秒报，工作台据此区分新旧格式；没有记录时按当前时刻。
     #[test]
     fn quiet_reports_the_absolute_time_of_the_last_real_event() {
         let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
@@ -599,13 +600,13 @@ mod tests {
         assert!(stamp>QUIET_ABSOLUTE && now.abs_diff(stamp+40_000)<2_000,"{now} {stamp}");
         assert!(now.abs_diff(quiet_stamp(None))<2_000);
     }
-    // 规则 27/28：启动前就被拒收（例如 Gemini 存档读不了、编号与存档不一致）时，失败回报带的是这一轮的轮次，
+    // 启动前就被拒收时，失败回报带的是这一轮的轮次，
     // 工作台按这一轮认领并保留原稿；上一轮的记录留作回执，不会因此异常退出。
     #[test]
     fn a_refused_start_reports_failure_on_its_own_turn() {
         let start=|archive:&str,id:&str|Start { agent:"Gemini".into(),dir:std::env::temp_dir(),id:id.into(),resume:false,temporary:false,access:Access::Read,
             settings:None,archive:archive.into(),title:String::new(),pane:0,prompt:codex::Prompt { text:"q".into(),images:Vec::new() },summary:"q".into(),
-            dispatch:false,previous:String::new(),space:String::new(),profile:Default::default() };
+            dispatch:false,previous:String::new(),space:String::new(),profile:Default::default(),files:Vec::new() };
         let mut h=host();
         let (out,rx)=mpsc::sync_channel(16);
         h.out=Some(out);
@@ -635,7 +636,7 @@ mod tests {
         req.dir=std::env::temp_dir().join("deckline-permission-missing-test-only");
         assert!(state.start(4,5,req).is_err_and(|s|s.contains("权限") || s.contains("access")));
     }
-    // 规则 28：带工作区身份的新启动记录，启动编号与内层存档编号必须双向一致；单边为空不当通配。
+    // 带工作区身份的新启动记录，启动编号与内层存档编号必须双向一致；单边为空不当通配。
     #[test]
     fn gemini_start_ids_must_agree_both_ways_when_the_workspace_is_known() {
         assert!(gemini_ids_agree("","",true),"新会话两边都空");
@@ -654,21 +655,21 @@ mod tests {
         h.out=Some(out);
         let start=Start { agent:"Gemini".into(),dir:std::env::temp_dir(),id:String::new(),resume:false,temporary:false,access:Access::Read,
             settings:None,archive,title:String::new(),pane:0,prompt:codex::Prompt { text:"q".into(),images:Vec::new() },summary:"q".into(),
-            dispatch:false,previous:String::new(),space:r"c:\project\<general>".into(),profile:Default::default() };
+            dispatch:false,previous:String::new(),space:r"c:\project\<general>".into(),profile:Default::default(),files:Vec::new() };
         h.command(command(1,Action::Start(start)));
         let refused=rx.try_iter().map(|b|Packet::decode(&b).unwrap()).any(|p|matches!(p.data,Data::Event(Event::Failed(r)) if r.contains("不一致") || r.contains("does not match")));
         assert!(refused);
     }
 }
 
-/// 规则 28：启动帧编号与 Gemini 内层存档编号是否一致。带工作区身份的新记录要求两边完全相同（两边都空即新会话，允许）；
-/// 旧记录（没有身份）沿用启动编号为空时按通配处理的兼容口径。
+/// 启动帧编号与 Gemini 内层存档编号是否一致。带工作区身份的新记录要求两边完全相同；
+/// 旧记录沿用启动编号为空时按通配处理的兼容口径。
 fn gemini_ids_agree(start:&str,inner:&str,space:bool)->bool {
     if space { start==inner } else { start.is_empty() || start==inner }
 }
 
-/// 规则 20：最近真实事件的 Unix 毫秒时间戳。没有记录时按当前时刻，宁可少报静默也不虚报。
-/// 本机时钟异常（早于 2001 年）时报 0，工作台按「距今 0 毫秒」读，同样不虚报。
+/// 最近真实事件的 Unix 毫秒时间戳。没有记录时按当前时刻，宁可少报静默也不虚报。
+/// 本机时钟异常时报 0，工作台按「距今 0 毫秒」读，同样不虚报。
 fn quiet_stamp(at:Option<Instant>)->u64 {
     let age=at.map_or(std::time::Duration::ZERO,|t|t.elapsed());
     let stamp=std::time::SystemTime::now().checked_sub(age).and_then(|t|t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0,|d|d.as_millis() as u64);

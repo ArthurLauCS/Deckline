@@ -6,7 +6,7 @@ use std::{io::{BufRead,Write},sync::mpsc::{self,RecvTimeoutError},time::{Duratio
 const LONG:Duration=Duration::from_secs(50*60);
 const SHORT:Duration=Duration::from_secs(150);
 
-const TOOLS:&str=r#"[{"name":"ask","description":"把任务交给队友（另外两家 AI），等他们做完，返回他们的答复。队友会出现在工作台的队友栏，用户能看到过程。","inputSchema":{"type":"object","properties":{"to":{"type":"array","items":{"type":"string","enum":["Codex","Claude","Gemini"]},"minItems":1,"maxItems":2,"description":"交给谁。chain 按先后顺序写"},"mode":{"type":"string","enum":["one","parallel","chain","debate"],"description":"one 交给一位，parallel 两位分头做，chain 前一位做完交给后一位，debate 两位拿证据互相反驳几轮、由你裁决。不写时一位按 one，两位按 parallel"},"task":{"type":"string","description":"完整任务书，让没看过本对话的人能直接开工：背景、要做什么、可以改哪些文件、不能碰什么、怎样算完成、用什么格式交回"},"read_only":{"type":"boolean","description":"只调查或复核、不许改文件时写 true"},"follow":{"type":"string","description":"接着问同一任务的同一位队友时，写上次的八位任务号"}},"required":["to","task"]}},{"name":"wait","description":"接着等上一次派的任务，或取它的结果。等待中断、结果没取完时用，不会重派。","inputSchema":{"type":"object","properties":{"id":{"type":"string","description":"八位任务号，不写就是最近一次"},"part":{"type":"integer","description":"结果分几段时，取第几段"}}}}]"#;
+const TOOLS:&str=r#"[{"name":"ask","description":"把任务交给队友（另外两家 AI），等他们做完，返回他们的答复。队友会出现在工作台的队友栏，用户能看到过程。","inputSchema":{"type":"object","properties":{"to":{"type":"array","items":{"type":"string","enum":["Codex","Claude","Gemini"]},"minItems":1,"maxItems":2,"description":"交给谁。chain 按先后顺序写"},"mode":{"type":"string","enum":["one","parallel","chain","debate"],"description":"one 交给一位，parallel 两位分头做，chain 前一位做完交给后一位，debate 两位拿证据互相反驳几轮、由你裁决。不写时一位按 one，两位按 parallel"},"task":{"type":"string","description":"完整任务书，让没看过本对话的人能直接开工：背景、要做什么、可以改哪些文件、不能碰什么、怎样算完成、用什么格式交回"},"read_only":{"type":"boolean","description":"只调查或复核、不许改文件时写 true"},"files":{"type":"array","items":{"type":"string"},"maxItems":32,"description":"任务要读、但不在项目里的文件，逐个写绝对路径。只放行写到的这些文件，只能读。只读的 Claude 读不到项目外的文件，派给它时把要用的内容写进 task"},"follow":{"type":"string","description":"接着问同一任务的同一位队友时，写上次的八位任务号"}},"required":["to","task"]}},{"name":"wait","description":"接着等上一次派的任务，或取它的结果。等待中断、结果没取完时用，不会重派。","inputSchema":{"type":"object","properties":{"id":{"type":"string","description":"八位任务号，不写就是最近一次"},"part":{"type":"integer","description":"结果分几段时，取第几段"}}}}]"#;
 
 struct Link { pipe:String,pass:String,told:bool,hold:Duration }
 impl Link {
@@ -40,19 +40,25 @@ fn write(text:&str) {
     if writeln!(out,"{text}").and_then(|_|out.flush()).is_err() { std::process::exit(0); }
 }
 fn result(id:&str,body:&str) { write(&format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{body}}}"#)); }
-fn text(id:&str,s:&str,bad:bool) { result(id,&format!(r#"{{"content":[{{"type":"text","text":{}}}],"isError":{bad}}}"#,quote(s))); }
+pub fn text(id:&str,s:&str,bad:bool) { result(id,&format!(r#"{{"content":[{{"type":"text","text":{}}}],"isError":{bad}}}"#,quote(s))); }
+
+/// 每个小工具都要回的几句：握手、心跳、工具清单和不认识的方法。
+pub fn answer(m:&Json,tools:&str,guide:impl FnOnce()->String) {
+    let id=m.get("id").to_string();
+    match m.get("method").str().unwrap_or_default() {
+        "initialize"=>result(&id,&format!(r#"{{"protocolVersion":{},"capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"deckline","version":"1"}},"instructions":{}}}"#,
+            quote(m.get("params").get("protocolVersion").str().unwrap_or("2025-06-18")),quote(&guide()))),
+        "ping"=>result(&id,"{}"),
+        "tools/list"=>result(&id,&format!(r#"{{"tools":{tools}}}"#)),
+        _ if *m.get("id")!=Json::Null && *m.get("method")!=Json::Null=>write(&format!(r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32601,"message":"Method not found"}}}}"#)),
+        _=>{}
+    }
+}
 
 fn handle(m:&Json,link:&Link,waits:&mut Vec<Wait>) {
     let id=m.get("id").to_string();
     let p=m.get("params");
     match m.get("method").str().unwrap_or_default() {
-        "initialize"=>{
-            let guide=if link.told { None } else { link.say("guide").and_then(|s|s.strip_prefix('+').map(str::to_owned)) }.unwrap_or_else(||"叫队友干活。什么时候派、派给谁，见系统说明里的分工约定。".into());
-            result(&id,&format!(r#"{{"protocolVersion":{},"capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"deckline","version":"1"}},"instructions":{}}}"#,
-                quote(p.get("protocolVersion").str().unwrap_or("2025-06-18")),quote(&guide)));
-        }
-        "ping"=>result(&id,"{}"),
-        "tools/list"=>result(&id,&format!(r#"{{"tools":{TOOLS}}}"#)),
         "tools/call"=>{
             let a=p.get("arguments");
             let token=Some(p.get("_meta").get("progressToken")).filter(|t|**t!=Json::Null).map(Json::to_string);
@@ -69,17 +75,21 @@ fn handle(m:&Json,link:&Link,waits:&mut Vec<Wait>) {
         }
         // 用户按了停止：不再回这一次，队友照样做完，之后还能取。
         "notifications/cancelled"=>{ let id=p.get("requestId").to_string(); waits.retain(|w|w.rpc!=id); }
-        _ if *m.get("id")!=Json::Null && *m.get("method")!=Json::Null=>write(&format!(r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32601,"message":"Method not found"}}}}"#)),
-        _=>{}
+        _=>answer(m,TOOLS,||if link.told { None } else { link.say("guide").and_then(|s|s.strip_prefix('+').map(str::to_owned)) }
+            .unwrap_or_else(||"叫队友干活。什么时候派、派给谁，见系统说明里的分工约定。".into())),
     }
 }
 
 /// 把工具参数写成工作台认的派单格式。
 fn order(a:&Json)->String {
-    let to=match a.get("to") { Json::Str(s)=>vec![s.trim()],v=>v.arr().iter().filter_map(Json::str).map(str::trim).collect() };
+    let list=|key|match a.get(key) { Json::Str(s)=>vec![s.trim()],v=>v.arr().iter().filter_map(Json::str).map(str::trim).collect() };
+    let (to,files)=(list("to"),list("files"));
     let mode=a.get("mode").str().unwrap_or(if to.len()>1 { "parallel" } else { "one" });
     let follow=a.get("follow").str().map(str::trim).filter(|s|!s.is_empty()).map_or(String::new(),|id|format!(" follow {id}"));
-    format!("ask{}\n{mode} {}{follow}\n{}",if a.get("read_only").bool() { " readonly" } else { "" },to.join(","),a.get("task").str().unwrap_or_default())
+    let count=if files.is_empty() { String::new() } else { format!(" {}",files.len()) };
+    // 一行一个文件。带换行的路径本来就不存在，换成问号让工作台退回。
+    let files=files.iter().map(|s|s.replace(['\r','\n'],"?")+"\n").collect::<String>();
+    format!("ask{}{count}\n{files}{mode} {}{follow}\n{}",if a.get("read_only").bool() { " readonly" } else { "" },to.join(","),a.get("task").str().unwrap_or_default())
 }
 
 impl Wait {
@@ -122,6 +132,7 @@ fn tool_arguments_become_one_valid_order() {
     let (head,p)=parse(r#"{"to":"Gemini","task":"查资料","follow":"ab12cd34"}"#);
     let p=p.unwrap();
     assert_eq!((head.as_str(),p.first,p.second,p.follow,p.task.as_deref()),("ask","Gemini",None,true,Some("AB12CD34")));
+    assert_eq!(order(&Json::parse(r#"{"to":["Gemini"],"task":"查","read_only":true,"files":["C:\\a b\\x.md","D:\\y\n.md"]}"#).unwrap()),"ask readonly 2\nC:\\a b\\x.md\nD:\\y?.md\none Gemini\n查");
     assert!(parse(r#"{"to":["Codex","Claude"],"task":"分头查"}"#).1.unwrap().parallel,"两位没写方式就分头做");
     assert!(parse(r#"{"to":[],"task":"x"}"#).1.is_none() && parse(r#"{"to":["Codex"],"task":" "}"#).1.is_none() && parse(r#"{"to":["Codex","Codex"],"task":"x"}"#).1.is_none());
     assert_eq!(Json::parse(TOOLS).unwrap().arr().len(),2);

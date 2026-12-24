@@ -149,7 +149,7 @@ struct Line {
     tokens:Vec<(u32,u32,Tone)>,
     /// 正文协作操作行的四个按钮，相对本行左上角；按当前语言与字体整体测量换行，绘制与点击共用。
     actions:Vec<[f32;4]>,
-    /// 规则 7：结论 / 错误与阻塞 / 待确认决策的提示标签（标签 UTF-16 长度），绘制时加左侧细条并给标签上色。
+    /// 结论 / 错误与阻塞 / 待确认决策的提示标签，绘制时加左侧细条并给标签上色。
     mark:Option<(Mark,u32)>,
 }
 
@@ -160,7 +160,7 @@ impl Mark {
     fn tone(self)->u32 { match self { Self::Conclusion=>PAL.link,Self::Problem=>PAL.neg,Self::Decision=>PAL.gold } }
 }
 
-/// 以「结论：」「错误：」「待确认：」等标签开头的正文行（可带列表符号或加粗），返回类别与标签含冒号的 UTF-16 长度。
+/// 以「结论：」「错误：」「待确认：」等标签开头的正文行，返回类别与标签含冒号的 UTF-16 长度。
 /// 只认行首标签加冒号，正文中间出现的词不算，避免把普通叙述染色。
 pub(crate) fn mark(text:&str)->Option<(Mark,u32)> {
     let body=text.trim_start();
@@ -189,8 +189,6 @@ struct Fence {
     after:Vec<Open>,
 }
 
-// 绘制、换行与鼠标命中共用同一组边距。
-const TOOL_INSET:f32=12.;
 // 展开的子代理详情右移，左侧留出引导线。
 const AGENT_INDENT:f32=14.;
 // 回复抬头左侧的品牌色标点。
@@ -303,7 +301,7 @@ impl Line {
                 }
                 for link in &links {
                     layout.SetUnderline(true,link.range())?;
-                    // 规则 5：裸路径和文件链接与行内代码、反引号路径一样用等宽字体；网页链接跟随正文。
+                    // 裸路径和文件链接与行内代码、反引号路径一样用等宽字体；网页链接跟随正文。
                     if matches!(link.target,links::Target::File {..}) { mono(link.range())?; }
                 }
                 // 提示标签加粗，排版前设置，测得的高度与绘制一致。
@@ -524,11 +522,11 @@ pub struct Reader {
     work:f32,
     /// 窗口在绘制前告知本栏是否单栏，只有单栏限制正文宽度。
     pub single:bool,
-    /// 正文内容左缘（原先固定为 nav+20），绘制与命中共用。
+    /// 正文内容左缘，绘制与命中共用。
     left:f32,
-    /// 代码块、差异与表格行比正文多出的宽度（两侧各一半），限宽时最多放到 960。
+    /// 代码块、差异与表格行比正文多出的宽度，限宽时最多放到 960。
     spread:f32,
-    /// 排版时的阅读字体（双字体 / 纯等宽），切换后重新测量。
+    /// 排版时的阅读字体，切换后重新测量。
     /// 排版时的界面语言：切换语言后按新文字重新测量协作操作等按钮。
     english:bool,
     height: f32,
@@ -555,18 +553,18 @@ pub struct Reader {
     pub action_states:HashMap<usize,(bool,bool)>,
     /// 上面两份映射对应的协作显示版本与回执、操作行数，未变时绘制不重算。
     pub view_key:Option<(u64,usize,usize)>,
-    /// 规则 22：本帧画出的、随时间脉动的子代理胶囊（DIP）。窗口的 100 毫秒脉冲只重画这些位置。
+    /// 本帧画出的、随时间脉动的子代理胶囊（DIP）。窗口的 100 毫秒脉冲只重画这些位置。
     pub live:Vec<[f32;4]>,
-    /// 阶段 1 规则 7：未读分割线画在这一行（记录行号）之上。由窗口在绘制前按会话的未读起点填入，不写进正文、复制或搜索。
+    /// 未读分割线画在这一行之上。由窗口在绘制前按会话的未读起点填入，不写进正文、复制或搜索。
     pub unread_row:Option<usize>,
-    /// 阶段 1 规则 7：用户停在第一条未读之上时，顶部画一枚「回到未读」。由窗口在绘制前填入。
+    /// 用户停在第一条未读之上时，顶部画一枚「回到未读」。由窗口在绘制前填入。
     pub unread_hint:bool,
     /// 本帧「回到未读」实际画出的位置（DIP），点击按它判断。
     hint_area:Option<[f32;4]>,
 }
 
-/// 阶段 1 规则 7：未读分割线小字（高 18）的顶边。分割线贴着或略高出正文顶边时（未读超过一屏、定位到第一条未读、
-/// 首行只露出一部分），标签改画在线下并收进正文顶边以内；靠近正文底边时向上收，整枚标签始终完整落在可见区内。
+/// 未读分割线小字的顶边。分割线贴着或略高出正文顶边时，
+/// 标签改画在线下并收进正文顶边以内；靠近正文底边时向上收，整枚标签始终完整落在可见区内。
 pub(crate) fn divider_label_top(line:f32,header:f32,bottom:f32)->f32 {
     let top=if line-9.<header { line+1. } else { line-9. };
     top.max(header).min((bottom-18.).max(header))
@@ -577,7 +575,7 @@ fn caption_width(fonts:&Fonts,text:&str)->f32 {
     unsafe { fonts.dw.CreateTextLayout(&text.encode_utf16().collect::<Vec<_>>(),&fonts.caption,100000.,100.).and_then(|l|l.GetMetrics(&mut m)).map_or(160.,|_|m.width.ceil()) }
 }
 
-/// 内联协作操作的排布：每个操作按当前语言与字体实测整体宽度（暂停位取「暂停 / 继续」较宽者），
+/// 内联协作操作的排布：每个操作按当前语言与字体实测整体宽度，
 /// 放不下时整个按钮换到下一行，不会把一个操作拆成两段或裁掉字。返回各按钮矩形与整行高度。
 fn action_layout(fonts:&Fonts,width:f32)->Result<(Vec<[f32;4]>,f32)> {
     use crate::language::tr;
@@ -624,7 +622,7 @@ impl Reader {
         self.open_with(|h|h.begin_with_images(prompt,label,images));
     }
 
-    /// 07：运行中追加的回显，不清空原任务轮的待标记序号。
+    /// 运行中追加的回显，不清空原任务轮的待标记序号。
     pub fn steered_with_images(&mut self,prompt:&str,label:&str,images:Vec<Arc<str>>) {
         self.open_with(|h|h.steered_with_images(prompt,label,images));
     }
@@ -668,7 +666,8 @@ impl Reader {
         let entry=*self.relay_actions.get(&row)?;
         if detail!=0 || dy>=self.cache.get(&i)?.height { return None }
         let x=x-self.left;
-        self.action_areas(i).into_iter().position(|r|(r[0]..r[0]+r[2]).contains(&x) && (r[1]..r[1]+r[3]).contains(&dy)).map(|n|(entry,n))
+        let live=self.action_states.get(&row).is_some_and(|v|v.0);
+        self.action_areas(i).into_iter().take(if live { 4 } else { 2 }).position(|r|(r[0]..r[0]+r[2]).contains(&x) && (r[1]..r[1]+r[3]).contains(&dy)).map(|n|(entry,n))
     }
 
     /// 测试用：可见内联操作的中心点 (协作记录序号, 操作, x, y)。
@@ -701,7 +700,7 @@ impl Reader {
     }
 
 
-    /// 07：旧现场没有轮次定位时的退路：只有恰好一条标记能被改写时才改；多条候选时无法确定对应哪一轮，不改。
+    /// 旧现场没有轮次定位时的退路：只有恰好一条标记能被改写时才改；多条候选时无法确定对应哪一轮，不改。
     pub fn retag_unique(&mut self,change:impl Fn(&str)->Option<String>)->Option<(String,String)> {
         let labels=(0..self.history.rows.len()).filter(|&i|self.history.rows[i].kind==Kind::Label).collect::<Vec<_>>();
         let mut found=None;
@@ -714,7 +713,7 @@ impl Reader {
         Some(self.rewrite_label(row,text))
     }
 
-    /// 07：按收到任务轮的序号改写该轮的结束标记，不会误改同步号的其他轮次。
+    /// 按收到任务轮的序号改写该轮的结束标记，不会误改同步号的其他轮次。
     pub fn retag_note(&mut self,ordinal:usize,change:impl Fn(&str)->Option<String>)->Option<(String,String)> {
         let row=*self.history.note_rows.get(&ordinal)?;
         if self.history.rows.get(row)?.kind!=Kind::Label { return None }
@@ -722,7 +721,7 @@ impl Reader {
         Some(self.rewrite_label(row,text))
     }
 
-    /// 07：收到任务轮的结束标记当前的文字。
+    /// 收到任务轮的结束标记当前的文字。
     pub fn note_text(&mut self,ordinal:usize)->Option<String> {
         let row=*self.history.note_rows.get(&ordinal)?;
         if self.history.rows.get(row)?.kind!=Kind::Label { return None }
@@ -737,7 +736,7 @@ impl Reader {
         (old,text)
     }
 
-    /// 07：写下本轮结束标记。本轮是收到任务轮时返回它的序号，供保存与之后按轮次改写。
+    /// 写下本轮结束标记。本轮是收到任务轮时返回它的序号，供保存与之后按轮次改写。
     pub fn turn_note(&mut self,text:&str,follow:bool)->Option<usize> {
         let n=self.history.note_turn();
         self.turn_info(text,follow);
@@ -755,7 +754,7 @@ impl Reader {
         self.patches.insert(self.history.rows.len()-1,diff.clone());
     }
 
-    /// 回执行按绘制时的正文列（span 起点与宽度）命中，与画出的文字和右侧状态同一边界。
+    /// 回执行按绘制时的正文列命中，与画出的文字和右侧状态同一边界。
     pub fn receipt_at(&self,x:f32,y:f32)->Option<(usize,usize)> {
         if x<self.left || x>=self.left+self.width { return None }
         let (i,dy)=self.index_at(y)?;
@@ -906,7 +905,7 @@ impl Reader {
     pub fn new(history: History) -> Self {
         let order = (0..history.rows.len()).map(|i| (i,0)).collect();
         let mut reader=Self { header:HEADER,history,double:None,grab:0.,code_pan:Default::default(),tool_width:43.,scroll_hot:false, order, batches:Default::default(), expanded: HashSet::new(), cache: HashMap::new(), fence:Default::default(), nav_labels: HashMap::new(), first: 0, offset: 0., nav_top: 0, nav: 0.,nav_preference:None,fresh:false,
-            width: 0., fonts:0, font_size:0., work:0., single:false, left:20., spread:0., english:false, height: 0., end: false, visible: Vec::new(), select: None, requested: None, copying:false, refresh:HashSet::new(), search: None, results:None, centered: false, anchor:None,nav_active:None,navigation:Navigation::default(),patches:Default::default(),receipts:Default::default(),clock:None,durations:HashMap::new(),receipt_states:HashMap::new(),relay_actions:Default::default(),action_states:HashMap::new(),view_key:None,live:Vec::new(),unread_row:None,unread_hint:false,hint_area:None,
+            width: 0., fonts:0, font_size:0., work:0., single:false, left:16., spread:0., english:false, height: 0., end: false, visible: Vec::new(), select: None, requested: None, copying:false, refresh:HashSet::new(), search: None, results:None, centered: false, anchor:None,nav_active:None,navigation:Navigation::default(),patches:Default::default(),receipts:Default::default(),clock:None,durations:HashMap::new(),receipt_states:HashMap::new(),relay_actions:Default::default(),action_states:HashMap::new(),view_key:None,live:Vec::new(),unread_row:None,unread_hint:false,hint_area:None,
             #[cfg(test)]
             dropped:Vec::new() };
         if !reader.history.tools.is_empty() { reader.rebuild_tools(0,reader.history.rows.len(),false); }
@@ -923,7 +922,7 @@ impl Reader {
         self.first = n.min(self.order.len().saturating_sub(1));
         self.offset = 0.;
         self.end = false;
-        // 上一帧的可见行已不在视口：重新排版前不再按它判断看到了哪里（阶段 1 规则 7）。
+        // 上一帧的可见行已不在视口：重新排版前不再按它判断看到了哪里。
         self.visible.clear();
     }
 
@@ -1013,7 +1012,7 @@ impl Reader {
     /// 顶行在视口里的行内偏移（像素）。与 top_row 一起保存，重建后用 place 原样恢复，不跳到行首。
     pub fn top_offset(&self)->f32 { self.offset }
 
-    /// 阶段 1 规则 7：视口里最靠后的记录行。跟随到底时为末行；刚跳转、尚未重新排版时至少按顶行算。
+    /// 视口里最靠后的记录行。跟随到底时为末行；刚跳转、尚未重新排版时至少按顶行算。
     pub fn last_seen_row(&self)->Option<usize> {
         let rows=self.history.rows.len();
         if rows==0 { return None }
@@ -1023,7 +1022,7 @@ impl Reader {
         top.into_iter().chain(bottom).max().map(|r|r.min(rows-1))
     }
 
-    /// 阶段 1 规则 7：这一记录行是否在上一帧画出的视口里。刚跳转、尚未重新排版时为否。
+    /// 这一记录行是否在上一帧画出的视口里。刚跳转、尚未重新排版时为否。
     pub fn shows_row(&self,row:usize)->bool {
         let mut rows=self.visible.iter().filter_map(|&(i,_)|self.order.get(i).map(|r|r.0));
         // 刚跳转、尚未重新排版：跳到的那一行就是视口顶行。
@@ -1032,7 +1031,7 @@ impl Reader {
         (first.min(last)..=first.max(last)).contains(&row)
     }
 
-    /// 阶段 1 规则 7：视口已越过这一记录行（它在视口上方）。跟随到底而尚未排版过时按越过算。
+    /// 视口已越过这一记录行。跟随到底而尚未排版过时按越过算。
     pub fn passed(&self,row:usize)->bool {
         let rows=self.visible.iter().filter_map(|&(i,_)|self.order.get(i).map(|r|r.0));
         match rows.fold(None,|acc:Option<(usize,usize)>,r|Some(acc.map_or((r,r),|(lo,hi)|(lo.min(r),hi.max(r))))) {
@@ -1043,7 +1042,7 @@ impl Reader {
         }
     }
 
-    /// 阶段 1 规则 7：视口真的到了正文末尾（末行整行可见）。刚跳转、尚未重新排版时为否。
+    /// 视口真的到了正文末尾。刚跳转、尚未重新排版时为否。
     pub fn sees_end(&self)->bool {
         if self.history.rows.is_empty() || self.end { return true }
         let Some(&(i,y))=self.visible.last() else { return false };
@@ -1116,14 +1115,14 @@ impl Reader {
         if inner == 0 { r } else { &r.details.as_ref().unwrap()[inner-1] }
     }
 
-    /// 第 i 行的左缘与宽度：限宽时代码块、差异、表格（含代码块抬头）向两侧各放宽一半，最多到 960；其余行与正文同宽。
+    /// 第 i 行的左缘与宽度：限宽时代码块、差异、表格向两侧各放宽一半，最多到 960；其余行与正文同宽。
     pub(super) fn span(&self,i:usize)->(f32,f32) {
         if self.spread>0. && self.order[i].1!=BATCH && (code_like(self.row(i).kind) || self.row(i).kind==Kind::Table || self.block_at(i)) {
             (self.left-(self.spread/2.).floor(),self.width+self.spread)
         } else { (self.left,self.width) }
     }
 
-    /// 放宽行（代码块）的右缘，吸顶「复制代码」按钮用。
+    /// 放宽行的右缘，吸顶「复制代码」按钮用。
     fn wide_right(&self)->f32 { self.left-(self.spread/2.).floor()+self.width+self.spread }
 
     /// 测试用：正文左缘与宽度。
@@ -1140,7 +1139,7 @@ impl Reader {
         self.tool_width=fonts.tool_width;
         let row = self.row(i);
         let full=self.span(i).1;
-        let w = if self.order[i].1==BATCH { full-72.-2.*TOOL_INSET } else if row.kind == Kind::Tool { full-tool_slots(fonts.tool_width)[0].0-4.-2.*TOOL_INSET } else if self.block_at(i) { full-78. } else { full };
+        let w = if self.order[i].1==BATCH { full-72. } else if row.kind == Kind::Tool { full-tool_slots(fonts.tool_width)[0].0-4. } else if self.block_at(i) { full-78. } else { full };
         let w = w-self.indent(i);
         let (kind,number)=(row.kind,row.number);
         let mut line = Line::new(kind,self.text(i),fonts,w,number)?;
@@ -1314,10 +1313,10 @@ impl Reader {
     pub fn viewport_height(&self)->f32 { self.height }
 
     fn prepare_contents(&mut self,fonts:&Fonts,w:f32,height:f32)->Result<()> {
-        let avail=(w-self.nav-48.).max(96.);
+        let avail=(w-self.nav-44.).max(96.);
         let width=if self.single { avail.min(READ_MAX) } else { avail };
         let spread=(avail.min(WIDE_MAX)-width).max(0.);
-        self.left=self.nav+20.+((avail-width)/2.).floor();
+        self.left=self.nav+16.+((avail-width)/2.).floor();
         if self.centered { self.anchor=None; }
         else if self.end { self.anchor=Some(Anchor::Tail); }
         let reflow=width!=self.width || spread!=self.spread || self.fonts!=fonts.id || self.english!=crate::language::is_en();
@@ -1442,8 +1441,7 @@ impl Reader {
         for &(i, y) in &self.visible {
             if let (row,BATCH)=self.order[i] {
                 let batch=&self.batches[&row];
-                let x=self.left+TOOL_INSET;
-                let w=width-2.*TOOL_INSET;
+                let (x,w)=(self.left,width);
                 p.round(x,self.header+y+3.,w,30.,5.,PAL.surface);
                 let color=if batch.warning { PAL.neg } else if batch.label.state==State::Running { PAL.link } else { PAL.muted };
                 p.chevron(x+15.,self.header+y+18.,if batch.open { 1. } else { 0. },color);
@@ -1454,7 +1452,7 @@ impl Reader {
             }
             let (row,detail)=self.order[i];
             if detail==0 && let Some((role,duration))=self.history.agent_rows.get(&row) {
-                let (x,y,w)=(self.left+TOOL_INSET,self.header+y+TOOL_GAP,width-2.*TOOL_INSET);
+                let (x,y,w)=(self.left,self.header+y+TOOL_GAP,width);
                 let h=self.cache[&i].height-2.*TOOL_GAP;
                 if self.history.rows[row].state==State::Running { self.live.push([x,y.max(self.header),w,(y+h).min(self.header+self.height)-y.max(self.header)]); }
                 let (status,tone)=match self.history.rows[row].state {
@@ -1481,18 +1479,17 @@ impl Reader {
                 let (live,paused)=self.action_states.get(&row).copied().unwrap_or((false,false));
                 let labels=relay_action_labels(paused);
                 let x=self.left;
-                for (n,r) in self.action_areas(i).into_iter().enumerate().take(4) {
-                    let enabled=n<2 || live;
+                // 协作结束后暂停和取消都没用了，只留原文和进度。
+                for (n,r) in self.action_areas(i).into_iter().enumerate().take(if live { 4 } else { 2 }) {
                     p.round(x+r[0],self.header+y+r[1],r[2],r[3],4.,PAL.surface);
-                    p.paragraph(rect(x+r[0],self.header+y+r[1],r[2],r[3]),labels[n],&p.fonts.caption,if enabled { PAL.link } else { PAL.muted });
+                    p.paragraph(rect(x+r[0],self.header+y+r[1],r[2],r[3]),labels[n],&p.fonts.caption,PAL.link);
                 }
                 continue
             }
-            let inset=if self.row(i).kind==Kind::Tool { TOOL_INSET } else { 0. };
             let indent=self.indent(i);
             let table_head=self.row(i).kind==Kind::Table && (i==0 || self.row(i-1).kind!=Kind::Table);
             let (sx,sw)=self.span(i);
-            self.cache[&i].draw(p,sx+inset+indent,self.header+y,sw-2.*inset-indent,self.row(i),range,self.expanded.contains(&self.order[i].0),table_head,self.results.as_ref().or(self.search.as_ref()).map(|s|s.query.as_str()));
+            self.cache[&i].draw(p,sx+indent,self.header+y,sw-indent,self.row(i),range,self.expanded.contains(&self.order[i].0),table_head,self.results.as_ref().or(self.search.as_ref()).map(|s|s.query.as_str()));
             if main && self.order[i].1==0 && self.patches.contains_key(&self.order[i].0) {
                 let x=self.left+width-86.;
                 p.button(x,self.header+y+2.,83.,24.,true);
@@ -1508,15 +1505,14 @@ impl Reader {
                 p.paragraph(rect(x,self.header+y+3.,68.,23.),crate::language::tr("复制整段","Copy"),&p.fonts.caption,PAL.link);
             }
             if main && self.order[i].1==0 && width>=380. && let Some(&(label,tone))=self.receipt_states.get(&self.order[i].0) {
-                let right=self.left+width-6.;
-                p.paragraph(rect(right-96.,self.header+y,96.,26.),label,&p.fonts.caption,tone);
+                p.line_end(self.left+width-12.,self.header+y+1.5,110.,label,&p.fonts.single,tone);
             }
-            if self.order[i].1==0 && self.row(i).kind==Kind::Answer && let Some(&seconds)=self.durations.get(&self.order[i].0) {
-                let right=self.left+width-if main { 80. } else { 6. };
-                p.paragraph(rect(right-104.,self.header+y+3.,104.,23.),&format!("{} {}",crate::language::tr("用时","Took"),duration(seconds)),&p.fonts.caption,PAL.muted);
+            // 窄栏里抬头可能很长，用时让给它。
+            if self.order[i].1==0 && width>=340. && self.row(i).kind==Kind::Answer && let Some(&seconds)=self.durations.get(&self.order[i].0) {
+                p.line_end(self.left+width-if main { 86. } else { 12. },self.header+y+3.,120.,&format!("{} {}",crate::language::tr("用时","Took"),duration(seconds)),&p.fonts.single,PAL.muted);
             }
         }
-        // 阶段 1 规则 7：离开期间新增内容的起点。1px 细线加一行小字，区分已读与新内容，不占正文行高。
+        // 离开期间新增内容的起点。1px 细线加一行小字，区分已读与新内容，不占正文行高。
         if main && let Some(unread)=self.unread_row && unread>0 && unread<self.history.rows.len()
             && let Some(&(_,y))=self.visible.iter().find(|&&(i,_)|self.order[i]==(unread,0)) {
             let top=self.header+y;
@@ -1527,7 +1523,7 @@ impl Reader {
             p.fill(self.left+width-room-8.,label_top,room,18.,PAL.bg);
             p.paragraph(rect(self.left+width-room-8.,label_top,room,18.),label,&p.fonts.caption,PAL.pos);
         }
-        // 阶段 1 规则 7：用户在第一条未读之上翻看时，顶部给一枚轻量的「回到未读」，点一下回到分割线。
+        // 用户在第一条未读之上翻看时，顶部给一枚轻量的「回到未读」，点一下回到分割线。
         self.hint_area=None;
         if main && self.unread_hint {
             let label=crate::language::tr("↓ 回到未读","↓ Back to unread");
@@ -1558,10 +1554,9 @@ impl Reader {
 
     fn hit(&self, x: f32, y: f32) -> Option<Position> {
         let (i, dy) = self.index_at(y)?;
-        let inset=if self.row(i).kind==Kind::Tool { TOOL_INSET } else { 0. };
         let indent=self.indent(i);
         let (sx,sw)=self.span(i);
-        Some((i,self.cache.get(&i)?.hit(sw-2.*inset-indent, x-sx-inset-indent, dy)))
+        Some((i,self.cache.get(&i)?.hit(sw-indent, x-sx-indent, dy)))
     }
 
     pub fn choose(&mut self,x:f32,y:f32) -> Option<usize> {
@@ -1610,7 +1605,7 @@ impl Reader {
         if !self.cache.get(&i).is_some_and(|l| dy < l.height) { return false }
         let (r, detail) = self.order[i];
         if detail==BATCH {
-            if (self.left+TOOL_INSET..self.left+self.width-TOOL_INSET).contains(&x) && (3. ..33.).contains(&dy) {
+            if (self.left..self.left+self.width).contains(&x) && (3. ..33.).contains(&dy) {
                 let b=self.batches.get_mut(&r).unwrap();
                 b.open = !b.open;
                 let end=b.end;
@@ -1620,8 +1615,8 @@ impl Reader {
             return false
         }
         if detail == 0 && let Some(rows) = &mut self.history.rows[r].details {
-            let right=self.left+self.width-TOOL_INSET;
-            if !(self.left+TOOL_INSET..right).contains(&x) || !(TOOL_GAP..self.cache[&i].height-TOOL_GAP).contains(&dy) { return false }
+            let right=self.left+self.width;
+            if !(self.left..right).contains(&x) || !(TOOL_GAP..self.cache[&i].height-TOOL_GAP).contains(&dy) { return false }
             self.copying=!self.history.agent_rows.contains_key(&r) && { let (dx,bw)=tool_slots(self.tool_width)[0]; (right-dx..right-dx+bw).contains(&x) } && (TOOL_BUTTON_Y..TOOL_BUTTON_Y+24.).contains(&dy);
             if self.copying { self.requested=Some(r); return false }
             if self.expanded.remove(&r) {
@@ -1848,7 +1843,7 @@ impl Reader {
 mod tests {
     use super::*;
 
-    // 规则 7：只认行首标签加冒号，三类锚点分别用青、红、橙，普通叙述不染色。
+    // 只认行首标签加冒号，三类锚点分别用青、红、橙，普通叙述不染色。
     #[test]
     fn conclusion_problem_and_decision_labels_get_a_quiet_anchor() {
         for (text,expect) in [("结论：可以进入阶段 3",Some((Mark::Conclusion,3))),("**结论**：通过",Some((Mark::Conclusion,7))),("- 阻塞：缺少权限",Some((Mark::Problem,5))),
@@ -1865,7 +1860,7 @@ mod tests {
         PAL.set(Theme::Warm);
     }
 
-    // 规则 5：阅读双字体下，裸路径与文件链接和反引号路径一样用等宽字体，网页链接与普通正文跟随比例字体。
+    // 阅读双字体下，裸路径与文件链接和反引号路径一样用等宽字体，网页链接与普通正文跟随比例字体。
     #[test]
     fn bare_paths_and_file_links_use_the_mono_face_like_inline_code() {
         let prose=crate::style::PROSE.get();
@@ -2141,10 +2136,10 @@ mod tests {
         assert!(r.selected().starts_with("第 1 轮"));
         let tool = HEADER + r.visible[4].1 + 10.;
         let len = r.order.len();
-        r.down(22.,tool);
+        r.down(10.,tool);
         r.down(65.,tool-8.);
         assert_eq!(r.order.len(),len);
-        r.down(20.+r.width-TOOL_INSET-96.,tool+10.);
+        r.down(16.+r.width-96.,tool+10.);
         assert!(r.copying && r.requested.take().is_some());
         assert_eq!(r.order.len(),len);
         r.down(65., tool);

@@ -31,19 +31,19 @@ fn hint(text:&str)->Entry { Entry { name:String::new(),note:text.into(),run:Run:
 
 fn locals()->Vec<Entry> {
     [
-    ("clear",tr("清空上下文，原会话留在历史里","Clear context, keep history")),
+    ("clear",tr("清空上下文，历史保留","Clear context, keep history")),
     ("new",tr("新建同类会话","New chat")),
     ("resume",tr("会话和历史记录","Chats and history")),
     ("model",tr("模型和推理强度","Model and reasoning")),
     ("usage",tr("用量、额度和上下文","Usage, limits and context")),
-    ("cli",tr("切到 CLI 接着用这条会话","Continue this chat in the CLI")),
+    ("cli",tr("切到 CLI","Switch to CLI")),
     ("team",tr("单人和团队模式","Solo and team modes")),
-    ("skills",tr("查找技能，添加到当前草稿","Find skills for this draft")),
-    ("permissions",tr("查看或切换会话权限","Session permissions")),
+    ("skills",tr("添加技能","Add a skill")),
+    ("permissions",tr("会话权限","Permissions")),
     ("diff",tr("工作区改动与评论","Changes and comments")),
     ("search",tr("查找对话内容","Find in chat")),
-    ("queue",tr("切换为排队发送","Queue while working")),
-    ("steer",tr("切换为立即调整","Steer while working")),
+    ("queue",tr("忙时排队发送","Queue while working")),
+    ("steer",tr("忙时立即调整","Steer while working")),
     ("attach",tr("添加文件或图片","Attach file or image")),
     ("relay",tr("手动协作…","Manual collaboration…")),
     ("stop",tr("停止当前任务","Stop current task")),
@@ -95,7 +95,7 @@ pub(super) struct Menu {
 impl Menu {
     fn pick(key:u64,names:&[&str])->Self {
         let mut all=locals();
-        all.push(Entry { name:"draft".into(),note:tr("复制到草稿（不发送）","Copy to other draft without sending").into(),run:Run::Local });
+        all.push(Entry { name:"draft".into(),note:tr("复制到另一栏草稿","Copy to the other draft").into(),run:Run::Local });
         let entries=names.iter().filter_map(|n|all.iter().find(|e|e.name==*n).cloned()).collect();
         Self { key,open:true,preserve:true,entries,..Default::default() }
     }
@@ -163,7 +163,7 @@ impl App {
             all.extend(rest);
             let mut rows=matching(all,q);
             if rows.is_empty() && !loading && !q.contains(['/','\\',':']) { rows.push(find(q)); }
-            if loading { rows.push(hint(tr("正在读取客户端自带的指令…","Loading built-in commands…"))); }
+            if loading { rows.push(hint(tr("正在读取指令…","Loading commands…"))); }
             rows
         } else if let Some(name)=token.strip_prefix('$') { vec![find(name)] }
         else {

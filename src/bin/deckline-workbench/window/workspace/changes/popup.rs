@@ -59,7 +59,7 @@ impl Panel {
         (((h-TOP-16.-PAD*2.)/self.row_height()).floor() as usize).max(1)
     }
 
-    /// 弹层完整列表的条目数（不受一屏容量限制）。
+    /// 弹层完整列表的条目数。
     pub(super) fn popup_len(&self)->usize {
         match &self.popup {
             Some(Popup::Stage { .. })=>2,
@@ -112,7 +112,7 @@ impl Panel {
             let verb=if file.kind=="已暂存" { tr("取消暂存","Unstage") } else { tr("暂存","Stage") };
             p.line(x+14.,y+10.,w-28.,&format!("{verb} {name}?"),&f.single_bold,PAL.text);
             p.line(x+14.,y+10.+self.row_height()*0.8,w-28.,&dir.display().to_string(),&f.single,PAL.muted);
-            p.line(x+14.,y+10.+self.row_height()*1.5,w-28.,tr("只操作这个文件的全部改动，保留工作区内容。","Whole file only. Working tree is kept."),&f.single,PAL.muted);
+            p.line(x+14.,y+10.+self.row_height()*1.5,w-28.,tr("整个文件，工作区内容不变","Whole file. Working tree is kept"),&f.single,PAL.muted);
         }
         if let Some(Popup::Notes { first,.. })=self.popup && let Some(r)=rows.first() {
             let total=self.popup_len();

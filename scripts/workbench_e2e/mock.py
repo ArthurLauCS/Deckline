@@ -1,5 +1,5 @@
 """只应答隔离测试的三种协议。Git 确认使用测试目录里的替身程序，不接真实仓库。"""
-import sys,json,pathlib,time,os,uuid,re,subprocess
+import sys,json,pathlib,time,os,uuid,re,subprocess,threading
 root=pathlib.Path(os.environ["DECKLINE_DATA_DIR"])
 sys.stderr=open(root/('err%d'%os.getpid()),'a',encoding='utf8')
 agent=sys.argv[1]
@@ -57,6 +57,19 @@ def claude_cli(sid):
                 f.write(json.dumps(dict(sessionId=sid,cwd=str(pathlib.Path.cwd()),type=role,message=dict(content=text,stop_reason='end_turn')))+'\n')
         tell('idle')
         log('CLI-SAVED '+question)
+def full_screen(k,keys,buf,n):
+    """像 Claude Code 全屏那样自己管滚动：收鼠标滚轮，一格三行，不告诉终端滚到了哪。按 q 退出。"""
+    import ctypes,shutil
+    lines=[f'第 {i} 行' for i in range(200)];up=0
+    sys.stdout.write('\x1b[?1049h\x1b[?1000h\x1b[?1006h')
+    while True:
+        rows=shutil.get_terminal_size().lines-2;end=len(lines)-up
+        sys.stdout.write('\x1b[H'+'\r\n'.join(t+'\x1b[K' for t in lines[max(end-rows,0):end])+f'\r\n> \x1b[K');sys.stdout.flush()
+        log(f'CLI-FULL {up}')
+        if not k.ReadConsoleW(keys,buf,4095,ctypes.byref(n),None) or 'q' in buf[:n.value]:break
+        got=buf[:n.value]
+        up=min(max(up+3*(got.count('\x1b[<64;')-got.count('\x1b[<65;')),0),len(lines)-rows)
+    sys.stdout.write('\x1b[?1006l\x1b[?1000l\x1b[?1049l');sys.stdout.flush()
 def raw_cli():
     """认整段粘贴的 CLI 替身：收到什么按键都原样记进 cli-input.txt，不回答。"""
     import ctypes
@@ -67,9 +80,11 @@ def raw_cli():
     sys.stdout.write('\x1b[?2004h\x1b[1mCLI session connected\x1b[0m\r\n> ')
     sys.stdout.flush()
     log('CLI-READY')
-    buf,n=ctypes.create_unicode_buffer(4096),ctypes.c_ulong()
+    buf,n,tail=ctypes.create_unicode_buffer(4096),ctypes.c_ulong(),''
     while k.ReadConsoleW(keys,buf,4095,ctypes.byref(n),None):
         got=buf[:n.value]
+        tail=(tail+got)[-4:]
+        if tail=='FULL':full_screen(k,keys,buf,n);tail='';continue
         with (root/'cli-input.txt').open('a',encoding='utf8',newline='') as f:f.write(got)
         sys.stdout.write(re.sub('\x1b\\[20[01]~','',got).replace('\r\n','\n').replace('\r','\n').replace('\n','\r\n'))
         sys.stdout.flush()
@@ -100,6 +115,13 @@ def lead_cli(sid):
     def save(role,text):
         with claude_file(sid).open('a',encoding='utf8') as f:
             f.write(json.dumps(dict(sessionId=sid,cwd=str(pathlib.Path.cwd()),type=role,message=dict(content=text,stop_reason='end_turn')))+'\n')
+    def nested():
+        # 队长跑的命令里又开了一个 Claude，也登记了自己；这时主进程的登记文件正在改写，有一会儿读不到。
+        time.sleep(1);sub=str(uuid.uuid4())
+        claude_file(sub).write_text(json.dumps(dict(sessionId=sub,type='user',message=dict(content='NESTED')))+'\n',encoding='utf8')
+        code='import json,os,sys,time\nf=os.path.join(sys.argv[1],str(os.getpid())+".json")\nopen(f,"w").write(json.dumps(dict(pid=os.getpid(),sessionId=sys.argv[2],status="busy",startedAt=int(time.time()*1000))))\ntime.sleep(3)\nos.remove(f)'
+        subprocess.Popen([sys.executable,'-c',code,str(seat),sub]);time.sleep(.8)
+        f=seat/f'{os.getpid()}.json';f.rename(seat/'away');time.sleep(.8);(seat/'away').rename(f);log('NESTED')
     told=sys.argv[sys.argv.index('--append-system-prompt')+1] if '--append-system-prompt' in sys.argv else ''
     call=tools(sys.argv[sys.argv.index('--mcp-config')+1]) if told else None
     tell('idle')
@@ -113,6 +135,7 @@ def lead_cli(sid):
             answer='LATE-OK '+call('wait')['content'][0]['text'][:30]
         else:
             print('● 叫 Gemini 和 Codex 分头查')
+            threading.Thread(target=nested,daemon=True).start()
             r=call('ask',to=['Gemini','Codex'],mode='parallel',task='LAB-WORK 查清 "引号" 和\n换行',read_only=True)
             text=r['content'][0]['text']
             log('CLI-GOT '+str(r['isError'])+' '+text.replace('\n',' '))

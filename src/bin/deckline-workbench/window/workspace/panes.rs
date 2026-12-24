@@ -17,18 +17,25 @@ pub(super) fn view()->usize { VIEW.get() }
 pub(super) fn visible()->Option<[Pane;2]> { current().map(|d|d.panes) }
 
 /// 最近用的是哪一栏。只放一栏时就是正显示的那一栏。
-pub(super) fn side()->usize { LAST.get() }
+pub(in crate::window) fn side()->usize { LAST.get() }
+
+/// 换成用这一栏，返回原来是哪一栏。并排时两栏的发送按钮颜色跟着变，都要重画。
+fn turn_to(side:usize)->usize {
+    let old=LAST.replace(side);
+    if old!=side && !screens::single() && let Some(pair)=visible() { for pane in pair { unsafe { let _=InvalidateRect(Some(pane.hwnd),None,false); } } }
+    old
+}
 
 /// 只记下用的是哪一栏，怎么摆由调用方接着做。
 pub(super) fn settle_on(side:usize) {
-    LAST.set(side);
+    turn_to(side);
     if let Some(desk)=current() { desk.side.set(Some(side)); }
 }
 
 /// 只放一栏时换成指定的一栏，返回有没有换。两栏都在时只记下用的是哪一栏。
 pub(super) fn show(side:usize,read:bool)->bool {
     center::close();
-    let old=LAST.replace(side);
+    let old=turn_to(side);
     if let Some(desk)=current() { desk.side.set(Some(side)); }
     if old==side || !screens::single() { return false }
     splitter::cancel();
@@ -43,7 +50,7 @@ pub(super) fn rest(pane:Pane) {
     with_app(pane.hwnd,|a|a.reader.release_images());
     unsafe { let _=ShowWindow(pane.hwnd,SW_HIDE); }
     with_app(pane.hwnd,|a|{
-        // 阶段 1 规则 7：切走项目即显式离开，看到过第一条未读的随之读掉，没看到的保留到回来。
+        // 切走项目即显式离开，看到过第一条未读的随之读掉，没看到的保留到回来。
         chat::leave_unread(&mut a.chat);
         // 回来时会整栏重画，不随后台会话保留隐藏前的整帧位图和局部失效区。
         a.pulse=Default::default();
@@ -56,7 +63,7 @@ pub(super) fn rest(pane:Pane) {
 /// 这一栏重新显示：从没读过的地方接着看，整栏重画。
 pub(super) fn wake(pane:Pane,read:bool) {
     with_app(pane.hwnd,|a|{
-        // 阶段 1 规则 7：只定位不清未读，滚到底看完或再次离开时才算已读。
+        // 只定位不清未读，滚到底看完或再次离开时才算已读。
         if read && reading(pane.hwnd,&a.chat) { a.revisit(); a.acknowledge(); }
         a.motion.change_page(pane.hwnd);
     });
@@ -96,7 +103,10 @@ pub(super) fn remember(d:&Desk,side:usize,focus:HWND) {
     if screens::hidden(d.panes[side].hwnd) { return }
     d.last[side].set(focus);
     d.side.set(Some(side));
-    if visible().is_some_and(|pair|pair[side].hwnd==d.panes[side].hwnd) { LAST.set(side); chrome::refresh(); }
+    if visible().is_some_and(|pair|pair[side].hwnd==d.panes[side].hwnd) {
+        turn_to(side);
+        chrome::refresh();
+    }
 }
 
 pub(super) fn focus() -> Option<(Pane,HWND)> {
@@ -144,7 +154,7 @@ pub(super) fn display(next:usize,read:[bool;2]) -> Result<()> {
         }
         let hwnd=after[side].hwnd;
         with_app(hwnd,|a| {
-            // 阶段 1 规则 7：切回项目时与切回页签同一判断：离开前停在末尾的定位到第一条未读，不直接跳底吞掉未读；
+            // 切回项目时与切回页签同一判断：离开前停在末尾的定位到第一条未读，不直接跳底吞掉未读；
             // 只定位不清未读，滚到底看完或再次离开时才算已读。
             if read[side] && reading(hwnd,&a.chat) { a.revisit(); a.acknowledge(); }
             if changed { a.motion.change_page(hwnd); }
@@ -253,7 +263,11 @@ pub(in crate::window) fn click(hwnd:HWND,lp:LPARAM) -> bool {
                 was.is_some()
             });
             // 已经是团队时再点，打开三家的分工。
-            if hit==Team && on==Some(true) && center::open(center::Tab::Roles).is_err() { feedback(hwnd,crate::language::tr("暂时打不开分工页","Could not open the roles page")); }
+            if hit==Team && on==Some(true) {
+                // 点的不一定是正在用的那一栏，设置页要对着点的这条会话。
+                settle_on(side);
+                if center::open(center::Tab::Roles).is_err() { feedback(hwnd,crate::language::tr("暂时打不开设置","Could not open settings")); }
+            }
             restore::changed();
             notify();
         }

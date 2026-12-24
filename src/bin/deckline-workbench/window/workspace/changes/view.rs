@@ -122,7 +122,7 @@ impl Panel {
         self.starts.insert(0,0);
     }
 
-    /// 可视行对应第几行（并排时第几对），以及是它折出来的第几段。
+    /// 可视行对应第几行，以及是它折出来的第几段。
     fn unit(&self,visual:usize)->(usize,usize) {
         if self.starts.is_empty() { return (visual,0) }
         let i=self.starts.partition_point(|&s|s as usize<=visual)-1;
@@ -160,9 +160,9 @@ impl Panel {
         let en=if crate::language::is_en() { 8. } else { 0. };
         let mut right=w-6.;
         let mut out=vec![];
-        for (tool,width,shown,gap) in [(Close,30.,true,0.),(Refresh,30.,self.source.is_none(),2.),(Zen,48.+2.*en,true,2.),
+        for (tool,width,shown,gap) in [(Close,30.,true,0.),(Refresh,30.,self.source.is_none(),4.),(Zen,48.+2.*en,true,4.),
             (Chat,78.,zen && screens::mode()==screens::Mode::Joined && w>=520.,4.),(Wrap,46.+en,w>=500.,4.),
-            (Split,46.+en,wide && w>=640.,12.),(Unified,46.+3.*en,wide && w>=640.,1.),(Tree,46.,wide && w>=720. && self.code_x()>=180.,14.),(Files,32.,w>=400.,8.),(Find,32.,w>=400.,2.)] {
+            (Split,46.+en,wide && w>=640.,12.),(Unified,46.+3.*en,wide && w>=640.,1.),(Tree,46.,wide && w>=720. && self.code_x()>=180.,14.),(Files,30.,w>=400.,8.),(Find,30.,w>=400.,4.)] {
             if !shown { continue }
             right-=width+gap;
             out.push((tool,[right,5.,width,31.]));
@@ -176,15 +176,15 @@ impl Panel {
         match tool {
             Tool::Find=>tr("查找改动内容 · Ctrl+F","Find in diff · Ctrl+F"),
             Tool::Files=>tr("筛选文件 · Ctrl+P","Filter files · Ctrl+P"),
-            Tool::Tree=>tr("切换树形 / 平铺文件列表","Toggle tree / flat file list"),
-            Tool::Unified=>tr("新旧代码合在一列看","Unified diff"),
-            Tool::Split=>tr("左边旧代码，右边新代码","Side-by-side diff"),
-            Tool::Wrap=>tr("长行自动折到下一行 / 单行横向滚动","Wrap long lines / scroll sideways"),
-            Tool::Chat=>tr("会话留在旁边 / 收起会话","Keep the chat beside / hide it"),
-            Tool::Zen=>tr("改动占大部分窗口 / 还原成右侧栏","Expand the diff / back to the side panel"),
-            Tool::Refresh=>tr("重新读取改动","Reload changes"),
-            Tool::Close=>tr("关闭改动栏","Close"),
-            Tool::Fold=>tr("折起改动栏","Fold the panel"),
+            Tool::Tree=>tr("树形 / 平铺","Tree / flat"),
+            Tool::Unified=>tr("合在一列","Unified"),
+            Tool::Split=>tr("左右对照","Side by side"),
+            Tool::Wrap=>tr("自动换行","Wrap lines"),
+            Tool::Chat=>tr("显示 / 收起会话","Show / hide the chat"),
+            Tool::Zen=>tr("放大 / 还原","Expand / restore"),
+            Tool::Refresh=>tr("刷新","Reload"),
+            Tool::Close=>tr("关闭","Close"),
+            Tool::Fold=>tr("折起","Fold"),
         }
     }
 
@@ -256,7 +256,7 @@ impl Panel {
 
     pub(super) fn guide(&self)->[f32;4] {
         let (w,h)=self.dimensions();
-        [self.code_x()+6.,h-COMPACT+30.,w-self.code_x()-18.,30.]
+        [self.code_x()+10.,h-COMPACT+30.,w-self.code_x()-20.,30.]
     }
     fn file_rows(&self)->usize { if self.tree_visible() { self.tree.len() } else { self.visible_files() } }
     fn count(&self)->usize {
@@ -310,7 +310,7 @@ impl Panel {
             self.query.place(dpi,x+6.,y+3.,inner.max(1.),22.)?;
         } else { self.query.hide(); }
         if self.collapsed || popup || footer<=0. || self.compact_notes() { self.edit.hide(); }
-        else { self.edit.place(dpi,self.code_x()+15.,bottom+38.,w-self.code_x()-35.,48.)?; }
+        else { self.edit.place(dpi,self.code_x()+19.,bottom+38.,w-self.code_x()-38.,48.)?; }
         self.gfx.bind(&self.surface.swap,dpi as f32)?;
         let dc=&self.gfx.dc;
         unsafe { dc.BeginDraw(); dc.Clear(Some(&color(PAL.panel))); }
@@ -335,11 +335,11 @@ impl Panel {
         use crate::language::tr;
         use Tool::*;
         p.fill(0.,TOP-1.,w,1.,PAL.line);
-        if let Some([x,y,width,_])=self.source_button() {
+        if let Some([x,_,width,_])=self.source_button() {
             let n=self.visible_files();
             let source=if width>=145. { source } else if self.source.is_some() { tr("任务","Task") } else { tr("工作区","Worktree") };
             let title=if width>=208. { format!("⇄ {source} · {}{n}",screens::seat(self.side," · ")) } else { format!("⇄ {source} · {n}") };
-            p.label(x,y+5.,width,&title,&f.project,PAL.link);
+            p.line(x,5.+(31.-23.)/2.,width,&title,&f.single_body,PAL.link);
         }
         if let Some(([x,y,width,height],keys,counter))=&find {
             p.field(*x,*y,*width,*height,unsafe { GetFocus()==self.query.hwnd });
@@ -433,8 +433,8 @@ impl Panel {
                 }
             }
             p.paragraph(rect(hint,start-31.,(end-hint).max(1.),30.),name,&f.single,PAL.text);
-            p.label(w-60.,start-26.,22.,"↑",&f.bold,PAL.link);
-            p.label(w-30.,start-26.,22.,"↓",&f.bold,PAL.link);
+            p.paragraph(rect(w-62.,start-31.,26.,30.),"↑",&f.action,PAL.link);
+            p.paragraph(rect(w-34.,start-31.,26.,30.),"↓",&f.action,PAL.link);
             if split { p.fill(mid,start-31.,1.,30.,PAL.line); }
         }
         p.fill(left,start,w-left,(bottom-start).max(0.),PAL.code);
@@ -464,9 +464,11 @@ impl Panel {
                 }
                 let mut col=x+10.;
                 let gutter=self.gutter();
+                // 行号个位对齐：数字一样宽，按位数往右推。
+                let digit=self.text_width("0",&f.single);
                 for (side,n) in [(Lane::Old,if slim { line.new.or(line.old) } else { line.old }),(Lane::New,line.new)] {
                     if lane!=Lane::Both && lane!=side || slim && side==Lane::New { continue }
-                    if let Some(n)=n.filter(|_|part==0) { p.line(col,y+2.,gutter-2.,&n.to_string(),&f.single,if selected { PAL.text } else { PAL.muted }); }
+                    if let Some(n)=n.filter(|_|part==0) { { let text=n.to_string(); p.line((col+gutter-9.-digit*text.len() as f32).max(col),y+2.,gutter-2.,&text,&f.single,if selected { PAL.text } else { PAL.muted }); } }
                     col+=gutter;
                 }
                 let limit=((right-col)/6.) as usize+2;
@@ -553,16 +555,16 @@ impl Panel {
             else if self.motion.hovered().is_some_and(|r|r==self.buttons()[0]) { tr("拖选代码 · Enter 保存 · Esc 返回","Drag to select · Enter save · Esc back").into() }
             else if self.source.is_none() { tr("Ctrl+F 查找 · Ctrl+P 文件 · Ctrl+Shift+S 暂存/取消","Ctrl+F Find · Ctrl+P Files · Ctrl+Shift+S Stage/unstage").into() }
             else if let Some(s)=self.states.get(self.index).filter(|s|!s.origin.is_empty()) { s.origin.clone() }
-            else { tr("F6 文件 · F7 改动块 · Ctrl+C 复制","F6 Files · F7 Hunks · Ctrl+C Copy").into() };
-        p.line(left+8.,bottom+6.,w-left-20.,&label,&f.single,PAL.muted);
+            else { tr("F6 文件 · F7 改动块","F6 Files · F7 Hunks").into() };
+        p.line(left+10.,bottom+6.,w-left-20.,&label,&f.single,PAL.muted);
         if self.compact_notes() {
             let [x,y,gw,gh]=self.guide();
             p.round(x,y,gw,gh,6.,PAL.edge);
             p.round(x+1.,y+1.,gw-2.,gh-2.,5.,PAL.draft);
-            p.line(x+12.,y+(gh-23.)/2.,gw-24.,tr("选中代码行后在此写批注…","Select lines, then write a note here…"),&f.single,PAL.muted);
+            p.line(x+12.,y+(gh-23.)/2.,gw-24.,tr("选中代码行后写批注…","Select lines to write a note…"),&f.single,PAL.muted);
             return
         }
-        p.field(left+6.,bottom+30.,w-left-18.,64.,unsafe { GetFocus()==self.edit.hwnd });
+        p.field(left+10.,bottom+30.,w-left-20.,64.,unsafe { GetFocus()==self.edit.hwnd });
         let editing=unsafe { GetWindowTextLengthW(self.edit.hwnd) }>0;
         let count=self.notes.len()+usize::from(editing && self.editing.is_none());
         // 会话正开着 CLI 时评论进 CLI 的输入框，按钮上写明去处。
@@ -706,7 +708,7 @@ impl Panel {
 
     fn buttons(&self)->[[f32;4];2] {
         let (w,h)=self.dimensions();
-        [[w-256.,h-38.,92.,29.],[w-156.,h-38.,144.,29.]]
+        [[w-250.,h-38.,92.,29.],[w-154.,h-38.,144.,29.]]
     }
 
     /// 底部水平滚动条：按实际单栏可见宽度判断是否需要、算滑块长度与位置。
@@ -766,7 +768,7 @@ impl Panel {
                 Unified|Split=>{
                     self.split=tool==Split;
                     self.relayout();
-                    if self.split && !self.is_split() { self.hint=crate::language::tr("现在的宽度放不下两边，拉宽一些就会并排","Too narrow for two sides. Widen the panel to see them side by side.").into(); }
+                    if self.split && !self.is_split() { self.hint=crate::language::tr("宽度不够，不能并排","Too narrow for side by side").into(); }
                 }
                 Tree=>{ self.flat=!self.flat; self.first=0; }
             }

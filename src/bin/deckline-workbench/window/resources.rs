@@ -73,7 +73,7 @@ impl Processes {
         if self.count==0 { return "无法读取".into() }
         let cores=std::thread::available_parallelism().map_or(1,usize::from);
         let cpu=100.*self.seconds(before)/interval/cores as f64;
-        let note=if self.skipped>0 { crate::language::tr("（部分）"," (partial)") } else { "" };
+        let note=if self.skipped>0 { crate::language::tr(" · 部分"," · partial") } else { "" };
         format!("{} {} · {:.1} MiB · CPU {cpu:.1}%{note}",self.count,crate::language::tr("个进程","processes"),self.bytes as f64/1048576.)
     }
 }

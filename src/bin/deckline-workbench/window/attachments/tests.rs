@@ -452,7 +452,7 @@ fn multi_attachment_bar_keeps_regions_apart_and_blank_clicks_harmless() {
         // 移除按钮上方、清空按钮之间的空白都不会删掉附件。
         app.file_action(w-50.,1.,w);
         app.file_action(w-130.,second+10.,w);
-        // 紧贴移除按钮四边外侧的点（含原先多算的上 2、下 2、右缘）都不删除。
+        // 紧贴移除按钮四边外侧的点都不删除。
         for (x,y) in [(w-50.,top-1.),(w-50.,top-0.5),(w-50.,top+28.),(w-50.,top+29.),(w-16.,top+10.),(w-93.,top+10.),(w-50.,second-1.)] {
             assert_ne!(app.files.hit(w,x,y),Some(super::preview::Hit::Remove),"{w} {x} {y}");
             app.file_action(x,y,w);

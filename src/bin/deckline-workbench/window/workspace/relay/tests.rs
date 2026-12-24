@@ -233,7 +233,7 @@ fn test_exit_does_not_discard_the_final_relay_answer() {
     assert!(job.borrow().state==State::Ended && job.borrow().failure.is_none());
 }
 
-// 规则 19：发起会话空闲、只等成员时，工作行取成员自己的真实事件时钟，15 秒没有新进度就写明是哪位成员；
+// 发起会话空闲、只等成员时，工作行取成员自己的真实事件时钟，15 秒没有新进度就写明是哪位成员；
 // 成员一有新事件即恢复；接力状态的点环在转动。
 #[test]
 fn an_idle_owner_reports_which_running_member_has_gone_quiet() {
@@ -309,7 +309,7 @@ fn done(pane:Pane,emit:&mpsc::Sender<Event>,text:&str) {
     pane.inspect(|a|a.poll(a.hwnd));
 }
 
-/// 模型真正接收本轮（正式版里 Host 把任务交给模型后回发的 Running）。
+/// 模型真正接收本轮。
 fn running(pane:Pane,emit:&mpsc::Sender<Event>) {
     emit.send(Event::Running).unwrap();
     pane.inspect(|a|a.poll(a.hwnd));
@@ -540,7 +540,7 @@ fn followup_skips_owner_and_only_returns_the_selected_reply() {
         if same_side { done(right,&third_events,"只有这一份"); } else { done(left,&second_events,"只有这一份"); }
         tick(right.hwnd);
         let response=origin().unwrap();
-        // 规则 7：送回发起人的汇总末尾附上工作台的排版引导。
+        // 送回发起人的汇总末尾附上工作台的排版引导。
         let response=response.strip_suffix(REPORT_RULE).unwrap();
         assert!(response.starts_with("再确认这个数字") && response.ends_with("只有这一份") && !response.contains("第三方"));
         done(right,&first_events,"已核对");
@@ -1567,7 +1567,7 @@ fn follow_button_reopens_archived_worker_and_refuses_a_draft_or_takeover() {
     assert!(menu::follow(ask.clone(),&job,peer).is_err());
     left.inspect(|a|a.slot_mut(1).draft.clear());
     let next=menu::follow(ask,&job,peer).unwrap();
-    // 07：手动协作的成员任务末尾带上协作编号约束（展示层隐藏），任务原文不变。
+    // 手动协作的成员任务末尾带上协作编号约束，任务原文不变。
     let id=next.borrow().id.clone();
     assert_eq!(second().as_deref(),Some(format!("只核对代号{}",crate::relay_text::member_task(&id)).as_str()));
     assert_eq!(next.borrow().people[1].key,peer.key);
@@ -1953,7 +1953,7 @@ fn source_remains_reserved_when_not_visible_and_manual_sends_are_not_queued() {
     right.inspect(|a|a.chat.client=Some(one));
     let job=menu::begin(start(right,left),Worker::New("Codex"),false).unwrap();
     assert!(first().is_some());
-    // 规则 11：协作中的排队改为「稍后发送」，留给发起人在汇总时一并送达，不进普通排队、不打断本步。
+    // 协作中的排队改为「稍后发送」，留给发起人在汇总时一并送达，不进普通排队、不打断本步。
     right.inspect(|a|{
         a.draft.replace("汇总时再说");
         a.toggle_queue();
@@ -2245,8 +2245,8 @@ fn restart_partial_only_allows_explicit_return_to_the_bound_session() {
     }
 }
 
-// 规则 12：手动并行先跑发起轮时排给「后续执行人」的补充，绑定选定的那位成员，进入并行后随它自己的任务发出，
-// 不附给另一位；确认接收前随后台保存（含写入者），接回后不丢。不能原生追加的并行成员不出现在「立即调整」的对象里。
+// 手动并行先跑发起轮时排给「后续执行人」的补充，绑定选定的那位成员，进入并行后随它自己的任务发出，
+// 不附给另一位；确认接收前随后台保存，接回后不丢。不能原生追加的并行成员不出现在「立即调整」的对象里。
 #[test]
 fn a_note_for_a_manual_parallel_member_rides_on_that_members_own_task_and_survives_parking() {
     use crate::window::steer::Mode;
@@ -2310,7 +2310,7 @@ fn a_note_for_a_manual_parallel_member_rides_on_that_members_own_task_and_surviv
     right.inspect(|a|{ a.settle_compose(); assert!(a.chat.spare.iter().all(|d|d.0!="只给甲的补充"),"已送达的不退回"); });
 }
 
-// 规则 12：手动并行停在「待发起人选择回传」时重启：留给发起人的补充随加密现场保存，恢复后在汇总时送达。
+// 手动并行停在「待发起人选择回传」时重启：留给发起人的补充随加密现场保存，恢复后在汇总时送达。
 #[test]
 fn a_restored_choice_keeps_the_owner_note_for_the_summary() {
     let data={
@@ -2600,7 +2600,7 @@ fn the_lead_inside_a_cli_sends_work_out_and_gets_the_answers_back() {
     // 派一张单，返回任务号。
     let send=|text:&str|{ let id=say(text)[1..].to_owned(); let o=orders.try_recv().unwrap(); right.inspect(|a|cli.order(a,o)); id };
     let job=||right.inspect(|a|a.chat.relay.job.clone().unwrap());
-    // 队友答完（空的算没答成），走真实的分支和收尾。
+    // 队友答完，走真实的分支和收尾。
     let answer=|n:u64,texts:&[&str]|{
         let job=job();
         for (i,text) in texts.iter().enumerate() {
@@ -2653,6 +2653,143 @@ fn the_lead_inside_a_cli_sends_work_out_and_gets_the_answers_back() {
     answer(800,&["做好了"]);
     drive(&job(),Instant::now());
     assert!(!job().borrow().ask && ask::taken(&id).is_none());
+}
+
+#[test]
+fn a_teammate_that_stops_halfway_still_hands_back_what_it_wrote_and_why() {
+    use crate::{ask,operation::{Operation,State as Step},profile::Flow};
+    let (_window,left,right)=setup();
+    let (tx,orders)=mpsc::channel();
+    let seat=ask::Seat::open(ask::guide(Flow::Auto),move |o|tx.send(o).is_ok()).unwrap();
+    let say=|text:&str|ask::say(seat.pass(),text);
+    let cli=right.inspect(|a|{ a.chat.access=Permission::Full; a.chat.flow=Some(Flow::Auto); crate::window::terminal::tests::fake_cli(a) });
+    let send=|text:&str|{ right.inspect(|a|cli.ask(a,"查一下")); let id=say(text)[1..].to_owned(); let o=orders.try_recv().unwrap(); right.inspect(|a|cli.order(a,o)); id };
+    let job=||right.inspect(|a|a.chat.relay.job.clone().unwrap());
+    // 给第 i 位队友接上模拟客户端，任务照真实流程发出。
+    let plug=|i:usize|{
+        let (client,events,sent)=Client::local_queue();
+        let addr=job().borrow().people[i];
+        left.inspect(|a|{ let n=addr.locate(a).unwrap(); a.select_slot_quietly(n); a.chat.client=Some(client); });
+        drive(&job(),Instant::now());
+        (events,sent().unwrap())
+    };
+    let run=|events:&mpsc::Sender<Event>,list:Vec<Event>|{ for e in list { events.send(e).unwrap(); } left.inspect(|a|a.poll(a.hwnd)); };
+    let tool=|state|{ let mut op=Operation::local("t","run_command","运行命令 Get-ChildItem".into(),state,"",""); if state==Step::Declined { op.title="已拒绝 · 运行命令 Get-ChildItem".into(); } Event::Tool(op) };
+
+    // 写了一半断掉：工具前后的话都交回，写明原因。
+    let exe=std::env::current_exe().unwrap().to_str().unwrap().to_owned();
+    let id=send(&format!("ask readonly 1\n{exe}\none Codex\n查原因"));
+    let (events,sent)=plug(1);
+    assert!(sent.contains(&format!("只能读〕\n{exe}")),"{sent}");
+    let member=job().borrow().people[1].key;
+    left.inspect(|a|assert_eq!(a.chat.relay.files(member),[exe.clone()]));
+    run(&events,vec![Event::Running,Event::Text("先看了入口。".into()),tool(Step::Running),tool(Step::Passed),Event::Text("第一处在缓存".into()),Event::Failed("Gemini 已达到本轮上限".into())]);
+    let text=say("poll -");
+    assert!(text.starts_with("D队友没做完") && text.contains("没有答完，可能不全 的回复〕\n原因：Gemini 已达到本轮上限\n\n先看了入口。\n\n第一处在缓存"),"{text}");
+    assert!(job().borrow().state==State::Ended && !job().borrow().delivered && ask::taken(&id)==Some(true));
+    left.inspect(|a|assert!(a.chat.relay.files(member).is_empty(),"任务结束以后不再放行"));
+
+    // 用户拒绝过一次操作：不算完成，后一位不开工，答复照样交回。
+    send("ask\nchain Codex,Claude\n先改再审");
+    let (events,_)=plug(1);
+    run(&events,vec![Event::Running,Event::Text("入口在 main。".into()),tool(Step::Running),tool(Step::Declined),Event::Text("命令没跑成，只看了代码。".into()),Event::Done]);
+    let text=say("poll -");
+    assert!(text.starts_with("D队友没做完：接力中断") && text.contains("原因：有操作被拒绝：运行命令 Get-ChildItem\n\n命令没跑成，只看了代码。\n\n〔答复之前它还说过〕\n入口在 main。"),"{text}");
+    assert!(job().borrow().state==State::Ended && job().borrow().sends==1,"后一位没有收到任务");
+
+    // 用户点了停止：整单结束，已经写出来的照样交回。
+    send("ask\none Codex\n查一半");
+    let (events,_)=plug(1);
+    run(&events,vec![Event::Running,Event::Text("查到第一处".into())]);
+    left.inspect(|a|{ assert!(a.chat.busy); a.submit(a.hwnd); });
+    let text=say("poll -");
+    assert!(text.starts_with("D队友没做完") && text.contains("原因：用户停止了这一轮\n\n查到第一处"),"{text}");
+    run(&events,vec![Event::Stopped]);
+
+    // 队长在 CLI 里换了会话：派单还在原来的页签上，答完照样交回；原来那条也收进了列表。
+    let id=send("ask\none Codex\n换会话");
+    let (events,_)=plug(1);
+    let (lead,number)=right.inspect(|a|(a.chat.key,a.chat.number));
+    let mut cli=cli;
+    right.inspect(|a|{
+        cli.moves(a,"11111111-2222-4333-8444-555555555555");
+        assert_eq!((a.chat.key,a.chat.number),(lead,number));
+        assert!(a.chat.relay.live() && a.chat.project().is_none_or(|p|p.id=="11111111-2222-4333-8444-555555555555"));
+    });
+    run(&events,vec![Event::Running,Event::Text("查完了".into()),Event::Done]);
+    tick(right.hwnd);
+    assert!(say(&format!("poll {id}")).contains("查完了"));
+    tick(right.hwnd);
+    assert!(job().borrow().state==State::Ended && job().borrow().delivered);
+    let send=|text:&str|{ right.inspect(|a|cli.ask(a,"查一下")); let id=say(text)[1..].to_owned(); let o=orders.try_recv().unwrap(); right.inspect(|a|cli.order(a,o)); id };
+
+    // 一个字都没写就断掉，还是算没做成，原因照给。
+    send("ask\none Codex\n再查");
+    let (events,_)=plug(1);
+    run(&events,vec![Event::Running,Event::Failed("连接断开".into())]);
+    let text=say("poll -");
+    assert!(text.starts_with("F队友没做完") && text.contains("没有答完〕\n原因：连接断开"),"{text}");
+    // 只读的 Claude 读不到项目外的文件，不派空单。
+    say(&format!("ask readonly 1\n{exe}\none Claude\n查"));
+    right.inspect(|a|cli.order(a,orders.try_recv().unwrap()));
+    assert!(say("poll -").contains("只读的 Claude 读不到项目外的文件"));
+
+    // 两位分头做，一位断掉：两份都交，断掉的写明不全。重开工作台以后也还在。
+    send(&format!("ask 1\n{exe}\nparallel Codex,Claude\n分头查"));
+    let shared=job();
+    let saved_key;
+    {
+        let mut j=shared.borrow_mut();
+        for i in [1,2] { j.people[i].turn=900; j.parallel.as_mut().unwrap()[i-1]=Branch::Pending { since:Instant::now(),accepted:true,warned:false }; }
+        let (a,b)=(j.people[1].key,j.people[2].key);
+        saved_key=a;
+        j.keep_partial(a,899,"迟到的".into(),"旧的一轮".into());
+        assert!(j.partial[0].is_none(),"只认这一轮");
+        j.keep_partial(a,900,"超过一小时没有新进度".into(),"查到一处".into());
+        j.finish(a,900,false,None);
+        j.finish(b,900,true,Some("查到两处"));
+    }
+    // 重开工作台再接回来，半份正文、原因和文件清单都在。
+    let people=shared.borrow().people.clone();
+    left.inspect(|a|for p in &people[1..] { let n=a.find_key(p.key).unwrap(); a.slot_mut(n).turn=900; });
+    let state=park();
+    for pane in [left,right] { pane.inspect(|a|for n in 0..=a.sessions.others.len() { a.slot_mut(n).relay.job=None; }); }
+    resume_parked(&state);
+    let shared=job();
+    assert_eq!(shared.borrow().partial[0],Some(("超过一小时没有新进度".into(),"查到一处".into())));
+    assert_eq!(shared.borrow().files,[exe.clone()]);
+    // 正文已经算进答复里的，只留原因。
+    shared.borrow_mut().keep_reason(saved_key);
+    assert_eq!(shared.borrow().partial[0].as_ref().unwrap().1,"");
+    shared.borrow_mut().partial[0].as_mut().unwrap().1="查到一处".into();
+    drive(&shared,Instant::now());
+    drive(&shared,Instant::now());
+    let text=say("poll -");
+    assert!(text.starts_with("D〔来自 Claude #") && text.contains("查到两处") && text.contains("可能不全 的回复〕\n原因：超过一小时没有新进度\n\n查到一处"),"{text}");
+    // CLI 关掉、改送聊天时同样带上，不再说「只依据这一份」。
+    let mut j=shared.borrow_mut();
+    j.step=super::Step::Report;
+    assert!(j.message(false).contains("查到一处") && !j.message(false).contains("只交接了 1/2 份"));
+    drop(j);
+
+    // 讨论到第 2 轮断掉：写明是哪一轮，上一轮的说法照样在。
+    shared.borrow_mut().end("结束");
+    send("ask\ndebate Codex,Claude\n选哪个");
+    let shared=job();
+    let mut j=shared.borrow_mut();
+    let (a,b)=(j.people[1].key,j.people[2].key);
+    let turn=|j:&mut Job|{ for i in [1,2] { j.people[i].turn=900; j.parallel.as_mut().unwrap()[i-1]=Branch::Pending { since:Instant::now(),accepted:true,warned:false }; } };
+    turn(&mut j);
+    j.finish(a,900,true,Some("选甲"));
+    j.finish(b,900,true,Some("选乙"));
+    assert!(j.debate_next());
+    turn(&mut j);
+    j.keep_partial(a,900,"连接断开".into(),"甲更".into());
+    j.finish(a,900,false,None);
+    j.finish(b,900,true,Some("还是乙"));
+    assert!(!j.debate_next());
+    let text=j.gaps();
+    assert!(text.contains("第 2 轮没有答完，可能不全 的回复〕\n原因：连接断开\n\n甲更") && !text.contains("还没答完"),"{text}");
 }
 
 #[test]
@@ -2773,7 +2910,7 @@ fn team_drawer_docks_or_overlays_in_every_theme_size_and_language() {
     left.inspect(|a|a.chat.client=Some(worker));
     for theme in [Theme::Warm,Theme::Ink,Theme::Paper] {
         PAL.set(theme);
-        // 抽屉和协作条的正文用 text（≥7:1），次要字与链接 ≥4.5:1。
+        // 抽屉和协作条的正文用 text，次要字与链接 ≥4.5:1。
         for bg in [PAL.panel,PAL.popup] {
             assert!(contrast(PAL.text,bg)>=7.,"{theme:?} {bg:06X}");
             for fg in [PAL.muted,PAL.link,PAL.pos,PAL.neg] { assert!(contrast(fg,bg)>=4.5,"{theme:?} {fg:06X}/{bg:06X}"); }
@@ -2782,7 +2919,7 @@ fn team_drawer_docks_or_overlays_in_every_theme_size_and_language() {
             for en in [false,true] {
                 crate::language::set(en);
                 for (width,docked) in [(1280,true),(1280,false),(900,false),(300,false)] {
-                    // 单栏（左右对话分屏）的宽窗停靠；合并窗口里的双栏一律覆盖。
+                    // 单栏的宽窗停靠；合并窗口里的双栏一律覆盖。
                     screens::switch(if docked { screens::Mode::Chats } else { screens::Mode::Joined }).unwrap();
                     right.inspect(|a|{
                         a.fonts=Rc::new(Fonts::from_metrics(Metrics::for_size(large)).unwrap());
@@ -2830,8 +2967,6 @@ fn team_drawer_docks_or_overlays_in_every_theme_size_and_language() {
     crate::language::set(false);
     right.inspect(|a|a.fonts=Rc::new(Fonts::from_metrics(crate::style::METRICS).unwrap()));
 }
-
-// ── 阶段 1 返工回归：真实窗口尺寸与鼠标消息、中英文、两档字号、异常交付态 ──
 
 fn cjk(s:&str)->bool { s.chars().any(|c|('\u{4e00}'..='\u{9fff}').contains(&c)) }
 
@@ -3661,7 +3796,7 @@ fn inline_actions_keep_whole_labels_in_every_width_size_and_after_switching_lang
     tick(right.hwnd);
     second().unwrap();
     let job=right.inspect(|a|a.chat.relay.job.clone().unwrap());
-    // 中文起单后中途切英文、换字号和宽度，含复审实测会截字的中文偏大 300、英文偏大 380（Cancel next）与切换后 640。
+    // 中文起单后中途切英文、换字号和宽度，含中文偏大 300、英文偏大 380 与切换后 640。
     for (width,en,large) in [(300.,false,true),(380.,true,true),(640.,true,false),(640.,true,true),(300.,true,true),(380.,false,false),(1280.,false,true)] {
         crate::language::set(en);
         right.inspect(|a|{ a.close_drawer(); a.fonts=Rc::new(Fonts::from_metrics(crate::style::Metrics::for_size(large)).unwrap()); });
@@ -3805,7 +3940,7 @@ fn receipt_maps_drawer_signature_and_bar_labels_are_rebuilt_only_when_something_
     for _ in 0..3 { right.draw(); }
     assert_eq!(snapshot(right),first);
     right.inspect(|a|assert!(a.reader.receipt_states.is_empty() && a.reader.action_states.is_empty(),"未变化时沿用，不再遍历收集"));
-    // 状态变化（成员回复）：映射与抽屉随之更新。
+    // 状态变化：映射与抽屉随之更新。
     done(left,&reply,"接口没问题");
     right.draw();
     let after=snapshot(right);
@@ -3817,7 +3952,7 @@ fn receipt_maps_drawer_signature_and_bar_labels_are_rebuilt_only_when_something_
         let rows=(0..d.reader.history.rows.len()).map(|i|d.reader.history.text(i).to_owned()).collect::<Vec<_>>();
         assert!(rows.iter().any(|r|r=="接口没问题"),"抽屉已刷新 {rows:?}");
     });
-    // 暂停（状态）、切换语言、换字号都会更新。
+    // 暂停、切换语言、换字号都会更新。
     let job=right.inspect(|a|a.chat.relay.job.clone().unwrap());
     job.borrow_mut().paused=true;
     right.draw();
@@ -3834,7 +3969,7 @@ fn receipt_maps_drawer_signature_and_bar_labels_are_rebuilt_only_when_something_
     crate::language::set(false);
 }
 
-/// 协作详情抽屉里各成员一行（「座位 · 状态 · 操作」）的状态文字；协作条已收起时没有抽屉，为空。
+/// 协作详情抽屉里各成员一行的状态文字；协作条已收起时没有抽屉，为空。
 fn drawer_members(right:Pane)->Vec<String> {
     right.inspect(|x|{
         let Some(d)=x.relay_details() else { return Vec::new() };
@@ -3955,7 +4090,7 @@ fn parallel_handoff_counts_only_after_the_summary_really_reaches_the_owner() {
                 assert!(rows.iter().all(|r|!r.contains("尚未交接") && !r.contains("not handed off yet") && !r.contains("已交接 ·")),"{rows:?}");
             });
         }
-        // 四、汇总已入本地队列，但 Host 拒收（项目恢复、接力记录或连接失败）：没有 Running 就失败，不能残留 ✓。
+        // 四、汇总已入本地队列，但 Host 拒收：没有 Running 就失败，不能残留 ✓。
         {
             let (_window,left,right)=setup();
             crate::language::set(english);
@@ -3982,7 +4117,7 @@ fn parallel_handoff_counts_only_after_the_summary_really_reaches_the_owner() {
     }
 }
 
-/// 07：成员会话休眠或已关闭时，改写请求不被吞掉：Gemini 存档标记同步改写，重开后与回执一致。
+/// 成员会话休眠或已关闭时，改写请求不被吞掉：Gemini 存档标记同步改写，重开后与回执一致。
 #[test]
 fn retags_reach_sleeping_and_closed_members_and_their_saved_marks() {
     let (_window,left,_right)=setup();
@@ -4042,7 +4177,7 @@ fn open_drawer_follows_receipt_and_waiting_changes_and_in_place_log_rewrites() {
         right.draw();
         let waiting=text(right);
         assert!(waiting.contains(tr("等待响应","Waiting for response")),"{waiting}");
-        // 末行原地改写（行数不变）同样刷新。
+        // 末行原地改写同样刷新。
         let last=job.borrow().log.last().cloned().unwrap();
         *job.borrow_mut().log.last_mut().unwrap()="模型原文：原地改写的末行".into();
         right.draw();
@@ -4090,7 +4225,7 @@ fn reopened_history_translates_workbench_git_pauses_in_english_only() {
     crate::language::set(false);
 }
 
-// 规则 28：已有 Gemini 会话发起时交给 Host 的服务编号，就是后台保存成员时记的那个，接回比对不再错开。
+// 已有 Gemini 会话发起时交给 Host 的服务编号，就是后台保存成员时记的那个，接回比对不再错开。
 #[test]
 fn an_existing_gemini_chat_starts_with_the_same_service_id_it_is_parked_with() {
     let dir=std::env::temp_dir();
@@ -4107,7 +4242,7 @@ fn an_existing_gemini_chat_starts_with_the_same_service_id_it_is_parked_with() {
     assert_eq!((parked::start_id(&c).as_str(),parked::service(&c)),("",""));
 }
 
-/// 07：从两个已有会话手动发起「同时请两位回答」：没有协作记录（不新建成员），交接事实同样由任务自己的名单登记，
+/// 从两个已有会话手动发起「同时请两位回答」：没有协作记录，交接事实同样由任务自己的名单登记，
 /// 汇总真正被接收后成员正文改成已交接；接收后汇总失败时，已交接的事实独立保留，不被改回未交接。
 #[test]
 fn parallel_from_existing_chats_registers_handoffs_without_a_record() {
@@ -4171,7 +4306,7 @@ fn parallel_from_existing_chats_registers_handoffs_without_a_record() {
     }
 }
 
-/// 07：改写请求绑定任务与轮次：同一会话同步号的两轮互不覆盖、只改各自那一行；不设条数上限；
+/// 改写请求绑定任务与轮次：同一会话同步号的两轮互不覆盖、只改各自那一行；不设条数上限；
 /// 正文已载入却找不到这一轮时明确报出，休眠时留到载入后。
 #[test]
 fn retags_are_bound_to_their_turn_and_never_silently_dropped() {
@@ -4179,7 +4314,7 @@ fn retags_are_bound_to_their_turn_and_never_silently_dropped() {
     RETAGS.with_borrow_mut(Vec::clear);
     let held="第 1/2 步已收到回复 · 尚未交接 · 用时 1.0s";
     let key=left.inspect(|a|{
-        // 同一会话先后两轮都是第 1/2 步（两次不同的协作），各自留下「尚未交接」。
+        // 同一会话先后两轮都是第 1/2 步，各自留下「尚未交接」。
         for turn in [11,12] {
             a.reader.received(Some("任务"),"Codex",&[],true);
             let ordinal=a.reader.turn_note(held,true).unwrap();
@@ -4189,7 +4324,7 @@ fn retags_are_bound_to_their_turn_and_never_silently_dropped() {
     });
     let request=|job:&str,turn:u64,outcome|Retarget { key,job:job.into(),turn,step:1,total:2,outcome };
     RETAGS.with_borrow_mut(|l|{
-        // 大量无关请求（其他已关闭会话）不会挤掉本会话的请求。
+        // 大量无关请求不会挤掉本会话的请求。
         for n in 0..100 { l.push(Retarget { key:9_000_000+n,..request("X",n,chat::Retag::Handed) }); }
         l.push(request("J1",11,chat::Retag::Handed));
         l.push(request("J2",12,chat::Retag::NotHanded));
@@ -4220,7 +4355,7 @@ fn retags_are_bound_to_their_turn_and_never_silently_dropped() {
     });
 }
 
-/// 规则 18–20、22：发起会话空闲、只等分析复核接力里的成员（非直接协作）时，关闭动效也按整秒刷新静默提示，
+/// 发起会话空闲、只等分析复核接力里的成员时，关闭动效也按整秒刷新静默提示，
 /// 满 15 秒即可见；切到其他应用时不刷新；协作条收起、正文工作行看不见时底栏优先写明静默成员。
 #[test]
 fn an_idle_owner_refreshes_the_quiet_member_every_second_even_without_motion() {
@@ -4262,7 +4397,7 @@ fn an_idle_owner_refreshes_the_quiet_member_every_second_even_without_motion() {
     tick(right.hwnd);
     assert_eq!(pulses(),base+2);
     FRONT.set(Some(true));
-    // 底栏接管时用的就是这条带静默成员与秒数的工作提示（toolbar 里优先于普通协作状态）。
+    // 底栏接管时用的就是这条带静默成员与秒数的工作提示。
     let line=right.inspect(|a|a.work_now(Instant::now())).unwrap();
     assert!(matches!(&line,crate::window::working::Work::Relay(_,Some(_))) && line.text().contains("秒没有新进度"),"{}",line.text());
     crate::window::motion::enable(true);
@@ -4273,7 +4408,7 @@ fn an_idle_owner_refreshes_the_quiet_member_every_second_even_without_motion() {
     done(right,&events,"已汇总");
 }
 
-/// 规则 19–20：等用户审批或回答的成员是人在决策，不算 AI 静默：发起栏不计入静默成员，也不逐秒请求重画。
+/// 等用户审批或回答的成员是人在决策，不算 AI 静默：发起栏不计入静默成员，也不逐秒请求重画。
 #[test]
 fn a_member_awaiting_approval_is_not_counted_as_quiet() {
     use crate::window::workspace::FRONT;
@@ -4308,7 +4443,7 @@ fn a_member_awaiting_approval_is_not_counted_as_quiet() {
     FRONT.set(None);
 }
 
-/// 规则 19–20：旧后台不报最近事件时刻。积压的旧增量跨好几批消费时，重放保护要等全部取完才结束：
+/// 旧后台不报最近事件时刻。积压的旧增量跨好几批消费时，重放保护要等全部取完才结束：
 /// 某一批只是用完处理预算时不结束，余下的旧事件不能把静默清零；取完后新事件照常算进度。
 #[test]
 fn a_legacy_host_keeps_replay_protection_until_the_whole_backlog_is_consumed() {
@@ -4318,7 +4453,7 @@ fn a_legacy_host_keeps_replay_protection_until_the_whole_backlog_is_consumed() {
         let c=&mut a.chat;
         let t0=Instant::now();
         c.begin_replay(t0);
-        // 第一批用完预算：不结束重放保护（不调用 legacy_drained）。
+        // 第一批用完预算：不结束重放保护。
         c.heard(true,t0+Duration::from_secs(5));
         // 新后台不会走这里：没有被识别为旧后台时，取空也不结束保护，等 Quiet 校正。
         c.legacy_drained(false);
@@ -4334,7 +4469,7 @@ fn a_legacy_host_keeps_replay_protection_until_the_whole_backlog_is_consumed() {
     });
 }
 
-/// 规则 19–20：接回后台任务时，Host 重放的旧事件不算新进度；重放结束收到真实最近事件时刻后才校正，之后的新事件照常计入。
+/// 接回后台任务时，Host 重放的旧事件不算新进度；重放结束收到真实最近事件时刻后才校正，之后的新事件照常计入。
 #[test]
 fn replayed_events_are_not_new_progress_until_the_host_reports_the_last_real_event() {
     use std::time::Instant;
@@ -4359,7 +4494,7 @@ fn replayed_events_are_not_new_progress_until_the_host_reports_the_last_real_eve
     });
 }
 
-/// 规则 19–20：已连接窗口断线重连、后台从头重放时同样开启重放保护；新后台报绝对时刻，跨批排队的耗时不被抹掉。
+/// 已连接窗口断线重连、后台从头重放时同样开启重放保护；新后台报绝对时刻，跨批排队的耗时不被抹掉。
 #[test]
 fn every_reconnect_replays_safely_and_absolute_quiet_keeps_queued_time() {
     use std::time::{Instant,SystemTime,UNIX_EPOCH};
@@ -4388,7 +4523,7 @@ fn every_reconnect_replays_safely_and_absolute_quiet_keeps_queued_time() {
     assert!(matches!(<crate::wire::Data as crate::wire::Wire>::decode(&frame),Some(crate::wire::Data::Replay)));
 }
 
-// 阶段 1 第三轮：协作菜单「分工分析」等入口与主输入框走同一首轮确认；读不到准确默认值时不发送、打开模型面板。
+// 协作菜单「分工分析」等入口与主输入框走同一首轮确认；读不到准确默认值时不发送、打开模型面板。
 #[test]
 fn collaboration_first_send_goes_through_the_same_model_confirmation() {
     let (_window,left,right)=setup();
@@ -4409,7 +4544,7 @@ fn collaboration_first_send_goes_through_the_same_model_confirmation() {
     assert!(first().is_some_and(|sent|sent.contains("只核对代号")));
 }
 
-// 阶段 1 第三轮/第四轮：只有协作自动新建的专用成员首发时读不到准确默认值才不阻塞，沿用服务端默认并在卡片上注明。
+// 只有协作自动新建的专用成员首发时读不到准确默认值才不阻塞，沿用服务端默认并在卡片上注明。
 #[test]
 fn background_members_without_exact_defaults_run_and_are_marked_server_default() {
     let (_window,left,right)=setup();
@@ -4432,7 +4567,7 @@ fn background_members_without_exact_defaults_run_and_are_marked_server_default()
     assert_eq!(j.default_note(0),"");
 }
 
-// 阶段 1 第四轮 #2：「发给对方并回传」「多方讨论」由发起会话先发第一条，同样核对发起会话的首发配置；
+// 「发给对方并回传」「多方讨论」由发起会话先发第一条，同样核对发起会话的首发配置；
 // 用户指派的已有成员即使不在前台也核对；确认不了一律不发、输入原样保留，已有成员不算「服务端默认」。
 #[test]
 fn direct_collaboration_checks_the_starting_chat_and_assigned_chats_in_background_tabs() {
@@ -4448,7 +4583,7 @@ fn direct_collaboration_checks_the_starting_chat_and_assigned_chats_in_backgroun
         assert!(a.chat.relay.job.is_none() && a.draft.text()=="只核对代号");
         a.chat.meter.close();
     });
-    // 多方讨论（新建两位参与者）：同样先核对发起会话。
+    // 多方讨论：同样先核对发起会话。
     for invite in [menu::Invite::Parallel,menu::Invite::Chain] {
         assert!(menu::launch(start(right,left),Worker::Invite(invite),false,None,true).is_err());
         right.inspect(|a|{ assert!(a.chat.relay.job.is_none()); a.chat.meter.close(); });
@@ -4484,7 +4619,7 @@ fn direct_collaboration_checks_the_starting_chat_and_assigned_chats_in_backgroun
     assert_eq!(job.borrow().default_note(1),"","用户指派的已有成员不算服务端默认");
 }
 
-// 阶段 1 第四轮 #2：单文件协作换成新的只读发起页，由它发第一条：带上原页底栏显示的模型与档位，并按新页重新核对。
+// 单文件协作换成新的只读发起页，由它发第一条：带上原页底栏显示的模型与档位，并按新页重新核对。
 #[test]
 fn single_file_collaboration_starts_from_a_read_only_page_with_the_shown_settings() {
     let (_window,_,_)=setup();
@@ -4511,7 +4646,7 @@ fn single_file_collaboration_starts_from_a_read_only_page_with_the_shown_setting
     drop(job);
 }
 
-// 阶段 1 第四轮 #2：原页这一轮的配置确认不了（不是首轮、也没有读到设置）时，新的只读发起页同样确认不了，不发起。
+// 原页这一轮的配置确认不了时，新的只读发起页同样确认不了，不发起。
 #[test]
 fn single_file_collaboration_refuses_when_the_new_starter_cannot_confirm_settings() {
     let (_window,_,_)=setup();
@@ -4534,7 +4669,7 @@ fn single_file_collaboration_refuses_when_the_new_starter_cannot_confirm_setting
     left.inspect(|a|assert_eq!(a.chat.access,Permission::Full,"没有换出空配置的发起页"));
 }
 
-// 阶段 1 第三轮/第四轮：从已归档会话发起协作，正常读取输入框；确认受理后才回到活跃列表，被拒收时仍在已归档里。
+// 从已归档会话发起协作，正常读取输入框；确认受理后才回到活跃列表，被拒收时仍在已归档里。
 #[test]
 fn starting_collaboration_from_an_archived_chat_restores_it_to_the_active_list() {
     let (_window,left,right)=setup();
@@ -4552,7 +4687,7 @@ fn starting_collaboration_from_an_archived_chat_restores_it_to_the_active_list()
     });
 }
 
-// 阶段 1 第四轮相邻交互：已归档会话发消息被拒收（受理前失败）时仍在已归档里。
+// 已归档会话发消息被拒收时仍在已归档里。
 #[test]
 fn an_archived_chat_whose_message_is_refused_stays_archived() {
     let (_window,_left,right)=setup();
@@ -4585,7 +4720,7 @@ fn ask(source:Pane,target:Pane,text:&str)->Start {
     })
 }
 
-// 阶段 1 第五轮 #2：用户选中已有只读成员、任务里写了「复核」等词，需要换成没有上下文的新页时，新页沿用所选成员的只读权限
+// 用户选中已有只读成员、任务里写了「复核」等词，需要换成没有上下文的新页时，新页沿用所选成员的只读权限
 // 和它底栏显示的模型与档位，绝不换成完整权限、也不改走服务端默认。多方讨论选中的两位同样如此。
 #[test]
 fn review_tasks_keep_the_chosen_members_permission_and_settings_when_a_fresh_page_takes_over() {
@@ -4644,7 +4779,7 @@ fn group_review_keeps_both_chosen_members_permissions() {
     });
 }
 
-// 阶段 1 第五轮 #2：追问遇到独立任务需要换页时，同样沿用原答复者的权限与模型档位。
+// 追问遇到独立任务需要换页时，同样沿用原答复者的权限与模型档位。
 #[test]
 fn independent_followups_keep_the_answerers_permission() {
     let (_window,left,right)=setup();
@@ -4681,12 +4816,12 @@ fn independent_followups_keep_the_answerers_permission() {
                 assert_eq!(c.meter.chosen_for_test().map(|s|s.model.as_str()),Some("gpt-answer"),"带上原答复者的模型与档位");
             });
         }
-        // 新页发不出去时如实失败，不留下任何（尤其是完整权限的）新页。
+        // 新页发不出去时如实失败，不留下任何新页。
         Err(_)=>left.inspect(|a|assert_eq!(a.sessions.others.len(),before)),
     }
 }
 
-// 阶段 1 第五轮：追问交给原答复者时发起会话自己不发消息，等原答复者确认受理才移出归档；对方拒收时仍在已归档里。
+// 追问交给原答复者时发起会话自己不发消息，等原答复者确认受理才移出归档；对方拒收时仍在已归档里。
 #[test]
 fn archived_followup_source_waits_for_the_answerer_to_accept() {
     for refuse in [true,false] {
@@ -4720,7 +4855,7 @@ fn archived_followup_source_waits_for_the_answerer_to_accept() {
     }
 }
 
-// 阶段 1 第五轮：单文件协作换出新的只读发起页时，原页（已归档）等新发起页的第一步确认受理才回到活跃列表。
+// 单文件协作换出新的只读发起页时，原页等新发起页的第一步确认受理才回到活跃列表。
 #[test]
 fn single_file_collaboration_unarchives_the_original_page_only_after_the_new_starter_is_accepted() {
     for refuse in [true,false] {
@@ -4746,7 +4881,7 @@ fn single_file_collaboration_unarchives_the_original_page_only_after_the_new_sta
         let (starter,events,first)=Client::local_queue();
         let job=match menu::reserve(start(right,left),Worker::New("Codex"),true,Some(path.clone()),false) { Ok(j)=>j, Err(e)=>panic!("{e}") };
         right.inspect(|a|a.chat.client=Some(starter));
-        // 第一步由新的只读发起页发出（正式流程在用户确认写入范围后经 dispatch 发出，这里直接走同一个发送步骤）。
+        // 第一步由新的只读发起页发出。
         let addr=job.borrow().current();
         let turn=send_step(&job,addr).unwrap().unwrap();
         job.borrow_mut().sent(turn);

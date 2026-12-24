@@ -11,7 +11,7 @@ use std::{fs,io};
 pub(super) enum Row { Project(usize), Group(usize) }
 
 #[derive(Clone,Copy,Default,Debug,PartialEq,Eq)]
-pub(super) enum Reminders { #[default] All, Important, Mute }
+pub(in crate::window::workspace) enum Reminders { #[default] All, Important, Mute }
 
 #[derive(Default)]
 pub(super) struct Shelf {
@@ -31,7 +31,7 @@ pub(super) struct Shelf {
     pub layouts:[splitter::Layout;3],
     pub dock:screens::Dock,
     pub reminders:Reminders,
-    /// 阶段 1 规则 6：自动归档期限（天）。0 为关闭（默认，仅手动）。
+    /// 自动归档期限（天）。0 为关闭。
     pub archive_days:u8,
     pub silent:bool,
     pub still:bool,
@@ -110,7 +110,7 @@ impl Shelf {
     fn read(&mut self,text:&str) {
         let mut group=None;
         for (tag,value) in text.lines().filter_map(|s|s.split_once('|')) {
-            // reading_font：规则 5 的「纯等宽 / 阅读双字体」开关，写入时随保留项保存，读回也必须认。
+            // reading_font 是「纯等宽 / 阅读双字体」开关，写入时随保留项保存，读回也必须认。
             if matches!(tag,"theme"|"density"|"clock_tz2"|"font_size"|"reading_font"|"heat_single"|"heat_dual"|"monitor_all"|"team_flow"|"team_skills"|"columns"|"main_side"|"review") { self.reserved.insert(tag.into(),value.into()); }
             else if tag=="worktree-root" {
                 if Path::new(value).is_absolute() && !value.contains('|') { self.worktree_root=Some(value.into()); }
@@ -409,7 +409,7 @@ mod tests {
         }
     }
 
-    // 规则 5：切到「纯等宽」后重启仍是纯等宽：保存的设置文件读回保留 reading_font。
+    // 切到「纯等宽」后重启仍是纯等宽：保存的设置文件读回保留 reading_font。
     #[test]
     fn reading_font_choice_survives_a_restart() {
         let tmp=crate::config::TempDir(crate::config::temp_path());

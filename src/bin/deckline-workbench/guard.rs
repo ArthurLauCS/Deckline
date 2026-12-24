@@ -40,7 +40,7 @@ fn wrapper(dir:&Path,base:&Path)->bool {
         .eq(base.components().map(|c|c.as_os_str().to_ascii_lowercase())))
 }
 
-// 规则 27：完整权限的 Codex 进程不装守卫入口。去掉外层工作台留下的入口和转发变量，命令直接找到真实工具。
+// 完整权限的 Codex 进程不装守卫入口。去掉外层工作台留下的入口和转发变量，命令直接找到真实工具。
 // 新客户端只接收本次会话的工作台标识，保留客户端自己的全局策略及 Orca 身份核查。
 pub fn clear_session(cmd:&mut Command) {
     for name in ["DECKLINE_GIT_SESSION","DECKLINE_GIT_AGENT","DECKLINE_GEMINI_DIR","DECKLINE_PIPE","DECKLINE_TOKEN","DECKLINE_EXE"] {
@@ -113,7 +113,7 @@ fn only_high_risk_git_commands_need_confirmation() {
     }
 }
 
-// 规则 27：受守卫进程的入口不认任何线程编号或标记，高危命令一律确认；完整权限进程的命令路径里没有入口。
+// 受守卫进程的入口不认任何线程编号或标记，高危命令一律确认；完整权限进程的命令路径里没有入口。
 #[test]
 fn guarded_launcher_ignores_thread_ids_and_full_processes_have_no_launcher() {
     use std::os::windows::process::CommandExt;

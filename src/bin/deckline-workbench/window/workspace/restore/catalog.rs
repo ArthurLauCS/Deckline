@@ -1,6 +1,6 @@
-//! 阶段 1 规则 5–6：会话列表里已关闭的主会话。关闭标签页只把会话收进这里，侧栏随时可重新打开续聊；
+//! 会话列表里已关闭的主会话。关闭标签页只把会话收进这里，侧栏随时可重新打开续聊；
 //! 归档只改标记；删除只移出这里与工作台自己的标记，绝不删除 Codex / Claude / Gemini 的原始会话文件。
-//! 目录本身只是轻量索引（标题、归属、标记、协作成员），随工作现场保存；每条会话的完整记录单独加密写成
+//! 目录本身只是轻量索引，随工作现场保存；每条会话的完整记录单独加密写成
 //! 一个固定文件，同一会话反复关闭、重开都覆盖写这一个文件，删除时一并移除，重新打开时才读取。
 //! 正文不计入工作现场，但索引本身仍随工作现场保存、计入其 128 MB 上限；侧栏重画只复制索引，不读整条记录。
 use super::*;
@@ -12,14 +12,14 @@ const ROW_BUDGET:usize=2*1024*1024;
 pub(in crate::window) struct Entry {
     /// 本次运行内的列表身份，只用于侧栏定位，不落盘。
     pub key:u64,
-    /// 所属工作区身份（工作树目录，通用对话为虚拟路径）。
+    /// 所属工作区身份。
     pub space:PathBuf,
     pub side:usize,
     pub agent:String,
     pub id:String,
     pub number:u32,
     pub title:String,
-    /// 权限的稳定值（mode_key），显示时再翻译。
+    /// 权限的稳定值，显示时再翻译。
     pub mode:String,
     pub activity:u64,
     pub marks:chat::Marks,
@@ -27,19 +27,19 @@ pub(in crate::window) struct Entry {
     pub unread:bool,
     /// 协作成员：(栏位, 编号, AI, 任务号)，与发起会话的协作记录一致。
     pub peers:Vec<(usize,u32,String,String)>,
-    /// 整条记录的加密文件名（位于会话记录目录）。为空时记录在内存里（旧存档或没有本机目录）。
+    /// 整条记录的加密文件名。为空时记录在内存里。
     file:String,
 }
 
 thread_local! {
     static CATALOG:RefCell<BTreeMap<String,Entry>>=const { RefCell::new(BTreeMap::new()) };
-    /// 没有本机记录目录（测试、目录不可用）或旧存档内嵌的整条记录。按目录身份存放，随工作现场保存。
+    /// 没有本机记录目录或旧存档内嵌的整条记录。按目录身份存放，随工作现场保存。
     static INLINE:RefCell<BTreeMap<String,String>>=const { RefCell::new(BTreeMap::new()) };
     /// 已关闭会话的整条记录目录：%LOCALAPPDATA%\Deckline\Workbench\closed。
     static FOLDER:RefCell<Option<PathBuf>>=const { RefCell::new(None) };
-    /// 阶段 1 规则 5：已删除会话的身份（最近 256 条）。随单独落盘的目录索引保存，重启时较新的索引据此剔除旧现场里的同一会话。
+    /// 已删除会话的身份。随单独落盘的目录索引保存，重启时较新的索引据此剔除旧现场里的同一会话。
     static GONE:RefCell<Vec<String>>=const { RefCell::new(Vec::new()) };
-    /// 阶段 1 规则 5（#4）：本次运行从列表重新打开、尚未再次关闭或删除的会话。随单独落盘的目录索引一并保存：
+    /// 本次运行从列表重新打开、尚未再次关闭或删除的会话。随单独落盘的目录索引一并保存：
     /// 重开 A 后又关掉 B、工作现场还没写盘就退出时，重启按较新的索引恢复，旧现场里没有 A 的页签，A 仍回到列表，不会凭空消失。
     static OPEN:RefCell<BTreeMap<String,Entry>>=const { RefCell::new(BTreeMap::new()) };
     /// 较新索引里记下的重开会话，等旧现场的页签核对完再决定是否放回列表。
@@ -49,7 +49,7 @@ thread_local! {
     static FAIL:std::cell::Cell<bool>=const { std::cell::Cell::new(false) };
 }
 
-/// 目录索引单独落盘的文件名（与整条记录同目录）。
+/// 目录索引单独落盘的文件名。
 const INDEX:&str="index.bin";
 
 // 快照记录已知的索引版本，只有成功落盘的目录变化才推进版本。
@@ -79,8 +79,8 @@ fn write_atomic(target:&Path,bytes:&[u8])->io::Result<()> {
     written
 }
 
-/// 阶段 1 规则 5：关闭、删除时同步写下目录索引，写盘成功后才移除页签或正文。
-/// 没有本机目录（旧方式）时目录随工作现场保存，这里不写。
+/// 关闭、删除时同步写下目录索引，写盘成功后才移除页签或正文。
+/// 没有本机目录时目录随工作现场保存，这里不写。
 fn persist()->io::Result<()> {
     #[cfg(test)]
     if FAIL.get() { return Err(io::Error::other("index write failed")) }
@@ -109,14 +109,14 @@ pub(in crate::window) fn read_index()->Option<Json> {
     Some(index)
 }
 
-/// 装入较新的单独目录索引（含已删除会话的身份）。
+/// 装入较新的单独目录索引。
 pub(in crate::window) fn load_index(index:&Json) {
     GONE.with_borrow_mut(|g|*g=index.get("gone").arr().iter().filter_map(|v|v.str().map(str::to_owned)).collect());
     load(index.get("catalog"));
     STASH.with_borrow_mut(|s|*s=index.get("open").arr().iter().filter_map(parse).collect());
 }
 
-/// #4：较新索引记下的重开会话，旧现场里没有它的页签时放回列表（标记以重开时的列表记录为准）；页签还在的不重复列出。
+/// 较新索引记下的重开会话，旧现场里没有它的页签时放回列表；页签还在的不重复列出。
 pub(in crate::window) fn settle_open(present:&std::collections::BTreeSet<String>) {
     for (t,entry,inline) in STASH.with_borrow_mut(std::mem::take) {
         if present.contains(&t) || GONE.with_borrow(|g|g.contains(&t)) || CATALOG.with_borrow(|m|m.contains_key(&t)) { continue }
@@ -125,7 +125,7 @@ pub(in crate::window) fn settle_open(present:&std::collections::BTreeSet<String>
     }
 }
 
-/// #4：没有服务编号的 Gemini 本地问答的固定本地编号，按问答原文算出。旧现场的页签即使还没记下本地编号，
+/// 没有服务编号的 Gemini 本地问答的固定本地编号，按问答原文算出。旧现场的页签即使还没记下本地编号，
 /// 重启时也能与关闭、删除时写进索引的同一条对上，不会重复出现或把已删除的带回来。
 pub(in crate::window) fn local_id<'a>(turns:impl Iterator<Item=(&'a str,&'a str)>)->String {
     let mut h=[0xcbf29ce484222325u64,0x84222325cbf29ce4u64];
@@ -142,7 +142,7 @@ pub(in crate::window) fn local_id<'a>(turns:impl Iterator<Item=(&'a str,&'a str)
     format!("local-{:016x}{:016x}{n:08x}",h[0],h[1])
 }
 
-/// 保存的 Gemini 存档里的问答原文（本地编号按它算）。
+/// 保存的 Gemini 存档里的问答原文。
 pub(in crate::window) fn local_id_of(gemini:&Json)->String {
     local_id(gemini.get("turns").arr().iter().filter_map(|t|match t.arr() { [q,a,..]=>Some((q.str()?,a.str()?)), _=>None }))
 }
@@ -159,13 +159,13 @@ pub(in crate::window) fn row_tag(space:&Path,v:&Json)->Option<String> {
     Some(tag(space,agent,id))
 }
 
-/// 旧现场里的这条会话已被较新的目录收起（关闭后入列）或删除：重启时不再按旧现场装回页签。
+/// 旧现场里的这条会话已被较新的目录收起或删除：重启时不再按旧现场装回页签。
 pub(in crate::window) fn superseded(space:&Path,v:&Json)->bool {
     let Some(t)=row_tag(space,v) else { return false };
     CATALOG.with_borrow(|m|m.contains_key(&t)) || GONE.with_borrow(|g|g.contains(&t))
 }
 
-/// #4：较新索引里已删除的会话，旧现场带进来的工作台标记（关闭时的名称、归档、轮次标记）一并剔除，历史入口不再显示删除前的旧名。
+/// 较新索引里已删除的会话，旧现场带进来的工作台标记一并剔除，历史入口不再显示删除前的旧名。
 pub(in crate::window) fn purge_gone() {
     for t in GONE.with_borrow(Clone::clone) {
         CLOSED.with_borrow_mut(|m|m.remove(&t));
@@ -177,7 +177,7 @@ pub(in crate::window) fn purge_gone() {
 #[cfg(test)]
 pub(in crate::window) fn fail_index_for_test(fail:bool) { FAIL.set(fail); }
 
-/// 列表里这条会话的最新标记（关闭后在列表里改过的名称、置顶、归档）。不在列表里时为 None。
+/// 列表里这条会话的最新标记。不在列表里时为 None。
 pub(in crate::window) fn marks(space:&Path,agent:&str,id:&str)->Option<chat::Marks> {
     if id.is_empty() { return None }
     CATALOG.with_borrow(|m|m.get(&tag(space,agent,id)).map(|e|e.marks.clone()))
@@ -188,7 +188,7 @@ pub(in crate::window) fn now()->u64 {
 }
 
 /// 三家会话在本机的编号：Gemini 取会话编号，Claude 取项目会话编号，Codex 取线程编号。
-/// 没有服务编号的 Gemini 本地问答用工作台给的本地编号（local-…），关闭、撤销、重开与删除都认同一个编号。
+/// 没有服务编号的 Gemini 本地问答用工作台给的本地编号，关闭、撤销、重开与删除都认同一个编号。
 pub(in crate::window) fn session_id(c:&chat::Chat)->String {
     if let Some(g)=&c.gemini { return if g.id().is_empty() { c.local_id.clone() } else { g.id().into() } }
     c.project().map_or_else(||c.id.clone(),|p|p.id.clone())
@@ -205,7 +205,7 @@ pub(in crate::window) fn reset() {
     STASH.with_borrow_mut(Vec::clear);
 }
 
-/// 启动时指定整条记录的保存目录。没有目录时整条记录留在内存并随工作现场保存（旧方式）。
+/// 启动时指定整条记录的保存目录。没有目录时整条记录留在内存并随工作现场保存。
 pub(in crate::window) fn set_folder(dir:Option<PathBuf>) { FOLDER.set(dir.filter(|d|d.is_absolute())); }
 
 fn new_file()->String {
@@ -215,7 +215,7 @@ fn new_file()->String {
 
 fn valid_file(name:&str)->bool { name.len()==44 && name.ends_with(".bin") && name[..40].bytes().all(|b|b.is_ascii_hexdigit()) }
 
-/// 写下整条记录。有目录时加密写成单独文件（先写临时文件再替换），否则留在内存。
+/// 写下整条记录。有目录时加密写成单独文件，否则留在内存。
 fn store_row(tag:&str,entry:&mut Entry,row:&str)->io::Result<()> {
     let Some(dir)=FOLDER.with_borrow(Clone::clone) else {
         entry.file.clear();
@@ -273,7 +273,7 @@ fn read_row(path:&Path)->io::Result<String> {
 
 /// 关闭标签页：已发生实际对话、关闭后能按工作台记录完整重开的主会话收进目录，返回目录里的会话编号。
 /// 临时会话、协作专用会话、空白页签，以及没有服务编号或原始记录不可读的 Codex/Claude 会话不收（返回 None）。
-/// 记录暂时无法保存（例如附件仍在读取、磁盘写入失败）时返回错误，调用方保留页签，不丢会话。
+/// 记录暂时无法保存时返回错误，调用方保留页签，不丢会话。
 pub(in crate::window) fn remember(a:&App,c:&chat::Chat)->io::Result<Option<String>> {
     if c.temporary || c.relay.background() || !a.conversed(c) || !a.recoverable(c) { return Ok(None) }
     let mut id=session_id(c);
@@ -301,7 +301,7 @@ pub(in crate::window) fn remember(a:&App,c:&chat::Chat)->io::Result<Option<Strin
     let file=entry.file.clone();
     let previous=CATALOG.with_borrow_mut(|m|m.insert(tag.clone(),entry));
     let opened=OPEN.with_borrow_mut(|m|m.remove(&tag));
-    // 阶段 1 规则 5：正文与目录索引都写盘成功才算收进列表。索引写失败时撤回这一条（本次新生成的正文文件一并移除），
+    // 正文与目录索引都写盘成功才算收进列表。索引写失败时撤回这一条，
     // 调用方保留页签并如实说明，重启后不会出现「提示已关闭却找不到」。
     if let Err(e)=persist() {
         CATALOG.with_borrow_mut(|m|match previous { Some(p)=>{ m.insert(tag.clone(),p); } None=>{ m.remove(&tag); } });
@@ -314,7 +314,7 @@ pub(in crate::window) fn remember(a:&App,c:&chat::Chat)->io::Result<Option<Strin
     Ok(Some(id))
 }
 
-/// 会话重新出现在页签里（从历史打开或重新打开）时移出目录，列表不会出现两条。
+/// 会话重新出现在页签里时移出目录，列表不会出现两条。
 /// 整条记录文件名交给页签记着，下次关闭覆盖写同一个文件；异常退出时上一份工作现场仍能找回。
 pub(in crate::window) fn forget_open(space:&Path,c:&mut chat::Chat) {
     let id=session_id(c);
@@ -326,7 +326,7 @@ pub(in crate::window) fn forget_open(space:&Path,c:&mut chat::Chat) {
     changed();
 }
 
-/// #4/#8：会话从列表回到页签。记进「已重开」，下次写索引时一并保存；关闭时记下的旧标记换成列表最新的名称与归档状态，
+/// 会话从列表回到页签。记进「已重开」，下次写索引时一并保存；关闭时记下的旧标记换成列表最新的名称与归档状态，
 /// 历史入口显示的名称与列表改名一致。
 fn opened(t:String,entry:Entry) {
     CLOSED.with_borrow_mut(|m|{
@@ -339,7 +339,7 @@ fn opened(t:String,entry:Entry) {
 /// 侧栏列表逐条查看索引，只读显示所需的字段，不复制也不读取整条记录。
 pub(in crate::window) fn each(mut f:impl FnMut(&Entry)) { CATALOG.with_borrow(|m|m.values().for_each(&mut f)); }
 
-/// 索引副本（不含整条记录）。
+/// 索引副本。
 #[cfg(test)]
 pub(in crate::window) fn entries()->Vec<Entry> { CATALOG.with_borrow(|m|m.values().cloned().collect()) }
 
@@ -347,7 +347,7 @@ pub(in crate::window) fn find(key:u64)->Option<Entry> {
     CATALOG.with_borrow(|m|m.values().find(|e|e.key==key).cloned())
 }
 
-/// 从目录取出一条（重新打开前）。打开失败时用 put_back 原样放回。
+/// 从目录取出一条。打开失败时用 put_back 原样放回。
 pub(in crate::window) fn take(key:u64)->Option<Entry> {
     let (t,entry)=CATALOG.with_borrow_mut(|m|{
         let tag=m.iter().find(|(_,e)|e.key==key).map(|(t,_)|t.clone())?;
@@ -383,10 +383,10 @@ pub(in crate::window) fn update(key:u64,f:impl FnOnce(&mut chat::Marks))->bool {
     done
 }
 
-/// 删除会话：只移出工作台目录、整条记录文件与工作台自己的标记（名称、置顶、归档、轮次标记），不碰三家原始会话文件。
+/// 删除会话：只移出工作台目录、整条记录文件与工作台自己的标记，不碰三家原始会话文件。
 /// 归属登记保留：通用对话里的会话删除后仍属于通用对话，原始记录不会因此出现在主工作树的历史里。
-/// extra 是页签记着、目录里已不在的固定正文文件（重开后再删）。正文文件移除失败时目录原样保留并返回错误，不报告已删除。
-/// 阶段 1 规则 5：先把「已删除」写进单独落盘的目录索引，成功后才移除正文文件；索引写失败时目录与正文原样保留并返回错误，
+/// extra 是页签记着、目录里已不在的固定正文文件。正文文件移除失败时目录原样保留并返回错误，不报告已删除。
+/// 先把「已删除」写进单独落盘的目录索引，成功后才移除正文文件；索引写失败时目录与正文原样保留并返回错误，
 /// 重启后不会冒出点开读不到正文的死条目。正文文件移除失败时把这条放回目录并重写索引，同样不报告已删除。
 pub(in crate::window) fn delete(space:&Path,agent:&str,id:&str,extra:&str)->io::Result<()> {
     let t=tag(space,agent,id);
@@ -420,7 +420,7 @@ pub(in crate::window) fn unarchive(key:u64)->bool {
     done
 }
 
-/// 旧存档内嵌的整条记录里是否还有没发出的内容（输入框、附件、各发送方式与暂存草稿、未送达消息、顺便问草稿）。
+/// 旧存档内嵌的整条记录里是否还有没发出的内容。
 /// 旧版目录记下的「有草稿」只看输入框与附件，升级时按整条记录重新核对，避免被自动归档误收。
 fn row_unsent(row:&str)->bool {
     let Some(v)=Json::parse(row) else { return false };
@@ -429,15 +429,15 @@ fn row_unsent(row:&str)->bool {
         || !value(&v,"btw").trim().is_empty() || v.get("unsent").get("text").str().is_some()
 }
 
-/// 自动归档期限：关闭（仅手动，默认）/ 1 / 3 / 7 / 15 / 30 天。
+/// 自动归档期限：关闭/ 1 / 3 / 7 / 15 / 30 天。
 pub(in crate::window) const PERIODS:[u8;6]=[0,1,3,7,15,30];
 
-/// 规则 6：按最近活动时刻判断是否超期。0 表示关闭；活动时刻未知（0）时不归档。
+/// 按最近活动时刻判断是否超期。0 表示关闭；活动时刻未知（0）时不归档。
 pub(in crate::window) fn expired(activity:u64,days:u8,now:u64)->bool {
     days>0 && activity>0 && now.saturating_sub(activity)>=u64::from(days)*86_400
 }
 
-/// 规则 6：目录里超期的已关闭主会话自动归档。置顶和带任何未发草稿的不收；已关闭的会话不会处于运行或待审批状态。
+/// 目录里超期的已关闭主会话自动归档。置顶和带任何未发草稿的不收；已关闭的会话不会处于运行或待审批状态。
 pub(in crate::window) fn sweep(days:u8,now:u64)->usize {
     if days==0 { return 0 }
     let n=CATALOG.with_borrow_mut(|m|{
@@ -453,7 +453,7 @@ pub(in crate::window) fn sweep(days:u8,now:u64)->usize {
     n
 }
 
-/// 目录索引随工作现场保存。整条记录已写成文件的只记文件名；内存里的（旧存档、没有目录）仍内嵌。
+/// 目录索引随工作现场保存。整条记录已写成文件的只记文件名；内存里的仍内嵌。
 pub(super) fn save()->Vec<String> {
     CATALOG.with_borrow(|m|INLINE.with_borrow(|inline|m.iter().map(|(t,e)|format_entry(t,e,inline)).collect()))
 }
@@ -569,13 +569,13 @@ mod tests {
         delete(&space,"Codex","thread-x","").unwrap();
         assert_eq!(entries().iter().map(|e|e.id.as_str()).collect::<Vec<_>>(),["thread-keep"]);
         assert!(CLOSED.with_borrow(|m|m.is_empty()) && NOTES.with_borrow(|m|m.is_empty()));
-        // #2：归属登记不随删除清掉，原始记录仍归原工作区，不会改归主工作树。
+        // 归属登记不随删除清掉，原始记录仍归原工作区，不会改归主工作树。
         assert_eq!(OWNERS.with_borrow(|m|m.get(&session_tag("Codex","thread-x")).cloned()),Some(key(&space)));
         OWNERS.with_borrow_mut(|m|m.clear());
         reset();
     }
 
-    /// #5：旧版存档只按输入框记「有草稿」；切换发送方式留下的草稿在升级读入时按整条记录补记，自动归档不收。
+    /// 旧版存档只按输入框记「有草稿」；切换发送方式留下的草稿在升级读入时按整条记录补记，自动归档不收。
     #[test]
     fn legacy_rows_with_drafts_in_other_send_modes_are_protected_from_auto_archive() {
         reset();
@@ -609,7 +609,7 @@ mod tests {
         reset();
     }
 
-    /// #13/#14：整条记录写成单独的加密文件，目录索引与工作现场里不含正文；按需读取，删除时一并移除文件。
+    /// 整条记录写成单独的加密文件，目录索引与工作现场里不含正文；按需读取，删除时一并移除文件。
     #[test]
     fn rows_live_in_their_own_files_and_the_index_stays_small() {
         reset();

@@ -11,13 +11,13 @@ fn session<T>(target:Target,f:impl FnOnce(&mut chat::Chat)->T)->Option<T> {
     }).flatten()
 }
 
-/// 阶段 1 规则 5：已关闭、只在会话目录里的主会话。没有窗格，按目录里的列表身份找。
+/// 已关闭、只在会话目录里的主会话。没有窗格，按目录里的列表身份找。
 fn closed(target:Target)->Option<catalog::Entry> {
     if target.pane!=HWND::default() { return None }
     catalog::find(target.session)
 }
 
-/// 阶段 1 规则 2：临时会话与还没发过消息的空白页签不进长期会话列表，也就不能归档（归档后无处找回）。
+/// 临时会话与还没发过消息的空白页签不进长期会话列表，也就不能归档。
 pub(in crate::window) fn archivable(a:&App,c:&chat::Chat)->bool { !c.temporary && a.conversed(c) }
 
 pub(super) fn options(target:Target,point:(f32,f32)) {
@@ -38,7 +38,7 @@ pub(super) fn options(target:Target,point:(f32,f32)) {
     if menu::session_menu(target,point,rows).is_err() { error(crate::language::tr("无法打开会话菜单","Cannot open chat menu")); }
 }
 
-/// 阶段 1 规则 5：删除会话。只从工作台的列表与自有记录里移除，不删除本机三家 CLI 的原始会话文件；
+/// 删除会话。只从工作台的列表与自有记录里移除，不删除本机三家 CLI 的原始会话文件；
 /// 运行中、待审批或协作进行中的会话不删。已打开的页签一并关闭。
 fn delete(target:Target)->std::result::Result<&'static str,&'static str> {
     use crate::language::tr;
@@ -49,7 +49,7 @@ fn delete(target:Target)->std::result::Result<&'static str,&'static str> {
         }
         // 两栏的撤销关闭记录与内存副本一并清掉，快捷键不会再找回。
         crate::window::workspace::forget_recent(&e.space,&e.agent,&e.id);
-        return Ok(tr("已从会话列表删除，CLI 原始记录未改动","Removed from the list. CLI files kept."))
+        return Ok(tr("已从会话列表删除，CLI 记录保留","Removed from the list. CLI files kept."))
     }
     with_app(target.pane,|a|a.delete_session(target.session)).unwrap_or(Err(tr("会话正忙，请重试","Chat busy. Try again.")))
 }
@@ -99,7 +99,7 @@ pub(super) fn apply(target:Target,cmd:Edit) {
         notify();
         return
     }
-    // 阶段 1 规则 2：临时会话与空白页签不进长期列表，不能归档。
+    // 临时会话与空白页签不进长期列表，不能归档。
     if matches!(cmd,Edit::Archive(true)) && with_app(target.pane,|a|(0..=a.sessions.others.len()).map(|i|a.slot(i)).find(|c|c.key==target.session).is_some_and(|c|!archivable(a,c)))==Some(true) {
         note(crate::language::tr("临时会话和未发过消息的页签不进会话列表，不能归档","Temporary and blank tabs aren't listed and can't be archived"),Tone::Warn);
         return
@@ -163,8 +163,8 @@ pub(super) fn key_down(msg:&MSG,ctrl:bool)->bool {
         27 if editing=>finish(false),
         27=>unsafe { let _=SetWindowTextW(msg.hwnd,w!("")); },
         13=>{
-            // 阶段 1 规则 4：回车与点击第一条一致——已关闭的会话直接重新打开，有待处理的直达处理。
-            // 搜索文字刚变、列表还没重画（缓存已清空）时按当前筛选现算第一条，不让回车落空。
+            // 回车与点击第一条一致——已关闭的会话直接重新打开，有待处理的直达处理。
+            // 搜索文字刚变、列表还没重画时按当前筛选现算第一条，不让回车落空。
             if let Some(row)=access(|b|b.feed.shown.first().cloned().or_else(||match b.tab() {
                 Tab::Chats=>b.chats().into_iter().next(),
                 Tab::Inbox=>b.items(true).into_iter().next(),
@@ -189,7 +189,7 @@ fn button_width(labels:[&str;2])->f32 {
     (span(labels[0],SIZE.get().small).max(span(labels[1],SIZE.get().small))+18.).ceil()
 }
 
-/// 列表顶栏右侧动作按钮（清除筛选、下一条、暂停/继续）的统一宽度，取各语言标签中最宽者。
+/// 列表顶栏右侧动作按钮的统一宽度，取各语言标签中最宽者。
 pub(super) fn action_width()->f32 {
     use crate::language::tr;
     [tr("清除筛选","Clear filter"),tr("下一条","Next"),tr("继续更新","Resume"),tr("暂停更新","Pause")].into_iter()
@@ -213,7 +213,7 @@ pub(super) const CHAT_INPUT_MIN:f32=120.;
 /// 搜索框左侧放大镜图标占用的宽度。
 pub(super) const SEARCH_LEAD:f32=28.;
 
-/// 筛选按钮放得下且输入区仍有 CHAT_INPUT_MIN 时平铺；否则用窄栏布局：短标签的范围按钮（仍是一键切换）加一个「⋯」筛选菜单。
+/// 筛选按钮放得下且输入区仍有 CHAT_INPUT_MIN 时平铺；否则用窄栏布局：短标签的范围按钮加一个「⋯」筛选菜单。
 pub(super) fn pick_filters(room:f32,full:&[(ChatButton,f32)],narrow:&[(ChatButton,f32)])->Vec<(ChatButton,f32)> {
     if room-full.iter().map(|v|v.1+4.).sum::<f32>()>=CHAT_INPUT_MIN { full.to_vec() } else { narrow.to_vec() }
 }
@@ -279,7 +279,7 @@ impl Sidebar {
         self.feed.top=0;
     }
 
-    /// 阶段 1 规则 1：直接切到某个归属范围（窄栏的筛选菜单用）。
+    /// 直接切到某个归属范围。
     pub(super) fn set_scope(&mut self,scope:feed::Scope) {
         self.feed.scope=scope;
         self.queue_search();

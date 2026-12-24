@@ -31,7 +31,7 @@ impl Metrics {
     pub fn diff_row(self)->f32 { (self.project*1.55).ceil()+2. }
 }
 thread_local! { pub static SIZE:std::cell::Cell<Metrics>=const {std::cell::Cell::new(METRICS)}; }
-// 规则 5：正文阅读字体。true 为「阅读双字体」（默认）：自然语言正文与标题用系统比例字体，代码仍用等宽；false 为纯等宽（旧版外观）。
+// 正文阅读字体。true 为「阅读双字体」：自然语言正文与标题用系统比例字体，代码仍用等宽；false 为纯等宽。
 thread_local! { pub static PROSE:std::cell::Cell<bool>=const {std::cell::Cell::new(true)}; }
 
 /// 中文正文约 1.65 倍，代码和纯等宽保留原行距。
@@ -212,6 +212,14 @@ impl Fonts {
     }
 }
 
+impl Fonts {
+    /// 一行字排出来的实际宽度。
+    pub fn width(&self,text:&str,fmt:&IDWriteTextFormat)->f32 {
+        let mut m=DWRITE_TEXT_METRICS::default();
+        unsafe { self.dw.CreateTextLayout(&text.encode_utf16().collect::<Vec<_>>(),fmt,10000.,100.).and_then(|l|l.GetMetrics(&mut m)) }.map_or(0.,|_|m.widthIncludingTrailingWhitespace.ceil())
+    }
+}
+
 /// Windows 11 自带 Segoe Fluent Icons，码位与 MDL2 兼容；旧系统退回 MDL2。
 pub fn icon_face(dw:&IDWriteFactory)->PCWSTR {
     let mut found=windows::core::BOOL(0);
@@ -315,6 +323,13 @@ impl Paint<'_> {
         self.paragraph(rect(x,y,w,(unsafe { fmt.GetFontSize() }*1.55).ceil().max(23.)),text,fmt,rgb);
     }
 
+    /// 右边缘对齐到 `edge` 的一行字，最多占 `room` 宽，返回实际占的宽度。
+    pub fn line_end(&self,edge:f32,y:f32,room:f32,text:&str,fmt:&IDWriteTextFormat,rgb:u32)->f32 {
+        let w=(self.fonts.width(text,fmt)+1.).min(room);
+        self.line(edge-w,y,w,text,fmt,rgb);
+        w
+    }
+
     /// 单行标签：不换行，超宽以省略号收尾。fmt 应是 single 系列格式。
     pub fn line(&self,x:f32,y:f32,w:f32,text:&str,fmt:&IDWriteTextFormat,rgb:u32) {
         self.paragraph(rect(x,y,w.max(0.),(unsafe { fmt.GetFontSize() }*1.55).ceil().max(23.)),text,fmt,rgb);
@@ -371,7 +386,7 @@ fn themes_meet_text_button_diff_and_agent_contrast() {
         check(0xffffff,p.danger,4.5);
         check(p.panel,blend(p.accent,if p.light { p.shade } else { p.text },0.16),if p.light { 4.5 } else { 3. });
         assert_eq!(p.light,theme==Theme::Paper);
-        // 输入框占位提示按实际绘制色计算（原暖纸 #7D7973 / #FFFDF8 仅 4.26∶1）。
+        // 输入框占位提示按实际绘制色计算。
         PAL.set(theme);
         let hint=hint_color();
         check(hint,p.draft,4.5);
@@ -428,7 +443,7 @@ fn control_text_stays_centered_on_one_line_without_moving_body_text() {
     }
 }
 
-// 规则 1、5：三套主题 × 两档字号 × 阅读双字体 / 纯等宽下，正文文字对正文各类底色 ≥ 7:1，次要文字 ≥ 4.5:1；
+// 三套主题 × 两档字号 × 阅读双字体 / 纯等宽下，正文文字对正文各类底色 ≥ 7:1，次要文字 ≥ 4.5:1；
 // 正文与标题实际用比例字体，代码仍用内嵌等宽，标题字号逐级拉开，行距约 1.65 倍。
 #[test]
 fn reading_fonts_keep_contrast_scale_and_line_height_in_every_theme_and_size() {

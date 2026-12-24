@@ -19,7 +19,7 @@ fn actual_glyphs_determine_web_and_file_hits_including_wrapped_table_cells() {
                 let (mut x,mut y)=(0.,0.);
                 let end=range.startPosition+link.label.encode_utf16().count() as u32-1;
                 unsafe { cell.layout.HitTestTextPosition(end,false,&mut x,&mut y,&mut hit).unwrap(); }
-                let x=32.+line.gutter+cell.left+hit.left+0.75*hit.width;
+                let x=28.+line.gutter+cell.left+hit.left+0.75*hit.width;
                 let y=HEADER+top+line.pad+hit.top+hit.height/2.;
                 assert_eq!(r.link_at(x,y),Some(link));
                 assert!(r.link_at(14.,y).is_none());
@@ -309,7 +309,7 @@ fn answer_copy_and_subagent_buttons_report_hover_targets_and_turn_time() {
         r.draw(p,640.,500.).unwrap();
         let answer=(0..r.order.len()).find(|&i|r.row(i).kind==Kind::Answer).unwrap();
         let top=r.visible.iter().find(|v|v.0==answer).unwrap().1+HEADER;
-        let right=20.+r.width;
+        let right=16.+r.width;
         assert_eq!(r.control_at(right-40.,top+10.),Some([right-74.,top+3.,68.,23.]));
         assert!(r.durations.contains_key(&r.order[answer].0));
         assert_eq!(answer_tone("Claude"),Agent::Claude.tone());
@@ -317,7 +317,7 @@ fn answer_copy_and_subagent_buttons_report_hover_targets_and_turn_time() {
     });
 }
 
-// 规则 6：单栏宽窗正文最宽 820 居中，代码块与表格最宽 960 同中心；双栏或窄窗铺满。
+// 单栏宽窗正文最宽 820 居中，代码块与表格最宽 960 同中心；双栏或窄窗铺满。
 // 链接、选区、折叠批次行和协作四操作都按绘制时的同一套坐标命中。
 #[test]
 fn a_wider_cell_below_the_viewport_repaints_a_visible_table_only() {
@@ -387,22 +387,22 @@ fn wide_single_column_centers_text_and_every_hit_follows_the_drawn_column() {
             r.relay_action_row(7,true);
             r
         };
-        for (single,w,expect) in [(true,1400.,Some((READ_MAX,WIDE_MAX))),(false,1400.,None),(true,900.,Some((READ_MAX,852.))),(true,680.,None)] {
+        for (single,w,expect) in [(true,1400.,Some((READ_MAX,WIDE_MAX))),(false,1400.,None),(true,900.,Some((READ_MAX,856.))),(true,680.,None)] {
             let mut r=build();
             r.single=single;
             r.draw(p,w,900.).unwrap();
             let (left,width)=r.column();
-            let avail=w-48.;
+            let avail=w-44.;
             match expect {
                 Some((text,wide))=>{
                     assert_eq!(width,text);
-                    assert!((left-(20.+((avail-text)/2.).floor())).abs()<0.01);
+                    assert!((left-(16.+((avail-text)/2.).floor())).abs()<0.01);
                     let code=(0..r.order.len()).find(|&i|r.row(i).kind==Kind::Code).unwrap();
                     let (sx,sw)=r.span(code);
                     assert_eq!(sw,wide);
                     assert!(((sx+sw/2.)-(left+width/2.)).abs()<=1.,"代码块与正文同中心");
                 }
-                None=>assert_eq!((left,width),(20.,avail)),
+                None=>assert_eq!((left,width),(16.,avail)),
             }
             // 链接：按实际字形位置点中，正文左缘外不命中。
             let text=(0..r.order.len()).find(|&i|r.row(i).kind==Kind::Text).unwrap();
@@ -415,7 +415,7 @@ fn wide_single_column_centers_text_and_every_hit_follows_the_drawn_column() {
             let (lx,ly)=(left+12.+line.gutter+hit.left+hit.width/2.,HEADER+top+line.pad+hit.top+hit.height/2.);
             assert_eq!(r.link_at(lx,ly).map(|l|l.label.clone()),Some(link.label.clone()),"{single} {w}");
             assert!(r.link_at(left-14.,ly).is_none());
-            // 回执行：命中范围就是绘制的正文列，左缘外 20 DIP 不命中、右缘内（状态文字处）命中。
+            // 回执行：命中范围就是绘制的正文列，左缘外 20 DIP 不命中、右缘内命中。
             r.receipts.insert(r.order[text].0,(0,0));
             let ry=HEADER+top+4.;
             assert_eq!(r.receipt_at(left+1.,ry),Some((0,0)),"{single} {w}");
@@ -427,6 +427,10 @@ fn wide_single_column_centers_text_and_every_hit_follows_the_drawn_column() {
             unsafe { line.cells[0].layout.HitTestTextPosition(1,false,&mut x,&mut y,&mut hit).unwrap(); }
             assert!(r.down(left+12.+hit.left+1.,ly));
             assert_eq!(r.select.map(|s|s.0),Some((text,1)));
+            // 协作结束后只剩原文和进度能点，进行中四个都能点。
+            let points=r.relay_action_points();
+            assert_eq!(points.iter().filter(|v|r.relay_action_at(v.2,v.3).is_some()).count(),2);
+            for &row in r.relay_actions.keys() { r.action_states.insert(row,(true,false)); }
             // 协作四操作：中心点都命中对应操作，且都落在正文列内。
             let points=r.relay_action_points();
             assert_eq!(points.len(),4);
@@ -441,13 +445,13 @@ fn wide_single_column_centers_text_and_every_hit_follows_the_drawn_column() {
             let row=r.order[batch].0;
             r.down(left-10.,by);
             assert!(!r.batches[&row].open);
-            r.down(left+TOOL_INSET+40.,by);
+            r.down(left+40.,by);
             assert!(r.batches[&row].open,"{single} {w}");
         }
     });
 }
 
-// 规则 2、4：长路径只显示末两级，复制与搜索仍取完整原文，悬停和打开拿完整路径。
+// 长路径只显示末两级，复制与搜索仍取完整原文，悬停和打开拿完整路径。
 #[test]
 fn short_paths_copy_and_search_the_full_source() {
     viewport(|p|{

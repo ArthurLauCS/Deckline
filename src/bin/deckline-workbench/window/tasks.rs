@@ -155,6 +155,8 @@ pub(super) struct Tasks {
     test_failures:usize,
     uncertain:bool,
     declined: usize,
+    /// 第一项被拒绝的操作。
+    refused:Option<String>,
     queue: VecDeque<Pending>,
     plan: Option<(String,Reader)>,
     progress:Option<(usize,usize,String)>,
@@ -193,6 +195,19 @@ impl Tasks {
     // 工具退出码只计入过程摘要，交付还须由客户端确认结束并给出正文。
     pub(super) fn denied(&self)->bool { self.declined>0 }
     pub fn can_continue(&self) -> bool { self.declined==0 && !self.uncertain }
+    /// 没算完成的具体原因，随正文一起交给派单的人。
+    pub(super) fn shortfall(&self)->String {
+        match &self.refused {
+            Some(op)=>format!("有操作被拒绝：{op}"),
+            None if self.declined>0=>"有操作被拒绝".into(),
+            None=>"有操作没有确认结果".into(),
+        }
+    }
+    pub(super) fn refuse(&mut self,what:&str) {
+        self.record(State::Declined);
+        let line=what.lines().next().unwrap_or("").trim_start_matches("已拒绝 · ");
+        if self.refused.is_none() && !line.is_empty() { self.refused=Some(line.chars().take(160).collect()); }
+    }
     pub fn end_turn(&mut self,stopping:bool,reply:Option<&str>)->bool {
         // 正常结束且已确认最终正文时，未配对的工具仍由 History::finish 标为结果未知。
         if stopping || (!self.final_received && !self.running.is_empty()) || self.pending().is_some() || reply.is_none_or(|s|s.trim().is_empty()) {
@@ -204,7 +219,9 @@ impl Tasks {
     pub fn record_operation(&mut self,op:&history::operation::Operation) {
         if op.state==State::Running { self.running.insert(op.id.clone()); return }
         self.running.remove(&op.id);
-        if op.test_failed && op.state==State::Failed { self.test_failures+=1; } else { self.record(op.state); }
+        if op.test_failed && op.state==State::Failed { self.test_failures+=1; }
+        else if op.state==State::Declined { self.refuse(&op.title); }
+        else { self.record(op.state); }
     }
     pub fn record(&mut self,state:State) {
         match state {

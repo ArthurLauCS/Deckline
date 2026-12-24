@@ -104,7 +104,7 @@ impl Archive {
     }
 }
 
-/// #8：工作台写进存档的固定说明按当前界面语言显示（存档里保留原文，切换语言后仍能对上）。
+/// 工作台写进存档的固定说明按当前界面语言显示。
 pub fn display_note(note:&str)->String {
     if !crate::language::is_en() { return note.into() }
     match note {
@@ -138,7 +138,7 @@ impl Session {
     }
 
     /// 按改写规则改存档里的轮次标记。会话休眠或已关闭、正文没有载入时也能让存档与真实结果一致。
-    /// 07：只有恰好一条命中时才改；同一会话反复参与相同步号、有多条候选时无法确定是哪一轮，不改另一轮。
+    /// 只有恰好一条命中时才改；同一会话反复参与相同步号、有多条候选时无法确定是哪一轮，不改另一轮。
     pub fn retouch(&mut self,change:impl Fn(&str)->Option<String>)->bool {
         let hits=self.archive.notes.iter().filter_map(|(k,n)|change(n).map(|t|(*k,t))).collect::<Vec<_>>();
         let [(key,text)]=hits.as_slice() else { return false };

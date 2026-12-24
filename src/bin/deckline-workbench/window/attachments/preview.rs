@@ -122,7 +122,7 @@ impl Attachments {
             p.paragraph(rect(x+6.,y+top,span-16.,28.),&format!("{} {}",i+1,self.items[i].parts().0),&f.single,if *slot==0 { PAL.link } else { PAL.text });
         }
         match second {
-            // 多附件：第一行是编号与文件名（宽窗为胶囊），第二行是类型、大小与剩余容量。
+            // 多附件：第一行是编号与文件名，第二行是类型、大小与剩余容量。
             Some(second)=>{
                 if slots.is_empty() {
                     p.paragraph(rect(left,y+top,(w-222.-left).max(0.),28.),&format!("{}/{} · {name}",self.current+1,count),&f.single,PAL.text);
@@ -145,7 +145,7 @@ impl Attachments {
         }
     }
 
-    /// 按钮行与第二行（多附件时）相对附件条顶部的位置。
+    /// 按钮行与第二行相对附件条顶部的位置。
     pub(super) fn rows(&self)->(f32,Option<f32>) {
         if self.items.len()>1 { (8.,Some(46.)) } else { ((self.bar_height()-28.)/2.,None) }
     }

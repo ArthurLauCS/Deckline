@@ -66,7 +66,7 @@ pub enum Event {
 }
 
 impl Event {
-    /// 规则 20：会推进本轮的后端事件。额度、用量、模型列表和设置回执只是附带信息，不算进度。
+    /// 会推进本轮的后端事件。额度、用量、模型列表和设置回执只是附带信息，不算进度。
     /// 工作台和 Host 共用这一条口径计算「最近真实事件」。
     pub fn progress(&self)->bool {
         use Event::*;
@@ -683,7 +683,7 @@ impl Access {
             (Self::Full,_)=>tr("可直接改文件、运行命令和 Git","Edit anywhere, run commands and Git"),
         }
     }
-    // 规则 27：审批用 untrusted，没有执行规则放行的命令和每次写入都先问用户；本机放行规则由 rules::review_notice 提示，不拒发。
+    // 审批用 untrusted，没有执行规则放行的命令和每次写入都先问用户；本机放行规则由 rules::review_notice 提示，不拒发。
     fn policy(self)->&'static str { if self==Self::Review { "untrusted" } else { "never" } }
     fn sandbox(self)->&'static str { if self==Self::Full { "danger-full-access" } else { "read-only" } }
 
@@ -1125,7 +1125,7 @@ mod tests {
         client.shutdown();
     }
 
-    // 规则 27：审批模式用 untrusted 逐条询问。除权限和隐藏的技能外不附加任何配置。
+    // 审批模式用 untrusted 逐条询问。除权限和隐藏的技能外不附加任何配置。
     #[test]
     fn open_requests_only_carry_access_and_hidden_skills() {
         let mut s=Session::default();

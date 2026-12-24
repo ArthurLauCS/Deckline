@@ -368,7 +368,7 @@ fn reset_time_is_local_and_missing_period_is_not_labeled_five_hours() {
 
 #[test]
 fn new_chats_show_the_model_and_effort_the_first_turn_will_use() {
-    // 阶段 1 规则 8：三家新建会话在首条消息前就显示真实模型与具体推理档位，显示与首轮实发一致；
+    // 三家新建会话在首条消息前就显示真实模型与具体推理档位，显示与首轮实发一致；
     // 读不到准确默认值时明确写出待选，不显示「默认」「账号默认模型」等泛称。
     use crate::language::tr;
     for en in [false,true] {
@@ -376,7 +376,7 @@ fn new_chats_show_the_model_and_effort_the_first_turn_will_use() {
         let hwnd=create().unwrap();
         let mut app=App::new(hwnd).unwrap();
         app.switch(true);
-        // Codex：本机配置还没读到（清掉测试夹具里的本机默认值）。
+        // Codex：本机配置还没读到。
         app.full_thread();
         app.chat.meter.defaults=Settings::default();
         assert!(app.first_turn());
@@ -427,14 +427,14 @@ fn new_chats_show_the_model_and_effort_the_first_turn_will_use() {
         app.chat.meter.models.clear();
         assert_eq!(app.model_caption(),format!("{model} · {} ▾",tr("请选推理档位","pick effort")));
         assert!(app.first_settings().is_err());
-        // 新口径：有具体档位列表的模型，读到默认档时显示并带上具体档位；没有默认档时要选定具体档位，不拿空的「默认」发送。
+        // 有具体档位列表的模型，读到默认档时显示并带上具体档位；没有默认档时要选定具体档位，不拿空的「默认」发送。
         app.chat.meter.models=vec![Model { text_only:true,name:"Gemini".into(),id:model.clone(),efforts:vec![String::new(),"low".into(),"high".into()],default:"high".into() }];
         assert_eq!(app.model_caption(),format!("{model} · {} ▾",tr("高","High")));
         assert_eq!(app.first_settings().unwrap(),Settings { model:model.clone(),effort:"high".into() });
         app.chat.meter.models[0].default.clear();
         assert!(app.first_settings().is_err_and(|e|e.contains(tr("具体推理档位","effort levels"))));
         assert_eq!(app.model_caption(),format!("{model} · {} ▾",tr("请选推理档位","pick effort")));
-        // 新口径：本身没有档位列表的模型直接按「标准/默认」放行，底栏与面板统一写「标准/默认」。
+        // 本身没有档位列表的模型直接按「标准/默认」放行，底栏与面板统一写「标准/默认」。
         app.chat.meter.models[0].efforts=vec![String::new()];
         assert_eq!(app.first_settings().unwrap(),Settings { model:model.clone(),effort:String::new() });
         assert_eq!(app.model_caption(),format!("{model} · {} ▾",tr("标准/默认","Standard/default")));
@@ -449,8 +449,8 @@ fn new_chats_show_the_model_and_effort_the_first_turn_will_use() {
 
 #[test]
 fn first_turn_panel_hides_the_empty_level_for_models_with_levels() {
-    // 阶段 1 规则 8：首轮面板里有具体档位的 Gemini 模型不给空的「默认」档，滑条只有具体档位；
-    // 没有档位列表的模型仍是唯一的「标准/默认」。之后各轮照旧可选空档（沿用本机会话设置）。
+    // 首轮面板里有具体档位的 Gemini 模型不给空的「默认」档，滑条只有具体档位；
+    // 没有档位列表的模型仍是唯一的「标准/默认」。之后各轮照旧可选空档。
     let mut m=Meter::default();
     let levels=Model { text_only:true,name:"G".into(),id:"g".into(),efforts:vec![String::new(),"low".into(),"high".into()],default:String::new() };
     let plain=Model { text_only:true,name:"P".into(),id:"p".into(),efforts:vec![String::new()],default:String::new() };
@@ -482,7 +482,7 @@ fn first_turn_panel_hides_the_empty_level_for_models_with_levels() {
 
 #[test]
 fn first_send_waits_for_a_confirmed_model_and_carries_exactly_what_is_shown() {
-    // 阶段 1 规则 8：首发确认没有任何跳过开关。读不到准确默认值时不静默发送，打开模型面板请用户选定，草稿原样保留；
+    // 首发确认没有任何跳过开关。读不到准确默认值时不静默发送，打开模型面板请用户选定，草稿原样保留；
     // 确认后首轮显式带上显示的同一份，并与手选一样进入核对。
     let hwnd=create().unwrap();
     let mut app=App::new(hwnd).unwrap();
@@ -505,7 +505,7 @@ fn first_send_waits_for_a_confirmed_model_and_carries_exactly_what_is_shown() {
     app.submit(hwnd);
     assert!(app.chat.busy);
     assert_eq!(sent(),Some(Some(chosen)));
-    // 第二个新会话：本机配置读到了具体值，不用再选，首发显式带上显示的值（不是空的「沿用服务默认」），且进入核对。
+    // 第二个新会话：本机配置读到了具体值，不用再选，首发显式带上显示的值，且进入核对。
     app.chat.busy=false;
     assert!(app.create_slot());
     let (client,sent)=Client::local_settings();
@@ -602,7 +602,7 @@ fn pending_defaults_keep_draft_and_consume_ready_catalog_before_the_next_click()
 
 #[test]
 fn gemini_usage_page_and_model_switch_follow_the_first_turn_rules() {
-    // 阶段 1 第四轮 #7：用量页与底栏、面板同一口径。有具体档位的模型首轮还没选时写「请选档位」，不把空档显示成「标准/默认」；
+    // 用量页与底栏、面板同一口径。有具体档位的模型首轮还没选时写「请选档位」，不把空档显示成「标准/默认」；
     // 本身没有档位列表的模型才是「标准/默认」。
     let levels=|id:&str|Model { text_only:true,name:id.to_uppercase(),id:id.into(),efforts:vec![String::new(),"low".into(),"high".into()],default:String::new() };
     let plain=Model { text_only:true,name:"P".into(),id:"p".into(),efforts:vec![String::new()],default:String::new() };
@@ -639,7 +639,7 @@ fn gemini_usage_page_and_model_switch_follow_the_first_turn_rules() {
 
 #[test]
 fn claude_model_panel_starts_on_the_model_shown_in_the_bottom_bar() {
-    // 阶段 1 第四轮 #7：Claude 新建页还没有服务回报时，打开模型面板按会话里将要实发的设置定位当前项，与底栏同步。
+    // Claude 新建页还没有服务回报时，打开模型面板按会话里将要实发的设置定位当前项，与底栏同步。
     let hwnd=create().unwrap();
     let mut app=App::new(hwnd).unwrap();
     app.switch(true);
@@ -656,7 +656,7 @@ fn claude_model_panel_starts_on_the_model_shown_in_the_bottom_bar() {
 
 #[test]
 fn claude_panel_lists_the_exact_local_model_and_usage_pages_match_the_bottom_bar() {
-    // 阶段 1 第五轮 #7：本机 Claude 设置写的是完整型号时，面板补上这一行并选中；Claude、Codex 用量页与底栏同一口径。
+    // 本机 Claude 设置写的是完整型号时，面板补上这一行并选中；Claude、Codex 用量页与底栏同一口径。
     let hwnd=create().unwrap();
     let mut app=App::new(hwnd).unwrap();
     app.switch(true);
