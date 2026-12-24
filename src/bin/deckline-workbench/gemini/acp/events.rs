@@ -111,7 +111,7 @@ fn patch(tree:&str,target:&str,content:&Json)->Option<String> {
 
 impl Turn {
     pub(super) fn permission(&mut self,pipe:&mut Pipe,tag:String,p:&Json,ours:bool)->Checked<()> {
-        if ours && pipe.gate.as_ref().is_none_or(|g|g.permits(p.get("toolCall"),&self.link.tree)) &&
+        if ours && pipe.gate.as_ref().is_none_or(|g|g.permits(p.get("toolCall"),&self.link.tree,&self.link.id)) &&
             !self.state.pending.iter().any(|q|q.tag==tag) && let Some((q,h))=approval(&tag,p) {
             self.emit(Event::Request(q.request.clone(),h))?;
             self.state.pending.push(q);

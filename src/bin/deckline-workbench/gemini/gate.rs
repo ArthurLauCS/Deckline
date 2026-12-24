@@ -38,7 +38,8 @@ const UNAVAILABLE:&str="无法装载本轮 Gemini 权限规则，未发送。请
 pub(super) const MISSING:&str="Gemini 未确认加载本轮权限规则，已中断连接。请核对项目，未自动重发";
 const DENY:&str=r#"{"decision":"deny","reason":"Deckline：未执行。工具、参数或会话身份不符合当前权限，请核对后再操作。"}"#;
 const READ_ONLY:&str=r#"{"decision":"deny","reason":"Deckline：未执行。当前会话只读，不能运行命令或修改文件。"}"#;
-const OUTSIDE:&str=r#"{"decision":"deny","reason":"Deckline：未执行。当前工具只能读取项目内文件和派单时列出的文件，请核对路径和链接目标。"}"#;
+const OUTSIDE:&str=r#"{"decision":"deny","reason":"Deckline：未执行。这个路径在项目外。能读的是项目内文件、三家的技能和规则文档，以及派单时列出的文件。"}"#;
+const LIMITED:&str=r#"{"decision":"deny","reason":"Deckline：未执行。当前会话只读，只能读文件、搜索和列目录。需要这个工具时，请用户把权限改成「改动前询问」或「完整权限」。"}"#;
 const ASK:&str=r#"{"decision":"force_ask","reason":"Confirm this single change or command in Deckline."}"#;
 const PASS:&str=r#"{"decision":"allow"}"#;
 const TEAM:&str="mcp_config.json";
@@ -48,11 +49,21 @@ const FILES:&str="DECKLINE_GEMINI_FILES";
 
 const PATHS:[&str;7]=["Path","SearchPath","AbsolutePath","TargetFile","path","dir_path","file_path"];
 
+/// 还不存在的文件按最近一层已有的目录算，放行后由客户端自己报「没有这个文件」。
 fn in_project(dir:&Path,path:&str)->bool {
     if path.is_empty() || !dir.is_absolute() { return false }
-    let path=dir.join(path);
-    let (Ok(base),Ok(real))=(dir.canonicalize(),path.canonicalize()) else { return false };
-    real.starts_with(base)
+    // `\\?\` 这类写法里的 `..` 不会被折叠，判断不了；项目不在网络位置时，也不去碰网络路径。
+    let raw=path.replace('/',"\\");
+    if [r"\\?\",r"\\.\",r"\??\"].iter().any(|s|raw.starts_with(s)) || raw.starts_with(r"\\") && !dir.to_string_lossy().starts_with(r"\\") { return false }
+    let (Ok(base),Ok(path))=(dir.canonicalize(),std::path::absolute(dir.join(path))) else { return false };
+    for at in path.ancestors() {
+        match fs::symlink_metadata(at) {
+            Ok(_)=>return at.canonicalize().is_ok_and(|real|real.starts_with(&base)),
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>{},
+            Err(_)=>return false,
+        }
+    }
+    false
 }
 
 /// 能单独放行的文件：本机已有的普通文件，写的就是它的真实位置。目录、链接和带 `..` 的写法都不算。
@@ -62,15 +73,46 @@ pub(crate) fn plain_file(path:&str)->bool {
     file.canonicalize().is_ok_and(|real|real.is_file() && key(&real)==key(file))
 }
 
+/// 读文件的工具只带了一个路径时，返回这个路径。
+fn target<'a>(name:&str,args:&'a Json)->Option<&'a str> {
+    if !matches!(name,"read_file"|"view_file") { return None }
+    let mut paths=PATHS.iter().filter(|k|!matches!(args.get(k),Json::Null));
+    let (Some(k),None)=(paths.next(),paths.next()) else { return None };
+    Some(field(args,k))
+}
+
 /// 派单时列出的项目外文件。只放行文件本身，只能读，同目录的其他文件照旧拦下。
 fn listed(files:&[String],name:&str,args:&Json)->bool {
-    if !matches!(name,"read_file"|"view_file") { return false }
-    let mut paths=PATHS.iter().filter(|k|!matches!(args.get(k),Json::Null));
-    let (Some(k),None)=(paths.next(),paths.next()) else { return false };
-    let path=field(args,k);
+    let Some(path)=target(name,args) else { return false };
     // 按磁盘上的真实名字比：有的目录里 A.txt 和 a.txt 是两个文件。
     let real=Path::new(path).canonicalize().ok();
     plain_file(path) && files.iter().any(|f|Path::new(f).canonicalize().ok()==real)
+}
+
+/// 不在项目里、但任何权限都该读得到的说明：三家的技能和规则文档，工作台的分工约定和团队技能，接上的小工具说明，这条会话自己的工作文件。
+fn manual(home:&Path,team:Option<&Path>,sid:&str,name:&str,args:&Json)->bool {
+    let Some(path)=target(name,args) else { return false };
+    if path.as_bytes().get(1)!=Some(&b':') || path[2..].contains(':') || path.split(['\\','/']).any(|s|s=="..") { return false }
+    let path=Path::new(path);
+    let Some(real)=path.canonicalize().ok().filter(|p|p.is_file()) else { return false };
+    let doc=real.extension().is_some_and(|e|e.eq_ignore_ascii_case("md"));
+    // 真实位置就在这个目录里。
+    let inside=|root:PathBuf|root.canonicalize().is_ok_and(|root|real.starts_with(root));
+    // 技能目录里的一个文件夹可以是指向正本的链接，读到的文件仍要在那个文件夹里面。
+    let skill=|root:PathBuf|{
+        let base=key(&root);
+        inside(root) || path.ancestors().zip(path.ancestors().skip(1)).find(|(_,up)|key(up)==base)
+            .is_some_and(|(item,_)|item.canonicalize().is_ok_and(|item|item.is_dir() && real.starts_with(item)))
+    };
+    if doc && [".claude/skills",".codex/skills",".agents/skills",".gemini/skills",".gemini/config/skills"].iter().any(|d|skill(home.join(d))) { return true }
+    if doc && (inside(home.join(".gemini/config/rules")) || team.is_some_and(|d|inside(d.to_owned()) || skill(d.join("skills")))) { return true }
+    if doc && [".claude",".codex",".gemini"].iter().any(|d|path.parent().is_some_and(|p|key(p)==key(&home.join(d))) && plain_file(&path.to_string_lossy())) { return true }
+    let own=home.join(".gemini/antigravity-cli");
+    ["deckline",files::SERVER].iter().any(|s|inside(own.join("mcp").join(s))) || valid(sid) && inside(own.join("brain").join(sid))
+}
+
+fn open_book(sid:&str,name:&str,args:&Json)->bool {
+    env::var_os("USERPROFILE").is_some_and(|home|manual(Path::new(&home),crate::profile::folder().as_deref(),sid,name,args))
 }
 
 pub(super) fn mutating(name:&str)->bool { matches!(name,"write_file"|"edit_file"|"run_command"|"run_shell_command"|"write_to_file"|"replace_file_content"|"multi_replace_file_content"|"replace") }
@@ -82,12 +124,12 @@ fn decision(access:Access,files:&[String],j:&Json)->String {
     // 完整权限不再弹 Git 确认，命令与其他工具一样交回客户端，审批模式仍逐条询问。
     if access==Access::Full { return PASS.into() }
     let name=field(tool,"name");
-    if listed(files,name,tool.get("args")) { return PASS.into() }
+    if listed(files,name,tool.get("args")) || open_book(field(j,"conversationId"),name,tool.get("args")) { return PASS.into() }
     let result=rule(access,name,tool.get("args"),Path::new(field(j,"cwd")));
     if result!=DENY { return result.into() }
     if access==Access::Read && mutating(name) { return READ_ONLY.into() }
     if matches!(name,"read_file"|"view_file"|"glob"|"list_directory"|"search_file_content"|"find_by_name"|"grep_search"|"list_dir") { return OUTSIDE.into() }
-    DENY.into()
+    if access==Access::Read && !name.is_empty() { LIMITED.into() } else { DENY.into() }
 }
 
 fn rule(access:Access,name:&str,args:&Json,dir:&Path)->&'static str {
@@ -113,7 +155,10 @@ fn rule(access:Access,name:&str,args:&Json,dir:&Path)->&'static str {
         // 叫队友的工具是工作台自己接上去的，任何权限都能用，队友的权限不会比这条会话高。
         "call_mcp_tool" if field(args,"ServerName")=="deckline" && matches!(field(args,"ToolName"),"ask"|"wait")=>PASS,
         "call_mcp_tool" if access==Access::Read && field(args,"ServerName")==files::SERVER && matches!(field(args,"ToolName"),"search"|"list")=>PASS,
-        _ if mutating(name) && access==Access::Review=>ASK,
+        // 客户端自己的步骤清单，不碰文件也不联网。
+        "update_steps"=>PASS,
+        // 没单独列出的工具，例如联网搜索和用户自己接的 MCP，也由用户逐次确认。
+        _ if !name.is_empty() && access==Access::Review=>ASK,
         _=>DENY,
     }
 }
@@ -185,11 +230,11 @@ fn brief(dir:&Path,j:&Json)->String {
     format!(r#"{{"injectSteps":[{{"systemMessage":{{"systemMessage":{}}}}}]}}"#,quote(&text))
 }
 
-/// 记下主会话的编号和忙闲。工作台按这份记录跟着 CLI 走。
+/// 记下主会话的编号和忙闲。工作台按这份记录跟着 CLI 走。提问要写全：「只看不改」常常写在最后。
 fn report(j:&Json,state:&str) {
     if let Some(id)=lead(j) {
         let now=SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0,|d|d.as_millis());
-        let _=fs::write("seat",format!("{id} {state} {now} {}",field(j,"lastUserInput").chars().take(200).collect::<String>()));
+        let _=fs::write("seat",format!("{id} {state} {now} {}",field(j,"lastUserInput")));
     }
 }
 
@@ -218,8 +263,9 @@ pub(crate) struct Gate {
 }
 
 impl Gate {
-    pub(super) fn permits(&self,call:&Json,tree:&str)->bool {
-        !self.btw && (listed(&self.files,field(call,"name"),call.get("rawInput")) || rule(self.policy,field(call,"name"),call.get("rawInput"),Path::new(tree))!=DENY)
+    pub(super) fn permits(&self,call:&Json,tree:&str,sid:&str)->bool {
+        let (name,args)=(field(call,"name"),call.get("rawInput"));
+        !self.btw && (listed(&self.files,name,args) || open_book(sid,name,args) || rule(self.policy,name,args,Path::new(tree))!=DENY)
     }
 
     /// `files` 是派单时列出的项目外文件，只对这一轮有效。
@@ -279,8 +325,9 @@ impl Gate {
             fs::remove_file(&path).map_err(|_|UNAVAILABLE)?;
         }
         let rules=gate.rules.insert(OpenOptions::new().write(true).create_new(true).share_mode(1).open(path).map_err(|_|UNAVAILABLE)?);
-        let ready=gate.folder.join("ready");
-        if ready.try_exists().map_err(|_|UNAVAILABLE)? { fs::remove_file(ready).map_err(|_|UNAVAILABLE)?; }
+        for old in ["ready",long_prompt::RECEIPT].map(|n|gate.folder.join(n)) {
+            if old.try_exists().map_err(|_|UNAVAILABLE)? { fs::remove_file(old).map_err(|_|UNAVAILABLE)?; }
+        }
         rules.write_all(hooks.as_bytes()).map_err(|_|UNAVAILABLE)?;
         cmd.arg("--add-dir").arg(root);
         Ok(gate)
@@ -311,11 +358,9 @@ impl Gate {
 
     pub(super) fn verify(&mut self)->Checked<()> {
         if !self.confirmed {
-            let (expected,err)=match self.delivery.as_ref() {
-                Some(x)=>(x.receipt.as_str(),long_prompt::UNCONFIRMED),
-                None=>(if self.btw { "btw" } else { self.policy.tag() },MISSING),
-            };
-            if !fs::read_to_string(self.folder.join("ready")).is_ok_and(|s|s==expected) { return Err(err) }
+            let holds=|file:&str,text:&str|fs::read_to_string(self.folder.join(file)).is_ok_and(|s|s==text);
+            if let Some(x)=&self.delivery && !holds(long_prompt::RECEIPT,&x.receipt) { return Err(long_prompt::UNCONFIRMED) }
+            if !holds("ready",if self.btw { "btw" } else { self.policy.tag() }) { return Err(MISSING) }
             self.confirmed=true;
         }
         Ok(())
@@ -329,8 +374,7 @@ impl Drop for Gate {
             drop(rules);
             let _=fs::remove_file(self.folder.join("hooks.json"));
             for name in [TEAM,BRIEF,TOLD] { let _=fs::remove_file(self.folder.join(name)); }
-            let _=fs::remove_file(self.folder.join("ready"));
-            let _=fs::remove_file(self.folder.join("seat"));
+            for name in ["ready",long_prompt::RECEIPT,"seat"] { let _=fs::remove_file(self.folder.join(name)); }
             if self.btw { let _=fs::remove_file(self.folder.join("blocked")); }
         }
         let _=fs::remove_dir(&self.folder);
@@ -357,7 +401,7 @@ mod tests {
         assert!(guard.verify().is_err());
         fs::write(guard.folder.join("ready"),"btw").unwrap();
         guard.verify().unwrap();
-        assert!(!guard.permits(&Json::parse(r#"{"name":"list_directory","rawInput":{}}"#).unwrap(),exe.parent().unwrap().to_str().unwrap()));
+        assert!(!guard.permits(&Json::parse(r#"{"name":"list_directory","rawInput":{}}"#).unwrap(),exe.parent().unwrap().to_str().unwrap(),&id));
         assert!(Gate::install(&mut cmd,Access::Full,&id,&exe,true,false).is_err());
     }
 
@@ -414,9 +458,55 @@ mod tests {
             for tool in ["run_command","write_file","edit_file"] {
                 assert_eq!(rule(access,tool,&args,dir),if access==Access::Read { DENY } else { ASK });
             }
-            assert_eq!(rule(access,"unknown",&args,dir),DENY);
+            for tool in ["search_web","manage_task","invoke_subagent"] { assert_eq!(rule(access,tool,&args,dir),if access==Access::Read { DENY } else { ASK },"{tool}"); }
+            assert_eq!(rule(access,"update_steps",&args,dir),PASS);
+            assert_eq!(rule(access,"",&args,dir),DENY);
             assert_eq!(decision(access,&[],&args),DENY);
         }
+        let web=Json::parse(r#"{"hookEventName":"PreToolUse","cwd":"C:/Repo","toolCall":{"name":"search_web","args":{"query":"x"}}}"#).unwrap();
+        assert_eq!(decision(Access::Read,&[],&web),LIMITED);
+    }
+
+    #[test]
+    fn a_file_that_does_not_exist_yet_counts_as_inside_or_outside_by_its_folder() {
+        let root=env::temp_dir().join(format!("deckline-missing-{}",std::process::id()));
+        let project=root.join("project");
+        fs::create_dir_all(project.join("src")).unwrap();
+        fs::create_dir_all(root.join("outside")).unwrap();
+        assert!(Command::new("cmd").args(["/c","mklink","/J"]).arg(project.join("link")).arg(root.join("outside")).stdout(Stdio::null()).status().unwrap().success());
+        for good in ["src/none.rs","none/deep/x.rs",r"src\..\none.rs"] { assert!(in_project(&project,good),"{good}"); }
+        let verbatim=format!(r"\\?\{}\src\..\..\outside\x.rs",project.display());
+        for bad in ["../none.rs","link/none.rs","link",r"src\..\..\outside\none.rs","C:/none/x.rs",&verbatim,&verbatim.replace(r"\\?\","//?/"),r"\\server\share\x.rs","//./C:/x.rs"] { assert!(!in_project(&project,bad),"{bad}"); }
+        assert!(!in_project(&project,root.join("outside/none.rs").to_str().unwrap()));
+        // 链接的目标没了，也不能当成项目里的新文件。
+        fs::remove_dir(root.join("outside")).unwrap();
+        assert!(!in_project(&project,"link/none.rs"));
+        fs::remove_dir(project.join("link")).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn skills_rules_and_its_own_notes_open_without_opening_the_rest_of_home() {
+        let home=env::temp_dir().join(format!("deckline-manual-{}",std::process::id()));
+        let sid=scope().unwrap();
+        let team=home.join("team");
+        let put=|p:&str|{ let f=home.join(p); fs::create_dir_all(f.parent().unwrap()).unwrap(); fs::write(&f,"x").unwrap(); };
+        for p in [".claude/skills/a/SKILL.md",".claude/skills/a/key.json",".claude/CLAUDE.md",".claude/projects/x.md",".claude/.credentials.json","secret/note.md","shared/b/SKILL.md","team/skills/审查/SKILL.md","team/分工约定.md","team/流程/build.md","team/分工.json"] { put(p); }
+        put(&format!(".gemini/antigravity-cli/brain/{sid}/plan.txt"));
+        for p in [".gemini/antigravity-cli/brain/other/plan.txt",".gemini/antigravity-cli/mcp/deckline-files/list.json",".gemini/antigravity-cli/mcp/other/list.json"] { put(p); }
+        fs::create_dir_all(home.join(".agents/skills")).unwrap();
+        let (brain,tool)=(format!(".gemini/antigravity-cli/brain/{sid}/out"),".gemini/antigravity-cli/mcp/deckline-files/out");
+        for (link,to) in [(".agents/skills/b","shared/b"),(".claude/skills/a/out","secret"),(&brain,"secret"),(tool,"secret")] {
+            assert!(Command::new("cmd").args(["/c","mklink","/J"]).args([link,to].map(|p|home.join(p.replace('/',"\\")))).stdout(Stdio::null()).status().unwrap().success());
+        }
+        let ask=|tool:&str,p:&str|manual(&home,Some(&team),&sid,tool,&Json::parse(&format!(r#"{{"AbsolutePath":{},"StartLine":1}}"#,quote(home.join(p).to_str().unwrap()))).unwrap());
+        for good in [".claude/skills/a/SKILL.md",".agents/skills/b/SKILL.md",".claude/CLAUDE.md","team/skills/审查/SKILL.md","team/分工约定.md","team/流程/build.md",".gemini/antigravity-cli/mcp/deckline-files/list.json"] { assert!(ask("read_file",good),"{good}"); }
+        assert!(ask("view_file",&format!(".gemini/antigravity-cli/brain/{sid}/plan.txt")));
+        for bad in [".claude/skills/a/key.json",".claude/skills/a/out/note.md",".claude/skills/a/../../CLAUDE.md",".claude/projects/x.md",".claude/.credentials.json","secret/note.md","shared/b/SKILL.md",
+            ".gemini/antigravity-cli/brain/other/plan.txt",".gemini/antigravity-cli/mcp/other/list.json",".claude/skills/a",".claude/skills/a/SKILL.md:x","team/分工.json",&format!("{brain}/note.md"),&format!("{tool}/note.md")] { assert!(!ask("read_file",bad),"{bad}"); }
+        assert!(!ask("write_file",".claude/skills/a/SKILL.md"));
+        for link in [".agents/skills/b",".claude/skills/a/out",&brain,tool] { fs::remove_dir(home.join(link)).unwrap(); }
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
@@ -453,7 +543,7 @@ mod tests {
         let ask=|access,server:&str,tool:&str|rule(access,"call_mcp_tool",&Json::parse(&format!(r#"{{"ServerName":"{server}","ToolName":"{tool}","Arguments":{{}}}}"#)).unwrap(),&dir);
         for tool in ["search","list"] {
             assert_eq!(ask(Access::Read,files::SERVER,tool),PASS);
-            assert_eq!(ask(Access::Review,files::SERVER,tool),DENY);
+            assert_eq!(ask(Access::Review,files::SERVER,tool),ASK);
             assert_eq!(ask(Access::Read,"other",tool),DENY);
         }
         assert_eq!(ask(Access::Read,files::SERVER,"write"),DENY);

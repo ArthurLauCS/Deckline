@@ -380,3 +380,41 @@ fn live_native_gemini() {
     }
     let _=std::fs::remove_dir(&dir);
 }
+
+/// 队友平时会碰到的几件事，用真实客户端走一遍：只读时读技能和不存在的文件，长任务里跑命令、改文件。
+#[test]
+#[ignore="需要本机 Gemini 和已编译的工作台，会使用三轮订阅额度"]
+fn live_everyday_work_is_not_blocked() {
+    assert!(env::var_os("DECKLINE_GEMINI_TEST_BIN").is_some());
+    let filler="这一段只是把任务书撑长，跳过即可。".repeat(9000);
+    let skill=std::fs::read_dir(PathBuf::from(env::var_os("USERPROFILE").unwrap()).join(".claude/skills")).unwrap().flatten().map(|e|e.path().join("SKILL.md")).find(|p|p.is_file()).expect("先在 ~/.claude/skills 放一个技能");
+    let cases=[
+        (Access::Read,format!("Read these two files with your file viewing tool: {} and missing-note.txt in the current directory. Then reply with the first line of the first file and the single word MISSING if the second does not exist.",skill.display()),"MISSING"),
+        (Access::Full,format!("{filler}\nUse run_command once to run exactly Write-Output SPRING-673, then reply only with its output."),"SPRING-673"),
+        (Access::Full,"In sample.txt replace SPRING-673 with SUMMER-419 using your edit tool, then reply DONE.".into(),"DONE"),
+    ];
+    std::thread::scope(|t|for (policy,q,want) in cases { t.spawn(move ||{
+        let fixture=fixture(false);
+        let dir=&fixture.0;
+        std::fs::write(dir.join("sample.txt"),"SPRING-673\n").unwrap();
+        let mut s=Session::with_access(policy);
+        s.submit_with_settings(dir,q.clone(),"日常任务",Some(Settings { model:MODEL.into(),effort:"low".into() })).unwrap();
+        let (start,mut text)=(Instant::now(),String::new());
+        loop {
+            assert!(start.elapsed()<Duration::from_secs(200),"{want} 超时 {text}");
+            match s.next() {
+                Ok(Event::Text(d))=>text+=&d,
+                Ok(Event::Tool(o))=>{ eprintln!("{want} {:?} {}",o.state,o.title); assert!(!o.title.contains("拦截"),"{want} {}",o.title); }
+                Ok(Event::Denied(why))=>panic!("{want} 被拦下 {why}"),
+                Ok(Event::Done)=>break,
+                Ok(Event::Failed(e))=>panic!("{want} {e}"),
+                Err(TryRecvError::Empty)=>thread::sleep(Duration::from_millis(20)),
+                Err(_)=>panic!("断开"),
+                _=>{}
+            }
+        }
+        eprintln!("{policy:?} {want} 用时 {:?} 回答 {}",start.elapsed(),text.chars().take(200).collect::<String>());
+        assert!(text.contains(want),"没被拦，但回答里没有 {want}：{text}");
+        if want=="DONE" { assert_eq!(std::fs::read_to_string(dir.join("sample.txt")).unwrap().trim(),"SUMMER-419"); }
+    }); });
+}

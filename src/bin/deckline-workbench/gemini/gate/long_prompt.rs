@@ -12,6 +12,8 @@ use windows::{core::HSTRING,Win32::{
 pub(super) const HEADER:&str="〔Deckline 分段输入〕本轮用户消息随本轮钩子送达。将各段原文按顺序直接拼接，收到完整结束标记后再处理。若缺段、截断或未收到材料，禁止执行任务、调用工具或派单，只说明未收到完整内容。";
 const PART:usize=64*1024;
 const TICKET:&str="input.ticket";
+/// 正文送到后的回执。`ready` 只写权限档位，用户自己的钩子靠它认出这条会话的权限。
+pub(super) const RECEIPT:&str="input.receipt";
 const HALT:&str=r#"{"terminationBehavior":"terminate","injectSteps":[{"errorMessage":{"userMessage":"Deckline 未能完整送达本轮材料，已停止。"}}]}"#;
 const UNDELIVERED:&str="无法准备 Gemini 长消息，未发送。请保留原文并检查本机可用内存";
 pub(super) const UNCONFIRMED:&str="Gemini 未确认收到完整材料，已停止。请核对原文，工作台不会自动重发";
@@ -98,17 +100,19 @@ pub(super) fn route(folder:&Path,mode:&str,j:&Json,output:&mut impl Write)->Opti
         let fields=signature.split(' ').collect::<Vec<_>>();
         let [scope,sid,token,len]=*fields.as_slice() else { return None };
         if scope!=mode || !valid(sid) || !valid(token) || !sid.eq_ignore_ascii_case(field(j,"conversationId")) { return None }
-        let ready=folder.join("ready");
+        let done=folder.join(RECEIPT);
         let receipt=format!("{mode}:{token}");
-        if ready.try_exists().ok()? {
-            return (fs::read_to_string(&ready).ok()?==receipt).then_some(if invocation { State::AlreadySent } else { State::Tool })
+        if done.try_exists().ok()? {
+            return (fs::read_to_string(&done).ok()?==receipt).then_some(if invocation { State::AlreadySent } else { State::Tool })
         }
         if !invocation || j.get("invocationNum").num()!=Some(0.) || field(j,"lastUserInput").trim()!=HEADER { return None }
         let text=receive(token,len.parse().ok()?)?;
         // 先独占回执，避免同一首轮事件并发注入两次。完整写出之后才标记送达。
-        let mut ack=OpenOptions::new().write(true).create_new(true).open(&ready).ok()?;
+        let once=|path:PathBuf|OpenOptions::new().write(true).create_new(true).open(path).ok();
+        let (mut ready,mut ack)=(once(folder.join("ready"))?,once(done)?);
         output.write_all(steps(&text).as_bytes()).ok()?;
         output.flush().ok()?;
+        ready.write_all(mode.as_bytes()).ok()?;
         ack.write_all(receipt.as_bytes()).ok()?;
         Some(State::Sent)
     };
@@ -180,6 +184,7 @@ mod tests {
             assert_eq!(route(&folder,mode,&sample(&sid,HEADER,0),&mut result),Some(""));
             assert_eq!(recover(&result),s);
             assert_eq!(g.verify(),Ok(()));
+            assert_eq!(fs::read_to_string(folder.join("ready")).unwrap(),mode,"标记只写档位");
             for i in [0,1,2] {
                 let mut other=vec![];
                 assert_eq!(route(&folder,mode,&sample(&sid,HEADER,i),&mut other),Some("{}"));
