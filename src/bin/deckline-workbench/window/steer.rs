@@ -63,7 +63,8 @@ pub(super) enum Sent { Steered, Confirm, Interrupting }
 
 /// 按当前模式和接收对象，主按钮会做什么。
 #[derive(Clone,PartialEq,Debug)]
-pub(super) enum Plan { Btw, Steer(&'static str), Interrupt(&'static str), Later(Target), Blocked(&'static str) }
+pub(super) enum Plan { /// 在群聊里插话。
+    Speak, Btw, Steer(&'static str), Interrupt(&'static str), Later(Target), Blocked(&'static str) }
 
 /// 状态条上的发送控件。
 #[derive(Clone,Copy,PartialEq,Debug)]
@@ -179,6 +180,7 @@ impl App {
         // 规则 27：旧 Host 不接受追加、改发或续发，确认前就说明。
         if let Some(reason)=chat::old_host() { return Plan::Blocked(reason) }
         if !c.relay.live() { return self.plain_plan() }
+        if self.speaking() { return Plan::Speak }
         let target=match self.target_choice() { Ok(t)=>t,Err(e)=>return Plan::Blocked(e) };
         let seat=match self.target_for(target,mode) { Ok(s)=>s,Err(e)=>return Plan::Blocked(e) };
         // 后续执行人还没开始：立即调整与稍后发送一样，附在下一步任务里。
@@ -201,6 +203,7 @@ impl App {
     pub(super) fn plan_label(&self,wide:bool)->&'static str {
         use crate::language::tr;
         match self.plan() {
+            Plan::Speak=>if wide { tr("插话给两位","Tell both") } else { tr("插话","Tell both") },
             Plan::Btw=>tr("顺便问","Ask BTW"),
             Plan::Steer(_)=>if wide { tr("运行中追加（不中断）","Steer (no stop)") } else { tr("追加·不中断","Steer") },
             Plan::Interrupt(_)=>if wide { tr("中断并改发","Stop & resend") } else { tr("中断并改发","Interrupt") },
@@ -223,6 +226,15 @@ impl App {
         }
         match plan {
             Plan::Btw=>unreachable!(),
+            Plan::Speak=>match self.chat.relay.speak(self.chat.key,text) {
+                Some(both)=>{
+                    self.draft.clear();
+                    self.info=if both { tr("下一轮转给两位","Goes to both next round") } else { tr("后面没有下一轮了，裁决时交给队长","No more rounds. The lead gets it with the verdict") }.into();
+                    self.show_header_info();
+                    self.info.clear();
+                }
+                None=>self.info=tr("讨论已经结束，草稿已保留","The discussion has ended. Draft kept").into(),
+            },
             Plan::Blocked(reason)=>self.info=reason.into(),
             Plan::Later(_) if !self.chat.relay.live()=>{ self.queue_plain(); return }
             Plan::Later(target)=>match self.chat.relay.queue_note(self.chat.key,target,text,self.chat.compose.bound.filter(|_|self.chat.compose.target==Some(target))) {
@@ -453,6 +465,7 @@ impl App {
         let c=&self.chat;
         let relay=c.relay.live();
         if !c.active || c.menu || c.stopping || c.steering() || c.tasks.pending().is_some() || !(c.busy || relay) { return Vec::new() }
+        if self.speaking() { return Vec::new() }
         let small=self.fonts.metrics.small;
         let width=|s:&str|(mono_width(s,small)*0.86+16.).round();
         let mut right=w-12.;

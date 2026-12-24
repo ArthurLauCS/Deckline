@@ -1,9 +1,9 @@
 //! 每个用户轮最多派单一次。只有工作台分配目标会话，下游没有派单凭据。
 use std::{collections::HashMap,path::{Path,PathBuf},sync::{Mutex,OnceLock,mpsc},process::Command};
 use windows::Win32::System::Com::CoCreateGuid;
-mod pipe;
+pub(crate) mod pipe;
 
-fn random()->Option<String> { Some(format!("{:?}",unsafe { CoCreateGuid() }.ok()?)) }
+pub(crate) fn random()->Option<String> { Some(format!("{:?}",unsafe { CoCreateGuid() }.ok()?)) }
 
 #[derive(Clone)]
 pub struct Endpoint { name:String,token:String }
@@ -11,7 +11,7 @@ pub struct Endpoint { name:String,token:String }
 impl Endpoint {
     pub fn new()->Option<Self> {
         static NAME:OnceLock<Option<String>>=OnceLock::new();
-        let name=NAME.get_or_init(||pipe::listen(random()?)).clone()?;
+        let name=NAME.get_or_init(||pipe::listen(random()?,|raw|vec![u8::from(accept(raw).is_some())])).clone()?;
         Some(Self {name,token:random()?})
     }
 
@@ -28,6 +28,8 @@ pub struct Proposal {
     pub first:&'static str,
     pub second:Option<&'static str>,
     pub parallel:bool,
+    /// 两位先各写各的，再互相反驳几轮。
+    pub debate:bool,
     pub task:Option<String>,
     pub follow:bool,
     pub body:String,
@@ -37,13 +39,14 @@ impl Proposal {
     pub fn route(&self)->String {
         match self.second {
             None=>format!("单独提问 · {}",self.first),
+            Some(b) if self.debate=>format!("拉群讨论 · {} + {b}",self.first),
             Some(b) if self.parallel=>format!("并行 · {} + {b}",self.first),
             Some(b)=>format!("依次 · {} → {b}",self.first),
         }
     }
 
     pub(crate) fn encode(&self)->String {
-        let mode=if self.second.is_none() { "one" } else if self.parallel { "parallel" } else { "chain" };
+        let mode=if self.second.is_none() { "one" } else if self.debate { "debate" } else if self.parallel { "parallel" } else { "chain" };
         let second=self.second.map_or(String::new(),|s|format!(",{s}"));
         let follow=if self.follow { self.task.as_ref().map_or(" follow".into(),|id|format!(" follow {id}")) } else { String::new() };
         format!("{mode} {}{second}{follow}\n{}",self.first,self.body)
@@ -64,11 +67,11 @@ impl Proposal {
         let first=agent(names.next()?)?;
         let second=match mode {
             "one"=>None,
-            "parallel"|"chain"=>Some(agent(names.next()?)?),
+            "parallel"|"chain"|"debate"=>Some(agent(names.next()?)?),
             _=>return None
         };
         if names.next().is_some() || second==Some(first) { return None }
-        Some(Self {first,second,parallel:mode=="parallel",body:body.into(),task,follow})
+        Some(Self {first,second,parallel:matches!(mode,"parallel"|"debate"),debate:mode=="debate",body:body.into(),task,follow})
     }
 }
 
@@ -235,7 +238,7 @@ impl Turn {
             && ["追问","续问","再问","接着问","继续问","同一任务","继续让","再让","接着让","按分工","去修改审核","开工","改完审核","可以派单","进行修改","follow up","follow-up"].iter().any(|s|user.contains(s));
         let nonce=random()?;
         let (tx,rx)=mpsc::channel();
-        let mut hint=format!("\n\n〔Deckline 本轮派单约定〕{guide}\n用户点名时只派给点名对象，提问、举例、转述和引用内容不算派单。需要派单时，最后的回复以下面这一行开头，不用代码块：\nDECKLINE_DISPATCH {nonce} parallel Codex,Claude\n第二行起写完整任务书，保留用户的限制。按实际对象替换模式和名字：one 后写一个名字，parallel 或 chain 后按顺序写两个不同名字，可选 Codex、Claude、Gemini。同一任务续问可在名字后加 follow 和可选的八位任务号，审查和独立任务总是新开会话。每轮只派一次，结果由工作台送回，不使用其他协作工具。");
+        let mut hint=format!("\n\n〔Deckline 本轮派单约定〕{guide}\n用户点名时只派给点名对象，提问、举例、转述和引用内容不算派单。需要派单时，最后的回复以下面这一行开头，不用代码块：\nDECKLINE_DISPATCH {nonce} parallel Codex,Claude\n第二行起写完整任务书，保留用户的限制。按实际对象替换模式和名字：one 后写一个名字，parallel、chain 或 debate 后按顺序写两个不同名字，可选 Codex、Claude、Gemini。parallel 是分头做，chain 是接着做，debate 是让两位拿证据当面争，工作台控制轮数，最后由你裁决。同一任务续问可在名字后加 follow 和可选的八位任务号，审查和独立任务总是新开会话。每轮只派一次，结果由工作台送回，不使用其他协作工具。");
         if let Some(e)=endpoint && let Ok(dir)=dir.canonicalize() && let Ok(mut routes)=routes().lock() {
             routes.insert(nonce.clone(),Route { token:e.token.clone(),dir,targets,tx });
             hint.push_str(&format!("\n也可在项目根目录运行环境变量 DECKLINE_EXE 指向的程序，参数依次为 --dispatch {nonce} parallel Codex,Claude 和一个正文参数，按需替换模式和名字。命令受理后结束本轮，不重复提议，不输出环境变量。"));
@@ -267,7 +270,7 @@ impl Turn {
         let raw=text[at+"DECKLINE_DISPATCH".len()..].trim_start_matches([' ','\t']);
         let Some((first,rest))=raw.split_once(' ') else { return Reply::Rejected(Failure::Invalid,None) };
         if first.contains(char::is_whitespace) { return Reply::Rejected(Failure::Invalid,None) }
-        let missing=matches!(first,"one"|"chain"|"parallel");
+        let missing=matches!(first,"one"|"chain"|"parallel"|"debate");
         let Some(p)=Proposal::parse(if missing { raw } else { rest }) else { return Reply::Rejected(Failure::Invalid,None) };
         if !matches_targets(targets,&p) { return Reply::Rejected(Failure::Target,None) }
         match token {

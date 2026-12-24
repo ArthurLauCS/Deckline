@@ -1,4 +1,4 @@
-//! 一个实例一个本机消息管道。只回复是否受理，不等待审批和模型生成。
+//! 本机消息管道。问一句答一句，不等待审批和模型生成。
 use std::time::{Duration,Instant};
 use windows::{core::HSTRING,Win32::{Foundation::*,Security::*,Storage::FileSystem::*,System::{Pipes::*,Threading::*}}};
 
@@ -25,13 +25,14 @@ fn create(name:&str)->windows::core::Result<HANDLE> {
         SetSecurityDescriptorDacl(ptr,true,Some(acl),false)?;
         let attrs=SECURITY_ATTRIBUTES {nLength:size_of::<SECURITY_ATTRIBUTES>() as u32,lpSecurityDescriptor:ptr.0,..Default::default()};
         let mode=PIPE_TYPE_MESSAGE|PIPE_READMODE_MESSAGE|PIPE_WAIT|PIPE_REJECT_REMOTE_CLIENTS;
-        let pipe=CreateNamedPipeW(&HSTRING::from(name),PIPE_ACCESS_DUPLEX|FILE_FLAG_FIRST_PIPE_INSTANCE,mode,1,64,LIMIT as u32,0,Some(&attrs));
+        let pipe=CreateNamedPipeW(&HSTRING::from(name),PIPE_ACCESS_DUPLEX|FILE_FLAG_FIRST_PIPE_INSTANCE,mode,1,LIMIT as u32,LIMIT as u32,0,Some(&attrs));
         if pipe.is_invalid() { return Err(windows::core::Error::from_thread()) }
         Ok(pipe)
     }
 }
 
-pub(super) fn listen(id:String)->Option<String> {
+/// 建一条管道，每条消息交给 `answer` 回答。返回管道名。
+pub(crate) fn listen(id:String,answer:fn(&str)->Vec<u8>)->Option<String> {
     let name=format!("{PREFIX}{id}");
     let handle=create(&name).ok()?;
     let raw=handle.0 as usize;
@@ -48,8 +49,8 @@ pub(super) fn listen(id:String)->Option<String> {
                 if !replied && available>0 {
                     let mut n=0;
                     if ReadFile(pipe,Some(&mut buf),Some(&mut n),None).is_err() { break }
-                    let ok=std::str::from_utf8(&buf[..n as usize]).ok().and_then(super::accept).is_some();
-                    if WriteFile(pipe,Some(&[u8::from(ok)]),None,None).is_err() { break }
+                    let reply=std::str::from_utf8(&buf[..n as usize]).map_or_else(|_|vec![0],answer);
+                    if WriteFile(pipe,Some(&reply),None,None).is_err() { break }
                     replied=true;
                 }
                 std::thread::sleep(Duration::from_millis(5));
@@ -62,10 +63,18 @@ pub(super) fn listen(id:String)->Option<String> {
     Some(name)
 }
 
-pub(super) fn send(name:&str,raw:&str)->bool {
-    if raw.len()>LIMIT || !name.starts_with(PREFIX) { return false }
-    let mut reply=0u8;
+fn ask(name:&str,raw:&str)->Option<Vec<u8>> {
+    if raw.len()>LIMIT || !name.starts_with(PREFIX) { return None }
+    let mut reply=vec![0;LIMIT];
     let mut n=0;
-    let sent=unsafe { CallNamedPipeW(&HSTRING::from(name),Some(raw.as_ptr().cast()),raw.len() as u32,Some((&raw mut reply).cast()),1,&mut n,3000) };
-    sent.as_bool() && n==1 && reply==1
+    let sent=unsafe { CallNamedPipeW(&HSTRING::from(name),Some(raw.as_ptr().cast()),raw.len() as u32,Some(reply.as_mut_ptr().cast()),LIMIT as u32,&mut n,3000) };
+    reply.truncate(n as usize);
+    sent.as_bool().then_some(reply)
+}
+
+/// 只要对方受理没有。
+pub(crate) fn send(name:&str,raw:&str)->bool { ask(name,raw)==Some(vec![1]) }
+
+/// 要对方的回话。
+pub(crate) fn call(name:&str,raw:&str)->Option<String> { ask(name,raw).and_then(|b|String::from_utf8(b).ok()).filter(|s|!s.is_empty())
 }

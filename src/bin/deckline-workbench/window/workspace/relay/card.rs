@@ -107,6 +107,7 @@ impl Job {
         (self.log.len(),self.log.last(),self.pending,self.renewal.as_deref(),self.direct,self.ordered,self.confirming.is_some(),self.development.as_ref().map(|d|d.pending.is_some())).hash(h);
         for (seat,text) in &self.answers { (seat.len(),text.len()).hash(h); }
         for p in &self.people { (p.key,p.turn).hash(h); }
+        if let Some(d)=&self.debate { (d.rounds.len(),d.said.len(),d.stop,d.end.is_some()).hash(h); }
         for b in self.parallel.iter().flatten() {
             match b {
                 Branch::Ready=>0usize.hash(h),
@@ -151,6 +152,7 @@ impl Ticket {
         let j=self.job.as_ref()?.try_borrow().ok()?;
         let i=j.people.iter().skip(1).position(|p|p.key==key)?+1;
         if j.people.len()<3 { return None }
+        if j.debate.is_some() { return Some(tr("讨论","Debate").into()) }
         Some(match (j.parallel.is_some(),crate::language::is_en()) {
             (true,_)=>format!("{} {i}",tr("并行","Parallel")),(_,true)=>format!("Step {i}"),_=>format!("第 {i} 步"),
         })
@@ -301,7 +303,10 @@ impl App {
 
     fn bar(&self,w:f32,bottom:f32,j:&Job)->Bar {
         let row=row_height(self.fonts.metrics.body);
-        bar_layout(w,bottom-row-6.,row,j.state==State::Ended,self.bar_widths())
+        let mut widths=self.bar_widths();
+        // 讨论中这个按钮写的是「到此为止」，和「取消后续」一样长。
+        if j.debating() { widths[2]=widths[3]; }
+        bar_layout(w,bottom-row-6.,row,j.state==State::Ended,widths)
     }
 
     pub(in crate::window) fn draw_card(&self,p:&Paint,w:f32,bottom:f32) {
@@ -336,7 +341,7 @@ impl App {
         }
         if let Some(r)=bar.pause {
             p.round(r[0],r[1],r[2],r[3],5.,if hot(r) { PAL.hover } else { PAL.surface });
-            p.paragraph(rect(r[0],r[1],r[2],r[3]),if j.state==State::Partial { tr("选择","Choose") } else if j.awake() { tr("暂停","Pause") } else { tr("继续","Resume") },&p.fonts.caption,PAL.text);
+            p.paragraph(rect(r[0],r[1],r[2],r[3]),if j.debating() && j.awake() { if self.chat.relay.talk_stopping() { tr("继续讨论","Keep going") } else { tr("到此为止","End here") } } else if j.state==State::Partial { tr("选择","Choose") } else if j.awake() { tr("暂停","Pause") } else { tr("继续","Resume") },&p.fonts.caption,PAL.text);
         }
         if let Some(r)=bar.cancel {
             p.round(r[0],r[1],r[2],r[3],5.,if hot(r) { PAL.hover } else { PAL.surface });
@@ -386,6 +391,7 @@ impl App {
         }
         if let Some(r)=bar.pause && tabs::inside(r,x,y) {
             if j.state==State::Partial { visit(0); return }
+            if j.debating() && j.awake() { drop(j); self.chat.relay.stop_talk(); return }
             let (state,pause)=(j.state,Some(j.awake()));
             drop(j);
             if let Err(e)=menu::control(&job,state,pause) { self.info=e.into(); }

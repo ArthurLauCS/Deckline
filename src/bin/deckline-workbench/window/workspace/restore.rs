@@ -318,9 +318,9 @@ fn capture(a:&App,c:&chat::Chat,current:bool,images:&mut [usize;2],patches:&mut 
     }};
     let gemini=c.gemini.as_ref().map_or_else(||"null".into(),|s|s.save_with_budget(images));
     Ok(format!(concat!(r#"{{"handoffTurn":{},"subscription":{},"number":{},"highest":{},"waiting":{},"relay":{},"gemini":{},"claude":{},"id":{},"path":{},"review":{},"full":{},"current":{},"question":{},"title":{},"name":{},"pin":{},"archive":{},"#,
-        r#""preview":{},"folded":{},"cli":{},"meter":{},"explicit":{},"team":{},"redirect":{},"unread":{},"outcome":{},"origin":{},"excerpt":{},"draft":{},"btw":{},"unsent":{},"start":{},"end":{},"spare":[{}],"reviews":{},"activity":{},"position":{},"unreadAt":{},"closedFile":{},"localId":{}}}"#),
+        r#""preview":{},"folded":{},"cli":{},"cliDraft":{},"meter":{},"explicit":{},"team":{},"redirect":{},"unread":{},"outcome":{},"origin":{},"excerpt":{},"draft":{},"btw":{},"unsent":{},"start":{},"end":{},"spare":[{}],"reviews":{},"activity":{},"position":{},"unreadAt":{},"closedFile":{},"localId":{}}}"#),
         if c.relay.live() {c.turn} else {0},subscription,c.number,a.sessions.highest.get(),relay::waiting(a,c),c.relay.snapshot(),gemini,c.claude.is_some(),quote(id),path(&c.path),c.access==Permission::Review,c.access==Permission::Full,current,question.map_or(0,|q|q+1),quote(title),quote(&c.marks.name),
-        c.marks.pinned,c.marks.archived,a.sessions.previews.contains(&c.key),columns::folded(c.key),c.cli_wait || c.shows_cli(),preferences::meter(c),c.explicit,c.flow.map_or("null".into(),|f|quote(f.key())),c.redirect.map_or("null",|v|if v { "true" } else { "false" }),c.unread,outcome,quote(origin),quote(excerpt),body,quote(&btw),unsent,selection.0,selection.1,spare.join(","),c.reviews.snapshot(patches)?,c.activity.get(),position,unread_at,quote(&c.closed_file),quote(&c.local_id)))
+        c.marks.pinned,c.marks.archived,a.sessions.previews.contains(&c.key),columns::folded(c.key),c.cli_wait || c.shows_cli(),quote(&c.cli_unsent()),preferences::meter(c),c.explicit,c.flow.map_or("null".into(),|f|quote(f.key())),c.redirect.map_or("null",|v|if v { "true" } else { "false" }),c.unread,outcome,quote(origin),quote(excerpt),body,quote(&btw),unsent,selection.0,selection.1,spare.join(","),c.reviews.snapshot(patches)?,c.activity.get(),position,unread_at,quote(&c.closed_file),quote(&c.local_id)))
 }
 
 // v2 增加会话 reviews、relay 的派单历史和后台标记。v1 缺失字段均按空值读取，不恢复执行权。
@@ -673,6 +673,7 @@ fn load_row(a:&mut App,v:&Json,n:usize,history:bool)->io::Result<u64> {
     if v.get("folded").bool() { columns::keep_folded(c.key); }
     // 上次停在 CLI 那一面的，回到这个标签时接着开。
     c.cli_wait=v.get("cli").bool() && !c.temporary;
+    c.cli_draft=value(v,"cliDraft").into();
     let (text,files)=load_draft(v.get("draft"))?;
     a.files=files;
     a.draft.replace(&text);

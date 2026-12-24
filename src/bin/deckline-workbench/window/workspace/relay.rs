@@ -4,6 +4,7 @@ use crate::json::{Json,quote};
 use crate::relay_text::Step;
 mod menu;
 mod parallel;
+mod debate;
 mod attention;
 mod orders;
 mod archive;
@@ -86,11 +87,15 @@ struct Job {
     renewal:Option<String>,
     carry:Vec<(u64,String)>,
     ordered:bool,
+    /// CLI 里的队长派的，答复交回 CLI，不发到聊天里。
+    ask:bool,
     pending:[Option<(u64,&'static str)>;3],
     direct:bool,
     followup:bool,
     delivered:bool,
     parallel:Option<[Branch;2]>,
+    /// 拉群讨论：两位并行着写，一轮一轮互相反驳。
+    debate:Option<debate::Debate>,
     expanded:Option<Rc<(String,String)>>,
     id:String,
     people:Vec<Address>,
@@ -185,7 +190,7 @@ pub(in crate::window) struct Seat { pub key:u64, pub turn:u64, pub pane:HWND, pu
 impl Job {
     fn new(id:String,people:Vec<Address>,question:String)->Self {
         let scope=people.first().and_then(|a|owner(a.pane)).map_or(0,|(d,_)|crate::guard::Scope::stamp(crate::projects::real(&d.dir)));
-        Self { scope,task:Default::default(),token:next_key(),id,people,question,ended:0,entry:None,renewal:None,carry:Vec::new(),pending:[None;3],direct:false,ordered:false,followup:false,delivered:false,parallel:None,expanded:None,development:None,step:Step::Plan,state:State::Ready,paused:false,git_pause:None,epoch:POWER_EPOCH.get(),
+        Self { scope,task:Default::default(),token:next_key(),id,people,question,ended:0,entry:None,renewal:None,carry:Vec::new(),pending:[None;3],direct:false,ordered:false,ask:false,followup:false,delivered:false,parallel:None,debate:None,expanded:None,development:None,step:Step::Plan,state:State::Ready,paused:false,git_pause:None,epoch:POWER_EPOCH.get(),
             since:Instant::now(),begun:Instant::now(),started:Some(now_ms()),warned:false,unsettled:Vec::new(),handed:None,answers:Vec::new(),log:Vec::new(),failure:None,questions:Default::default(),confirming:None,loading:None,
             notes:Vec::new(),attached:Vec::new(),attached_received:false,sends:0,prepared:None,redirect:None,resend:None,redo:None,returned:Vec::new(),branch_notes:Default::default(),branch_received:[false;2],defaults:Vec::new(),release:None }
     }
@@ -193,7 +198,8 @@ impl Job {
     fn current(&self)->Address { self.people[self.step.role()] }
 
     fn stages(&self)->Option<(usize,usize)> {
-        if self.state==State::Ended { return None }
+        // 讨论按轮算，轮次已经写在状态里。
+        if self.state==State::Ended || self.debating() { return None }
         if self.chain() { return Some((match self.step { Step::Work=>1,Step::Review=>2,_=>3 },3)) }
         if self.followup { return Some((if self.step==Step::Work { 1 } else { 2 },2)) }
         let total=if self.parallel.is_some() { 3 } else { self.people.len()+1 };
@@ -269,8 +275,11 @@ impl Job {
         format!("{} · {}",self.id,self.status())
     }
 
-    fn message(&self,display:bool)->String {
-        let mut text=self.body(display);
+    fn message(&self,display:bool)->String { self.compose(display,"") }
+
+    /// duty 是收件人在分工页上的职责，只写进真正发出去的那一份。
+    fn compose(&self,display:bool,duty:&str)->String {
+        let mut text=self.body(display,duty);
         // 直接协作的补充已插在工作台固定尾文之前（不破坏历史折叠识别），其余格式附在末尾。
         if !self.direct { text.push_str(&self.extra()); }
         text
@@ -321,18 +330,23 @@ impl Job {
         })
     }
 
-    fn body(&self,display:bool)->String {
+    fn body(&self,display:bool,duty:&str)->String {
         if self.direct {
             let prompt=self.expanded.as_ref().map_or(&self.question,|s|if display { &s.1 } else { &s.0 });
-            let mut text=prompt.clone();
+            let turn=self.debate_turn();
+            let mut text=turn.as_ref().map_or_else(||prompt.clone(),|t|t.0.clone());
             // 回到原会话时只附上其他人的答复。
             let skip=usize::from(self.step==Step::Report && !self.followup && !self.ordered);
             if self.step==Step::Report && self.parallel.is_some() && self.answers.len()==skip+1 {
                 text.push_str(parallel::PARTIAL_NOTICE);
             }
-            for (seat,reply) in self.answers.iter().skip(skip) { append_reply(&mut text,seat,reply); }
+            for (seat,reply) in turn.as_ref().map_or(&self.answers,|t|&t.1).iter().skip(skip) { append_reply(&mut text,seat,reply); }
+            text.push_str(&self.debate_extra());
             // 07：用户补充放在工作台固定尾文之前，尾文仍在末尾，重开历史时照样能识别并折叠。
             text.push_str(&self.extra());
+            // 职责只给队友。发起人汇总和自己先跑的那一轮不加，队长的分工说明里已经有了。
+            if !display && self.debate.is_some() { text.push_str(&self.debate_rule(duty)); }
+            else if !display && !matches!(self.step,Step::Plan|Step::Report) { text.push_str(duty); }
             if self.ordered && !display {
                 if self.chain() && self.step==Step::Work {
                     let next=self.people[2];
@@ -393,6 +407,7 @@ impl Job {
     }
 
     fn end(&mut self,reason:&str) {
+        if self.ask && !self.delivered { crate::ask::fail(&self.id,&self.broken(reason)); }
         self.pending=[None;3];
         // 没来得及交接的补充不丢：放回写下它的会话。
         for n in std::mem::take(&mut self.notes) { self.returned.push((n.from,n.text)); }
@@ -826,8 +841,9 @@ impl Ticket {
         let j=shared.borrow();
         if !j.direct || !matches!(j.state,State::Ready|State::Parallel) || j.step==Step::Plan || j.resend.is_some() { return false }
         let returning=j.step==Step::Report;
-        let task=(!returning).then_some(j.expanded.as_ref().map_or(j.question.as_str(),|p|p.1.as_str()));
-        let replies=&j.answers[usize::from(returning && !j.followup && !j.ordered)..];
+        let turn=j.debate_turn();
+        let task=(!returning).then(||turn.as_ref().map_or(j.expanded.as_ref().map_or(j.question.as_str(),|p|p.1.as_str()),|t|t.0.as_str()));
+        let replies=turn.as_ref().map_or(&j.answers[usize::from(returning && !j.followup && !j.ordered)..],|t|&t.1);
         if let Some(session)=gemini { session.mark_receipt(returning,j.followup,replies); }
         reader.received(task,agent,replies,follow);
         // 07：现场同样记下这一轮所属的协作，与原始记录重开时从成员约束里读到的编号一致。
@@ -839,7 +855,9 @@ impl Ticket {
     #[cfg_attr(test,allow(dead_code))]
     pub(in crate::window) fn replay_receipt(&self,key:u64,summary:&str)->Option<(Option<String>,Vec<(String,String)>)> {
         let j=self.job.as_ref()?.try_borrow().ok()?;
+        if let Some(d)=&j.debate && let Some(i)=j.people[1..].iter().position(|p|p.key==key) { d.speaker.set(i); }
         if !j.direct || j.state==State::Ended || j.current().key!=key && j.branch(key).is_none() || j.message(true)!=summary { return None }
+        if let Some((task,replies))=j.debate_turn() { return Some((Some(task),replies)) }
         let returning=j.step==Step::Report;
         let task=(!returning).then(||j.expanded.as_ref().map_or(j.question.clone(),|p|p.1.clone()));
         let skip=usize::from(returning && !j.followup && !j.ordered);
@@ -1095,6 +1113,7 @@ fn repaint(job:&Shared) {
     settle(job);
     restore::changed();
     for p in &job.borrow().people { unsafe { let _=InvalidateRect(Some(p.pane),None,false); } }
+    if let Ok(j)=job.try_borrow() && j.ask && j.state!=State::Ended { crate::ask::progress(&j.id,&j.status()); }
     notify();
 }
 
@@ -1164,6 +1183,7 @@ fn dispatch(job:&Shared)->Check<()> {
     };
     if !questions::confirmed(job)? { return Ok(()) }
     job.borrow_mut().attach_notes();
+    if job.borrow().ask && job.borrow().step==Step::Report && orders::hand_in(job) { return Ok(()) }
     if let Some(turn)=send_step(job,addr)? {
         // 这里只说明请求进了本地队列（正式版还要等 Host 交给模型），交接在收到本轮接收凭据后才登记。
         job.borrow_mut().sent(turn);
@@ -1310,14 +1330,14 @@ fn send_step(job:&Shared,addr:Address)->Check<Option<u64>> {
     if let Some(dev)=&job.borrow().development { dev.target.verify()?; }
     let (mut text,summary,first)={
         let j=job.borrow();
-        (j.message(false),j.message(true),j.log.is_empty())
+        (j.compose(false,&crate::roles::brief(addr.agent)),j.message(true),j.log.is_empty())
     };
     if let Some((_,context))=job.borrow().carry.iter().find(|(k,_)|*k==addr.key) {
         append_reply(&mut text,"上次任务，仅供参考",context);
     }
     // 规则 13：中断后改发的是用户的调整，不重发整份任务；原任务仍在该会话上下文里。
     let resend=job.borrow().resend.clone();
-    let with_answers=resend.is_none() && !job.borrow().answers.is_empty();
+    let with_answers=resend.is_none() && (!job.borrow().answers.is_empty() || job.borrow().debate_turn().is_some());
     let (text,summary)=match resend {
         Some((adjust,_))=>(resend_text(&adjust)+&job.borrow().extra(),adjust),
         None=>(text,summary),

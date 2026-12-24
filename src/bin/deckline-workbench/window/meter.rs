@@ -389,7 +389,8 @@ impl Meter {
         rows
     }
 
-    fn footer(&self,p:&Paint,w:f32,h:f32,tip:&str,color:u32,caption:&str,summary:&str) {
+    /// left 是中间那行提示从哪里开始写。
+    fn footer(&self,p:&Paint,w:f32,h:f32,left:f32,tip:&str,color:u32,caption:&str,summary:&str) {
         let y=h-FOOT;
         let f=&p.fonts;
         let right=usage_width(w);
@@ -399,8 +400,6 @@ impl Meter {
         if self.pending().is_some() { p.round(14.,y+7.,3.,18.,1.5,PAL.link); }
         p.paragraph(rect(18.,y+4.,end-22.,24.),if end<150. { crate::language::tr("模型 ▾","Model ▾") } else { caption },&f.caption,if self.pending().is_some() { PAL.link } else { PAL.text });
         let limit=w-right-6.;
-        let [x,_,width,_]=team::area(w,h);
-        let left=x+width+10.;
         if limit>left { p.line(left,y+4.,limit-left,tip,&f.single,color); }
         p.button(w-right,y+4.,right-12.,24.,self.tab==Tab::Usage);
         let value=self.context().map(|v|v.2);
@@ -522,7 +521,7 @@ impl App {
     }
 
     pub(super) fn footer_identity(&self,w:f32)->String {
-        let [x,_,width,_]=team::area(w,0.);
+        let [x,_,width,_]=self.team_area(w,0.);
         let room=w-usage_width(w)-x-width-18.;
         if room<30. { return String::new() }
         let number=format!("#{}",self.chat.number);
@@ -675,7 +674,8 @@ impl App {
             identity=self.footer_identity(w);
             &identity
         } else { tip };
-        m.footer(p,w,h,tip,color,&caption,&summary);
+        let [x,_,width,_]=self.team_area(w,h);
+        m.footer(p,w,h,x+width+10.,tip,color,&caption,&summary);
         self.draw_access(p,w,h);
         self.draw_team(p,w,h);
     }

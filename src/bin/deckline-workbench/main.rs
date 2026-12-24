@@ -56,6 +56,7 @@ mod gfx;
 mod theme;
 mod relay_text;
 mod history;
+mod highlight;
 mod reader;
 mod style;
 mod window;

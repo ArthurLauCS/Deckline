@@ -37,7 +37,7 @@ mod cli_tests;
 mod stage1_tests;
 
 pub(super) const WIDTH:f32=278.;
-const HOME_WIDTH:f32=312.;
+pub(super) const HOME_WIDTH:f32=312.;
 pub(super) const RAIL:f32=36.;
 const SCANNED:u32=WM_APP+40;
 const SAVE:usize=21;
@@ -225,7 +225,26 @@ pub(in crate::window) fn flow()->Option<Flow> {
 pub(in crate::window) fn remember_flow(flow:Option<Flow>) {
     access(|b|{
         let next=flow.map_or("solo",Flow::key).to_owned();
-        if b.shelf.reserved.get("team_flow")!=Some(&next) { b.shelf.reserved.insert("team_flow".into(),next); b.save_later(); }
+        if b.shelf.reserved.get("team_flow")!=Some(&next) {
+            if flow.is_some() { b.shelf.reserved.insert("team_last".into(),next.clone()); }
+            b.shelf.reserved.insert("team_flow".into(),next);
+            b.save_later();
+        }
+    });
+}
+
+/// 从单人切回团队时接着用上次的流程。
+pub(in crate::window) fn last_flow()->Flow {
+    access(|b|b.shelf.reserved.get("team_last").and_then(|s|Flow::parse(s))).flatten().unwrap_or_default()
+}
+
+/// 用户平时停在哪一面：新会话直接开在那一面。
+pub(in crate::window) fn prefers_cli()->bool { access(|b|b.shelf.reserved.get("face").is_some_and(|s|s=="cli")).unwrap_or(false) }
+
+pub(in crate::window) fn remember_face(cli:bool) {
+    access(|b|{
+        let next=if cli { "cli" } else { "chat" };
+        if b.shelf.reserved.get("face").map(String::as_str)!=Some(next) { b.shelf.reserved.insert("face".into(),next.into()); b.save_later(); }
     });
 }
 
@@ -1334,6 +1353,7 @@ fn appearance(theme:Theme,large:bool,save:bool)->Result<()> {
         }
     });
     changes::restyle(&fonts);
+    center::restyle(&fonts);
     skills::restyle(&fonts);
     monitor::restyle(&fonts);
     open_with::restyle();

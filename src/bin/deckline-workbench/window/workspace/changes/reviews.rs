@@ -155,8 +155,7 @@ impl Panel {
         let mut positions=self.positions.clone();
         if let Some(f)=self.files.get(self.index) && !self.lines.is_empty() {
             positions.retain(|(file,..)|file!=f);
-            let raw=if self.is_split() { self.pairs.get(self.top).and_then(|r|r[0].or(r[1])).unwrap_or(0) } else { self.top };
-            positions.push((f.clone(),raw,self.column));
+            positions.push((f.clone(),self.top_line(),self.column));
         }
         self.reviews.0.borrow_mut()[self.source.is_some() as usize]=Page {
             positions,notes,patch,first:self.first,flat:self.flat,unified:!self.split,closed:self.closed.clone()
@@ -197,11 +196,6 @@ impl Panel {
         } else if !n.anchor.is_empty() {
             self.hint=crate::language::tr("原行已变","Original lines changed").into();
         }
-    }
-
-    pub(super) fn visual(&self,raw:usize)->usize {
-        if self.is_split() { self.pairs.iter().position(|r|r.contains(&Some(raw))).unwrap_or_default() }
-        else { raw.min(self.lines.len().saturating_sub(1)) }
     }
 
     pub(super) fn resume_file(&mut self) {

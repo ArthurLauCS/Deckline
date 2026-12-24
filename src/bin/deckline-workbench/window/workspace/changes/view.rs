@@ -1,4 +1,5 @@
 use super::*;
+use crate::highlight::Lang;
 use std::collections::HashMap;
 mod rows;
 pub(super) use rows::Quick;
@@ -7,16 +8,39 @@ pub(super) const TOP:f32=42.;
 const ITEM:f32=26.;
 const FOOTER:f32=140.;
 const COMPACT:f32=68.;
+/// 左边专门用来拖的那一条。
+const GRIP:f32=10.;
+/// 栏宽到这里，文件列表就从代码上面挪到左边单独一列。
+const WIDE:f32=820.;
+/// 代码区窄过这个宽度时只留一列行号。
+const SLIM:f32=620.;
+/// 并排时代码区至少这么宽，两边才都看得清；不够就先按统一视图显示。
+const SPLIT:f32=700.;
 
-pub(super) enum Action { Source, Close, Toggle, Back, Resize, Paint, Confirm, Context(usize), Shortcut(Quick,usize), Find(bool) }
+pub(super) enum Action { Source, Close, Toggle, Chat, Back, Resize, Paint, Confirm, Context(usize), Shortcut(Quick,usize), Find(bool) }
 
 #[derive(Clone,Copy,PartialEq,Debug)]
-pub(super) enum Tool { Tree, Unified, Split, Zen, Refresh, Close, Fold, Find, Files }
+pub(super) enum Tool { Tree, Unified, Split, Wrap, Chat, Zen, Refresh, Close, Fold, Find, Files }
+
+/// 拖动条拖过头时，松手会做的事。
+#[derive(Clone,Copy,PartialEq,Debug)]
+pub(super) enum Pull { Fold, Expand, Restore, HideChat }
+impl Pull {
+    fn label(self)->&'static str {
+        use crate::language::tr;
+        match self {
+            Self::Fold=>tr("松手：折起改动栏","Release to fold"),
+            Self::Expand=>tr("松手：放大看改动","Release to expand"),
+            Self::Restore=>tr("松手：还原成右侧栏","Release to restore"),
+            Self::HideChat=>tr("松手：收起会话","Release to hide the chat"),
+        }
+    }
+}
 
 /// 可见代码行的排版缓存。只在内容、横向位置、选中状态或主题变化时重排，离开视口即释放。
 #[derive(Default)]
 pub(in crate::window::workspace::changes) struct Cells { owner:(usize,usize,u8), frame:u64, map:std::collections::HashMap<(usize,usize,usize,bool),Cell> }
-struct Cell { layout:windows::Win32::Graphics::DirectWrite::IDWriteTextLayout, marks:Vec<(f32,f32)>, frame:u64 }
+struct Cell { layout:windows::Win32::Graphics::DirectWrite::IDWriteTextLayout, marks:Vec<(f32,f32)>, indent:f32, frame:u64 }
 
 /// 文件列表每帧要用的测量结果：名称宽度按字体缓存，重名路径在列表换新时算一次。
 #[derive(Default)]
@@ -55,19 +79,67 @@ impl Panel {
         dups.2.get(i).copied().unwrap_or(false)
     }
 
-    fn gutter(&self)->f32 { 50.+(self.fonts.metrics.body-15.).max(0.)*3. }
+    /// 一列行号的宽度，按这个文件最大的行号留位。
+    fn gutter(&self)->f32 { self.digits as f32*(self.fonts.metrics.small*0.64)+12. }
 
-    /// 与正文裁剪框共用行号和右侧留白，用当前字体实测半角列宽。
-    pub(super) fn visible_columns(&self)->usize {
-        let (w,_)=self.dimensions();
-        let left=self.code_x();
+    /// 窄的时候只留一列行号：删掉的行写旧行号，其余写新行号。
+    fn slim(&self)->bool { self.dimensions().0-7.-self.code_x()<SLIM }
+
+    /// 半角一格多宽，用当前字体实测。
+    fn cell_width(&self)->f32 {
         let measured=self.text_width("0000000000",&self.fonts.diff)/10.;
-        let char_width=if measured>0. { measured } else { self.fonts.metrics.project*0.6 };
-        let lane=if self.is_split() { (w-7.-left)/2.-self.gutter() } else { w-7.-left-2.*self.gutter() };
-        ((lane-10.-3.)/char_width).floor().max(1.) as usize
+        if measured>0. { measured } else { self.fonts.metrics.project*0.6 }
     }
 
-    pub(super) fn max_column(&self)->usize { self.longest.saturating_sub(self.visible_columns()) }
+    /// 与正文裁剪框共用行号和右侧留白。
+    pub(super) fn visible_columns(&self)->usize {
+        let room=self.dimensions().0-7.-self.code_x();
+        let lane=if self.is_split() { room/2.-self.gutter() } else { room-self.gutter()*if self.slim() { 1. } else { 2. } };
+        ((lane-10.-3.)/self.cell_width()).floor().max(1.) as usize
+    }
+
+    pub(super) fn max_column(&self)->usize { if HABIT.get().wrap { 0 } else { self.longest.saturating_sub(self.visible_columns()) } }
+
+    /// 宽度、并排或换行变了就重新折行，最上面那一行代码留在原处。
+    pub(super) fn relayout(&mut self) {
+        let shape=(self.is_split(),if HABIT.get().wrap { self.visible_columns() } else { 0 });
+        if self.shape==shape { return }
+        let raw=self.top_line();
+        self.shape=shape;
+        self.fold();
+        self.top=self.visual(raw);
+    }
+
+    /// 算出每一行从第几个可视行开始。内容或样子变了才重算。
+    pub(super) fn fold(&mut self) {
+        self.starts.clear();
+        let (split,cols)=self.shape;
+        if cols==0 || self.lines.iter().all(|l|l.width<=cols) { return }
+        let high=|i:Option<usize>|i.map_or(1,|i|self.lines[i].folds(cols).1.len()) as u32;
+        let mut sum=0;
+        self.starts=if split { self.pairs.iter().map(|&[a,b]|{ sum+=high(a).max(if a==b { 0 } else { high(b) }); sum }).collect() }
+            else { (0..self.lines.len()).map(|i|{ sum+=high(Some(i)); sum }).collect() };
+        self.starts.insert(0,0);
+    }
+
+    /// 可视行对应第几行（并排时第几对），以及是它折出来的第几段。
+    fn unit(&self,visual:usize)->(usize,usize) {
+        if self.starts.is_empty() { return (visual,0) }
+        let i=self.starts.partition_point(|&s|s as usize<=visual)-1;
+        (i,visual-self.starts[i] as usize)
+    }
+
+    /// 最上面正显示的是哪一行原始代码。
+    pub(super) fn top_line(&self)->usize {
+        let i=self.unit(self.top).0;
+        if self.shape.0 { self.pairs.get(i).and_then(|r|r[0].or(r[1])).unwrap_or_default() } else { i.min(self.lines.len().saturating_sub(1)) }
+    }
+
+    /// 这一行原始代码从第几个可视行开始。
+    pub(super) fn visual(&self,raw:usize)->usize {
+        let i=if self.shape.0 { self.pairs.iter().position(|r|r.contains(&Some(raw))).unwrap_or_default() } else { raw.min(self.lines.len().saturating_sub(1)) };
+        self.starts.get(i).map_or(i,|&s|s as usize)
+    }
 }
 impl Cells {
     pub(super) fn clear(&mut self) { self.map.clear(); }
@@ -80,16 +152,23 @@ impl Cells {
 }
 
 impl Panel {
+    /// 工具从右往左排，放不下的先省掉次要的几个。
     pub(super) fn tools(&self)->impl Iterator<Item=(Tool,[f32;4])> {
         use Tool::*;
         let w=self.dimensions().0;
-        let zen=self.zen();
-        let extra=if zen { 18. } else { 0. };
-        let icons=if zen { w>=640. } else { w>=440. };
-        let (find,files)=if zen { (w-500.,w-464.) } else { (w-250.,w-214.) };
-        [(Find,find,32.,icons),(Files,files,32.,icons),(Tree,w-424.,62.,zen),(Unified,w-346.,74.,zen),(Split,w-270.,74.,zen),
-         (Zen,w-176.-extra,76.+extra,true),(Refresh,w-98.,44.,self.source.is_none()),(Close,w-52.,46.,true),(Fold,8.,24.,!zen)]
-            .into_iter().filter(|v|v.3 && v.1>=8.).map(|(tool,x,width,_)|(tool,[x,5.,width,31.]))
+        let (zen,wide)=(self.zen(),self.wide());
+        let en=if crate::language::is_en() { 8. } else { 0. };
+        let mut right=w-6.;
+        let mut out=vec![];
+        for (tool,width,shown,gap) in [(Close,30.,true,0.),(Refresh,30.,self.source.is_none(),2.),(Zen,48.+2.*en,true,2.),
+            (Chat,78.,zen && screens::mode()==screens::Mode::Joined && w>=520.,4.),(Wrap,46.+en,w>=500.,4.),
+            (Split,46.+en,wide && w>=640.,12.),(Unified,46.+3.*en,wide && w>=640.,1.),(Tree,46.,wide && w>=720. && self.code_x()>=180.,14.),(Files,32.,w>=400.,8.),(Find,32.,w>=400.,2.)] {
+            if !shown { continue }
+            right-=width+gap;
+            out.push((tool,[right,5.,width,31.]));
+        }
+        if !zen { out.push((Fold,[self.grip()+2.,5.,24.,31.])); }
+        out.into_iter()
     }
 
     fn tool_tip(tool:Tool)->&'static str {
@@ -98,8 +177,14 @@ impl Panel {
             Tool::Find=>tr("查找改动内容 · Ctrl+F","Find in diff · Ctrl+F"),
             Tool::Files=>tr("筛选文件 · Ctrl+P","Filter files · Ctrl+P"),
             Tool::Tree=>tr("切换树形 / 平铺文件列表","Toggle tree / flat file list"),
-            Tool::Unified|Tool::Split=>tr("统一 / 并排显示改动","Unified / side-by-side diff"),
-            _=>"",
+            Tool::Unified=>tr("新旧代码合在一列看","Unified diff"),
+            Tool::Split=>tr("左边旧代码，右边新代码","Side-by-side diff"),
+            Tool::Wrap=>tr("长行自动折到下一行 / 单行横向滚动","Wrap long lines / scroll sideways"),
+            Tool::Chat=>tr("会话留在旁边 / 收起会话","Keep the chat beside / hide it"),
+            Tool::Zen=>tr("改动占大部分窗口 / 还原成右侧栏","Expand the diff / back to the side panel"),
+            Tool::Refresh=>tr("重新读取改动","Reload changes"),
+            Tool::Close=>tr("关闭改动栏","Close"),
+            Tool::Fold=>tr("折起改动栏","Fold the panel"),
         }
     }
 
@@ -111,21 +196,30 @@ impl Panel {
 
     pub(super) fn dimensions(&self)->(f32,f32) { (self.size.0 as f32/self.scale,self.size.1 as f32/self.scale) }
     fn zen(&self)->bool { self.mode==Display::Zen }
-    pub(super) fn is_split(&self)->bool { self.zen() && self.split }
+    /// 文件列表单独放在左边一列。放大看时总是这样，右侧栏拖得够宽也是。
+    pub(super) fn wide(&self)->bool { self.zen() || self.dimensions().0>=WIDE }
+    pub(super) fn is_split(&self)->bool { self.split && self.wide() && self.dimensions().0-self.code_x()>=SPLIT }
+    #[cfg(test)]
+    pub(super) fn zen_beside(&self)->bool { self.zen() && self.docked.is_some() }
+    /// 左边拖动条的宽度。改动独占窗口时没有东西可拖。
+    pub(super) fn grip(&self)->f32 { if self.mode==Display::Drawer || self.docked.is_some() { GRIP } else { 0. } }
     // 禅模式窄到放不下文件列时直接收起左栏，不留空壳；Ctrl+P 和 F6 仍可切换文件。
     pub(super) fn code_x(&self)->f32 {
-        if !self.zen() { return 7. }
-        let w=self.dimensions().0;
-        let x=self.file_width.min((w-330.).max(0.));
-        if x<180. { 0. } else { x }
+        let grip=self.grip();
+        if !self.wide() { return grip }
+        let x=self.file_width.min((self.dimensions().0-grip-330.).max(0.));
+        if x<180. { grip } else { grip+x }
     }
     pub(super) fn divider(&self,x:f32,y:f32)->bool {
-        if self.zen() { y>=TOP && (x-self.code_x()).abs()<=4. } else { x<=7. && !self.collapsed }
+        self.on_grip(x) || self.wide() && self.code_x()>self.grip() && y>=TOP && (x-self.code_x()).abs()<=4.
     }
-    pub(super) fn item(&self)->f32 { if self.zen() { 28.+self.fonts.metrics.project-METRICS.project } else { ITEM+self.fonts.metrics.diff_row()-24. } }
-    pub(super) fn tree_visible(&self)->bool { self.filtered.is_none() && self.zen() && !self.flat }
+    pub(super) fn on_grip(&self,x:f32)->bool { !self.collapsed && x<self.grip() }
+    pub(super) fn item(&self)->f32 { if self.wide() { 28.+self.fonts.metrics.project-METRICS.project } else { ITEM+self.fonts.metrics.diff_row()-24. } }
+    pub(super) fn tree_visible(&self)->bool { self.filtered.is_none() && self.wide() && !self.flat }
+    /// 工具行里折起按钮右边，来源和查找框从这里开始。
+    fn bar_x(&self)->f32 { if self.zen() { self.grip()+14. } else { self.grip()+28. } }
     fn source_button(&self)->Option<[f32;4]> {
-        let x=if self.zen() { 14. } else { 36. };
+        let x=self.bar_x();
         let end=self.bar_end();
         (!self.find_open && end>x+65.).then_some([x,5.,end-x,31.])
     }
@@ -133,7 +227,7 @@ impl Panel {
     /// 查找条：外框、命中数和 ↑ ↓ × 按钮。窄时依次省掉命中数和上下按钮，只留关闭。
     pub(super) fn find_bar(&self)->Option<([f32;4],Vec<(usize,[f32;4])>,Option<[f32;4]>)> {
         if !self.find_open || self.collapsed { return None }
-        let x=if self.zen() { 14. } else { 36. };
+        let x=self.bar_x();
         let end=self.bar_end();
         let room=end-x;
         if room<60. { return Some(([x,7.,room.max(24.),28.],vec![],None)) }
@@ -167,26 +261,21 @@ impl Panel {
     fn file_rows(&self)->usize { if self.tree_visible() { self.tree.len() } else { self.visible_files() } }
     fn count(&self)->usize {
         let h=self.dimensions().1;
-        if self.zen() { (((h-TOP)/self.item()) as usize).max(1).min(self.file_rows()) }
+        if self.wide() { (((h-TOP)/self.item()) as usize).max(1).min(self.file_rows()) }
         else { ((h/136.) as usize).clamp(2,6).min(self.file_rows()) }
     }
-    pub(super) fn code_y(&self)->f32 { TOP+if self.zen() { 0. } else { self.item()*self.count() as f32 }+if self.files.is_empty() { 0. } else { 32. } }
+    pub(super) fn code_y(&self)->f32 { TOP+if self.wide() { 0. } else { self.item()*self.count() as f32 }+if self.files.is_empty() { 0. } else { 32. } }
     pub(super) fn page(&self)->usize { (((self.dimensions().1-self.footer()-self.code_y())/self.fonts.metrics.diff_row()) as usize).max(1) }
-    fn total(&self)->usize { if self.is_split() { self.pairs.len() } else { self.lines.len() } }
+    fn total(&self)->usize { self.starts.last().map_or(if self.shape.0 { self.pairs.len() } else { self.lines.len() },|&n|n as usize) }
     fn max_top(&self)->usize { self.total().saturating_sub(self.page()) }
-    pub(super) fn remap_top(&mut self,was_split:bool) {
-        if self.is_split()==was_split { return }
-        self.top=if was_split {
-            self.pairs.get(self.top).and_then(|r|r[0].or(r[1])).unwrap_or_default()
-        } else { self.pairs.iter().position(|r|r.contains(&Some(self.top))).unwrap_or_default() };
-    }
     fn line_at(&self,visual:usize,lane:Lane)->Option<usize> {
-        let i=if lane==Lane::Both { visual } else { self.pairs.get(visual)?[usize::from(lane==Lane::New)]? };
+        let at=self.unit(visual).0;
+        let i=if lane==Lane::Both { at } else { self.pairs.get(at)?[usize::from(lane==Lane::New)]? };
         lane.accepts(self.lines.get(i)?).then_some(i)
     }
     pub(super) fn file_hit(&self,x:f32,y:f32)->Option<usize> {
-        let w=if self.zen() { self.code_x() } else { self.dimensions().0 };
-        if x>=w || y<TOP { return None }
+        let w=if self.wide() { self.code_x() } else { self.dimensions().0 };
+        if x>=w || x<self.grip() || y<TOP { return None }
         let n=((y-TOP)/self.item()) as usize;
         (n<self.count()).then_some(n)
     }
@@ -207,6 +296,7 @@ impl Panel {
         }
         let dpi=unsafe { GetDpiForWindow(self.hwnd) }.max(1);
         self.scale=dpi as f32/96.;
+        self.relayout();
         let (w,h)=self.dimensions();
         let footer=self.footer();
         let bottom=h-footer;
@@ -226,8 +316,8 @@ impl Panel {
         unsafe { dc.BeginDraw(); dc.Clear(Some(&color(PAL.panel))); }
         let f=&self.fonts;
         let p=Paint { gfx:&self.gfx,fonts:f,press:self.motion.depth() };
-        p.fill(0.,0.,2.,h,if matches!(self.drag,Some(Drag::Width(..))) { PAL.muted } else { PAL.edge });
         if self.collapsed {
+            p.fill(0.,0.,1.,h,PAL.edge);
             p.chevron(18.,20.,2.,PAL.muted);
             for (i,label) in [crate::language::tr("改","±"),crate::language::tr("动","")].iter().enumerate() { p.paragraph(rect(0.,36.+20.*i as f32,RAIL,20.),label,&f.action,PAL.text); }
             if !self.notes.is_empty() { p.paragraph(rect(0.,80.,RAIL,20.),&self.notes.len().to_string(),&f.caption,PAL.muted); }
@@ -235,11 +325,12 @@ impl Panel {
             return self.gfx.present(&self.surface.swap)
         }
         self.column=self.column.min(self.max_column());
-        let source=if self.source.is_some() { crate::language::tr("任务改动","Task diff") } else { crate::language::tr("工作区改动","Workspace") };
-        let zen=self.zen();
+        let source=if self.update { crate::language::tr("技能更新","Skill update") } else if self.source.is_some() { crate::language::tr("任务改动","Task diff") } else { crate::language::tr("工作区改动","Workspace") };
+        let (zen,wide)=(self.zen(),self.wide());
         let split=self.is_split();
         let left=self.code_x();
-        let fw=if zen { left } else { w };
+        let fw=if wide { left } else { w };
+        let grip=self.grip();
         let item=self.item();
         use crate::language::tr;
         use Tool::*;
@@ -271,30 +362,31 @@ impl Panel {
         }
         if let Some((_,t))=tools.iter().find(|t|t.0==Tree) { p.fill(t[0]+t[2]+7.,12.,1.,17.,PAL.line); }
         for &(tool,[x,y,width,height]) in &tools {
-            let selected=tool==Unified && !split || tool==Split && split || matches!(tool,Find|Files) && self.find_open && self.find_files==(tool==Files);
+            let selected=tool==Unified && !split || tool==Split && split || tool==Wrap && HABIT.get().wrap || tool==Chat && self.docked.is_some() || matches!(tool,Find|Files) && self.find_open && self.find_files==(tool==Files);
             if selected { p.round(x,y,width,height,5.,PAL.hover); }
-            if matches!(tool,Find|Files) {
-                p.paragraph(rect(x,y,width,height),if tool==Find { "\u{e721}" } else { "\u{e71c}" },&f.icons,if selected { PAL.text } else { PAL.muted });
+            if let Some(icon)=match tool { Find=>Some("\u{e721}"),Files=>Some("\u{e71c}"),Refresh=>Some("\u{e72c}"),Close=>Some("\u{e711}"),_=>None } {
+                p.paragraph(rect(x,y,width,height),icon,&f.icons,if selected { PAL.text } else { PAL.muted });
                 continue
             }
             let label=match tool {
                 Tree=>if self.flat { tr("树形","Tree") } else { tr("平铺","Flat") },
                 Unified=>tr("统一","Unified"),Split=>tr("并排","Split"),
-                Zen=>if zen { tr("退出全屏","Exit full") } else { tr("全屏看","Full view") },
-                Refresh=>tr("刷新","Sync"),Close=>tr("关闭","Close"),_=>"›",
+                Wrap=>tr("换行","Wrap"),
+                Chat=>if self.docked.is_some() { tr("收起会话","Hide chat") } else { tr("显示会话","Show chat") },
+                Zen=>if zen { tr("还原","Restore") } else { tr("放大","Expand") },_=>"›",
             };
             p.paragraph(rect(x,y,width,height),label,&f.caption,if selected { PAL.text } else { PAL.muted });
         }
         let kind_width=self.kind_width();
         for slot in 0..self.count() {
-            if zen { self.draw_row(&p,slot); continue }
+            if wide { self.draw_row(&p,slot); continue }
             let y=TOP+slot as f32*item;
             let Some(i)=self.row_file(slot) else { continue };
             let file=&self.files[i];
             let active=self.index==i;
             if active {
-                p.fill(7.,y,fw-12.,item,PAL.surface);
-                p.fill(7.,y+4.,3.,item-8.,PAL.muted);
+                p.fill(grip,y,fw-grip-5.,item,PAL.surface);
+                p.fill(grip,y+4.,3.,item-8.,PAL.muted);
             }
             let count=self.notes.iter().filter(|n|n.file==*file).count()+usize::from(active && self.editing.is_none() && unsafe { GetWindowTextLengthW(self.edit.hwnd) }>0);
             let reserve=if count>0 {
@@ -305,23 +397,26 @@ impl Panel {
                 Some('A')=>tr("新增","New"),Some('D')=>tr("删除","Deleted"),Some('M')=>tr("修改","Edited"),_=>file.label()
             } } else { file.label() };
             let tone=match file.kind { "已暂存"=>PAL.pos,"未跟踪"=>PAL.link,"冲突"=>PAL.neg,_=>PAL.muted };
-            p.paragraph(rect(16.,y,kind_width,item),kind,&f.single,tone);
-            self.name_and_dir(&p,16.+kind_width+2.,y,fw-kind_width-30.-reserve,item,&file.path,&f.single_bold);
+            p.paragraph(rect(grip+9.,y,kind_width,item),kind,&f.single,tone);
+            self.name_and_dir(&p,grip+11.+kind_width,y,fw-grip-kind_width-24.-reserve,item,&file.path,&f.single_bold);
         }
         if self.file_rows()>self.count() {
             let k=item*self.count() as f32/self.file_rows() as f32;
             p.fill(fw-6.,TOP+k*self.first as f32,3.,(k*self.count() as f32).max(4.),PAL.track);
         }
-        if zen && left>0. { p.fill(left-1.,TOP,1.,h-TOP,if matches!(self.drag,Some(Drag::Divider(_))) { PAL.muted } else { PAL.edge }); }
+        if wide && left>grip { p.fill(left-1.,TOP,1.,h-TOP,if matches!(self.drag,Some(Drag::Divider(_))) { PAL.muted } else { PAL.edge }); }
         let start=self.code_y();
         let mid=left+(w-left-7.)/2.;
         let row=self.fonts.metrics.diff_row();
         if !self.files.is_empty() {
             p.fill(left,start-31.,w-left,30.,PAL.surface);
-            p.line(left+8.,start-26.,46.,crate::language::tr("旧行","Old"),&f.single,PAL.muted);
-            p.line(if split {mid+8.} else {left+56.},start-26.,46.,crate::language::tr("新行","New"),&f.single,PAL.muted);
-            let hint=if split { left+58. } else { left+108. };
-            let end=if split { mid-6. } else { w-68. };
+            let slim=self.slim();
+            let step=self.gutter();
+            if !slim {
+                p.line(left+8.,start-26.,46.,tr("旧行","Old"),&f.single,PAL.muted);
+                p.line(if split { mid+8. } else { left+8.+step },start-26.,46.,tr("新行","New"),&f.single,PAL.muted);
+            }
+            let hint=if slim { left+10. } else { left+14.+step*if split { 1. } else { 2. } }.max(left+if slim { 0. } else if split { 58. } else { 100. });
             let name=self.files.get(self.index).map_or("",|v|v.path.as_str());
             let filtered;
             let name=if let Some(files)=&self.filtered {
@@ -329,9 +424,17 @@ impl Panel {
                 filtered=format!("{position}/{} · {name}",files.len());
                 &filtered
             } else { name };
+            let mut end=if split { mid-6. } else { w-68. };
+            // 本文件增删多少行，写在文件名右边。
+            if let Some((plus,minus))=self.counts.get(self.index).copied().flatten() {
+                for (text,tone) in [(format!("-{minus}"),PAL.neg),(format!("+{plus}"),PAL.pos)] {
+                    let width=self.text_width(&text,&f.single)+8.;
+                    if width.is_finite() && end-width>hint+90. { end-=width; p.paragraph(rect(end,start-31.,width,30.),&text,&f.single,tone); }
+                }
+            }
             p.paragraph(rect(hint,start-31.,(end-hint).max(1.),30.),name,&f.single,PAL.text);
-            p.label(w-60.,start-26.,22.,"←",&f.bold,PAL.link);
-            p.label(w-30.,start-26.,22.,"→",&f.bold,PAL.link);
+            p.label(w-60.,start-26.,22.,"↑",&f.bold,PAL.link);
+            p.label(w-30.,start-26.,22.,"↓",&f.bold,PAL.link);
             if split { p.fill(mid,start-31.,1.,30.,PAL.line); }
         }
         p.fill(left,start,w-left,(bottom-start).max(0.),PAL.code);
@@ -340,11 +443,14 @@ impl Panel {
         let owner=(Rc::as_ptr(&self.gfx) as usize,Rc::as_ptr(&self.fonts) as usize,PAL.theme() as u8);
         if cells.owner!=owner { cells.map.clear(); cells.owner=owner; }
         cells.frame=cells.frame.wrapping_add(1);
-        let lang=syntax::Lang::of(self.files.get(self.index).map_or("",|f|f.path.as_str()));
+        let lang=Lang::of_path(self.files.get(self.index).map_or("",|f|f.path.as_str()));
+        let cols=self.shape.1;
+        let slim=self.slim() && !split;
         let band=blend(PAL.code,PAL.link,if PAL.light { 0.07 } else { 0.1 });
         let empty=blend(PAL.code,PAL.line,if PAL.light { 0.45 } else { 0.5 });
         for visual in self.top..(self.top+self.page()).min(self.total()) {
             let y=start+(visual-self.top) as f32*row;
+            let (unit,part)=self.unit(visual);
             let mut cell=|i:usize,x:f32,right:f32,lane:Lane| {
                 let line=&self.lines[i];
                 let selected=self.match_row==Some(i) || self.selection.is_some_and(|(a,b)|(a.min(b)..=a.max(b)).contains(&i)) && self.lane.accepts(line)
@@ -353,23 +459,32 @@ impl Panel {
                     (Some(_),None)=>(PAL.minus,PAL.neg),(None,Some(_))=>(PAL.plus,PAL.pos),(None,None)=>(band,PAL.link),_=>(PAL.code,PAL.text),
                 };
                 if selected || bg!=PAL.code { p.fill(x,y,right-x,row,if selected { PAL.select } else { bg }); }
-                if self.markers.iter().any(|&(first,side)|first==i && (lane==Lane::Both || side==Lane::Both || lane==side)) {
+                if part==0 && self.markers.iter().any(|&(first,side)|first==i && (lane==Lane::Both || side==Lane::Both || lane==side)) {
                     p.round(x+1.,y+8.,6.,6.,3.,PAL.link);
                 }
                 let mut col=x+10.;
                 let gutter=self.gutter();
-                for (side,n) in [(Lane::Old,line.old),(Lane::New,line.new)] {
-                    if lane!=Lane::Both && lane!=side { continue }
-                    if let Some(n)=n { p.line(col,y+2.,gutter-2.,&n.to_string(),&f.single,if selected { PAL.text } else { PAL.muted }); }
+                for (side,n) in [(Lane::Old,if slim { line.new.or(line.old) } else { line.old }),(Lane::New,line.new)] {
+                    if lane!=Lane::Both && lane!=side || slim && side==Lane::New { continue }
+                    if let Some(n)=n.filter(|_|part==0) { p.line(col,y+2.,gutter-2.,&n.to_string(),&f.single,if selected { PAL.text } else { PAL.muted }); }
                     col+=gutter;
                 }
                 let limit=((right-col)/6.) as usize+2;
-                let key=(i,self.column,limit,selected);
-                if !cells.map.contains_key(&key) && let Some(made)=self.build_cell(i,limit,selected,lang,tone) {
-                    cells.map.insert(key,made);
+                // 换行时按第几段缓存，横向滚动时按列缓存。
+                let key=if cols>0 { (i,part,usize::MAX-cols,selected) } else { (i,self.column,limit,selected) };
+                if !cells.map.contains_key(&key) {
+                    let made=if cols>0 {
+                        let (indent,parts)=line.folds(cols);
+                        parts.get(part).and_then(|&(first,count)|self.build_cell(i,first,0,count,selected,lang,tone)).map(|mut c|{ if part>0 { c.indent=indent as f32*self.cell_width(); } c })
+                    } else {
+                        let (first,pad)=line.start(self.column);
+                        self.build_cell(i,first,pad,limit,selected,lang,tone)
+                    };
+                    if let Some(made)=made { cells.map.insert(key,made); }
                 }
                 let Some(c)=cells.map.get_mut(&key) else { return };
                 c.frame=cells.frame;
+                let col=col+c.indent;
                 for &(a,b) in &c.marks {
                     if col+a<right { p.fill(col+a,y+1.,(b-a).min(right-col-a),row-2.,blend(bg,tone,0.3)); }
                 }
@@ -380,7 +495,7 @@ impl Panel {
                 }
             };
             if split {
-                let [a,b]=self.pairs[visual];
+                let [a,b]=self.pairs[unit];
                 // 改动块标题只画一次，横跨两栏。
                 if a.is_some() && a==b && a.is_some_and(|i|self.lines[i].old.is_none() && self.lines[i].new.is_none()) {
                     cell(a.unwrap_or_default(),left,w-7.,Lane::Both);
@@ -389,7 +504,7 @@ impl Panel {
                 match a { Some(i)=>cell(i,left,mid,Lane::Old),None=>p.fill(left,y,mid-left,row,empty) }
                 match b { Some(i)=>cell(i,mid,w-7.,Lane::New),None=>p.fill(mid,y,w-7.-mid,row,empty) }
                 p.fill(mid,y,1.,row,PAL.line);
-            } else { cell(visual,left,w-7.,Lane::Both); }
+            } else { cell(unit,left,w-7.,Lane::Both); }
         }
         let frame=cells.frame;
         cells.map.retain(|_,c|c.frame==frame);
@@ -402,6 +517,7 @@ impl Panel {
         }
         if footer>0. { self.draw_footer(&p,w,h,bottom); }
         self.motion.paint_hover(&p);
+        self.draw_grip(&p,h);
         if popup {
             let cover=if PAL.light { PAL.track } else { 0 };
             p.veil(0.,0.,w,h,0.,cover,if PAL.light { 0.12 } else { 0.28 });
@@ -478,28 +594,71 @@ impl Panel {
         if !dir.is_empty() && wide+40.<width { p.paragraph(rect(x+wide+10.,y,width-wide-10.,h),dir,&f.single,PAL.muted); }
     }
 
+    // 左边的拖动条：平时是一条底色带和中间的抓手，悬停和拖动时亮起来。拖过头时写明松手会怎样。
+    fn draw_grip(&self,p:&Paint,h:f32) {
+        let grip=self.grip();
+        if grip<=0. { return }
+        let drag=matches!(self.drag,Some(Drag::Width { .. }));
+        let hot=drag || self.motion.hovered()==Some([0.,0.,grip,h]);
+        p.fill(0.,0.,grip,h,if hot { PAL.hover } else { PAL.panel });
+        let line=if drag { PAL.link } else { PAL.line };
+        p.fill(0.,0.,1.,h,line);
+        p.fill(grip-1.,0.,1.,h,line);
+        let tall=if hot { 64. } else { 44. };
+        p.fill((grip-2.)/2.,(h-tall)/2.,2.,tall,if hot { PAL.link } else { PAL.muted });
+        let Some(tip)=self.pull().map(|p|p.label()) else { return };
+        let f=&self.fonts;
+        let width=self.text_width(tip,&f.single_bold)+28.;
+        let (x,y)=(grip+12.,(h-34.)/2.);
+        p.round(x,y,width,34.,6.,PAL.frame);
+        p.round(x+1.,y+1.,width-2.,32.,5.,PAL.popup);
+        p.paragraph(rect(x+14.,y,width-20.,34.),tip,&f.single_bold,PAL.text);
+    }
+
+    /// 拖动条拖过了头，松手时要做的事。
+    fn pull(&self)->Option<Pull> {
+        let Some(Drag::Width { want,.. })=self.drag else { return None };
+        let (total,zen)=(self.host_width()?,self.zen());
+        if zen {
+            let chat=total-sidebar::RAIL-want;
+            return if chat<CHAT-90. { Some(Pull::HideChat) } else if want<ZOOM-60. { Some(Pull::Restore) } else { None }
+        }
+        if want<MIN-80. { Some(Pull::Fold) } else if want>(total-keep_width()).max(MIN)+60. { Some(Pull::Expand) } else { None }
+    }
+
+    // 拖的时候栏的左边也在动，按屏幕上的位置算才不会抖。
+    fn screen_x(&self,x:f32)->Option<i32> {
+        let mut pt=POINT { x:(x*self.scale).round() as i32,y:0 };
+        unsafe { ClientToScreen(self.hwnd,&mut pt) }.as_bool().then_some(pt.x)
+    }
+
+    fn host_width(&self)->Option<f32> {
+        let mut area=RECT::default();
+        unsafe { GetClientRect(if self.zen() { screens::diff_host() } else { screens::host(self.side) },&mut area).ok()?; }
+        Some(area.right as f32/self.scale)
+    }
+
     // 代码行排版：语法着色写进排版，词级差异按排版实测的横坐标存下，横向滚动只换缓存键。
-    fn build_cell(&self,i:usize,limit:usize,selected:bool,lang:syntax::Lang,tone:u32)->Option<Cell> {
+    fn build_cell(&self,i:usize,first:usize,pad:usize,limit:usize,selected:bool,lang:Lang,tone:u32)->Option<Cell> {
         use windows::Win32::Graphics::DirectWrite::*;
         let f=&self.fonts;
         let line=self.lines.get(i)?;
-        let (first,pad)=line.start(self.column);
+        if let Some((range,place))=line.head() { return self.build_head(&range,place) }
         let mut text=line.slice(first,limit);
         if pad>0 { text.insert_str(0,&" ".repeat(pad)); }
         let wide:Vec<u16>=text.encode_utf16().collect();
         let layout=unsafe { f.dw.CreateTextLayout(&wide,&f.diff,8192.,f.metrics.diff_row()-2.).ok()? };
         let code=line.old.is_some() || line.new.is_some();
-        let mut stops=syntax::stops(line.chars_from(first),limit);
+        let mut stops=words::stops(line.chars_from(first),limit);
         if pad>0 { for stop in &mut stops { *stop+=pad as u32; } }
         if !selected && code {
-            let mut ranges:Vec<(std::ops::Range<usize>,u32)>=syntax::highlight(line.text.get(1..).unwrap_or(""),lang).into_iter().map(|(r,t)|(r.start+1..r.end+1,match t {
-                syntax::Tone::Comment=>PAL.muted,syntax::Tone::Text=>PAL.gold,syntax::Tone::Number=>PAL.link,syntax::Tone::Keyword=>PAL.accent,
-            })).collect();
+            let mut ranges:Vec<(std::ops::Range<usize>,u32)>=crate::highlight::scan(line.text.get(1..).unwrap_or(""),lang,&mut line.open.clone()).into_iter()
+                .map(|(r,t)|(r.start+1..r.end+1,t.ink())).collect();
             if line.old.is_some()!=line.new.is_some() { ranges.push((0..1,tone)); }
             // 字符位置表每格只建一次；同色片段共用一个画刷。
             let mut brushes:Vec<(u32,windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush)>=Vec::new();
             for (r,ink) in ranges {
-                for span in syntax::spans(&stops,std::slice::from_ref(&r),first) {
+                for span in words::spans(&stops,std::slice::from_ref(&r),first) {
                     let brush=match brushes.iter().find(|(c,_)|*c==ink) {
                         Some((_,b))=>Some(b.clone()),
                         None=>unsafe { self.gfx.dc.CreateSolidColorBrush(&color(ink),None) }.ok().inspect(|b|brushes.push((ink,b.clone()))),
@@ -513,8 +672,8 @@ impl Panel {
         let mut marks=Vec::new();
         if !selected && line.old.is_some()!=line.new.is_some()
             && let Some(other)=self.counterparts.get(i).copied().flatten().and_then(|n|self.lines.get(n)) {
-            let changed=syntax::word_changes(&line.text,&other.text);
-            for span in syntax::spans(&stops,&changed,first) {
+            let changed=words::word_changes(&line.text,&other.text);
+            for span in words::spans(&stops,&changed,first) {
                 let at=|pos:u32|{
                     let (mut x,mut y,mut m)=(0.,0.,DWRITE_HIT_TEST_METRICS::default());
                     unsafe { layout.HitTestTextPosition(pos,false,&mut x,&mut y,&mut m).ok().map(|_|x) }
@@ -522,7 +681,21 @@ impl Panel {
                 if let (Some(a),Some(b))=(at(span.start),at(span.end)) && b>a { marks.push((a,b)); }
             }
         }
-        Some(Cell { layout,marks,frame:0 })
+        Some(Cell { layout,marks,indent:0.,frame:0 })
+    }
+
+    /// 改动块的标题：第几行到第几行，后面淡淡地写所在的函数。
+    fn build_head(&self,range:&str,place:&str)->Option<Cell> {
+        use windows::Win32::Graphics::DirectWrite::*;
+        let f=&self.fonts;
+        let wide:Vec<u16>=format!("{range}   {place}").encode_utf16().collect();
+        let layout=unsafe { f.dw.CreateTextLayout(&wide,&f.diff,8192.,f.metrics.diff_row()-2.).ok()? };
+        let from=range.encode_utf16().count() as u32;
+        unsafe {
+            let brush=self.gfx.dc.CreateSolidColorBrush(&color(PAL.muted),None).ok()?;
+            let _=layout.SetDrawingEffect(&brush,DWRITE_TEXT_RANGE { startPosition:from,length:wide.len() as u32-from });
+        }
+        Some(Cell { layout,marks:vec![],indent:0.,frame:0 })
     }
 
     /// 当前查找命中位置与总数，查找条右侧显示。
@@ -566,12 +739,10 @@ impl Panel {
             return Some(Action::Resize)
         }
         self.hint.clear();
-        if self.zen() && self.divider(x,y) {
+        if self.on_grip(x) {
+            self.drag=Some(Drag::Width { at:self.screen_x(x)?,start:w,want:w });
+        } else if self.divider(x,y) {
             self.drag=Some(Drag::Divider(x-self.code_x()));
-        } else if !self.zen() && x<=7. {
-            let mut pt=POINT::default();
-            unsafe { GetCursorPos(&mut pt).ok()?; }
-            self.drag=Some(Drag::Width(pt.x,w));
         } else if y<TOP {
             if self.source_button().is_some_and(|r|tabs::inside(r,x,y)) { return Some(Action::Source) }
             if let Some((field,keys,_))=self.find_bar() {
@@ -589,8 +760,14 @@ impl Panel {
                 Close=>return Some(Action::Close),
                 Refresh=>self.reload(),
                 Zen=>return Some(Action::Toggle),
+                Chat=>return Some(Action::Chat),
+                Wrap=>{ let h=HABIT.get(); HABIT.set(Habit { wrap:!h.wrap,..h }); self.column=0; self.relayout(); }
                 Fold=>{ self.collapsed=true; return Some(Action::Resize) }
-                Unified|Split=>{ let old=self.split; self.split=tool==Split; self.remap_top(old); }
+                Unified|Split=>{
+                    self.split=tool==Split;
+                    self.relayout();
+                    if self.split && !self.is_split() { self.hint=crate::language::tr("现在的宽度放不下两边，拉宽一些就会并排","Too narrow for two sides. Widen the panel to see them side by side.").into(); }
+                }
                 Tree=>{ self.flat=!self.flat; self.first=0; }
             }
         } else if let Some(slot)=self.file_hit(x,y) {
@@ -601,13 +778,13 @@ impl Panel {
                 return Some(Action::Paint)
             };
             if let Some((q,_))=self.quick_hit(slot,x,y) && self.motion.hovered().is_some_and(|[l,t,_,_]|self.file_hit(l,t)==Some(slot)) { return Some(Action::Shortcut(q,i)) }
-            let notes=if self.zen() { self.badge(i,slot).is_some_and(|r|tabs::inside(r,x,y)) }
+            let notes=if self.wide() { self.badge(i,slot).is_some_and(|r|tabs::inside(r,x,y)) }
                 else { x>=w-80. && (self.notes.iter().any(|n|n.file==self.files[i]) || i==self.index && !self.edit.text().trim().is_empty()) };
             if notes { self.open_notes(i,(x,y+6.)); return Some(Action::Paint) }
             else if i!=self.index { self.choose(i); }
         } else if x<self.code_x() { return None }
         else if y<start {
-            if x>w-68. { self.horizontal(if x<w-36. { -1 } else { 1 }); }
+            if x>w-68. { self.step_block(x<w-36.); }
         } else if y<h-self.footer() {
             if let Some([at,top,width,height])=self.hbar() && (top..top+height).contains(&y) && (at..at+width).contains(&x) {
                 self.drag=Some(Drag::Horizontal(x-at));
@@ -653,20 +830,42 @@ impl Panel {
         Some(Action::Paint)
     }
 
+    fn remember(&self) {
+        HABIT.set(Habit { drawer:self.preferred,tree:self.file_width,..HABIT.get() });
+        restore::changed();
+    }
+
+    /// 跳到上一处或下一处改动，到头后从另一头接着来。
+    fn step_block(&mut self,back:bool) {
+        let heads=self.lines.iter().enumerate().filter(|(_,l)|l.text.starts_with("@@ ")).map(|(i,_)|self.visual(i)).collect::<Vec<_>>();
+        // 最后几处可能在最后一屏里，滚不到顶，按能到的位置比较。
+        let max=self.max_top();
+        let n=if back { heads.iter().rev().find(|&&i|i.min(max)<self.top).or(heads.last()) } else { heads.iter().find(|&&i|i.min(max)>self.top).or(heads.first()) };
+        if let Some(&n)=n { self.top=n.min(max); }
+        if let Some(i)=n.and_then(|n|heads.iter().position(|h|h==n)) { self.hint=format!("{} {} / {}",crate::language::tr("第几处改动","Change"),i+1,heads.len()); }
+    }
+
     pub(super) fn event(&mut self,msg:u32,wp:WPARAM,lp:LPARAM)->Option<Action> {
+        self.relayout();
         let x=lp.0 as i16 as f32/self.scale;
         let y=(lp.0>>16) as i16 as f32/self.scale;
         if let Some(result)=self.popup_event(msg,wp,x,y) { return result }
         match msg {
             WM_SETFOCUS=>{ self.composing=false; }
             0x02a3|WM_SIZE=>{ self.motion.hover(self.hwnd,None); }
+            WM_LBUTTONDBLCLK if self.on_grip(x)=>{
+                // 双击拖动条恢复自动宽度。
+                if self.zen() { HABIT.set(Habit { chat:400.,..HABIT.get() }); } else { self.preferred=0.; self.remember(); }
+                return Some(Action::Resize)
+            }
+            WM_LBUTTONDBLCLK=>return self.event(WM_LBUTTONDOWN,wp,lp),
             WM_MOUSEMOVE if self.drag.is_none() && !self.collapsed=>{
-                let w=self.dimensions().0;
+                let (w,h)=self.dimensions();
                 let footer=if self.compact_notes() { vec![self.guide()] } else if self.footer()>0. { self.buttons().to_vec() } else { vec![] };
                 let keys=self.find_bar().map(|(_,k,_)|k.into_iter().map(|(_,r)|r).collect::<Vec<_>>()).unwrap_or_default();
-                let hit=footer.into_iter().chain(keys).chain(self.source_button()).chain(self.tools().map(|v|v.1)).find(|&r|tabs::inside(r,x,y));
+                let hit=self.on_grip(x).then_some([0.,0.,self.grip(),h]).into_iter().chain(footer).chain(keys).chain(self.source_button()).chain(self.tools().map(|v|v.1)).find(|&r|tabs::inside(r,x,y));
                 let hit=hit.or_else(||self.file_hit(x,y).map(|n|self.quick_hit(n,x,y).map_or(
-                    [7.,TOP+n as f32*self.item(),if self.zen(){self.code_x()-12.}else{w-12.},self.item()],|(_,area)|area)));
+                    [self.grip()+6.,TOP+n as f32*self.item(),if self.wide() { self.code_x() } else { w }-self.grip()-14.,self.item()],|(_,area)|area)));
                 if !self.motion.hover(self.hwnd,hit) { return None }
             }
             READY=>{
@@ -687,26 +886,38 @@ impl Panel {
                 self.motion.release();
                 unsafe { let _=KillTimer(Some(self.hwnd),92); }
                 let drag=self.drag.take()?;
-                if matches!(drag,Drag::Width(..)|Drag::Divider(..)) {
-                    WIDTHS.set((self.preferred,self.file_width));
-                    restore::changed();
-                }
+                let mut next=Action::Paint;
+                if let Drag::Width { start,.. }=drag {
+                    self.drag=Some(drag);
+                    let pull=if msg==WM_LBUTTONUP { self.pull() } else { None };
+                    self.drag=None;
+                    if pull.is_some() && !self.zen() { self.preferred=start; }
+                    match pull {
+                        Some(Pull::Fold)=>{ self.collapsed=true; next=Action::Resize; }
+                        Some(Pull::Expand|Pull::Restore)=>next=Action::Toggle,
+                        Some(Pull::HideChat)=>next=Action::Chat,
+                        None=>{}
+                    }
+                    self.remember();
+                } else if matches!(drag,Drag::Divider(..)) { self.remember(); }
                 unsafe {
                     if GetCapture()==self.hwnd { let _=ReleaseCapture(); }
                     if matches!(drag,Drag::Lines) && msg==WM_LBUTTONUP { self.edit.focus(false); }
                 }
+                return Some(next)
             }
             WM_MOUSEMOVE=>match self.drag.as_ref()? {
-                Drag::Width(at,start)=>{
-                    let mut pt=POINT::default();
-                    unsafe { GetCursorPos(&mut pt).ok()?; }
-                    let mut area=RECT::default();
-                    unsafe { GetClientRect(screens::host(self.side),&mut area).ok()?; }
-                    self.preferred=(start+(*at-pt.x) as f32/self.scale).clamp(MIN,(area.right as f32/self.scale-keep_width()).max(MIN));
-                    self.drag=Some(Drag::Width(pt.x,self.preferred));
+                &Drag::Width { at,start,.. }=>{
+                    let want=start+(at-self.screen_x(x)?) as f32/self.scale;
+                    let total=self.host_width()?;
+                    if self.zen() {
+                        let room=total-sidebar::RAIL;
+                        HABIT.set(Habit { chat:(room-want).clamp(CHAT,(room-ZOOM).max(CHAT)),..HABIT.get() });
+                    } else { self.preferred=want.clamp(MIN,(total-keep_width()).max(MIN)); }
+                    self.drag=Some(Drag::Width { at,start,want });
                     return Some(Action::Resize)
                 }
-                Drag::Divider(offset)=>{ self.file_width=(x-offset).clamp(240.,440.); }
+                Drag::Divider(offset)=>{ self.file_width=(x-offset-self.grip()).clamp(200.,440.); }
                 Drag::Lines=>{
                     let start=self.code_y();
                     if y<start { self.top=self.top.saturating_sub(1); }
@@ -729,7 +940,7 @@ impl Panel {
                 let steps=-((wp.0>>16) as i16 as isize).signum();
                 let mut pt=POINT { x:lp.0 as i16 as i32,y:(lp.0>>16) as i16 as i32 };
                 unsafe { let _=ScreenToClient(self.hwnd,&mut pt); }
-                let files=if self.zen() { pt.x as f32/self.scale<self.code_x() } else { (pt.y as f32/self.scale)<self.code_y()-32. };
+                let files=if self.wide() { pt.x as f32/self.scale<self.code_x() } else { (pt.y as f32/self.scale)<self.code_y()-32. };
                 if wp.0 & 4!=0 { self.horizontal(steps); }
                 else if files {
                     self.first=self.first.saturating_add_signed(steps*self.count().min(3) as isize).min(self.file_rows().saturating_sub(self.count()));
@@ -741,11 +952,7 @@ impl Panel {
                     let back=unsafe { GetKeyState(VK_SHIFT.0 as i32)<0 };
                     if wp.0==0x75 {
                         self.step_file(back);
-                    } else {
-                        let heads=self.lines.iter().enumerate().filter(|(_,l)|l.text.starts_with("@@ ")).map(|(i,_)|self.visual(i)).collect::<Vec<_>>();
-                        let n=if back { heads.iter().rev().find(|&&i|i<self.top).or(heads.last()) } else { heads.iter().find(|&&i|i>self.top).or(heads.first()) };
-                        if let Some(n)=n { self.top=(*n).min(self.max_top()); }
-                    }
+                    } else { self.step_block(back); }
                 }
                 79 if unsafe { GetKeyState(VK_CONTROL.0 as i32)<0 }=>{
                     self.files.get(self.index)?;

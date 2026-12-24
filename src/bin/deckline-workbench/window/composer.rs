@@ -49,7 +49,8 @@ impl App {
         // 规则 11：协作期间输入框和主按钮保持可用，按三态发送。
         let main=true;
         if !c.menu {
-            let extra=if c.active && c.busy { Some(Stop) } else if c.can_swap() { Some(Swap) } else { None };
+            // 群聊里停的是整场讨论，用上面的「到此为止」。
+            let extra=if self.speaking() { None } else if c.active && c.busy { Some(Stop) } else if c.can_swap() { Some(Swap) } else { None };
             row(1,if main { 49. } else { 9. }+grow,width,[Some(if !c.active || wide { Attach } else { Extras }),wide.then_some(Skills),extra]);
         }
         if main {
@@ -118,7 +119,7 @@ fn input_and_header_hits_match_visible_controls() {
             assert_eq!(layout.buttons().any(|(k,_)|k==Input::Extras),w-a.input_left(w)<530.);
             let l=a.header_layout(w);
             use tabs::Hit::*;
-            for key in [Add,View,Search,More] {
+            for key in [Add,View,Solo,Team,Search,More] {
                 let area @ [x,y,width,height]=l.area(key);
                 let (cx,cy)=(x+width/2.,y+height/2.);
                 assert_eq!(a.header_hit(w,cx,cy),Some(key));

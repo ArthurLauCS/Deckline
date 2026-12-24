@@ -27,6 +27,7 @@ pub(super) fn settle_on(side:usize) {
 
 /// 只放一栏时换成指定的一栏，返回有没有换。两栏都在时只记下用的是哪一栏。
 pub(super) fn show(side:usize,read:bool)->bool {
+    center::close();
     let old=LAST.replace(side);
     if let Some(desk)=current() { desk.side.set(Some(side)); }
     if old==side || !screens::single() { return false }
@@ -154,6 +155,7 @@ pub(super) fn display(next:usize,read:[bool;2]) -> Result<()> {
 }
 
 pub(super) fn open(dir:&Path,focus:Option<usize>) -> Result<()> {
+    center::close();
     let gfx=current().unwrap().apps[0].borrow().gfx.clone();
     let count=DESKS.with_borrow(Vec::len);
     let next=open_desk(dir,gfx)?;
@@ -241,6 +243,20 @@ pub(in crate::window) fn click(hwnd:HWND,lp:LPARAM) -> bool {
             if let Err(e)=result { feedback(hwnd,e); }
         }
         Back=>back(side),
+        Solo|Team if with_app(hwnd,|a|a.chat.relay.in_talk(a.chat.key))==Some(true)=>{ with_app(hwnd,|a|if hit==Team { a.open_talk(); } else { a.close_drawer(); }); }
+        Solo|Team=>{
+            let on=with_app(hwnd,|a|{
+                let was=a.chat.flow;
+                let next=(hit==Team).then(||was.unwrap_or_else(sidebar::last_flow));
+                a.set_flow(next);
+                a.show_header_info();
+                was.is_some()
+            });
+            // 已经是团队时再点，打开三家的分工。
+            if hit==Team && on==Some(true) && center::open(center::Tab::Roles).is_err() { feedback(hwnd,crate::language::tr("暂时打不开分工页","Could not open the roles page")); }
+            restore::changed();
+            notify();
+        }
         Swap=>columns::swap(),
         Fold=>columns::fold(),
         Peer if columns::lead().is_some()=>columns::open_team(),

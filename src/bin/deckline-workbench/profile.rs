@@ -5,20 +5,20 @@ use std::{fs,io,path::PathBuf};
 
 /// 团队会话的分工流程。
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
-pub enum Flow { #[default] Auto, Build, Research, Review, Compare }
+pub enum Flow { #[default] Auto, Build, Research, Review, Compare, Debate }
 
 impl Flow {
-    pub const ALL:[Self;5]=[Self::Auto,Self::Build,Self::Research,Self::Review,Self::Compare];
+    pub const ALL:[Self;6]=[Self::Auto,Self::Build,Self::Research,Self::Review,Self::Compare,Self::Debate];
 
     pub fn key(self)->&'static str {
-        match self { Self::Auto=>"auto",Self::Build=>"build",Self::Research=>"research",Self::Review=>"review",Self::Compare=>"compare" }
+        match self { Self::Auto=>"auto",Self::Build=>"build",Self::Research=>"research",Self::Review=>"review",Self::Compare=>"compare",Self::Debate=>"debate" }
     }
     pub fn parse(s:&str)->Option<Self> { Self::ALL.into_iter().find(|f|f.key()==s) }
 
     pub fn label(self)->&'static str {
         match self {
             Self::Auto=>tr("自动","Auto"),Self::Build=>tr("分工实现","Build"),Self::Research=>tr("并行调研","Research"),
-            Self::Review=>tr("独立复核","Review"),Self::Compare=>tr("双方案","Compare"),
+            Self::Review=>tr("独立复核","Review"),Self::Compare=>tr("双方案","Compare"),Self::Debate=>tr("拉群讨论","Debate"),
         }
     }
     /// 菜单里的一句话说明。
@@ -29,16 +29,18 @@ impl Flow {
             Self::Research=>tr("两位队友分头查，主对话合并结论","Two look into it, lead merges"),
             Self::Review=>tr("主对话自己做，队友独立挑错","Lead builds, a peer checks"),
             Self::Compare=>tr("两位队友各出方案，主对话比较","Two proposals, lead compares"),
+            Self::Debate=>tr("拿不定主意时两位当面争，主对话裁决","For hard calls: two argue, lead decides"),
         }
     }
     /// 交给队长的流程说明。
     fn steps(self)->&'static str {
         match self {
-            Self::Auto=>"按任务自己选分工。要读大量资料或代码时用 parallel 分头查；改动较大时用 chain 先实现再审查；结论影响大时用 one 请一位队友独立复核。简单提问和小改动自己做完，不派单。",
+            Self::Auto=>"按任务自己选分工。要读大量资料或代码时用 parallel 分头查；要找全的，例如查错，用 parallel 让两位各自完整查一遍，再由你核实合并；改动较大时用 chain 先实现再审查；结论影响大时用 one 请一位队友独立复核；方案有争议、选错代价大时用 debate 让两位当面争，它要花好几倍的时间和额度，读代码或跑一下就能确定的不用争。简单提问和小改动自己做完，不派单。",
             Self::Build=>"先由你读代码、定方案并写好任务书，再用 chain 派给两位队友：第一位按任务书实现，第二位对照任务书审查实际改动。收到结果后由你处理审查意见并收尾。",
             Self::Research=>"把问题拆成两块互不重叠的调查，用 parallel 派给两位队友，都只读不改。收齐后由你核对证据，合并成一份结论。",
             Self::Review=>"先由你自己完成并验证，再用 one 派一位队友独立复核。任务书只写目标、改动范围和验收办法，不写你的结论和怀疑。收到结果后由你修正再答复。",
             Self::Compare=>"用 parallel 让两位队友按同一份任务书各自给出方案，互不透露，都只读不改。收齐后由你比较取舍，给出推荐和理由。",
+            Self::Debate=>"把要决定的事写成任务书，用 debate 派给两位队友。任务书只写问题、约束、相关文件和怎样算好，不写你倾向哪个方案。他们先各写各的，再互相反驳，轮数由工作台控制。收到结果后由你裁决：在方案里挑的只选一个，不拼凑；查错、列清单的逐条核实，成立的都收。写明证据，没被说服的意见原样列出。用户只是提问或者答案很明显时，自己答完，不派单。",
         }
     }
 }
@@ -96,12 +98,15 @@ const RULES:&str="你是这条会话的队长，另外两家 AI 是队友。用�
 - 队友的结果会送回给你。你负责核对事实、处理分歧、补完剩余工作，再给用户一份完整答复，写明谁做了什么、哪些已经验证、哪些还没有。
 - 派单不等于允许提交、推送、合并或删除，这些仍要用户单独同意。";
 
-fn folder()->Option<PathBuf> {
+pub(crate) fn folder()->Option<PathBuf> {
     #[cfg(test)]
     { Some(std::env::temp_dir().join(format!("deckline-team-{}",std::process::id()))) }
     #[cfg(not(test))]
     { std::env::var_os("LOCALAPPDATA").map(PathBuf::from).filter(|p|p.is_absolute()).map(|p|p.join("Deckline/Workbench/Team")) }
 }
+
+/// 只属于团队的技能目录。
+pub fn skill_folder()->Option<PathBuf> { folder().map(|d|d.join("skills")) }
 
 /// 分工约定。用户改过就用用户那份，没有或清空时用默认内容。
 fn rules()->String {
@@ -131,7 +136,7 @@ fn skills()->String {
 
 // 阅读区按固定的派单约定段落隐藏这些文字，段落里不能出现空行。
 fn guide(flow:Flow)->String {
-    let text=format!("{}{}\n本次流程「{}」。{}",rules(),skills(),flow.label(),flow.steps());
+    let text=format!("{}{}{}\n本次流程「{}」。{}",rules(),crate::roles::guide(&crate::roles::load()),skills(),flow.label(),flow.steps());
     text.lines().filter(|l|!l.trim().is_empty()).collect::<Vec<_>>().join("\n")
 }
 

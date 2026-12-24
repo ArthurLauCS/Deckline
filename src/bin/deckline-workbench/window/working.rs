@@ -368,7 +368,7 @@ mod tests {
     #[test]
     fn an_overlay_drawer_hides_the_work_line_so_the_status_bar_takes_over() {
         use super::super::drawer::Frame;
-        let over=|x:f32,top:f32,bottom:f32,docked:bool|Some(Frame { docked,x,top,width:440.,bottom });
+        let over=|x:f32,top:f32,bottom:f32,docked:bool|Some(Frame { full:false,docked,x,top,width:440.,bottom });
         assert_eq!(visible_width(40.,500.,600.,None),600.);
         assert!(visible_width(40.,500.,600.,over(64.,80.,560.,false))<MIN_VISIBLE,"窄窗抽屉几乎盖满");
         assert_eq!(visible_width(40.,500.,600.,over(300.,80.,560.,false)),260.,"只露出左侧一段");

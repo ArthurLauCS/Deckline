@@ -41,6 +41,9 @@ const READ_ONLY:&str=r#"{"decision":"deny","reason":"Deckline：未执行。当�
 const OUTSIDE:&str=r#"{"decision":"deny","reason":"Deckline：未执行。当前工具只能读取项目内文件，请核对路径和链接目标。"}"#;
 const ASK:&str=r#"{"decision":"force_ask","reason":"Confirm this single change or command in Deckline."}"#;
 const PASS:&str=r#"{"decision":"allow"}"#;
+const TEAM:&str="mcp_config.json";
+const BRIEF:&str="team.md";
+const TOLD:&str="told";
 
 fn in_project(dir:&Path,path:&str)->bool {
     if path.is_empty() || !dir.is_absolute() { return false }
@@ -85,6 +88,8 @@ fn rule(access:Access,name:&str,args:&Json,dir:&Path)->&'static str {
             }
             if found || matches!(name,"glob"|"search_file_content"|"list_directory") && dir.is_dir() { PASS } else { DENY }
         }
+        // 叫队友的工具是工作台自己接上去的，任何权限都能用，队友的权限不会比这条会话高。
+        "call_mcp_tool" if field(args,"ServerName")=="deckline" && matches!(field(args,"ToolName"),"ask"|"wait")=>PASS,
         _ if mutating(name) && access==Access::Review=>ASK,
         _=>DENY,
     }
@@ -116,7 +121,8 @@ pub(crate) fn hook(mode:&str,id:&str) {
             report(&j,"busy");
             let ready=OpenOptions::new().write(true).create_new(true).open("ready")
                 .and_then(|mut f|f.write_all(mode.as_bytes()));
-            if ready.is_ok() || fs::read_to_string("ready").is_ok_and(|s|s==mode) { "{}" } else { DENY }
+            if ready.is_ok() || fs::read_to_string("ready").is_ok_and(|s|s==mode) { println!("{}",brief(Path::new(""),&j)); return }
+            DENY
         }
         Some(_) if mode=="btw"=>{
             // 客户端拦截后可能不再上报工具事件，通信线程仍须立即停止。
@@ -140,10 +146,22 @@ pub(crate) fn hook(mode:&str,id:&str) {
 /// CLI 最近一次报出的会话编号、是不是还在回答、报告的时刻（毫秒）和这一轮的提问。
 pub(crate) type Seat=(String,bool,u64,String);
 
-/// 记下主会话的编号和忙闲，子代理的不算。工作台按这份记录跟着 CLI 走。
-fn report(j:&Json,state:&str) {
+/// 主会话的编号，子代理的不算。
+fn lead(j:&Json)->Option<&str> {
     let (id,root)=(field(j,"conversationId"),field(j,"rootConversationId"));
-    if valid(id) && (root.is_empty() || root==id) && field(j,"parentConversationId").is_empty() {
+    (valid(id) && (root.is_empty() || root==id) && field(j,"parentConversationId").is_empty()).then_some(id)
+}
+
+/// 队长的说明直接放进会话，每条会话一次。附加目录里的工具不会出现在 Gemini 开场看到的清单里，不说它就要翻半天文件才找得到。
+fn brief(dir:&Path,j:&Json)->String {
+    let (Some(id),Ok(text))=(lead(j),fs::read_to_string(dir.join(BRIEF))) else { return "{}".into() };
+    if fs::read_to_string(dir.join(TOLD)).is_ok_and(|s|s==id) || fs::write(dir.join(TOLD),id).is_err() { return "{}".into() }
+    format!(r#"{{"injectSteps":[{{"systemMessage":{{"systemMessage":{}}}}}]}}"#,quote(&text))
+}
+
+/// 记下主会话的编号和忙闲。工作台按这份记录跟着 CLI 走。
+fn report(j:&Json,state:&str) {
+    if let Some(id)=lead(j) {
         let now=SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0,|d|d.as_millis());
         let _=fs::write("seat",format!("{id} {state} {now} {}",field(j,"lastUserInput").chars().take(200).collect::<String>()));
     }
@@ -172,7 +190,14 @@ impl Gate {
     pub(crate) fn attach(cmd:&mut Command,policy:Access,id:&str,btw:bool)->Checked<Option<Self>> { Self::open(cmd,policy,id,btw,false) }
 
     /// 终端里用的同一套权限，另外让钩子报出现在是哪条会话、答完没有。
-    pub(crate) fn watch(cmd:&mut Command,policy:Access,id:&str)->Checked<Option<Self>> { Self::open(cmd,policy,id,false,true) }
+    /// `team` 是叫队友的工具配置和给队长的说明，和权限规则放在同一个附加目录里，一起清掉。
+    pub(crate) fn watch(cmd:&mut Command,policy:Access,id:&str,team:Option<(String,String)>)->Checked<Option<Self>> {
+        let gate=Self::open(cmd,policy,id,false,true)?;
+        if let (Some(g),Some((tools,text)))=(&gate,team) {
+            fs::write(g.folder.join(TEAM),tools).and_then(|_|fs::write(g.folder.join(BRIEF),text)).map_err(|_|UNAVAILABLE)?;
+        }
+        Ok(gate)
+    }
 
     fn open(cmd:&mut Command,policy:Access,id:&str,btw:bool,watched:bool)->Checked<Option<Self>> {
         let full_id;
@@ -260,6 +285,7 @@ impl Drop for Gate {
         if let Some(rules)=self.rules.take() {
             drop(rules);
             let _=fs::remove_file(self.folder.join("hooks.json"));
+            for name in [TEAM,BRIEF,TOLD] { let _=fs::remove_file(self.folder.join(name)); }
             let _=fs::remove_file(self.folder.join("ready"));
             let _=fs::remove_file(self.folder.join("seat"));
             if self.btw { let _=fs::remove_file(self.folder.join("blocked")); }
@@ -290,6 +316,22 @@ mod tests {
         guard.verify().unwrap();
         assert!(!guard.permits(&Json::parse(r#"{"name":"list_directory","rawInput":{}}"#).unwrap(),exe.parent().unwrap().to_str().unwrap()));
         assert!(Gate::install(&mut cmd,Access::Full,&id,&exe,true,false).is_err());
+    }
+
+    #[test]
+    fn the_lead_is_told_about_its_teammates_once_per_conversation() {
+        let dir=env::temp_dir().join(format!("deckline-brief-{}",std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let turn=|id:&str,parent:&str|Json::parse(&format!(r#"{{"hookEventName":"PreInvocation","conversationId":{},"parentConversationId":{}}}"#,quote(id),quote(parent))).unwrap();
+        let (a,b)=("2597255c-3ecd-4563-bb1c-5693ccf62059","6cfa3827-81f4-4bd0-8aa3-9991dacf2c01");
+        assert_eq!(brief(&dir,&turn(a,"")),"{}","没开团队模式就不说");
+        fs::write(dir.join(BRIEF),"找\"队友\"").unwrap();
+        assert_eq!(brief(&dir,&turn(b,a)),"{}","子代理不派单");
+        let said=Json::parse(&brief(&dir,&turn(a,""))).unwrap();
+        assert_eq!(said.get("injectSteps").arr()[0].get("systemMessage").get("systemMessage").str(),Some("找\"队友\""));
+        assert_eq!(brief(&dir,&turn(a,"")),"{}","同一条会话只说一次");
+        assert_ne!(brief(&dir,&turn(b,"")),"{}","换了会话要再说");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

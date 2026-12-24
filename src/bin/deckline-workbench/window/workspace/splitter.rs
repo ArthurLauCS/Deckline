@@ -89,7 +89,7 @@ fn max_input(h:f32) -> f32 { (h*0.43).clamp(COMPOSER,2400.) }
 
 pub(super) const MIN_PANE:f32=443.;
 /// 用户自己拖时一栏最窄到这里，底栏按钮刚好都放得下。窗口不大时也拖得动。
-const LEAST:f32=340.;
+pub(super) const LEAST:f32=340.;
 
 /// 两栏中间专门用来拖的那一条的宽度。它是单独的小窗口，两边显示聊天还是 CLI 都抢不走这里的鼠标。
 pub(super) const BAR:f32=10.;
@@ -203,15 +203,15 @@ fn render(kind:Handle,hwnd:HWND) {
         if kind==Handle::Middle { let _=InvalidateRect(Some(bar()),None,false); let _=UpdateWindow(bar()); }
         if matches!(kind,Handle::Middle|Handle::Sidebar) {
             if kind==Handle::Sidebar && let Some(side)=sidebar::window() { let _=UpdateWindow(side); }
-            // 鼠标消息比 WM_PAINT 优先；连续拖动时两边都要提交当前尺寸的画面。
-            if let Some(pair)=panes::visible() {
-                for pane in pair {
-                    let _=InvalidateRect(Some(pane.hwnd),None,false);
-                    let _=UpdateWindow(pane.hwnd);
-                }
-            }
+            repaint_panes();
         } else { let _=InvalidateRect(Some(hwnd),None,false); }
     }
+}
+
+/// 鼠标消息比 WM_PAINT 优先；连续拖动时两边都要提交当前尺寸的画面。
+pub(super) fn repaint_panes() {
+    let Some(pair)=panes::visible() else { return };
+    for pane in pair { unsafe { let _=InvalidateRect(Some(pane.hwnd),None,false); let _=UpdateWindow(pane.hwnd); } }
 }
 
 impl Drag {

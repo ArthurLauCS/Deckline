@@ -27,7 +27,11 @@ mod process;
 #[allow(dead_code)]
 mod profile;
 #[allow(dead_code)]
+mod roles;
+#[allow(dead_code)]
 mod dispatch;
+#[allow(dead_code)]
+mod ask;
 #[allow(dead_code)]
 mod guard;
 #[allow(dead_code)]

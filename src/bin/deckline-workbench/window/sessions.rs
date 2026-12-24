@@ -356,7 +356,9 @@ impl App {
         }
         self.chat.explicit=true;
         self.reset_saved();
-        self.draft.focus(false);
+        // 平时用 CLI 的，新会话也直接开在 CLI 那一面。
+        if workspace::prefers_cli() && !self.chat.temporary { self.open_cli(None); }
+        self.focus_input();
         workspace::notify();
     }
 
@@ -462,7 +464,7 @@ impl App {
         }
         // 权限在打开 CLI 时就定下了，换了以后重新打开。
         let back=self.cli_visible();
-        if !self.reclaim_cli() { return }
+        if !self.release_cli() { return }
         let c=&mut self.chat;
         let empty=self.reader.history.questions.is_empty();
         if let Some(s)=&mut c.gemini {

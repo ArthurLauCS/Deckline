@@ -12,6 +12,7 @@ mod handoff;
 pub(super) use handoff::transfer;
 mod chrome;
 pub(super) mod changes;
+pub(super) mod center;
 pub(super) mod skills;
 pub(super) mod relay;
 pub(super) mod restore;
@@ -45,7 +46,7 @@ pub(super) use sidebar::{record,Change,seen,visited};
 pub(super) use sidebar::main_frame;
 pub(super) use sidebar::{branch,redirect};
 pub(super) use sidebar::shelf::extension;
-pub(super) use sidebar::{file_preferences,new_permission,remember_permission,questions,set_questions,flow,remember_flow,team_skills};
+pub(super) use sidebar::{file_preferences,new_permission,remember_permission,questions,set_questions,flow,remember_flow,prefers_cli,remember_face,team_skills};
 use std::{cell::Cell,path::Path};
 use crate::projects::{self,key};
 
@@ -732,6 +733,7 @@ fn wheel_target(panes:&[Pane;2],lp:LPARAM) -> Option<HWND> {
 
 fn shutdown() {
     changes::shutdown();
+    center::shutdown();
     skills::dismiss();
     restore::reset();
     sidebar::shutdown();
@@ -799,7 +801,7 @@ fn step(msg:&mut MSG)->bool {
             return true
         }
         if msg.message==WM_KEYDOWN && msg.wParam.0==27 && (splitter::cancel() || drag::cancel()) { return true }
-        if sidebar::open_with::input(msg) || skills::input(msg) || changes::input(msg) || sidebar::menu::input(msg) || screens::menu_input(msg) { return true }
+        if sidebar::open_with::input(msg) || skills::input(msg) || changes::input(msg) || center::input(msg) || sidebar::menu::input(msg) || screens::menu_input(msg) { return true }
         sidebar::monitor::outside(msg);
         if msg.message==WM_KEYDOWN && msg.wParam.0==27 && sidebar::monitor::escape() { return true }
         if msg.message==WM_SYSKEYDOWN && msg.wParam.0==VK_DOWN.0 as usize && msg.lParam.0&(1<<29)!=0 {
@@ -867,6 +869,7 @@ pub fn run() -> Result<()> {
         auto_archive();
         crate::bridge::start(frame);
         updates::start(frame);
+        center::watch_skills();
         let mut args=std::env::args_os().skip(1);
         let mut path=args.next();
         if path.as_deref()==Some(std::ffi::OsStr::new("--codex-full-draft")) {

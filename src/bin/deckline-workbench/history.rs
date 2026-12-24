@@ -201,11 +201,12 @@ fn fence_close(t:&str,ch:char,n:usize)->bool {
 fn dispatch_route(header:&str)->String {
     use crate::language::tr;
     let words=header.split_whitespace().skip(1).collect::<Vec<_>>();
-    let start=usize::from(!matches!(words.first(),Some(&("one"|"parallel"|"chain"))));
+    let start=usize::from(!matches!(words.first(),Some(&("one"|"parallel"|"chain"|"debate"))));
     let names=words.get(start+1).map_or(Vec::new(),|s|s.split(',').collect::<Vec<_>>());
     let (mode,join)=match words.get(start) {
         Some(&"parallel")=>(tr("并行","Parallel")," + "),
         Some(&"chain")=>(tr("依次","In order")," → "),
+        Some(&"debate")=>(tr("拉群讨论","Debate")," + "),
         _=>(tr("单独","Solo"),", "),
     };
     let follow=if words.get(start+2)==Some(&"follow") { tr(" · 续问"," · Follow-up") } else { "" };

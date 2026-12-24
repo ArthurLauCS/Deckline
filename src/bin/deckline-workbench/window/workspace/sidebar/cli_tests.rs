@@ -161,8 +161,10 @@ fn work_left_in_the_background_is_not_cut_off_silently() {
         claude(a,"旧问题");
         let cli=fake_cli(a);
         cli.ask(a,"起一个开发服务器");
-        cli.finish(a);
         cli.leave_running(a,true);
+        cli.finish(a);
+        // 答完了，不算等用户确认。
+        assert_eq!((activity(a)[0],logged(a,Change::Asking),logged(a,Change::Done)),(0,0,1));
         a.toggle_cli();
         // 放着不管不会被自动收掉。
         a.chat.rest_cli(Instant::now()+std::time::Duration::from_secs(9000),true);

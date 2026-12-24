@@ -1,6 +1,7 @@
 //! 视口锚定在首行和行内偏移。只有经过视口的行才调用 DirectWrite，翻页不遍历历史。
 use crate::{history::{History, Kind, Row}, style::*};
 use crate::history::operation::{Operation,State};
+use crate::highlight::{self,Lang,Open,Tone};
 use std::collections::{HashMap, HashSet};
 use windows::Win32::Graphics::{Direct2D::*, DirectWrite::*};
 use windows::core::{BOOL, Result};
@@ -12,7 +13,7 @@ use std::task::Poll;
 pub(crate) use interaction::{occurrences,Matcher};
 mod batches;
 use batches::{Batch,BATCH};
-mod syntax;
+mod columns;
 pub(crate) mod links;
 use navigation::Navigation;
 
@@ -145,7 +146,7 @@ struct Line {
     // 代码块首尾行的内边距和块下方留白，差异行底色只铺在文字带内。
     band:(f32,f32),
     outer:f32,
-    tokens:Vec<(u32,u32,syntax::Token)>,
+    tokens:Vec<(u32,u32,Tone)>,
     /// 正文协作操作行的四个按钮，相对本行左上角；按当前语言与字体整体测量换行，绘制与点击共用。
     actions:Vec<[f32;4]>,
     /// 规则 7：结论 / 错误与阻塞 / 待确认决策的提示标签（标签 UTF-16 长度），绘制时加左侧细条并给标签上色。
@@ -184,8 +185,8 @@ pub(crate) fn mark(text:&str)->Option<(Mark,u32)> {
 #[derive(Default)]
 struct Fence {
     first:usize,
-    lang:syntax::Lang,
-    after:Vec<syntax::Block>,
+    lang:Lang,
+    after:Vec<Open>,
 }
 
 // 绘制、换行与鼠标命中共用同一组边距。
@@ -450,7 +451,7 @@ impl Line {
             }
             if style && !self.tokens.is_empty() {
                 // 只在首次绘制或换主题时着色，结果留在缓存的行布局里。
-                let brushes=[PAL.muted,PAL.pos,PAL.gold,PAL.link].map(|tone|unsafe { p.gfx.dc.CreateSolidColorBrush(&color(tone),None) }.ok());
+                let brushes=PAL.syntax.map(|tone|unsafe { p.gfx.dc.CreateSolidColorBrush(&color(tone),None) }.ok());
                 for &(start,length,token) in &self.tokens {
                     if let Some(brush)=&brushes[token as usize] {
                         unsafe { let _=cell.layout.SetDrawingEffect(brush,DWRITE_TEXT_RANGE { startPosition:start,length }); }
@@ -1086,28 +1087,25 @@ impl Reader {
     }
 
 
-    fn code_tokens(&mut self,i:usize,source:&str)->Vec<(u32,u32,syntax::Token)> {
+    fn code_tokens(&mut self,i:usize,source:&str)->Vec<(u32,u32,Tone)> {
         if self.fence.after.is_empty() || i<self.fence.first || i>self.fence.first+self.fence.after.len() || self.block_first(i) {
             let mut first=i;
             while !self.block_first(first) { first-=1; }
-            let lang=if first>0 && self.row(first-1).kind==Kind::Label { syntax::lang(self.text(first-1)) } else { syntax::Lang::Plain };
+            let lang=if first>0 && self.row(first-1).kind==Kind::Label { Lang::of_label(self.text(first-1)) } else { Lang::Plain };
             self.fence=Fence { first,lang,after:Vec::new() };
         }
         let lang=self.fence.lang;
         let index=i-self.fence.first;
-        if matches!(lang,syntax::Lang::Plain|syntax::Lang::Code { slash:false,.. }) {
-            self.fence.after.resize(index.max(self.fence.after.len()),syntax::Block::None);
-        }
         while self.fence.after.len()<index {
             let n=self.fence.first+self.fence.after.len();
-            let mut block=self.fence.after.last().copied().unwrap_or_default();
+            let mut open=self.fence.after.last().copied().unwrap_or_default();
             let s=self.text(n);
-            if block!=syntax::Block::None || s.contains("/*") || s.contains("--[") { syntax::scan(s,lang,&mut block); }
-            self.fence.after.push(block);
+            if open!=Open::None || lang.opens(s) { highlight::scan(s,lang,&mut open); }
+            self.fence.after.push(open);
         }
-        let mut block=if index==0 { syntax::Block::None } else { self.fence.after[index-1] };
-        let tokens=syntax::scan(source,lang,&mut block);
-        if index==self.fence.after.len() { self.fence.after.push(block); }
+        let mut open=if index==0 { Open::None } else { self.fence.after[index-1] };
+        let tokens=highlight::utf16(source,highlight::scan(source,lang,&mut open));
+        if index==self.fence.after.len() { self.fence.after.push(open); }
         tokens
     }
 
@@ -1150,7 +1148,7 @@ impl Reader {
         if kind==Kind::Table && self.order[i].1==0 && let Some((weights,_))=self.history.table(self.order[i].0) && line.cells.len()<=weights.len() {
             let mut x=0.;
             line.height=21.+line.pad*2.;
-            for (cell,span) in line.cells.iter_mut().zip(syntax::spans(w,weights)) {
+            for (cell,span) in line.cells.iter_mut().zip(columns::spans(w,weights)) {
                 cell.left=x;
                 let mut m=DWRITE_TEXT_METRICS::default();
                 unsafe { cell.layout.SetMaxWidth((span-24.).max(1.))?; cell.layout.GetMetrics(&mut m)?; }
@@ -1912,10 +1910,10 @@ mod tests {
             r.measure(i,&f).unwrap();
             let tokens=&r.cache[&i].tokens;
             match index {
-                1=>assert_eq!(tokens,&[(0,9,syntax::Token::Comment)]),
-                2=>assert_eq!(tokens,&[(0,2,syntax::Token::Comment),(3,3,syntax::Token::Keyword)]),
-                4=>assert_eq!(tokens,&[(0,6,syntax::Token::Keyword)]),
-                _=>assert_eq!(tokens,&[(0,2,syntax::Token::Comment)]),
+                1=>assert_eq!(tokens,&[(0,9,Tone::Comment)]),
+                2=>assert_eq!(tokens,&[(0,2,Tone::Comment),(3,3,Tone::Keyword)]),
+                4=>assert_eq!(tokens,&[(0,6,Tone::Keyword)]),
+                _=>assert_eq!(tokens,&[(0,2,Tone::Comment)]),
             }
         }
     }

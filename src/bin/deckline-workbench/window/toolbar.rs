@@ -201,8 +201,8 @@ impl App {
             let text=if [x,y,width,height]==access_area(w,h) {
                 let hint=self.chat.access.hint(self.chat.agent());
                 format!("{} · {hint}{}",self.chat.mode(),self.rules_notice().map(|n|format!("\n{n}")).unwrap_or_default())
-            } else if [x,y,width,height]==team::area(w,h) {
-                match self.chat.flow { None=>tr("单人：原生用法，不带分工约定","Solo: native, no team rules").into(),Some(f)=>format!("{} {} · {}",tr("团队","Team"),f.label(),f.about()) }
+            } else if let Some(f)=self.chat.flow && [x,y,width,height]==self.team_area(w,h) {
+                format!("{} {} · {}",tr("团队流程","Team flow"),f.label(),f.about())
             } else {
                 let branch=workspace::branch(&self.directory);
                 let branch=if branch.is_empty() { tr("分支未知","Branch unknown") } else { &branch };
@@ -264,6 +264,11 @@ impl App {
         let tip=if y<self.header_height() {
             match self.header_hit(w,cx,cy) {
                 Some(View)=>tr("聊天和 CLI 是同一条会话的两种看法 · Ctrl+` 切换","Chat and CLI show the same session · Ctrl+`"),
+                Some(Solo) if self.chat.relay.in_talk(self.chat.key)=>tr("只看这一位自己的会话","This AI's own chat"),
+                Some(Team) if self.chat.relay.in_talk(self.chat.key)=>tr("两位的发言排在一起看，写的话转给两位","Both sides in one view. What you type goes to both"),
+                Some(Solo)=>tr("单人：这一个 AI 原生的用法，不带分工约定","Solo: this AI in its native mode"),
+                Some(Team) if self.chat.flow.is_some()=>tr("看三家各自的职责和技能","Roles and skills of the three"),
+                Some(Team)=>tr("团队：这个 AI 当队长，可以把活派给另外两家","Team: this AI leads and can delegate to the other two"),
                 Some(Swap)=>tr("主对话放哪一边由你定，下次也这样分","Pick the side for the lead chat; remembered"),
                 Some(Fold)=>tr("收起队友栏，队友照常干活","Hide this column. Teammates keep working."),
                 Some(Peer) if self.sessions.role==workspace::columns::Role::Main=>tr("打开队友栏 · Ctrl+1 / Ctrl+2","Open the team column · Ctrl+1 / Ctrl+2"),
@@ -338,11 +343,18 @@ impl App {
             let (left,right,line)=search_underline(l.area(Clear)[0],f.metrics.project);
             p.fill(left,line,right-left,1.,PAL.muted);
             icon(Clear,"\u{e711}");
-        } else if self.view_switch() && !self.board() { terminal::draw_switch(p,l.area(View),self.cli_visible()); }
+        } else if self.view_switch() && !self.board() { terminal::draw_switch(p,l.area(View),[crate::language::tr("聊天","Chat"),"CLI"],self.cli_visible(),PAL.text); }
+        if l.mode[1]>0. {
+            use crate::language::tr;
+            let on=if l.talk { self.talk_open() } else { self.chat.flow.is_some() };
+            let [x,y,_,height]=l.area(Solo);
+            let names=if l.talk { [tr("各自","Each"),tr("群聊","Group")] } else { [tr("单人","Solo"),tr("团队","Team")] };
+            terminal::draw_switch(p,[x,y,l.mode[1],height],names,on,if on { PAL.link } else { PAL.text });
+        }
         if l.seat[1]>0. {
             use crate::language::tr;
             let [x,y,width,height]=l.area(Swap);
-            let text=if l.member { tr("收起队友","Hide team") } else if workspace::columns::right(self.side) { tr("⇄ 换到左边","⇄ Move left") } else { tr("⇄ 换到右边","⇄ Move right") };
+            let text=if l.member { if width<60. { tr("收起","Hide") } else { tr("收起队友","Hide team") } } else if width<40. { "⇄" } else if workspace::columns::right(self.side) { tr("⇄ 换到左边","⇄ Move left") } else { tr("⇄ 换到右边","⇄ Move right") };
             p.paragraph(rect(x,y,width,height),text,&f.action,PAL.muted);
         }
         if self.board() { return }

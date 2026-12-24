@@ -809,11 +809,11 @@ pub(in crate::window::workspace) fn permission_menu(source:HWND)->Result<()> {
     footer_menu(source,left,crate::language::tr("当前会话权限","Conversation access"),rows,if crate::language::is_en() { 462. } else { 350. })
 }
 
-/// 底栏的单人和团队选择。团队专用技能在单人会话里不出现，勾选即改。
+/// 底栏的流程选择，`/team` 也打开它。团队专用技能在单人会话里不出现，勾选即改。
 pub(in crate::window) fn team_menu(source:HWND)->Result<()> {
     use crate::language::tr;
     dismiss();
-    let Some((key,current,left))=with_app(source,|a|(a.chat.key,a.chat.flow,crate::window::team::area(a.size.0 as f32/a.scale,a.size.1 as f32/a.scale)[0])) else { return Ok(()) };
+    let Some((key,current,left))=with_app(source,|a|(a.chat.key,a.chat.flow,a.team_area(a.size.0 as f32/a.scale,a.size.1 as f32/a.scale)[0])) else { return Ok(()) };
     let entry=|title:String,cmd,checked|Entry { title,command:Some(Selection::Tab(source,key,cmd)),children:Vec::new(),bitmap:None,swatch:None,separator:false,danger:false,checked };
     let mut rows=vec![entry(format!("{} · {}",tr("单人","Solo"),tr("原生用法，不带分工约定","Native, no team rules")),TabCommand::Team(None),current.is_none())];
     rows.extend(Flow::ALL.map(|f|entry(format!("{} {} · {}",tr("团队","Team"),f.label(),f.about()),TabCommand::Team(Some(f)),current==Some(f))));

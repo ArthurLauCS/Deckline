@@ -2,6 +2,16 @@
 use super::*;
 use std::{ffi::OsString,os::windows::ffi::OsStringExt};
 
+thread_local! {
+    /// 正在群聊里写话的输入框，占位文字换成插话的说明。
+    static TALKING:std::cell::RefCell<std::collections::HashSet<isize>>=Default::default();
+}
+
+pub(in crate::window) fn talking(draft:HWND,on:bool) {
+    let key=draft.0 as isize;
+    if TALKING.with_borrow_mut(|t|if on { t.insert(key) } else { t.remove(&key) }) { unsafe { let _=InvalidateRect(Some(draft),None,true); } }
+}
+
 unsafe extern "system" fn draft_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM,_:usize,parent:usize) -> LRESULT {
     unsafe {
         if msg==WM_PASTE { return SendMessageW(HWND(parent as _),PASTE,None,None) }
@@ -14,7 +24,9 @@ unsafe extern "system" fn draft_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM,_:usi
             let _=GetClientRect(hwnd,&mut rect);
             SetTextColor(dc,COLORREF(bgr(crate::style::hint_color())));
             SetBkMode(dc,TRANSPARENT);
-            let mut text=crate::language::tr("输入消息 · / 指令 · @ 文件 · $ 技能","Message · / commands · @ files · $ skills").encode_utf16().collect::<Vec<_>>();
+            let hint=if TALKING.with_borrow(|t|t.contains(&(hwnd.0 as isize))) { crate::language::tr("插一句话，下一轮两位都会看到","Add your view. Both see it next round") }
+                else { crate::language::tr("输入消息 · / 指令 · @ 文件 · $ 技能","Message · / commands · @ files · $ skills") };
+            let mut text=hint.encode_utf16().collect::<Vec<_>>();
             rect.left+=5;
             DrawTextW(dc,&mut text,&mut rect,DT_LEFT|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);
             SelectObject(dc,old);

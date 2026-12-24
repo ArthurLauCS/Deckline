@@ -180,7 +180,7 @@ pub(super) struct Start {
 
 impl Start {
     fn limit(&self,agent:&str)->Permission {
-        let mask=crate::dispatch::read_only(&self.draft) | self.expanded.as_ref().map_or(0,|p|crate::dispatch::read_only(&p.0));
+        let mask=crate::dispatch::read_only(&self.draft) | self.expanded.as_ref().map_or(0,|p|crate::dispatch::read_only(&p.0)) | crate::roles::read_only();
         if mask & crate::dispatch::agent_bit(agent)!=0 { Permission::Read } else { self.source.access() }
     }
 

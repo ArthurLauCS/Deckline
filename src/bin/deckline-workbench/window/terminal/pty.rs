@@ -50,6 +50,9 @@ impl Pty {
         }
     }
 
+    /// 除去一直陪着 CLI 的助手进程，还剩几个。`own` 是工作台自己接上去的小工具。
+    pub(super) fn working(&self,own:&[u32])->usize { self.processes().into_iter().filter(|p|!own.contains(p) && !helper(*p)).count() }
+
     /// 程序已经退出时返回退出码。
     pub(super) fn exited(&self)->Option<u32> {
         let h=HANDLE(self.process.as_raw_handle());
@@ -59,6 +62,19 @@ impl Pty {
 }
 
 impl Drop for Pty { fn drop(&mut self) { unsafe { ClosePseudoConsole(self.console); } } }
+
+/// Codex 第一次用工具时开的助手会一直留到退出，控制台自带的窗口进程也是，都不是它在后台跑的任务。
+fn helper(pid:u32)->bool {
+    let mut path=[0u16;1024];
+    let mut n=path.len() as u32;
+    let ok=unsafe {
+        let Ok(p)=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,false,pid) else { return false };
+        let _close=owned(p);
+        QueryFullProcessImageNameW(p,PROCESS_NAME_WIN32,PWSTR(path.as_mut_ptr()),&mut n).is_ok()
+    };
+    let path=String::from_utf16_lossy(&path[..if ok { n as usize } else { 0 }]).to_lowercase();
+    path.ends_with(r"\codex-code-mode-host.exe") || path.ends_with(r"\conhost.exe")
+}
 
 unsafe fn start(cmd:&Command,dir:&Path,console:HPCON)->io::Result<(OwnedHandle,OwnedHandle)> {
     unsafe {
@@ -160,4 +176,24 @@ fn program_runs_inside_the_terminal_and_gets_only_the_requested_environment() {
     drop(pty);
     let text=String::from_utf8_lossy(&reader.join().unwrap()).into_owned();
     assert!(text.contains("[终端ok][%USERPROFILE%]"),"{text:?}");
+}
+
+#[test]
+fn helpers_that_stay_with_the_client_are_not_background_tasks() {
+    let dir=std::env::temp_dir().join(format!("deckline-helper-{}",std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let system=std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/PING.EXE");
+    let mut left=Vec::new();
+    for name in ["codex-code-mode-host.exe","build.exe"] {
+        let exe=dir.join(name);
+        std::fs::copy(&system,&exe).unwrap();
+        let mut cmd=Command::new(std::env::var_os("ComSpec").unwrap());
+        cmd.arg("/d").arg("/c").arg(&exe).args(["-n","3","127.0.0.1"]);
+        let (pty,_read)=Pty::open(&cmd,&dir,(80,24)).unwrap();
+        let end=std::time::Instant::now()+std::time::Duration::from_secs(5);
+        while pty.processes().len()<2 { assert!(std::time::Instant::now()<end); std::thread::sleep(std::time::Duration::from_millis(20)); }
+        left.push((pty.working(&[]),pty.working(&pty.processes())));
+    }
+    assert_eq!(left,[(1,0),(2,0)],"助手不算，真在跑的算，工作台自己的小工具不算");
+    let _=std::fs::remove_dir_all(dir);
 }

@@ -48,6 +48,7 @@ pub(super) fn rebuild()->Result<()> {
     for app in desks.iter().flat_map(|d|&d.apps) { app.borrow_mut().revive(&gfx,&fonts)?; }
     sidebar::revive(&gfx,&fonts)?;
     changes::revive(&gfx,&fonts)?;
+    center::revive(&gfx,&fonts)?;
     screens::repaint();
     Ok(())
 }

@@ -46,7 +46,7 @@ impl Panel {
     }
 
     pub(super) fn quick_hit(&self,slot:usize,x:f32,y:f32)->Option<(Quick,[f32;4])> {
-        if !self.zen() || self.code_x()<180. { return None }
+        if !self.wide() || self.code_x()<180. { return None }
         self.row_file(slot)?;
         self.shortcuts(slot).find(|&(_,area)|tabs::inside(area,x,y))
     }
@@ -69,18 +69,19 @@ impl Panel {
         let center=y+h/2.;
         let end=self.code_x();
         if end<180. { return }
+        let left=self.grip();
         let row=self.tree_visible().then(||&self.tree[self.first+slot]);
         let file=self.row_file(slot);
         let active=file==Some(self.index);
         let hover=self.motion.hovered().filter(|&[x,y,_,_]|self.file_hit(x,y)==Some(slot));
         if active || hover.is_some() {
-            p.round(6.,y+1.,end-14.,h-2.,5.,if hover.is_some() { PAL.hover } else { PAL.surface });
-            if active { p.round(6.,y+5.,2.,h-10.,1.,PAL.link); }
+            p.round(left+6.,y+1.,end-left-14.,h-2.,5.,if hover.is_some() { PAL.hover } else { PAL.surface });
+            if active { p.round(left+6.,y+5.,2.,h-10.,1.,PAL.link); }
         }
-        let mut x=12.;
+        let mut x=left+12.;
         let folder=file.is_none();
         if let Some(r)=row {
-            let max=((end-if folder { 116. } else { 190. }).max(0.)/16.) as usize;
+            let max=((end-left-if folder { 116. } else { 190. }).max(0.)/16.) as usize;
             for level in 0..r.depth.min(max) {
                 if r.guides & (1<<level)!=0 {
                     p.fill(((x+7.)*self.scale).round()/self.scale,y,1./self.scale,h,PAL.line);

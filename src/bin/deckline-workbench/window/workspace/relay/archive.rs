@@ -27,6 +27,8 @@ pub(super) struct Record {
     pub summary:String,
     /// 并行协作里真正回传给发起人的分支序号。None 为旧记录，按是否有回复判断。
     pub handed:Option<Vec<usize>>,
+    /// 拉群讨论每一轮两位的原话。
+    pub rounds:Vec<[String;2]>,
 }
 
 pub(super) type Entry=Rc<RefCell<Record>>;
@@ -60,14 +62,16 @@ impl Record {
         }
         Some(Rc::new(RefCell::new(Self { scope:v.get("scope").str().and_then(|s|s.parse().ok()),id:v.get("id").str()?.into(),task:v.get("task").str()?.into(),answers,
             ended:v.get("ended").u64(),parallel:v.get("parallel").bool(),delivered:v.get("delivered").bool(),summary:v.get("summary").str().unwrap_or_default().into(),
-            handed:matches!(v.get("handed"),Json::Arr(_)).then(||v.get("handed").arr().iter().map(|n|n.u64() as usize).collect()) })))
+            handed:matches!(v.get("handed"),Json::Arr(_)).then(||v.get("handed").arr().iter().map(|n|n.u64() as usize).collect()),
+            rounds:v.get("rounds").arr().iter().filter_map(|r|if let [a,b]=r.arr() { Some([a.str()?.into(),b.str()?.into()]) } else { None }).collect() })))
     }
 
     pub(super) fn save(&self)->String {
         let answers=self.answers.iter().map(|a|format!("[{},{},{},{}]",a.side,a.number,quote(&a.agent),quote(&a.text))).collect::<Vec<_>>().join(",");
         let handed=self.handed.as_ref().map_or(String::new(),|list|format!(r#","handed":[{}]"#,list.iter().map(usize::to_string).collect::<Vec<_>>().join(",")));
         let scope=self.scope.map_or(String::new(),|s|format!(r#","scope":"{s}""#));
-        format!(r#"{{"id":{}{scope},"task":{},"answers":[{answers}],"ended":{},"parallel":{},"delivered":{},"summary":{}{handed}}}"#,quote(&self.id),quote(&self.task),self.ended,self.parallel,self.delivered,quote(&self.summary))
+        let rounds=if self.rounds.is_empty() { String::new() } else { format!(r#","rounds":[{}]"#,self.rounds.iter().map(|[a,b]|format!("[{},{}]",quote(a),quote(b))).collect::<Vec<_>>().join(",")) };
+        format!(r#"{{"id":{}{scope},"task":{},"answers":[{answers}],"ended":{},"parallel":{},"delivered":{},"summary":{}{handed}{rounds}}}"#,quote(&self.id),quote(&self.task),self.ended,self.parallel,self.delivered,quote(&self.summary))
     }
 }
 
@@ -75,7 +79,7 @@ impl Ticket {
     pub(super) fn track(&mut self,job:&Shared) {
         let mut j=job.borrow_mut();
         let answers=j.people[1..].iter().map(|a|Answer {side:a.side,number:a.number,agent:a.agent.into(),text:String::new()}).collect();
-        let entry=Rc::new(RefCell::new(Record { scope:Some(j.scope),id:j.id.clone(),task:j.question.clone(),answers,summary:String::new(),ended:0,parallel:j.parallel.is_some(),delivered:false,handed:j.parallel.is_some().then(Vec::new) }));
+        let entry=Rc::new(RefCell::new(Record { scope:Some(j.scope),id:j.id.clone(),task:j.question.clone(),answers,summary:String::new(),ended:0,parallel:j.parallel.is_some(),delivered:false,handed:j.parallel.is_some().then(Vec::new),rounds:Vec::new() }));
         j.entry=Some(entry.clone());
         self.history.push(entry);
     }

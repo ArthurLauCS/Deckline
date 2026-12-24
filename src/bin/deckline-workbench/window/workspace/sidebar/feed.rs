@@ -191,6 +191,7 @@ pub(super) struct Feed {
 }
 
 pub(in crate::window) fn record(hwnd:HWND,chat:&chat::Chat,kind:Change,detail:&str) {
+    if matches!(kind,Change::Done|Change::Partial|Change::Stopped) { center::after_turn(chat); }
     access(|b| {
         let mut row=Row::new(hwnd,chat,kind,detail);
         let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();

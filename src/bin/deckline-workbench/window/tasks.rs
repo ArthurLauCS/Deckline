@@ -414,6 +414,11 @@ impl Tasks {
     }
     pub fn available(&self) -> bool { !self.queue.is_empty() || self.plan.is_some() }
 
+    pub fn shown(&self) -> Option<&Reader> {
+        if self.inline() { return None }
+        match self.view { View::Request=>Some(&self.queue.front()?.reader),View::Plan=>Some(&self.plan.as_ref()?.1),View::Conversation=>None }
+    }
+
     pub fn reader(&mut self) -> Option<&mut Reader> {
         if self.inline() { return None }
         match self.view {

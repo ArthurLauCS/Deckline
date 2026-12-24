@@ -13,8 +13,8 @@ const RECORD:&str="CLI 里的新内容没能带回聊天，原记录仍在 CLI �
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(super) enum State { Opening,Busy,Waiting,Menu,Idle }
 /// `Asked` 是刚提的问题，`Turn` 表示有聊天还没读到的新问答，`Background` 是答完以后还有没有任务留在后台跑。
-/// `Moved` 是 CLI 里用 /clear、/new 或 /resume 换了会话，带着原来那条还没单独保存过的问答。
-pub(super) enum Output { Bytes(Vec<u8>),State(State),Started(String,PathBuf),Asked(String),Turn,Background(bool),Moved(String,PathBuf,Turns),End(Checked<Turns>) }
+/// `Order` 是 CLI 里的队长叫队友干活。`Moved` 是 CLI 里用 /clear、/new 或 /resume 换了会话，带着原来那条还没单独保存过的问答。
+pub(super) enum Output { Bytes(Vec<u8>),State(State),Started(String,PathBuf),Asked(String),Turn,Background(bool),Moved(String,PathBuf,Turns),Order(crate::ask::Order),End(Checked<Turns>) }
 /// `Submit` 是替用户输入一条命令并回车。
 pub(super) enum Input { Write(Vec<u8>),Submit(String),Resize((u16,u16)),Close }
 
@@ -57,9 +57,12 @@ impl Target {
     }
 
     /// 启动、转发输入输出、留意新问答，直到 CLI 退出。返回还没单独保存过的问答。
-    pub(super) fn run(self,size:(u16,u16),rx:Receiver<Input>,out:&Out)->Checked<Turns> {
+    /// `team` 是给队长的说明，单人会话没有。
+    pub(super) fn run(self,size:(u16,u16),rx:Receiver<Input>,out:&Out,team:Option<String>)->Checked<Turns> {
         let mut watch=Watch::new(&self)?;
-        let (mut cmd,dir,gate)=self.command()?;
+        let to=out.clone();
+        let seat=team.and_then(|guide|crate::ask::Seat::open(guide,move |order|to.send(Output::Order(order))));
+        let (mut cmd,dir,gate)=self.command(seat.as_ref())?;
         clean(&mut cmd);
         let (mut pty,mut read)=Pty::open(&cmd,&dir,size).map_err(|e|format!("{} · {e}",tr("无法打开 CLI","Cannot open the CLI")))?;
         let begin=Instant::now();
@@ -115,8 +118,10 @@ impl Target {
             if watch.poll(out,&alive,gate.as_ref(),&mut entered) { spare=Spare { left:spare.left,..Default::default() }; }
             let at=last.load(Relaxed);
             let next=watch.state(state,(at!=0).then(||begin.elapsed().as_millis() as u64+1-at));
+            // 先报后台还有任务，再报闲下来，中间不留会被直接收掉的空档。
+            let own=seat.as_ref().map(|s|s.tools()).unwrap_or_default();
+            if let Some(left)=spare.count(next,pty.working(&own),watch.shell()) { out.send(Output::Background(left)); }
             if next!=state { state=next; out.send(Output::State(state)); }
-            if let Some(left)=spare.count(state,alive.len()) { out.send(Output::Background(left)); }
         };
         drop(pty);
         watch.poll(out,&[],gate.as_ref(),&mut entered);
@@ -124,12 +129,13 @@ impl Target {
         watch.finish(out)
     }
 
-    fn command(&self)->Checked<(Command,PathBuf,Option<gemini::gate::Gate>)> {
+    fn command(&self,seat:Option<&crate::ask::Seat>)->Checked<(Command,PathBuf,Option<gemini::gate::Gate>)> {
         match self {
             Self::Claude(p,s)=>{
                 let mut cmd=p.interactive()?;
                 if !s.model.is_empty() { cmd.args(["--model",&s.model]); }
                 if !s.effort.is_empty() { cmd.args(["--effort",&s.effort]); }
+                if let Some(s)=seat { s.claude(&mut cmd); }
                 Ok((cmd,p.dir.clone(),None))
             }
             Self::Codex { dir,id,access,profile,settings,.. }=>{
@@ -138,6 +144,8 @@ impl Target {
                 // 新会话也记成工作台建立的，回到聊天后能按同一条记录接着用。
                 cmd.env("CODEX_INTERNAL_ORIGINATOR_OVERRIDE","deckline_workbench");
                 if !id.is_empty() { cmd.arg("resume"); }
+                // 历史留在终端里，滚动条、查找和选字都用得上。
+                cmd.arg("--no-alt-screen");
                 let (sandbox,approval)=match access {
                     Permission::Read=>("read-only","never"),
                     // 只读沙盒里读文件不用问，写入和越界的命令都会先问。
@@ -148,6 +156,7 @@ impl Target {
                 if !settings.model.is_empty() { cmd.args(["--model",&settings.model]); }
                 if !settings.effort.is_empty() { cmd.args(["-c",&format!("model_reasoning_effort={}",crate::json::quote(&settings.effort))]); }
                 if !profile.hide.is_empty() { cmd.args(["-c",&format!("skills.config=[{}]",profile.hide.iter().map(|s|format!("{{name={},enabled=false}}",crate::json::quote(s))).collect::<Vec<_>>().join(","))]); }
+                if let Some(s)=seat { s.codex(&mut cmd); }
                 if !id.is_empty() { cmd.arg(id); }
                 Ok((cmd,dir.clone(),None))
             }
@@ -159,7 +168,7 @@ impl Target {
                 if let Some(dir)=profile.gemini_folder() { cmd.arg("--add-dir").arg(dir); }
                 if !settings.model.is_empty() { cmd.args(["--model",&settings.model]); }
                 if !settings.effort.is_empty() { cmd.args(["--effort",&settings.effort]); }
-                let gate=gemini::gate::Gate::watch(&mut cmd,*access,&gemini::gate::scope()?)?;
+                let gate=gemini::gate::Gate::watch(&mut cmd,*access,&gemini::gate::scope()?,seat.and_then(|s|s.gemini()))?;
                 Ok((cmd,dir.clone(),gate))
             }
         }
@@ -201,15 +210,24 @@ impl Tail {
     }
 }
 
-/// Claude 自己登记的运行情况：现在是哪条会话、忙不忙。/clear、/resume 换了会话也看得到。
-fn registered(pid:u32,since:u64)->Option<(String,State)> { seat(&fs::read_to_string(home("CLAUDE_CONFIG_DIR",".claude")?.join(format!("sessions/{pid}.json"))).ok()?,since) }
+/// Claude 自己登记的运行情况：现在是哪条会话、忙不忙、答完以后还有没有命令在后台跑。/clear、/resume 换了会话也看得到。
+type Seat=(String,State,bool);
+fn registered(pid:u32,since:u64)->Option<Seat> { seat(&fs::read_to_string(home("CLAUDE_CONFIG_DIR",".claude")?.join(format!("sessions/{pid}.json"))).ok()?,since) }
 
-fn seat(text:&str,since:u64)->Option<(String,State)> {
+fn seat(text:&str,since:u64)->Option<Seat> {
     let v=Json::parse(text)?;
     // 进程号会重复使用，只认这次打开以后登记的。
     if v.get("startedAt").u64()<since { return None }
-    let state=match v.get("status").str()? { "idle"=>State::Idle,"busy"=>State::Busy,_ if v.get("waitingFor").str()==Some("dialog open")=>State::Menu,_=>State::Waiting };
-    Some((v.get("sessionId").str()?.to_owned(),state))
+    let status=v.get("status").str()?;
+    let state=match status {
+        // `shell` 是答完了，还有命令在后台跑，随时可以接着输入。
+        "idle"|"shell"=>State::Idle,
+        "waiting" if v.get("waitingFor").str()==Some("dialog open")=>State::Menu,
+        "waiting"=>State::Waiting,
+        // 没见过的状态当成在忙：不误报等确认，也不会被当成闲着收掉。
+        _=>State::Busy,
+    };
+    Some((v.get("sessionId").str()?.to_owned(),state,status=="shell"))
 }
 
 /// 答完以后比提问前多出来的进程，就是留在后台跑的任务。多出来几秒还在才算，收尾和状态栏脚本之类一闪而过的不算。
@@ -217,13 +235,13 @@ const STAY:u8=12;
 #[derive(Default)]
 struct Spare { calm:Option<usize>,asked:bool,more:u8,left:bool }
 impl Spare {
-    /// 有没有后台任务变了才返回。
-    fn count(&mut self,state:State,alive:usize)->Option<bool> {
+    /// 有没有后台任务变了才返回。`shell` 是 CLI 自己说还有命令在后台跑，不用再数。
+    fn count(&mut self,state:State,alive:usize,shell:bool)->Option<bool> {
         if state!=State::Idle { self.asked|=state==State::Busy; self.more=0; return None }
         let calm=self.calm.filter(|_|self.asked).map_or(alive,|n|n.min(alive));
         self.calm=Some(calm);
         self.more=if alive>calm { (self.more+1).min(STAY) } else { 0 };
-        let left=self.more==STAY || self.left && self.more>0;
+        let left=shell || self.more==STAY || self.left && self.more>0;
         (std::mem::replace(&mut self.left,left)!=left).then_some(left)
     }
 }
@@ -280,7 +298,7 @@ impl Parsed {
 
 /// 从 CLI 留下的记录里认出新问答。
 enum Watch {
-    Claude { project:Project,tail:Tail,parsed:Parsed,seat:Option<(String,State)>,since:u64,quiet:u8 },
+    Claude { project:Project,tail:Tail,parsed:Parsed,seat:Option<Seat>,since:u64,quiet:u8 },
     Codex { dir:PathBuf,tail:Tail,running:bool },
     Gemini { dir:PathBuf,id:String,before:Option<Replay>,seat:Option<gemini::gate::Seat>,left:Option<Replay> },
 }
@@ -314,7 +332,7 @@ impl Watch {
     fn state(&self,was:State,quiet:Option<u64>)->State {
         let Some(ms)=quiet else { return State::Opening };
         match self {
-            Self::Claude { seat:Some((_,state)),.. }=>*state,
+            Self::Claude { seat:Some((_,state,_)),.. }=>*state,
             // 登记之前就停住不动，是在问要不要信任这个目录之类的。
             Self::Claude { parsed,.. } if parsed.turns.is_empty() && home("CLAUDE_CONFIG_DIR",".claude").is_some_and(|d|d.join("sessions").is_dir())=>
                 if ms>1500 { State::Waiting } else { State::Opening },
@@ -327,6 +345,9 @@ impl Watch {
 
     /// Claude 打开十秒内被直接结束，会被它记成全屏画面没启动成功，攒够几次就不再给用户用全屏。这段时间里让它自己退。
     fn starting(&self,age:Duration)->bool { matches!(self,Self::Claude { .. }) && age<Duration::from_secs(12) }
+
+    /// Claude 说自己答完了，还有命令在后台跑。
+    fn shell(&self)->bool { matches!(self,Self::Claude { seat:Some((_,_,true)),.. }) }
 
     /// 直接结束会丢内容，要让它自己退出。
     fn unfinished(&self)->bool { matches!(self,Self::Gemini { seat:Some(_),.. }) }
@@ -343,7 +364,7 @@ impl Watch {
                 *quiet=if parsed.running && seat.as_ref().is_some_and(|s|s.1==State::Idle) { quiet.saturating_add(1) } else { 0 };
                 if *quiet>5 { parsed.running=false; }
                 if parsed.save(project,false) { out.send(Output::Turn); }
-                if let Some((id,_))=seat && *id!=project.id && let Some(mut next)=Project::reopen(&project.dir,id,project.access) && let Some(path)=transcript(&next) {
+                if let Some((id,..))=seat && *id!=project.id && let Some(mut next)=Project::reopen(&project.dir,id,project.access) && let Some(path)=transcript(&next) {
                     parsed.save(project,true);
                     next.profile=project.profile.clone();
                     // 工作台里没有存过的会话从头读，聊天里才看得到完整内容。特别大的只读新增的。
@@ -486,11 +507,14 @@ mod tests {
     #[test]
     fn claude_reports_its_own_session_and_state() {
         let text=|id:&str,status:&str|format!(r#"{{"pid":7,"sessionId":"{id}","startedAt":1000,"status":"{status}"}}"#);
-        assert_eq!(seat(&text("a","busy"),900),Some(("a".into(),State::Busy)));
-        assert_eq!(seat(&text("b","idle"),900),Some(("b".into(),State::Idle)));
-        assert_eq!(seat(&text("b","waiting"),900),Some(("b".into(),State::Waiting)));
-        assert_eq!(seat(r#"{"sessionId":"b","status":"waiting","waitingFor":"dialog open","startedAt":1000}"#,900),Some(("b".into(),State::Menu)));
-        assert_eq!(seat(r#"{"sessionId":"b","status":"waiting","waitingFor":"permission prompt","startedAt":1000}"#,900),Some(("b".into(),State::Waiting)));
+        assert_eq!(seat(&text("a","busy"),900),Some(("a".into(),State::Busy,false)));
+        assert_eq!(seat(&text("b","idle"),900),Some(("b".into(),State::Idle,false)));
+        // 答完了，命令还在后台跑：不是等确认。
+        assert_eq!(seat(&text("b","shell"),900),Some(("b".into(),State::Idle,true)));
+        assert_eq!(seat(&text("b","以后新增的"),900),Some(("b".into(),State::Busy,false)));
+        assert_eq!(seat(&text("b","waiting"),900),Some(("b".into(),State::Waiting,false)));
+        assert_eq!(seat(r#"{"sessionId":"b","status":"waiting","waitingFor":"dialog open","startedAt":1000}"#,900),Some(("b".into(),State::Menu,false)));
+        assert_eq!(seat(r#"{"sessionId":"b","status":"waiting","waitingFor":"permission prompt","startedAt":1000}"#,900),Some(("b".into(),State::Waiting,false)));
         // 进程号重复使用时，别人留下的旧登记不算；还没写完整的也不算。
         assert_eq!(seat(&text("b","busy"),1001),None);
         assert_eq!(seat(r#"{"pid":7,"sessionId":"a","startedAt":1000}"#,900),None);
@@ -500,21 +524,23 @@ mod tests {
     fn work_left_in_the_background_is_told_apart_from_the_clients_own_helpers() {
         let mut s=Spare::default();
         // 提问之前陆续起来的是 CLI 自带的。
-        for n in [1,3,4] { assert_eq!(s.count(State::Idle,n),None); }
-        assert_eq!(s.count(State::Busy,6),None);
+        for n in [1,3,4] { assert_eq!(s.count(State::Idle,n,false),None); }
+        assert_eq!(s.count(State::Busy,6,false),None);
         // 答完多出一个，过几秒还在才算。
-        for _ in 1..STAY { assert_eq!(s.count(State::Idle,5),None); }
-        assert_eq!([5,5].map(|n|s.count(State::Idle,n)),[Some(true),None]);
-        assert_eq!(s.count(State::Busy,6),None);
-        assert_eq!(s.count(State::Idle,5),None);
-        assert_eq!(s.count(State::Idle,4),Some(false));
+        for _ in 1..STAY { assert_eq!(s.count(State::Idle,5,false),None); }
+        assert_eq!([5,5].map(|n|s.count(State::Idle,n,false)),[Some(true),None]);
+        assert_eq!(s.count(State::Busy,6,false),None);
+        assert_eq!(s.count(State::Idle,5,false),None);
+        assert_eq!(s.count(State::Idle,4,false),Some(false));
         // 换了会话重新数，新会话自带的不算。
         s=Spare { left:s.left,..Default::default() };
-        assert_eq!(s.count(State::Busy,9),None);
-        for _ in 0..STAY+1 { assert_eq!(s.count(State::Idle,7),None); }
+        assert_eq!(s.count(State::Busy,9,false),None);
+        for _ in 0..STAY+1 { assert_eq!(s.count(State::Idle,7,false),None); }
         s.calm=Some(4);
         // 一闪而过的脚本不算。
-        assert_eq!([5,4,5,5,4].map(|n|s.count(State::Idle,n)),[None;5]);
+        assert_eq!([5,4,5,5,4].map(|n|s.count(State::Idle,n,false)),[None;5]);
+        // CLI 自己说还有命令在后台跑的，当场就算；跑完、进程也走了才撤掉。
+        assert_eq!([true,true,false].map(|shell|s.count(State::Idle,if shell { 5 } else { 4 },shell)),[Some(true),None,Some(false)]);
     }
 
     #[test]

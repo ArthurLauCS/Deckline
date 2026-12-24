@@ -2556,6 +2556,178 @@ fn three_completion_layers_keep_text_dot_and_notice_apart() {
 }
 
 #[test]
+fn duties_set_on_the_team_page_travel_with_the_task_and_cap_its_access() {
+    use crate::roles::{Duty,MARK,Roles,save};
+    for mode in ["one","parallel"] {
+        let (_window,left,right)=setup();
+        let mut roles=Roles::default();
+        roles[2].duty=Duty::Review;
+        roles[2].read_only=true;
+        roles[1].note="只看接口".into();
+        save(&roles).unwrap();
+        let (owner,events,first)=Client::local_queue();
+        right.inspect(|a|{
+            a.chat.access=Permission::Full;
+            a.chat.client=Some(owner);
+            a.draft.replace("让 Gemini 和 Claude 讨论");
+            a.submit(a.hwnd);
+        });
+        let text=first().unwrap();
+        let nonce=text.split_once("DECKLINE_DISPATCH ").unwrap().1.split_whitespace().next().unwrap();
+        done(right,&events,&format!("DECKLINE_DISPATCH {nonce} {mode} {}\n讨论这个方案",if mode=="one" { "Gemini" } else { "Gemini,Claude" }));
+        let job=right.inspect(|a|a.chat.relay.job.clone().unwrap());
+        let people=job.borrow().people.clone();
+        assert_eq!(people[1].access(),Permission::Read,"设成只看不改的一家用只读打开");
+        if mode=="parallel" { assert_eq!(people[2].access(),people[0].access(),"没设的一家照旧"); }
+        let sent=|agent:&str|job.borrow().compose(false,&crate::roles::brief(agent));
+        let gemini=sent("Gemini");
+        assert!(gemini.starts_with("讨论这个方案") && gemini.contains(MARK) && gemini.contains("找实际问题") && !gemini.contains("只看接口"),"{gemini}");
+        assert!(sent("Claude").contains("只看接口") && !sent("Codex").contains(MARK));
+        assert!(!job.borrow().message(true).contains(MARK),"阅读区里只显示任务本身");
+        save(&Roles::default()).unwrap();
+        let _=left;
+    }
+}
+
+#[test]
+fn the_lead_inside_a_cli_sends_work_out_and_gets_the_answers_back() {
+    use crate::{ask,profile::Flow};
+    let (_window,left,right)=setup();
+    let (tx,orders)=mpsc::channel();
+    let seat=ask::Seat::open(ask::guide(Flow::Auto),move |o|tx.send(o).is_ok()).unwrap();
+    let say=|text:&str|ask::say(seat.pass(),text);
+    let cli=right.inspect(|a|{ a.chat.access=Permission::Full; a.chat.flow=Some(Flow::Auto); crate::window::terminal::tests::fake_cli(a) });
+    // 派一张单，返回任务号。
+    let send=|text:&str|{ let id=say(text)[1..].to_owned(); let o=orders.try_recv().unwrap(); right.inspect(|a|cli.order(a,o)); id };
+    let job=||right.inspect(|a|a.chat.relay.job.clone().unwrap());
+    // 队友答完（空的算没答成），走真实的分支和收尾。
+    let answer=|n:u64,texts:&[&str]|{
+        let job=job();
+        for (i,text) in texts.iter().enumerate() {
+            let mut j=job.borrow_mut();
+            j.people[i+1].turn=n;
+            let key=j.people[i+1].key;
+            if let Some(pair)=&mut j.parallel { pair[i]=Branch::Pending { since:Instant::now(),accepted:true,warned:false }; } else { j.state=State::Sent; j.log.push("单独".into()); }
+            j.finish(key,n,!text.is_empty(),Some(text));
+        }
+        drive(&job,Instant::now());
+        drive(&job,Instant::now());
+    };
+    right.inspect(|a|cli.ask(a,"只让 Gemini 和 Claude 查原因，只查不改"));
+    send("ask\none Codex\n查原因");
+    assert!(say("poll -").starts_with("F没有派出去"),"用户只点了两家，不能派给第三家");
+    let id=send("ask\nparallel Gemini,Claude\n查原因");
+    assert_eq!(id,job().borrow().id,"CLI 里看到的任务号和队友栏里的是同一个");
+    assert!(job().borrow().people[1..].iter().all(|p|p.access()==Permission::Read),"用户在 CLI 里说只查不改，队友就只读");
+    left.inspect(|a|assert_eq!(a.chat.agent(),"Gemini","队友照常出现在队友栏"));
+    repaint(&job());
+    assert!(say("poll -").starts_with(&format!("W{id} · ")));
+    answer(601,&["原因是缓存没清",""]);
+    let text=say("poll -");
+    assert!(text.starts_with("D〔来自 Gemini #") && text.contains("原因是缓存没清") && text.contains("没有答完") && !text.contains("\n查原因"),"{text}");
+    drive(&job(),Instant::now());
+    assert!(job().borrow().delivered && job().borrow().state==State::Ended);
+    right.inspect(|a|assert!(!a.chat.busy && a.chat.terminal.is_some(),"答复只交回 CLI，不往聊天里发"));
+    // 等待断掉以后 CLI 停在那里，替用户叫它去取。
+    right.inspect(|a|{ cli.finish(a); cli.screen(a,"> "); cli.got(); });
+    let id=send("ask\none Gemini\n再查一处");
+    answer(602,&["第二处也查了"]);
+    assert_eq!(ask::taken(&id),Some(false));
+    right.inspect(|_|assert!(cli.got().is_empty(),"刚做完先等它自己来取"));
+    job().borrow_mut().since=Instant::now().checked_sub(std::time::Duration::from_secs(4)).unwrap();
+    drive(&job(),Instant::now());
+    drive(&job(),Instant::now());
+    let typed=right.inspect(|_|cli.got());
+    assert!(typed.len()==1 && typed[0].contains(&id) && typed[0].contains("wait"),"{typed:?}");
+    right.inspect(|a|{ cli.ask(a,&format!("{}{id}。",ask::CALL)); assert!(a.chat.subject.starts_with("只让 Gemini"),"替他叫的那一声不改会话的题目"); });
+    assert!(say(&format!("poll {id}")).contains("第二处也查了"));
+    drive(&job(),Instant::now());
+    // 派单次数按用户的一次提问算，替他叫的那一声不算新提问。
+    for n in 0..2 { send("ask\none Claude\n复核"); answer(700+n,&["没问题"]); say("poll -"); drive(&job(),Instant::now()); }
+    send("ask\none Claude\n又一次");
+    assert!(say("poll -").contains("4 次"));
+    right.inspect(|a|cli.ask(a,"换个问题"));
+    // 做到一半 CLI 关了，答复改送回聊天。
+    let id=send("ask\none Claude\n最后一件");
+    right.inspect(|a|a.chat.terminal=None);
+    answer(800,&["做好了"]);
+    drive(&job(),Instant::now());
+    assert!(!job().borrow().ask && ask::taken(&id).is_none());
+}
+
+#[test]
+fn a_group_discussion_runs_in_rounds_takes_the_users_words_and_ends_with_a_verdict() {
+    let (_window,left,right)=setup();
+    let (owner,events,first)=Client::local_queue();
+    right.inspect(|a|{
+        a.chat.client=Some(owner);
+        a.draft.replace("让 Gemini 和 Claude 讨论");
+        a.submit(a.hwnd);
+    });
+    let text=first().unwrap();
+    let nonce=text.split_once("DECKLINE_DISPATCH ").unwrap().1.split_whitespace().next().unwrap();
+    done(right,&events,&format!("DECKLINE_DISPATCH {nonce} debate Gemini,Claude\n缓存放内存还是放硬盘"));
+    let job=right.inspect(|a|a.chat.relay.job.clone().unwrap());
+    let people=job.borrow().people.clone();
+    left.inspect(|a|assert!(a.talk_open() && a.chat.relay.talk_live(a.chat.key),"开始讨论就停在群聊"));
+    // 直接推进每一位的答复，走真实的分支、轮次和提示词。
+    let say=|n:u64,a:&str,b:&str|{
+        for (i,reply) in [(1,a),(2,b)] {
+            let mut j=job.borrow_mut();
+            j.people[i].turn=n;
+            let key=j.people[i].key;
+            j.parallel.as_mut().unwrap()[i-1]=Branch::Pending { since:Instant::now(),accepted:true,warned:false };
+            assert!(j.finish(key,n,true,Some(reply)));
+        }
+        parallel::drive(&job,Instant::now());
+    };
+    let prompt=|i:usize|{ let j=job.borrow(); j.debate.as_ref().unwrap().speaker.set(i); (j.compose(false,""),j.message(true)) };
+    let (sent,_)=prompt(0);
+    assert!(sent.starts_with("缓存放内存还是放硬盘") && sent.contains("第 1 轮") && !sent.contains("第 2 轮"),"{sent}");
+    say(501,"放内存，因为快","放硬盘，因为重启不丢");
+    assert!(job.borrow().debating() && job.borrow().debate.as_ref().unwrap().rounds.len()==1);
+    // 用户在群聊里插一句，下一轮两位都收到。
+    left.inspect(|a|{
+        a.draft.replace("重启一天只有一次");
+        assert_eq!(a.plan(),crate::window::steer::Plan::Speak);
+        a.send_compose();
+        assert_eq!(a.draft.text(),"");
+    });
+    for (i,other,own) in [(0,"重启不丢","因为快"),(1,"因为快","重启不丢")] {
+        let (sent,shown)=prompt(i);
+        assert!(sent.starts_with("第 2 轮讨论 · 回应 ") && sent.contains(other) && !sent.contains(own) && !sent.contains("放内存还是") && sent.contains("重启一天只有一次"),"{sent}");
+        assert!(sent.ends_with(crate::relay_text::SINGLE_HOP) && !shown.contains(crate::roles::MARK) && shown.contains(other));
+        let back=crate::relay_text::relay_prompt(&sent).unwrap();
+        assert!(back.task.unwrap().starts_with("第 2 轮讨论") && back.replies.len()==1);
+        assert!(left.inspect(|a|{ let n=people[i+1].locate(a); n.is_none() || a.slot(n.unwrap()).relay.order_tag(people[i+1].key).unwrap().ends_with("-d2") }));
+    }
+    say(502,"放内存\n〔讨论〕坚持，有新证据","放硬盘\n〔讨论〕坚持，没有新证据");
+    assert_eq!(job.borrow().debate.as_ref().unwrap().rounds.len(),2);
+    // 叫停：这一轮说完就交给队长。
+    left.inspect(|a|assert!(a.chat.relay.stop_talk() && a.chat.relay.talk_stopping()));
+    say(503,"放内存，实测快 40 倍\n〔讨论〕坚持，有新证据","改成放内存\n〔讨论〕同意对方，没有新证据");
+    {
+        let j=job.borrow();
+        assert!(j.debate.as_ref().unwrap().end==Some(debate::End::User) && j.step==Step::Report && !j.debating());
+        let sent=j.compose(false,"");
+        for want in ["实测快 40 倍","第 1 轮的方案","因为重启不丢","重启一天只有一次","由你裁决","只选一个"] { assert!(sent.contains(want),"{want}: {sent}"); }
+        assert!(sent.ends_with(REPORT_RULE) && !j.message(true).contains("由你裁决"));
+        assert_eq!(j.entry.as_ref().unwrap().borrow().rounds.len(),3);
+        let back=archive::Record::load(&Json::parse(&j.entry.as_ref().unwrap().borrow().save()).unwrap()).unwrap();
+        assert_eq!(back.borrow().rounds,j.entry.as_ref().unwrap().borrow().rounds);
+    }
+    left.inspect(|a|{
+        let (_,mut h)=a.chat.relay.talk_view(a.chat.key).unwrap();
+        let rows=(0..h.rows.len()).map(|i|h.text(i).to_owned()).collect::<Vec<_>>();
+        let at=|s:&str|rows.iter().position(|r|r.contains(s)).unwrap_or_else(||panic!("{s}: {rows:?}"));
+        assert!(at("第 1 轮")<at("因为快") && at("因为快")<at("第 2 轮") && at("第 2 轮")<at("重启一天只有一次") && at("第 3 轮")<at("实测快 40 倍") && at("被对方说服")<at("你叫停了讨论"));
+        assert!(rows.iter().all(|r|!r.contains("〔讨论〕")));
+        a.close_drawer();
+        assert!(!a.talk_open());
+    });
+}
+
+#[test]
 fn handoff_steps_follow_the_member_order_for_parallel_and_chain() {
     for mode in ["parallel","chain"] {
         let (_window,left,right)=setup();

@@ -11,7 +11,7 @@ mod view;
 mod find;
 mod index;
 mod popup;
-mod syntax;
+mod words;
 #[cfg(test)]
 mod tests;
 use data::{File,Line,Lane,Request,Reply};
@@ -22,16 +22,26 @@ const MIN:f32=324.;
 const RAIL:f32=36.;
 /// 窗口至少这么宽才自动打开改动栏，否则会话太挤。
 const ROOMY:f32=1180.;
+/// 放大看改动时，旁边的会话至少这么宽，改动自己至少留 `ZOOM`，再窄就把会话收起来。
+const CHAT:f32=340.;
+const ZOOM:f32=560.;
 
-thread_local! { static WIDTHS:Cell<(f32,f32)>=const { Cell::new((448.,280.)) }; }
+/// 用户调过的宽度和看法，随布局一起保存。`drawer` 为 0 时按窗口大小自动定。
+#[derive(Clone,Copy)]
+struct Habit { drawer:f32,tree:f32,chat:f32,wrap:bool,beside:bool }
+// 已有测试按改动独占窗口量位置，留着会话的测试自己打开。
+thread_local! { static HABIT:Cell<Habit>=const { Cell::new(Habit { drawer:0.,tree:280.,chat:400.,wrap:true,beside:!cfg!(test) }) }; }
 pub(super) fn widths()->String {
-    let (drawer,tree)=WIDTHS.get();
-    format!("[{drawer},{tree}]")
+    let h=HABIT.get();
+    format!("[{},{},{},{},{}]",h.drawer,h.tree,h.chat,u8::from(h.wrap),u8::from(h.beside))
 }
 pub(super) fn set_widths(j:&crate::json::Json) {
-    if let [drawer,tree]=j.arr() {
-        WIDTHS.set(((drawer.u64() as f32).clamp(MIN,8192.),(tree.u64() as f32).clamp(240.,440.)));
-    }
+    let [drawer,tree,rest @ ..]=j.arr() else { return };
+    let number=|i:usize|rest.get(i).map(|v|v.u64());
+    // 以前固定 448，没有「自动」，按自动处理。
+    let drawer=drawer.u64() as f32;
+    HABIT.set(Habit { drawer:if drawer==0. || drawer==448. { 0. } else { drawer.clamp(MIN,8192.) },tree:(tree.u64() as f32).clamp(240.,440.),
+        chat:number(0).map_or(400.,|n|(n as f32).clamp(CHAT,1600.)),wrap:number(1)!=Some(0),beside:number(2)!=Some(0) });
 }
 
 struct Panel {
@@ -41,8 +51,17 @@ struct Panel {
     key:u64,
     dir:PathBuf,
     source:Option<u64>,
+    /// 看的是一次技能更新，不是会话里的改动。
+    update:bool,
     mode:Display,
     split:bool,
+    /// 放大看时停在旁边的会话。
+    docked:Option<HWND>,
+    /// 每一行（并排时每一对）从第几个可视行开始，最后一个是总数。不换行时为空。
+    starts:Vec<u32>,
+    /// `starts` 按哪种样子算的：是否并排，每行几格（0 为不换行）。
+    shape:(bool,usize),
+    digits:usize,
     file_width:f32,
     pairs:Vec<[Option<usize>;2]>,
     counterparts:Vec<Option<usize>>,
@@ -63,6 +82,8 @@ struct Panel {
     collapsed:bool,
     /// 自动打开的，用户还没用过。窗口放不下时直接让位。
     loose:bool,
+    /// 在「技能」页里打开的。只有它能和那一页并排，原来的改动栏先让位，回到会话再露出来。
+    guest:bool,
     /// 是窗口太窄自己折起的，放得下就自己展开。用户点折起的不算。
     squeezed:bool,
     motion:motion::Motion,
@@ -103,7 +124,8 @@ struct Panel {
 #[derive(Clone,Copy,PartialEq,Eq,Debug)]
 enum Display { Drawer,Zen,Hidden }
 
-enum Drag { Width(i32,f32), Divider(f32), Lines, Scroll(f32), Horizontal(f32) }
+#[derive(Clone,Copy)]
+enum Drag { Width { at:i32,start:f32,want:f32 }, Divider(f32), Lines, Scroll(f32), Horizontal(f32) }
 
 thread_local! { static PANEL_STATE:RefCell<Option<Panel>>=const { RefCell::new(None) }; }
 pub(super) fn leave_project()->Result<()> { dismiss(); Ok(()) }
@@ -193,7 +215,7 @@ pub(super) fn button(frame:HWND)->Option<(HWND,Button)> {
     let hwnd=if screens::mode()==screens::Mode::Chats { panes::visible()?[usize::from(screens::host(0)!=frame)].hwnd } else { panes::focus()?.0.hwnd };
     with_app(hwnd,|a|{
         let (c,diff)=(&a.chat,a.chat.has_diff());
-        (hwnd,Button { open:access(|m|m.mode==Display::Drawer && !m.collapsed && screens::host(m.side)==frame)==Some(true),turn:a.prefers_turn(),unseen:diff && c.review_len()!=c.patch_seen,ready:a.git || !c.busy && diff })
+        (hwnd,Button { open:access(|m|m.mode==Display::Drawer && !m.collapsed && !m.yields() && screens::host(m.side)==frame)==Some(true),turn:a.prefers_turn(),unseen:diff && c.review_len()!=c.patch_seen,ready:a.git || !c.busy && diff })
     })
 }
 
@@ -213,23 +235,25 @@ pub(in crate::window) fn repaint() { access(|m|unsafe { let _=InvalidateRect(Som
 
 /// 收起右侧改动栏，以后不再自动打开，直到再点「± 改动」。没加入草稿的评论留着。
 pub(super) fn hide() {
-    sidebar::save_review(false);
+    if !center::is_open() { sidebar::save_review(false); }
     let Some((parent,keep))=access(|m|(m.parent,!m.notes.is_empty() || !m.edit.text().trim().is_empty())) else { return };
     if keep { let _=present(Display::Hidden); } else { dismiss(); }
+    if center::take_focus() { return }
     if foreground(parent) { with_app(parent,|a|a.focus_input()); }
 }
 
 /// 改动栏常开时跟着正在看的会话走，不抢输入焦点。窗口放不下时不自动占地方。
 pub(super) fn follow() {
-    if !sidebar::review() || zen() || screens::minimized() { return }
+    if screens::minimized() || center::is_open() { return }
+    if zen() { keep_beside(); return }
+    if !sidebar::review() { return }
     let Some((pane,_))=panes::focus() else { return };
-    let Some((key,side,dir,git,reviews))=with_app(pane.hwnd,|a|(a.chat.active && !a.chat.menu && foreground(pane.hwnd))
-        .then(||(a.chat.key,a.side,a.directory.clone(),a.git,a.chat.reviews.clone()))).flatten() else { return };
+    let Some((key,side,dir,git,reviews))=chat_in(pane.hwnd) else { return };
     let host=screens::host(side);
     let mut area=RECT::default();
     if unsafe { GetClientRect(host,&mut area) }.is_err() { return }
     let scale=unsafe { GetDpiForWindow(host) }.max(1) as f32/96.;
-    let narrow=(area.right as f32)<ROOMY.max(keep_width()+MIN+sidebar::WIDTH)*scale;
+    let narrow=(area.right as f32)<ROOMY.max(easy_width()+sidebar::RAIL+MIN+sidebar::WIDTH)*scale;
     if narrow && access(|m|m.loose && m.mode==Display::Drawer && m.popup.is_none() && m.drag.is_none() && screens::host(m.side)==host)==Some(true) { return dismiss() }
     let state=access(|m|(m.parent==pane.hwnd && m.key==key,m.mode,m.popup.is_some() || m.drag.is_some(),screens::host(m.side)==host));
     match state {
@@ -252,18 +276,58 @@ pub(super) fn follow() {
     let _=if same { arrange(Display::Drawer,false) } else { open_at(pane.hwnd,None,false,false) };
 }
 
+/// 这一栏正在看的会话，用来决定改动栏显示谁的改动。
+fn chat_in(hwnd:HWND)->Option<(u64,usize,PathBuf,bool,Reviews)> {
+    with_app(hwnd,|a|(a.chat.active && !a.chat.menu && foreground(hwnd)).then(||(a.chat.key,a.side,a.directory.clone(),a.git,a.chat.reviews.clone()))).flatten()
+}
+
+/// 放大看改动、会话停在旁边时，换到哪条会话就看哪条会话的改动。
+fn keep_beside() {
+    let Some((hwnd,parent,key))=access(|m|(m.popup.is_none() && m.drag.is_none()).then_some((m.docked?,m.parent,m.key))).flatten() else { return };
+    let Some((now,side,dir,git,reviews))=chat_in(hwnd) else { return };
+    if (hwnd,now)==(parent,key) { return }
+    let same=access(|m|{
+        if m.dir!=dir || m.source.is_some() { return false }
+        m.rebind(hwnd,side,now,reviews.clone());
+        true
+    })==Some(true);
+    if same { return repaint() }
+    if git { let _=open_at(hwnd,None,true,false); } else { dismiss(); }
+}
+
+/// 同一个窗口里放大看改动时，会话停在左边占多宽。收起了或放不下时为 0。
+pub(super) fn dock(room:i32,scale:f32,pane:HWND)->i32 {
+    let (h,room)=(HABIT.get(),room as f32/scale);
+    let width=if h.beside && room>=CHAT+ZOOM { (h.chat.clamp(CHAT,room-ZOOM)*scale).round() as i32 } else { 0 };
+    access(|m|m.docked=(width>0).then_some(pane));
+    width
+}
+
+/// 放大看改动时，这一栏会话正停在旁边，看得见。
+pub(super) fn beside(hwnd:HWND)->bool { access(|m|m.mode==Display::Zen && m.docked==Some(hwnd))==Some(true) }
+
+/// 点「会话」把旁边的会话收起或放回来。窗口太窄放不下时直接回到会话。
+fn toggle_chat() {
+    let Some((open,hwnd))=access(|m|(m.docked.is_some(),m.hwnd)) else { return };
+    HABIT.set(Habit { beside:!open,..HABIT.get() });
+    if open { unsafe { let _=SetFocus(Some(hwnd)); } }
+    let _=screens::resize();
+    if !open && access(|m|m.docked.is_none())==Some(true) { back(false); }
+    restore::changed();
+}
+
 fn present(mode:Display)->Result<()> { arrange(mode,true) }
 
 /// 换一种摆法。`focus` 为假时只摆好，光标留在原处。
 fn arrange(mode:Display,focus:bool)->Result<()> {
     let Some((hwnd,side))=access(|m|{
-        let split=m.is_split();
         m.mode=mode;
+        m.docked=None;
         m.collapsed=false;
         m.loose&=!focus;
         m.drag=None;
         m.motion.hover(m.hwnd,None);
-        m.remap_top(split);
+        m.relayout();
         (m.hwnd,m.side)
     }) else { return Ok(()) };
     let host=if mode==Display::Zen { screens::diff_host() } else { screens::host(side) };
@@ -293,11 +357,15 @@ fn back(drafted:bool) {
     // 改动栏常开而且放得下时留在右边，只把光标交回会话。
     if sidebar::review() && unsafe { GetClientRect(host,&mut area) }.is_ok() && fits(host,area.right) { let _=arrange(Display::Drawer,false); }
     else if keep { let _=present(Display::Hidden); } else { dismiss(); }
+    if center::take_focus() { return }
     if foreground(parent) {
         if drafted { screens::show_target(parent); }
         with_app(parent,|a|a.focus_input());
     }
 }
+
+/// 离开「技能」页：在那里打开的更新记录一起收起，原来的改动栏照旧。
+pub(super) fn leave_page() { if access(|m|m.guest && m.source.is_some())==Some(true) { dismiss(); } else { access(|m|m.guest=false); } }
 
 pub(super) fn reveal_chats() { if zen() { let _=present(Display::Hidden); } }
 
@@ -315,9 +383,16 @@ pub(super) fn from_layout()->Result<()> {
     Ok(())
 }
 
+/// 看一次技能更新改了什么。
+pub(super) fn open_update(parent:HWND,patch:Arc<str>)->Result<()> {
+    open(parent,Some(patch))?;
+    access(|m|{ m.update=true; unsafe { let _=InvalidateRect(Some(m.hwnd),None,false); } });
+    Ok(())
+}
+
 pub(in crate::window) fn open(parent:HWND,patch:Option<Arc<str>>)->Result<()> {
     open_view(parent,patch,false)?;
-    if access(|m|m.mode==Display::Drawer)==Some(true) { sidebar::save_review(true); }
+    if !center::is_open() && access(|m|m.mode==Display::Drawer)==Some(true) { sidebar::save_review(true); }
     Ok(())
 }
 
@@ -362,7 +437,7 @@ fn open_at(parent:HWND,patch:Option<Arc<str>>,force:bool,focus:bool)->Result<()>
     let host=screens::host(side);
     unsafe { GetClientRect(host,&mut area)?; }
     let mode=if force || !fits(host,area.right) { Display::Zen } else { Display::Drawer };
-    if access(|m|m.key==key && m.parent==parent && m.source==source)==Some(true) {
+    if access(|m|{ let same=m.key==key && m.parent==parent && m.source==source; m.guest|=same && center::is_open(); same })==Some(true) {
         arrange(mode,focus)?;
         if focus { mark_read(parent); }
         return Ok(())
@@ -371,7 +446,7 @@ fn open_at(parent:HWND,patch:Option<Arc<str>>,force:bool,focus:bool)->Result<()>
     let saved=reviews.page(source.is_some());
     let original=patch.clone().unwrap_or_default();
     unsafe {
-        let wc=WNDCLASSW { lpfnWndProc:Some(panel_proc),hInstance:GetModuleHandleW(None)?.into(),
+        let wc=WNDCLASSW { style:CS_DBLCLKS,lpfnWndProc:Some(panel_proc),hInstance:GetModuleHandleW(None)?.into(),
             hCursor:LoadCursorW(None,IDC_ARROW)?,lpszClassName:w!("DecklineChanges"),..Default::default() };
         RegisterClassW(&wc);
         let hwnd=CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP,wc.lpszClassName,w!("代码改动"),WS_CHILD|WS_CLIPSIBLINGS|WS_CLIPCHILDREN,
@@ -386,8 +461,8 @@ fn open_at(parent:HWND,patch:Option<Arc<str>>,force:bool,focus:bool)->Result<()>
             if tx.send(reply).is_err() { return false }
             PostMessageW(Some(HWND(handle as _)),READY,WPARAM(0),LPARAM(0)).is_ok()
         }));
-        let mut panel=Panel { hwnd,parent,side,key,root:dir.clone(),dir,source,gfx,fonts,surface,edit,query,find_open:false,find_files:false,filtered:None,match_row:None,refreshing:false,size:(1,1),scale,preferred:WIDTHS.get().0,collapsed:false,loose:!focus,squeezed:false,drag:None,requests,replies,
-            mode:Display::Hidden,split:!saved.unified,file_width:WIDTHS.get().1,pairs:vec![],counterparts:vec![],lane:Lane::Both,
+        let mut panel=Panel { hwnd,parent,side,key,root:dir.clone(),dir,source,update:false,gfx,fonts,surface,edit,query,find_open:false,find_files:false,filtered:None,match_row:None,refreshing:false,size:(1,1),scale,preferred:HABIT.get().drawer,collapsed:false,loose:!focus,guest:center::is_open(),squeezed:false,drag:None,requests,replies,
+            mode:Display::Hidden,split:!saved.unified,docked:None,starts:vec![],shape:(false,0),digits:3,file_width:HABIT.get().tree,pairs:vec![],counterparts:vec![],lane:Lane::Both,
             tree:Vec::new(),closed:saved.closed,flat:saved.flat,counts:vec![],states:vec![],confirm_after_read:false,
             reviews,patch:original,positions:saved.positions,editing:None,jump:None,
             motion:Default::default(),serial:0,files:Arc::default(),index:0,first:saved.first,lines:vec![],top:0,column:0,longest:0,selection:None,notes:saved.notes,markers:Vec::new(),status:String::new(),hint:String::new(),
@@ -473,8 +548,18 @@ pub(super) fn input(msg:&MSG)->bool {
 
 pub(super) fn window()->Option<(HWND,usize)> { access(|m|(m.hwnd,m.side)) }
 
+/// 拖动时会话最窄能让到多少，加上左边的窄边条。
 fn keep_width()->f32 {
-    if splitter::paired() { 2.*splitter::MIN_PANE+sidebar::RAIL } else { 456.+sidebar::RAIL }
+    if splitter::paired() { 2.*splitter::LEAST+splitter::BAR+sidebar::RAIL } else { splitter::LEAST+sidebar::RAIL }
+}
+
+/// 会话看着不挤的宽度。
+fn easy_width()->f32 { if splitter::paired() { 2.*splitter::MIN_PANE } else { 456. } }
+
+/// 没拖过时的宽度：先保证侧边栏和会话不挤，多出来的地方分一半给改动。
+fn auto_width(total:f32)->f32 {
+    let spare=total-sidebar::HOME_WIDTH-easy_width()-splitter::BAR-448.;
+    (448.+spare.max(0.)*0.5).min(900.).min(total-sidebar::RAIL-easy_width())
 }
 
 fn fits(host:HWND,total:i32)->bool {
@@ -484,16 +569,16 @@ fn fits(host:HWND,total:i32)->bool {
 
 pub(super) fn width(host:HWND,total:i32)->i32 {
     access(|m|{
-        if m.mode!=Display::Drawer || screens::host(m.side)!=host { return 0 }
+        if m.mode!=Display::Drawer || screens::host(m.side)!=host || m.yields() { return 0 }
         let dpi=unsafe { GetDpiForWindow(host) }.max(1) as f32/96.;
         if total>0 && !fits(host,total) {
             m.squeezed|=!m.collapsed;
             m.collapsed=true;
             m.drag=None;
         } else if total>0 && std::mem::take(&mut m.squeezed) { m.collapsed=false; }
-        let keep=keep_width();
-        let space=(total as f32/dpi-keep).max(0.);
-        let width=if m.collapsed { RAIL.min(total as f32/dpi) } else { m.preferred.clamp(MIN,space.max(MIN)) };
+        let total=total as f32/dpi;
+        let want=if m.preferred>0. { m.preferred } else { auto_width(total) };
+        let width=if m.collapsed { RAIL.min(total) } else { want.clamp(MIN,(total-keep_width()).max(MIN)) };
         (width*dpi).round() as i32
     }).unwrap_or(0)
 }
@@ -501,6 +586,7 @@ pub(super) fn width(host:HWND,total:i32)->i32 {
 pub(super) fn position(host:HWND,area:RECT)->Result<i32> {
     let Some((hwnd,side))=window() else { return Ok(area.right) };
     if area.right<=0 || area.bottom<=0 { return Ok(area.right) }
+    if access(|m|m.yields() && screens::host(m.side)==host)==Some(true) { unsafe { let _=ShowWindow(hwnd,SW_HIDE); } return Ok(area.right) }
     let w=if zen() && host==screens::diff_host() { area.right-area.left } else if screens::host(side)==host { width(host,area.right) } else { 0 };
     if w<=0 { return Ok(area.right) }
     let x=area.right-w;
@@ -514,6 +600,8 @@ pub(super) fn position(host:HWND,area:RECT)->Result<i32> {
 }
 
 impl Panel {
+    fn yields(&self)->bool { !self.guest && self.mode==Display::Drawer && center::over(self.parent) }
+
     /// 同一目录的另一条会话：文件和改动不用重读，只换成那条会话的评论和上次看到的位置。
     fn rebind(&mut self,parent:HWND,side:usize,key:u64,reviews:Reviews) {
         self.park_edit();
@@ -534,6 +622,7 @@ impl Panel {
         self.lines.clear();
         self.cells.clear();
         self.pairs.clear();
+        self.fold();
         self.longest=0;
         self.top=0;
         self.column=0;
@@ -594,7 +683,7 @@ impl Panel {
                         continue
                     }
                     self.refreshing=false;
-                    if self.files.is_empty() { self.lines.clear(); self.pairs.clear(); self.status=crate::language::tr("没有改动","No changes").into(); }
+                    if self.files.is_empty() { self.lines.clear(); self.pairs.clear(); self.fold(); self.status=crate::language::tr("没有改动","No changes").into(); }
                     else {
                         let i=self.positions.last().and_then(|(f,..)|self.files.iter().position(|v|v==f)).unwrap_or(0);
                         self.choose(i);
@@ -619,8 +708,10 @@ impl Panel {
                                     self.counterparts[b]=Some(a);
                                 }
                             }
+                            self.digits=lines.iter().filter_map(|l|l.new.max(l.old)).max().unwrap_or(0).max(100).ilog10() as usize+1;
                             self.lines=lines;
                             self.cells.clear();
+                            self.fold();
                             self.status.clear();
                         }
                         Err(e)=>{ self.confirm_after_read=false; self.status=e.into(); }
@@ -750,7 +841,7 @@ fn panel_event(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
             WM_TIMER if wp.0==motion::TICK=>{
                 if access(|m|m.motion.tick(hwnd))==Some(true) { let _=InvalidateRect(Some(hwnd),None,false); }
             }
-            READY|WM_SIZE|WM_RBUTTONUP|WM_LBUTTONDOWN|WM_LBUTTONUP|WM_MOUSEMOVE|0x02a3|WM_CAPTURECHANGED|WM_MOUSEWHEEL|WM_KEYDOWN|WM_SETFOCUS|WM_KILLFOCUS|WM_COMMAND=>{
+            READY|WM_SIZE|WM_RBUTTONUP|WM_LBUTTONDOWN|WM_LBUTTONDBLCLK|WM_LBUTTONUP|WM_MOUSEMOVE|0x02a3|WM_CAPTURECHANGED|WM_MOUSEWHEEL|WM_KEYDOWN|WM_SETFOCUS|WM_KILLFOCUS|WM_COMMAND=>{
                 let action=access(|m|m.event(msg,wp,lp)).flatten();
                 if matches!(msg,WM_COMMAND|WM_LBUTTONDOWN|WM_LBUTTONUP|WM_MOUSEWHEEL|WM_KEYDOWN) { restore::changed(); }
                 if matches!(msg,WM_LBUTTONDOWN|WM_MOUSEWHEEL|WM_KEYDOWN) { access(|m|m.loose=false); }
@@ -761,12 +852,17 @@ fn panel_event(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
                             select_source(parent,key,turn,zen);
                         }
                     }
-                    Some(view::Action::Close)=>{ sidebar::save_review(false); dismiss(); }
+                    Some(view::Action::Close)=>{ if !center::is_open() { sidebar::save_review(false); } dismiss(); center::take_focus(); }
                     Some(view::Action::Toggle)=>{
                         if present(if zen() {Display::Drawer} else {Display::Zen}).is_err() { sidebar::error(crate::language::tr("无法切换改动视图","Cannot switch diff view")); }
                     }
                     Some(view::Action::Back)=>back(true),
-                    Some(view::Action::Resize)=>{ let _=screens::resize(); }
+                    Some(view::Action::Resize)=>{
+                        let _=screens::resize();
+                        // 拖着的时候两边一起跟手，不等空闲再重画。
+                        if access(|m|m.drag.is_some())==Some(true) { splitter::repaint_panes(); let _=InvalidateRect(Some(hwnd),None,false); let _=UpdateWindow(hwnd); }
+                    }
+                    Some(view::Action::Chat)=>toggle_chat(),
                     Some(view::Action::Context(i))=>{
                         let item=access(|m|{
                             let path=m.files.get(i)?.path.clone();

@@ -106,7 +106,7 @@ impl Job {
         if self.state!=State::Parallel { return None }
         let [first,second]=self.parallel.as_ref()?;
         let prefix=if self.awake() { "" } else { crate::language::tr("已暂停 · ","Paused · ") };
-        Some(format!("{prefix}{} {} · {} {}",self.people[1].seat(),first.display_label(),self.people[2].seat(),second.display_label()))
+        Some(format!("{prefix}{}{} {} · {} {}",self.debate_label(),self.people[1].seat(),first.display_label(),self.people[2].seat(),second.display_label()))
     }
 
     pub(super) fn replaceable(&self,source:Address,old:Address)->bool {
@@ -143,6 +143,8 @@ impl Job {
         for note in &self.notes {
             if note.applies(Step::Report,self.people[0].key,self.sends) { text.push_str(&note.section()); }
         }
+        text.push_str(&self.debate_extra());
+        if self.debate.is_some() { text.push_str(&self.debate_rule("")); }
         text.push_str(super::REPORT_RULE);
         included && text.len()<=MAX_REPORT
     }
@@ -301,6 +303,7 @@ pub(super) fn drive(job:&Shared,now:Instant) {
         };
         // 规则 12：手动并行先跑发起轮时排给「后续执行人」的补充，随被选定的那位成员自己的任务发出（不走串行附加）。
         let held=job.borrow_mut().prepare_branch(index-1);
+        if let Some(d)=&job.borrow().debate { d.speaker.set(index-1); }
         let result=send_step(job,addr);
         let mut j=job.borrow_mut();
         j.restore_branch(index-1,held);
@@ -321,6 +324,12 @@ pub(super) fn drive(job:&Shared,now:Instant) {
     if j.state!=State::Parallel { return }
     let pair=j.parallel.as_ref().unwrap();
     if pair.iter().any(|b|matches!(b,Branch::Ready|Branch::Pending { .. })) { return }
+    if j.debate_next() {
+        drop(j);
+        repaint(job);
+        return
+    }
+    let pair=j.parallel.as_ref().unwrap();
     let count=pair.iter().filter(|b|matches!(b,Branch::Done(_))).count();
     for index in 1..=2 {
         let addr=j.people[index];
@@ -329,6 +338,8 @@ pub(super) fn drive(job:&Shared,now:Instant) {
     }
     match count {
         2 if j.fits(None)=>j.collect_replies(None),
+        // CLI 里的队长正等着：收到几份交几份，太长的分段取，不用用户来选。
+        1|2 if j.ask=>j.collect_replies(None),
         1|2=>{
             j.state=State::Partial;
             let source=j.people[0];

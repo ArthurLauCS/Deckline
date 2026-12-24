@@ -64,7 +64,8 @@ fn attach(a:&mut App,state:State)->(SyncSender<Output>,Receiver<Input>) {
     let (input,sent)=mpsc::sync_channel(8);
     let out=Out { tx:tx.clone(),hwnd:Default::default(),key:std::sync::Arc::new(a.chat.key.into()),posted:Default::default() };
     a.chat.terminal=Some(Terminal { agent:"Codex",screen:Screen::new(),input,output,out,state,viewing_chat:false,closing:false,unseen:false,since:Instant::now(),
-        asking:false,ready:false,asked:false,background:false,warned:false,typed:None,sent:None,setup:(a.chat.flow,a.chat.meter.next.clone()),then_remove:false,handled:false });
+        asking:false,ready:false,asked:false,background:false,warned:false,typed:None,sent:None,setup:(a.chat.flow,a.chat.meter.next.clone()),then_remove:false,handled:false,
+        pastes:Vec::new(),seen:Composed::default(),question:String::new(),orders:0,called:String::new(),kept:None,refill:None });
     (tx,sent)
 }
 
@@ -81,6 +82,8 @@ impl Fake {
         a.cli_output(key);
     }
     pub(in crate::window) fn ask(&self,a:&mut App,q:&str) { self.tell(a,vec![Output::Asked(q.into()),Output::State(State::Busy)]); }
+    /// 队长用小工具派了一张单。
+    pub(in crate::window) fn order(&self,a:&mut App,o:crate::ask::Order) { self.tell(a,vec![Output::Order(o)]); }
     pub(in crate::window) fn menu(&self,a:&mut App) { self.tell(a,vec![Output::State(State::Menu)]); }
     pub(in crate::window) fn wait(&self,a:&mut App) { self.tell(a,vec![Output::State(State::Waiting)]); }
     pub(in crate::window) fn finish(&self,a:&mut App) { self.tell(a,vec![Output::Turn,Output::State(State::Idle)]); }
@@ -123,6 +126,95 @@ fn cli_stays_open_while_the_chat_is_shown() {
     a.chat.flow=Some(crate::profile::Flow::Review);
     a.toggle_cli();
     assert!(a.chat.cli_wait && matches!(sent.try_recv(),Ok(Input::Close)));
+    end(hwnd,a);
+}
+
+/// 画一个和真的一样的输入框，光标停在里面。
+fn boxed(text:&str)->String { let line="─".repeat(20); format!("\x1b[H\x1b[2J{line}\r\n❯ {text}\r\n{line}\r\n  状态\x1b[2A\r") }
+
+#[test]
+fn unsent_text_survives_every_way_the_cli_is_closed() {
+    let (hwnd,mut a,tx,sent)=opened(State::Idle);
+    let key=a.chat.key;
+    let say=|a:&mut App,o|{ tx.send(o).unwrap(); a.cli_output(key); };
+    say(&mut a,Output::Bytes(format!("\x1b[?2004h{}",boxed("修一下登录页")).into_bytes()));
+    assert_eq!(a.chat.cli_unsent(),"修一下登录页");
+    // 换型号要重开：停在 CLI 那一面，画面留着，没发的字记下来。
+    a.chat.meter.next=Some(crate::codex::usage::Settings { model:"gpt-x".into(),effort:"high".into() });
+    assert!(a.cli_pending() && matches!(sent.try_recv(),Ok(Input::Close)));
+    say(&mut a,Output::End(Ok(Vec::new())));
+    assert!(a.chat.terminal.is_none() && a.cli_visible() && a.chat.cli_wait && a.chat.cli_draft=="修一下登录页");
+    a.draw(hwnd).unwrap();
+    // 再点一次「聊天」才回聊天，字还在。
+    a.toggle_cli();
+    assert!(!a.cli_visible() && !a.chat.cli_wait && a.chat.cli_draft=="修一下登录页");
+    // 新开的 CLI 能输入了就放回去，只放一次，不提交。
+    let (tx,sent)=attach(&mut a,State::Opening);
+    a.chat.terminal.as_mut().unwrap().refill=Some((std::mem::take(&mut a.chat.cli_draft),0,Instant::now()));
+    assert_eq!(a.chat.cli_unsent(),"修一下登录页");
+    tx.send(Output::Bytes(format!("\x1b[?2004h{}",boxed("")).into_bytes())).unwrap();
+    a.cli_output(key);
+    assert!(sent.try_recv().is_err(),"还没准备好就先不放");
+    tx.send(Output::State(State::Idle)).unwrap();
+    a.cli_output(key);
+    assert!(matches!(sent.try_recv(),Ok(Input::Write(d)) if d=="\x1b[200~修一下登录页\x1b[201~".as_bytes()));
+    tx.send(Output::Bytes(boxed("修一下登录页").into_bytes())).unwrap();
+    a.cli_output(key);
+    a.press_enter();
+    assert!(sent.try_recv().is_err() && a.chat.cli_unsent()=="修一下登录页");
+    end(hwnd,a);
+}
+
+#[test]
+fn long_pastes_shown_as_a_placeholder_are_kept_in_full() {
+    let long=(0..40).map(|i|format!("line {i}")).collect::<Vec<_>>().join("\n");
+    let pastes=vec!["a\nb".to_owned(),long.clone()];
+    assert_eq!(unfold("[Pasted text #2 +39 lines]后面再打字",&pastes),format!("{long}后面再打字"));
+    assert_eq!(unfold("[Pasted text #1 +40 lines]",&pastes),long);
+    assert_eq!(unfold(&format!("看 [Pasted Content {} chars] 这段",long.chars().count()),&pastes),format!("看 {long} 这段"));
+    assert_eq!(unfold("[Pasted text #9 +7 lines]",&pastes),"[Pasted text #9 +7 lines]");
+    // 框里只看得到后半截，用原文接上前面。
+    let tail=long.split_once("\nline 20").unwrap().1;
+    assert_eq!(whole(&Composed { text:format!("line 20{tail}再打字"),part:true,image:false },&pastes),format!("{long}再打字"));
+}
+
+#[test]
+fn the_cli_page_stays_when_the_cli_exits_or_a_tool_is_clicked() {
+    let (hwnd,mut a,tx,sent)=opened(State::Idle);
+    a.size=(1200,800);
+    let key=a.chat.key;
+    a.draw(hwnd).unwrap();
+    while sent.try_recv().is_ok() {}
+    let (w,h)=(a.size.0 as f32/a.scale,a.size.1 as f32/a.scale);
+    let at=|a:&App,[x,y,bw,bh]:[f32;4]|LPARAM((((y+bh*0.5)*a.scale) as isize)<<16 | ((x+bw*0.5)*a.scale) as isize);
+    // 查找和「⋯」都不再翻回聊天，底栏的型号、团队按钮在 CLI 里也能点开。
+    for hit in [tabs::Hit::Search,tabs::Hit::More] {
+        let lp=at(&a,a.header_layout(w).area(hit));
+        assert!(a.cli_message(WM_LBUTTONDOWN,WPARAM(0),lp).is_none());
+        a.event(hwnd,WM_LBUTTONDOWN,WPARAM(0),lp);
+        assert!(a.cli_visible());
+    }
+    assert!(a.commands_visible() && a.sessions.search_open);
+    a.draw(hwnd).unwrap();
+    a.commands.open=false;
+    a.hide_search();
+    let lp=at(&a,[12.,h-28.,80.,24.]);
+    assert!(a.cli_message(WM_LBUTTONDOWN,WPARAM(0),lp).is_none());
+    a.event(hwnd,WM_LBUTTONDOWN,WPARAM(0),lp);
+    assert!(a.chat.meter.open() && a.cli_visible());
+    a.draw(hwnd).unwrap();
+    while sent.try_recv().is_ok() {}
+    // 面板开着时按键归面板，不会打进 CLI。
+    assert!(a.cli_message(WM_KEYDOWN,WPARAM(27),LPARAM(0)).is_none() && sent.try_recv().is_err());
+    a.chat.meter.close();
+    // CLI 自己退出：停在最后的画面，写明怎么接着用。
+    tx.send(Output::End(Ok(Vec::new()))).unwrap();
+    a.cli_output(key);
+    assert!(a.chat.terminal.is_none() && a.cli_visible() && a.chat.cli_left.as_ref().unwrap().note.contains("Codex"));
+    a.draw(hwnd).unwrap();
+    assert!(a.cli_message(WM_CHAR,WPARAM('a' as usize),LPARAM(0)).is_some() && a.draft.text().is_empty());
+    a.toggle_cli();
+    assert!(!a.cli_visible() && a.chat.cli_left.is_none());
     end(hwnd,a);
 }
 
@@ -280,6 +372,33 @@ fn a_command_is_typed_again_when_lost_and_entered_once_it_is_really_there() {
     feed(&mut a,"\r\x1b[2K› 1. one\r\n  2. two");
     for _ in 0..2 { a.press_enter(); assert_eq!(got(),""); }
     assert!(a.chat.terminal.as_ref().unwrap().sent.is_none());
+    end(hwnd,a);
+}
+
+#[test]
+fn a_command_over_a_half_written_line_is_sent_once_and_the_line_comes_back_after_the_panel() {
+    let (hwnd,mut a,tx,sent)=opened(State::Idle);
+    let key=a.chat.key;
+    let got=||match sent.try_recv() { Ok(Input::Write(d))=>String::from_utf8(d).unwrap(),Ok(_)=>"别的".into(),Err(_)=>String::new() };
+    let show=|a:&mut App,s:String|{ tx.send(Output::Bytes(s.into_bytes())).unwrap(); a.cli_output(key); };
+    let line="─".repeat(20);
+    let boxed=|s:&str|format!("\x1b[2J\x1b[H{line}\r\n› {s}\r\n{line}\x1b[2;{}H",3+s.len());
+    show(&mut a,format!("\x1b[?2004h{}",boxed("half")));
+    a.open_cli(Some("/status".into()));
+    assert_eq!(got(),"\x15/status");
+    // 画面一直在刷新，不能每刷一次就重敲一遍。
+    for _ in 0..60 { show(&mut a,boxed("half")); }
+    assert!(got().is_empty() && a.chat.terminal.as_ref().unwrap().sent.is_some());
+    // Codex 在命令后面跟一句灰色说明，也算敲进去了。
+    show(&mut a,format!("\x1b[2J\x1b[H{line}\r\n› /status   \x1b[2mshow current session\x1b[0m\r\n{line}\x1b[2;10H"));
+    a.press_enter();
+    assert_eq!(got(),"\r");
+    // 状态页盖住输入框时不贴字，关掉以后才放回。
+    show(&mut a,"\x1b[2J\x1b[HSession status\r\nesc close".into());
+    for _ in 0..3 { a.press_enter(); assert!(got().is_empty()); }
+    assert_eq!(a.chat.cli_unsent(),"half");
+    show(&mut a,boxed(""));
+    assert_eq!(got(),"\x1b[200~half\x1b[201~");
     end(hwnd,a);
 }
 

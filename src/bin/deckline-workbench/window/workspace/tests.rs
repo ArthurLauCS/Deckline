@@ -280,7 +280,7 @@ fn wide_header_hysteresis_draft_and_send_controls_stay_in_their_pane() {
         assert_eq!(c.display(a.slot_draft(c)),Change::Session("有草稿"));
         a.place_header(1000.,96).unwrap();
         let l=a.header_layout(1000.);
-        let limit=(a.sessions.tab_width*2.+242.+if l.back {34.} else {0.}+if l.seat[1]>0. {l.seat[1]+8.} else {0.}).max(600.);
+        let limit=(a.sessions.tab_width*2.+242.+l.mode[1]+8.+if l.back {34.} else {0.}+if l.seat[1]>0. {l.seat[1]+8.} else {0.}).max(600.);
         for (w,height) in [(1000.,36.),(limit+5.,36.),(limit-1.,72.),(limit+10.,72.),(1000.,36.)] {
             a.place_header(w,96).unwrap();
             assert_eq!(a.header_height(),height);

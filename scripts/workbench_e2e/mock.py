@@ -5,7 +5,7 @@ sys.stderr=open(root/('err%d'%os.getpid()),'a',encoding='utf8')
 agent=sys.argv[1]
 case=os.environ['LAB_CASE']
 # 这些场景要重开程序或切到 CLI，Codex 会话留一份本地记录。
-KEPT=('terminal','tour','tourcli','toursmall','split','teamchain','teampair')
+KEPT=('terminal','tour','tourcli','toursmall','split','teamchain','teampair','teamtalk','teamcli')
 adjust=case.startswith(('restrict','withdraw'))
 def send(**v):
     print(json.dumps(v),flush=True)
@@ -17,7 +17,8 @@ def record(path,role,body):
         stream.write(json.dumps(dict(type='response_item',payload=dict(type='message',role=role,content=[dict(type='input_text' if role=='user' else 'output_text',text=body)])))+'\n')
 def claude_file(sid):
     folder=re.sub('[^a-zA-Z0-9]','-',str(pathlib.Path.cwd()))
-    return root/'.claude'/'projects'/folder/(sid+'.jsonl')
+    # 目录名里带着整条路径，容易超过 260 个字符。
+    return pathlib.Path('\\\\?\\'+str(root/'.claude'/'projects'/folder/(sid+'.jsonl')))
 def cli(save):
     """交互式 CLI 的替身：一直开着，收到问题就写进会话记录。"""
     assert sys.stdin.isatty() and sys.stdout.isatty()
@@ -72,6 +73,53 @@ def raw_cli():
         with (root/'cli-input.txt').open('a',encoding='utf8',newline='') as f:f.write(got)
         sys.stdout.write(re.sub('\x1b\\[20[01]~','',got).replace('\r\n','\n').replace('\r','\n').replace('\n','\r\n'))
         sys.stdout.flush()
+def tools(config):
+    """照真 CLI 的做法启动工作台给的小工具，握手后返回一个「调用并等结果」的函数。"""
+    server=json.loads(config)['mcpServers']['deckline']
+    p=subprocess.Popen([server['command'],*server['args']],stdin=subprocess.PIPE,stdout=subprocess.PIPE,encoding='utf8',env={k:v for k,v in os.environ.items() if not k.startswith('DECKLINE_')})
+    number=iter(range(1,99))
+    def ask(method,params):
+        n=next(number)
+        p.stdin.write(json.dumps(dict(jsonrpc='2.0',id=n,method=method,params=params),ensure_ascii=False)+'\n');p.stdin.flush()
+        while True:
+            r=json.loads(p.stdout.readline())
+            if r.get('id')==n:return r['result']
+            log('CLI-PROGRESS '+r['params']['message'])
+            sys.stdout.write('\r\x1b[2K  … '+r['params']['message']);sys.stdout.flush()
+    log('CLI-GUIDE '+ask('initialize',dict(protocolVersion='2025-06-18',capabilities={},clientInfo=dict(name='lab',version='1')))['instructions'][:60].replace('\n',' '))
+    assert [t['name'] for t in ask('tools/list',{})['tools']]==['ask','wait']
+    return lambda name,**a:ask('tools/call',dict(name=name,arguments=a,_meta=dict(progressToken='p1')))
+def lead_cli(sid):
+    """团队里的队长：收到问题就用小工具叫队友，拿到答复再回答。"""
+    begin,seat=int(time.time()*1000),root/'.claude'/'sessions'
+    seat.mkdir(exist_ok=True)
+    def tell(status):
+        part=seat/'part'
+        part.write_text(json.dumps(dict(pid=os.getpid(),sessionId=sid,status=status,startedAt=begin)),encoding='utf8')
+        part.replace(seat/f'{os.getpid()}.json')
+    def save(role,text):
+        with claude_file(sid).open('a',encoding='utf8') as f:
+            f.write(json.dumps(dict(sessionId=sid,cwd=str(pathlib.Path.cwd()),type=role,message=dict(content=text,stop_reason='end_turn')))+'\n')
+    told=sys.argv[sys.argv.index('--append-system-prompt')+1] if '--append-system-prompt' in sys.argv else ''
+    call=tools(sys.argv[sys.argv.index('--mcp-config')+1]) if told else None
+    tell('idle')
+    log('CLI-READY '+('LEAD ' if '你是这条会话的队长' in told and 'ask 工具' in told else 'SOLO ')+sid)
+    print('CLI session connected')
+    while True:
+        question=input('> ')
+        tell('busy');save('user',question)
+        if not call:answer='SOLO-'+question
+        elif question.startswith('队友做完了'):
+            answer='LATE-OK '+call('wait')['content'][0]['text'][:30]
+        else:
+            print('● 叫 Gemini 和 Codex 分头查')
+            r=call('ask',to=['Gemini','Codex'],mode='parallel',task='LAB-WORK 查清 "引号" 和\n换行',read_only=True)
+            text=r['content'][0]['text']
+            log('CLI-GOT '+str(r['isError'])+' '+text.replace('\n',' '))
+            print('\r\x1b[2K● 收到两位的答复');answer='SUMMARY-OK'
+        print(answer)
+        save('assistant',answer);tell('idle')
+        log('CLI-SAVED')
 def wait_slow():
     log('CLI-SLOW')
     while not (root/'slow-done').exists():time.sleep(.05)
@@ -88,6 +136,10 @@ if case=='terminalclear' and agent=='claude' and '--resume' in sys.argv and '-p'
     sid=sys.argv[sys.argv.index('--resume')+1]
     assert claude_file(sid).is_file()
     claude_cli(sid)
+if case=='teamcli' and agent=='claude' and '-p' not in sys.argv and ('--resume' in sys.argv or '--session-id' in sys.argv) and sys.stdin.isatty():
+    sid=sys.argv[sys.argv.index('--resume' if '--resume' in sys.argv else '--session-id')+1]
+    claude_file(sid).parent.mkdir(parents=True,exist_ok=True)
+    lead_cli(sid)
 if case=='terminalclaude' and agent=='claude' and '--resume' in sys.argv and '-p' not in sys.argv:
     sid=sys.argv[sys.argv.index('--resume')+1]
     path=claude_file(sid)
@@ -129,9 +181,14 @@ COMMANDS=[('doctor','[prompt-audit]','Health-check the setup'),('compact','<opti
 def control(q):
     """客户端自己的指令表、型号和额度。"""
     kind=q['request']['subtype']
+    home=pathlib.Path(os.environ['USERPROFILE'])
+    found=[dict(name=f.parent.name,source='userSettings',path=str(f),tokens=40+i) for i,f in enumerate(sorted((home/'.claude/skills').glob('*/SKILL.md'))) if f.parent.name not in ('note-03','note-04')]
     reply={'get_usage':dict(rate_limits_available=True,rate_limits=dict(five_hour=dict(utilization=33))),
         'initialize':dict(commands=[dict(name=n,argumentHint=h,description=d) for n,h,d in COMMANDS],
-            models=[dict(value='opus',displayName='Opus 5.6',supportedEffortLevels=['low','medium','high','xhigh','max'])])}.get(kind,{})
+            models=[dict(value='opus',displayName='Opus 5.6',supportedEffortLevels=['low','medium','high','xhigh','max'])]),
+        'get_context_usage':dict(maxTokens=1000000,isAutoCompactEnabled=True,autoCompactThreshold=967000,skills=dict(skillFrontmatter=found+[dict(name='dataviz',source='built-in',tokens=60)]),
+            categories=[dict(id=k,tokens=n,kind='used') for k,n in (('system_prompt',2152),('system_tools',12897),('memory_files',11836),('skills',1838))]+[dict(id='free_space',tokens=970000,kind='free')],
+            memoryFiles=[dict(path=str(home/'.claude/CLAUDE.md'),type='User',tokens=420)])}.get(kind,{})
     # 工作台一收到回复就会结束这个进程，先记再回。
     log('CONTROL '+kind)
     send(type='control_response',response=dict(request_id=q['request_id'],subtype='success',response=reply))
@@ -146,6 +203,12 @@ def waitfile(s):
         if (root/s).exists() or (root/'exit').exists():return
         time.sleep(.05)
     raise TimeoutError(s)
+TALK=dict(agy=['**主张：缓存写在硬盘上，每次改动立刻落盘。**\n\n依据：\n- `store.rs:41` 现在退出时才保存，断电就丢。没有实测过速度。\n\n最可能错的地方：滚动时读得太频繁，会卡。',
+    '第 1 点不同意。`store.rs:41` 的保存只在正常退出时跑，我用任务管理器结束程序试过，最近 12 条改动没了。\n\n速度那一点说得对，我改进主张：**读走内存，写照样立刻落盘。**\n\n〔讨论〕改主意，有新证据',
+    '看了 `cache.rs:88` 的数字，读走内存我同意。断电会丢几秒改动这一条我保留。\n\n〔讨论〕同意对方，没有新证据'],
+  codex=['**主张：列表缓存放内存，启动时从硬盘读一次。**\n\n依据：\n- `cache.rs:88` 滚动一屏要读 40 次，读硬盘每次约 6 毫秒，加起来 240 毫秒，肉眼能看出卡。\n\n```rust\nlet rows=cache.get(range).unwrap_or_else(||disk.load(range));\n```\n\n最可能错的地方：程序被强行结束时，最近的改动没存下来。',
+    '落盘的事同意，丢 12 条确实不能接受，改成每 2 秒存一次就够。\n\n读硬盘仍然不行：我刚跑了 `cargo bench scroll`，读内存 0.2 毫秒，读硬盘 238 毫秒。\n\n〔讨论〕坚持，有新证据',
+    '主张不变：读内存，每 2 秒落盘一次。用户说重启一天只有一次，丢 2 秒的代价可以接受。\n\n〔讨论〕坚持，没有新证据'])
 def answer(text,sid):
     if text.startswith('/'):
         # 自带指令必须原样送到，后面不带任何工作台的说明。
@@ -153,11 +216,12 @@ def answer(text,sid):
         return '已执行 '+text
     if '请汇总以上回复' in text:
         log('REPORT '+sid+' '+text[:400].replace('\n',' '))
+        if case=='teamtalk':return '采用 **Codex** 的方案：列表缓存放内存，启动时从硬盘读一次。\n\n- 决定胜负的证据：`cache.rs:88` 的实测，读硬盘每次 6 毫秒，滚动一屏要读 40 次。\n- Gemini 仍坚持：断电时会丢最近几秒的改动。\n- 如果以后要多个窗口共用缓存，这个结论要重新看。'
         return 'SUMMARY-OK'
     if (agent=='agy' or case.startswith('team') and agent=='claude') and 'LAB-ORDER' in text and 'DECKLINE_DISPATCH ' in text:
         token=re.search('DECKLINE_DISPATCH ([A-Za-z0-9-]+)',text)[1]
         log('OWNER '+sid)
-        mode={'partial':'parallel Claude,Codex','parallel':'parallel Claude,Codex','chain':'chain Claude,Codex','teamchain':'chain Gemini,Codex','teampair':'parallel Gemini,Codex','deny':'chain Codex,Claude','git':'one Codex','coldcodex':'one Codex','coldgemini':'one Gemini'}.get(case,'one Claude')
+        mode={'partial':'parallel Claude,Codex','parallel':'parallel Claude,Codex','chain':'chain Claude,Codex','teamchain':'chain Gemini,Codex','teampair':'parallel Gemini,Codex','teamtalk':'debate Gemini,Codex','deny':'chain Codex,Claude','git':'one Codex','coldcodex':'one Codex','coldgemini':'one Gemini'}.get(case,'one Claude')
         return f'DECKLINE_DISPATCH {token} {mode}\nLAB-ORDER'
     alone()
     log('WORK '+sid+' '+text[:140].replace('\n',' '))
@@ -172,6 +236,11 @@ def answer(text,sid):
         _,error=hook.communicate(timeout=25)
         assert hook.returncode==126 and b'Deckline' in error,error
         log('denied')
+    if case=='teamtalk':
+        n=int(re.search('这是讨论的第 (\\d) 轮',text)[1])
+        log(f'TALK{n} '+text.replace('\n',' '))
+        waitfile(agent+str(n))
+        return TALK[agent][n-1]
     waitfile(agent)
     log('DONE '+sid)
     if agent=='codex' and adjust and 'LAB-ADJUST' in text:
@@ -223,7 +292,7 @@ if agent=='agy':
         send(jsonrpc='2.0',id=q['id'],result=r)
         if m=='session/new':
             send(jsonrpc='2.0',method='session/update',params=dict(sessionId=sid,update=dict(sessionUpdate='available_commands_update',
-                availableCommands=[dict(name=n,description=d,input=dict(hint=h)) for n,h,d in COMMANDS])))
+                availableCommands=[dict(name=n,description=d,input=dict(hint=h)) for n,h,d in COMMANDS+([('search','','查资料并附出处'),('build','','这个项目怎么编译')] if case=='skills' else [])])))
 elif agent=='claude':
     sid=next((sys.argv[i+1] for i,v in enumerate(sys.argv) if v in ('--session-id','--resume')),'')
     for line in sys.stdin:
@@ -246,6 +315,10 @@ else:
         if m=='config/read':r=dict(config=dict(model='local',model_reasoning_effort='medium'))
         elif m=='model/list':r=dict(data=[dict(model='local',defaultReasoningEffort='medium',supportedReasoningEfforts=[dict(reasoningEffort='medium')])])
         elif m=='account/rateLimits/read':r={}
+        elif m=='skills/list':
+            home=pathlib.Path(os.environ['USERPROFILE'])
+            files=[*(home/'.codex/skills').glob('*/SKILL.md'),*(home/'.agents/skills').glob('*/SKILL.md'),*(pathlib.Path(cmd['params']['cwds'][0])/'.agents/skills').glob('*/SKILL.md')]
+            r=dict(data=[dict(cwd=cmd['params']['cwds'][0],skills=[dict(name=f.parent.name,path=str(f),scope='user',enabled=f.parent.name!='draw') for f in files])])
         else:return False
         log(m)
         if case=='quota' and m=='account/rateLimits/read':return True

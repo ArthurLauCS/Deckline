@@ -268,7 +268,7 @@ impl App {
             if target!=Tab::Closed && self.chat.meter.tab!=target { self.open_meter(hwnd,target,false); return }
         }
         self.chat.meter.close();
-        self.draft.focus(false);
+        self.focus_input();
     }
 
     pub(in crate::window) fn pick_meter(&mut self,hwnd:HWND,x:f32,y:f32,w:f32,h:f32) {

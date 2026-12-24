@@ -149,6 +149,15 @@ fn claude_commands(dir:&Path,hide:&[String])->Query<Vec<Entry>> {
 }
 
 fn gemini_commands(dir:&Path,hide:&[String])->Query<Vec<Entry>> {
+    let mut all=gemini_list(dir,hide,|c|{
+        let name=c.get("name").str()?.trim_start_matches('/');
+        (!skipped(name)).then(||entry(name,c.get("input").get("hint").str().unwrap_or(""),c.get("description").str().unwrap_or("")))
+    })?;
+    all.sort_by_key(|e|note(&e.name).is_none());
+    Ok(all)
+}
+
+fn gemini_list<T>(dir:&Path,hide:&[String],pick:impl Fn(&Json)->Option<T>)->Query<Vec<T>> {
     let exe=client("Gemini").ok_or_else(unavailable)?;
     let folder=crate::profile::Profile::new(None,hide.to_vec()).gemini_folder().map(|p|p.display().to_string());
     let mut args=vec!["acp","--stdio","--disable-telemetry"];
@@ -156,17 +165,12 @@ fn gemini_commands(dir:&Path,hide:&[String])->Query<Vec<Entry>> {
     let hello=r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"deckline","version":"0.3.0"}}}"#;
     let open=format!(r#"{{"jsonrpc":"2.0","id":2,"method":"session/new","params":{{"cwd":{},"mcpServers":[]}}}}"#,quote(&dir.display().to_string()));
     // 没发过消息的会话不会留在 Gemini 的历史里。
-    let mut all=ask(&exe,dir,&args,hello,|j|{
+    ask(&exe,dir,&args,hello,|j|{
         if j.get("id").num()==Some(1.) { return Step::Send(open.clone()) }
         let update=j.get("params").get("update");
         if update.get("sessionUpdate").str()!=Some("available_commands_update") { return Step::Wait }
-        Step::Done(update.get("availableCommands").arr().iter().filter_map(|c|{
-            let name=c.get("name").str()?.trim_start_matches('/');
-            (!skipped(name)).then(||entry(name,c.get("input").get("hint").str().unwrap_or(""),c.get("description").str().unwrap_or("")))
-        }).collect::<Vec<_>>())
-    })?;
-    all.sort_by_key(|e|note(&e.name).is_none());
-    Ok(all)
+        Step::Done(update.get("availableCommands").arr().iter().filter_map(&pick).collect())
+    })
 }
 
 enum Step<T> { Wait,Send(String),Done(T) }
@@ -208,6 +212,27 @@ fn answer(j:&Json)->Option<&Json> {
     let response=j.get("response");
     (j.get("type").str()==Some("control_response") && response.get("request_id").str()==Some("deckline-query") && response.get("subtype").str()==Some("success")).then(||response.get("response"))
 }
+
+/// Claude 开口之前就占掉的上下文：说明、工具、规则文件和技能各多少，技能还带着路径。和平时用的是同一套设置。
+pub(in crate::window) fn claude_context(dir:&Path)->Query<Json> {
+    let args=["-p","--input-format","stream-json","--output-format","stream-json","--verbose","--no-session-persistence","--settings",r#"{"disableAllHooks":true}"#];
+    claude_control(dir,&args,"get_context_usage")
+}
+
+/// Codex 在这个目录里认得的技能，连同开着还是关着。
+pub(in crate::window) fn codex_skills(dir:&Path)->Query<Json> {
+    let exe=client("Codex").ok_or_else(unavailable)?;
+    let hello=r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"deckline_workbench","version":"0.3.0"}}}"#;
+    let list=format!(r#"{{"method":"initialized"}}{}{{"id":2,"method":"skills/list","params":{{"cwds":[{}]}}}}"#,'\n',quote(&dir.display().to_string()));
+    ask(&exe,dir,&["app-server","--stdio"],hello,|j|match j.get("id").num() {
+        Some(1.)=>Step::Send(list.clone()),
+        Some(2.)=>Step::Done(j.get("result").clone()),
+        _=>Step::Wait,
+    })
+}
+
+/// Gemini 报告的技能名和原文介绍。它不给路径，由调用方按介绍对上硬盘上的文件。
+pub(in crate::window) fn gemini_skills(dir:&Path)->Query<Vec<(String,String)>> { gemini_list(dir,&[],|c|Some((c.get("name").str()?.trim_start_matches('/').to_owned(),c.get("description").str().unwrap_or("").to_owned()))) }
 
 /// 不加载项目设置和工具的 Claude 参数。
 const BARE:[&str;14]=["-p","--strict-mcp-config","--disable-slash-commands","--setting-sources","","--input-format","stream-json",
@@ -307,6 +332,23 @@ mod tests {
         let summary=gemini_summary(&doc).unwrap();
         assert_eq!(summary.window(&crate::quota::Kind::Session).unwrap().pct,62.5);
         assert!(summary.window(&crate::quota::Kind::Week).is_none());
+    }
+
+    #[test]
+    #[ignore="本机已装的三家客户端，只问技能和上下文，没有费用"]
+    fn installed_clients_report_their_skills_and_context() {
+        let dir=std::env::current_dir().unwrap();
+        thread::scope(|s|{
+            s.spawn(||{
+                let all=claude_context(&dir).unwrap();
+                assert!(all.get("maxTokens").u64()>0 && !all.get("categories").arr().is_empty() && !all.get("skills").get("skillFrontmatter").arr().is_empty(),"{all:?}");
+            });
+            s.spawn(||{
+                let all=codex_skills(&dir).unwrap();
+                assert!(all.get("data").arr().iter().flat_map(|d|d.get("skills").arr()).any(|s|s.get("path").str().is_some()),"{all:?}");
+            });
+            s.spawn(||assert!(gemini_skills(&dir).unwrap().iter().any(|s|s.0=="compact")));
+        });
     }
 
     #[test]

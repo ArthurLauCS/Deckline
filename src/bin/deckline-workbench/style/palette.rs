@@ -34,6 +34,8 @@ pub struct Palette {
     pub shade:u32,
     /// 悬停提示、浮窗和启动页卡片的外框。浅色主题下比 edge 更清楚地和底色分开。
     pub frame:u32,
+    /// 代码着色：注释、字符串、数字、关键字、类型、函数、属性、常量。
+    pub syntax:[u32;8],
 }
 
 pub fn warm()->Palette {
@@ -69,6 +71,7 @@ pub fn warm()->Palette {
         agents:[0xf3f7ff,0xd97757,0xa78bfa],
         shade:0x000000,
         frame:0x5a564e,
+        syntax:[0xa39d90,0xa9d49a,0xf0b67f,0xff9b67,0x7fd1c4,0xf2d58a,0x9ccbf2,0xdcb8ea],
     }
 }
 
@@ -89,6 +92,7 @@ impl Theme {
                 select:0x295675,track:0x627f95,output:0x13212e,accent_soft:blend(bg,accent,0.11),accent_line:blend(bg,accent,0.62),
                 inline:[0x213745,0x365365,0xa8f2f1],path:[0x192f49,0x36587d,0x99d2ff],bubble:[0x1a3042,0x355167],draft:0x152736,
                 frame:0x52708a,
+                syntax:[0x93abbd,0xa5dba0,0xf4b98a,0x8dbcff,0x74dcd2,0xf0dc98,0xb4d6ee,0xd9bdf4],
                 ..warm()
             }
         });
@@ -102,6 +106,7 @@ impl Theme {
                 inline:[0xf1e4cd,0xd9c5a4,0x753906],path:[0xdfeef5,0xacc8d8,0x114d78],bubble:[0xf3e7d5,0xdcc7ae],draft:0xfffdf8,
                 agents:[0x315570,0x983f27,0x6441a3],
                 shade:0x5c4630,frame:0x8a7f6d,
+                syntax:[0x6a6459,0x2c6620,0x874700,0x9a3412,0x0a5f5b,0x6a4d00,0x1c4e84,0x7a2f86],
             }
         });
         match self { Self::Warm=>&WARM,Self::Ink=>&INK,Self::Paper=>&PAPER }

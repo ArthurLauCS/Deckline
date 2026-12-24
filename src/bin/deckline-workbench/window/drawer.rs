@@ -12,7 +12,7 @@ pub(super) const BAR:f32=52.;
 pub(super) const INPUT:f32=72.;
 
 #[derive(Clone,Copy,PartialEq,Eq,Debug)]
-pub(super) enum Section { Progress, Task, Btw }
+pub(super) enum Section { Progress, Task, Btw, Talk }
 
 /// 抽屉内容。signature 不变时不重建，避免打断阅读位置。
 pub(super) struct Content {
@@ -51,11 +51,15 @@ pub(super) struct Drawer {
     choices:Vec<Option<crate::codex::usage::Settings>>,
     first_choice:usize,
     btw_selection:bool,
+    /// 讨论还在进行；已经叫停。
+    talking:bool,
+    ending:bool,
 }
 
 /// 抽屉位置。docked 时正文让出 width；覆盖时画在正文之上。
 #[derive(Clone,Copy,PartialEq,Debug)]
-pub(super) struct Frame { pub docked:bool, pub x:f32, pub top:f32, pub width:f32, pub bottom:f32 }
+pub(super) struct Frame { /// 群聊铺满整栏，标题行和输入框照常能用。
+    pub full:bool, pub docked:bool, pub x:f32, pub top:f32, pub width:f32, pub bottom:f32 }
 
 impl Frame {
     pub(super) fn contains(&self,x:f32,y:f32)->bool { (self.x..self.x+self.width).contains(&x) && (self.top..self.bottom).contains(&y) }
@@ -80,6 +84,8 @@ impl Frame {
     pub(super) fn families(&self)->[[f32;4];1] {
         [[self.x+14.,self.top+HEAD+4.,(self.width-28.).max(0.),24.]]
     }
+    /// 群聊标题行右侧的「到此为止」。
+    fn stop(&self)->[f32;4] { let width=if crate::language::is_en() { 96. } else { 84. }; [self.x+self.width-width-14.,self.top+8.,width,24.] }
     /// BTW 输入框所在区域（不含外框留白）。
     pub(super) fn btw_input(&self)->[f32;4] {
         [self.x+18.,self.bottom-INPUT+12.,(self.width-42.).max(60.),INPUT-24.]
@@ -89,7 +95,7 @@ impl Frame {
 pub(super) fn frame(w:f32,top:f32,bottom:f32,paired:bool)->Frame {
     let docked=w>=DOCK && !paired;
     let width=if docked { (w*0.32).clamp(360.,440.) } else { (w-24.).min(440.) };
-    Frame { docked,x:w-width,top,width,bottom }
+    Frame { full:false,docked,x:w-width,top,width,bottom }
 }
 
 #[test]
@@ -143,7 +149,7 @@ impl Anchor {
 impl Drawer {
     pub(super) fn new(owner:u64,section:Section,content:Content)->Self {
         let mut d=Self { owner,section,reader:Reader::new(History::default()),title:String::new(),signature:String::new(),checked:None,actions:Vec::new(),task_row:None,opened:Instant::now(),
-            agent:"",off:None,caption:String::new(),choices:vec![],first_choice:0,relay:true,btw:Reader::new(History::default()),btw_version:0,btw_actions:Vec::new(),btw_busy:false,btw_verified:false,btw_selection:false };
+            agent:"",off:None,caption:String::new(),choices:vec![],first_choice:0,relay:true,btw:Reader::new(History::default()),btw_version:0,btw_actions:Vec::new(),btw_busy:false,btw_verified:false,btw_selection:false,talking:false,ending:false };
         d.replace(content);
         d
     }
@@ -153,6 +159,8 @@ impl Drawer {
         if content.signature==self.signature && !self.signature.is_empty() { return }
         if !content.signature.is_empty() { self.relay=true; }
         let fresh=self.signature.is_empty();
+        // 群聊停在最下面时跟着新发言走。
+        let tail=self.section==Section::Talk && (fresh || self.reader.following());
         let anchor=self.anchor();
         self.signature=content.signature;
         self.title=content.title;
@@ -160,6 +168,7 @@ impl Drawer {
         self.task_row=content.task_row;
         self.reader=Reader::new(content.history);
         for &(row,_) in &self.actions { self.reader.receipts.insert(row,(0,row)); }
+        if tail { self.reader.tail(); return }
         if fresh {
             if let (Section::Task,Some(row))=(self.section,self.task_row) { self.reader.jump(row); }
             return
@@ -214,7 +223,7 @@ impl Drawer {
 
     /// 覆盖模式下从右侧滑入；关闭动效或系统减少动画时直接出现。
     pub(super) fn offset(&self,f:&Frame)->f32 {
-        if f.docked || !motion::enabled() { return 0. }
+        if f.docked || f.full || !motion::enabled() { return 0. }
         let t=(self.opened.elapsed().as_secs_f32()/SLIDE).min(1.);
         (24.*(1.-t).powi(3)).round()
     }
@@ -224,6 +233,20 @@ impl Drawer {
     /// f 已含滑入偏移，绘制、悬停和点击都用同一个位置。
     pub(super) fn draw(&mut self,p:&Paint,f:&Frame,hover:Option<[f32;4]>)->Result<()> {
         let (x,top,width,height)=(f.x,f.top,f.width,f.bottom-f.top);
+        if f.full {
+            p.fill(x,top,width,height,PAL.bg);
+            let fonts=p.fonts;
+            let stop=f.stop();
+            p.line(x+16.,top+9.,if self.talking { stop[0]-x-24. } else { width-32. },&self.title,&fonts.single_bold,PAL.text);
+            if self.talking {
+                p.round(stop[0],stop[1],stop[2],stop[3],4.,if hover==Some(stop) { PAL.hover } else { PAL.surface });
+                p.paragraph(rect(stop[0],stop[1],stop[2],stop[3]),if self.ending { crate::language::tr("继续讨论","Keep going") } else { crate::language::tr("到此为止","End here") },&fonts.caption,PAL.text);
+            }
+            p.fill(x+12.,top+HEAD-1.,width-24.,1.,PAL.line);
+            self.reader.header=top+HEAD;
+            self.reader.single=true;
+            return self.reader.draw_rows(p,width,f.bottom+FOOT)
+        }
         if f.docked {
             p.fill(x,top,width,height,PAL.panel);
             p.fill(x,top,1.,height,PAL.line);
@@ -238,7 +261,7 @@ impl Drawer {
         let title=if self.section==Section::Btw { tr("顺便问 BTW","Ask BTW") } else { self.title.as_str() };
         p.line(x+16.,top+9.,title_width,title,&fonts.single_bold,PAL.text);
         for (area,section) in sections {
-            let label=match section { Section::Btw=>tr("顺便问","BTW"),Section::Task=>tr("任务原文","Task"),Section::Progress=>tr("进度","Progress") };
+            let label=match section { Section::Talk=>"",Section::Btw=>tr("顺便问","BTW"),Section::Task=>tr("任务原文","Task"),Section::Progress=>tr("进度","Progress") };
             if hover==Some(area) { p.round(area[0],area[1],area[2],area[3],4.,PAL.hover); }
             p.paragraph(rect(area[0],area[1],area[2],area[3]),label,&fonts.caption,if self.section==section { PAL.text } else { PAL.link });
             if self.section==section { p.fill(area[0]+8.,area[1]+area[3]-2.,area[2]-16.,2.,PAL.link); }
@@ -301,6 +324,7 @@ impl Drawer {
 
     /// 抽屉标题行的悬停区域。成员行以「打开会话 ›」「去处理 ›」文字提示可点，不另画悬停底色。
     pub(super) fn control(&self,f:&Frame,x:f32,y:f32)->Option<[f32;4]> {
+        if f.full { return Some(f.stop()).filter(|r|self.talking && tabs::inside(*r,x,y)) }
         if self.section==Section::Btw && !self.btw_busy && tabs::inside(f.families()[0],x,y) { return Some(f.families()[0]) }
         std::iter::once(f.close()).chain(f.sections(self.relay).into_iter().map(|s|s.0)).find(|r|tabs::inside(*r,x,y))
     }
@@ -312,6 +336,7 @@ impl Drawer {
 
     /// 抽屉内的点击：关闭、切换分区、打开成员会话，其余只吞掉点击。
     pub(super) fn click(&mut self,f:&Frame,x:f32,y:f32)->Click {
+        if f.full { return if self.talking && tabs::inside(f.stop(),x,y) { Click::End } else { Click::Handled } }
         if tabs::inside(f.close(),x,y) { return Click::Dismiss }
         if let Some((_,section))=f.sections(self.relay).into_iter().find(|(r,_)|tabs::inside(*r,x,y)) {
             if section==Section::Btw { self.show(section); return Click::Btw }
@@ -353,7 +378,7 @@ impl Drawer {
 }
 
 #[derive(Debug,PartialEq)]
-pub(super) enum Click { Dismiss, Choose, Pick(Option<crate::codex::usage::Settings>), Handled, Visit(u64), Btw, Load(Section), Back(usize) }
+pub(super) enum Click { End, Dismiss, Choose, Pick(Option<crate::codex::usage::Settings>), Handled, Visit(u64), Btw, Load(Section), Back(usize) }
 
 fn choice_count(f:&Frame)->usize { ((f.bottom-INPUT-f.top-HEAD-BAR)/32.).floor() as usize }
 
@@ -370,6 +395,7 @@ impl App {
         if d.owner!=self.chat.key || !self.chat.active || !self.body_visible() { return None }
         if d.section!=Section::Btw && self.starter(w,self.size.1 as f32/self.scale).is_some() { return None }
         let mut f=frame(w,self.header_height()+self.pending_height(),bottom,workspace::splitter::paired());
+        if d.section==Section::Talk { (f.full,f.docked,f.x,f.width)=(true,false,0.,w); }
         f.x+=d.offset(&f);
         Some(f)
     }
@@ -390,7 +416,7 @@ impl App {
         let repaint=||unsafe { let _=InvalidateRect(Some(hwnd),None,false); };
         if !frame.contains(x,y) {
             // 底部协作条的「原文 / 进度」自己负责切换，先收起会让它马上又打开。
-            if !frame.docked && matches!(msg,WM_LBUTTONDOWN|WM_RBUTTONDOWN|WM_MBUTTONDOWN) && !self.card_toggle_at(w,h,x,y) {
+            if !frame.docked && !frame.full && matches!(msg,WM_LBUTTONDOWN|WM_RBUTTONDOWN|WM_MBUTTONDOWN) && !self.card_toggle_at(w,h,x,y) {
                 self.close_drawer();
                 repaint();
                 // 正文区内的这一下只用来收起；顶栏、底栏和输入框照常响应，不抢输入焦点。
@@ -413,6 +439,7 @@ impl App {
                 self.motion.push(hwnd,hit);
                 match self.drawer.as_mut().map(|d|d.click(&frame,x,y)) {
                     Some(Click::Dismiss)=>{ self.close_drawer(); }
+                    Some(Click::End)=>{ self.chat.relay.stop_talk(); }
                     Some(Click::Visit(key))=>unsafe { let _=PostMessageW(Some(hwnd),RELAY_MENU,WPARAM(self.chat.key as usize),LPARAM(key as isize)); },
                     Some(Click::Btw)=>{ self.sync_btw(); self.btw_focus=true; }
                     Some(Click::Load(section))=>self.open_drawer(section),
@@ -477,6 +504,36 @@ impl App {
         self.motion.start(self.hwnd);
     }
 
+    /// 正看着群聊。
+    pub(super) fn talk_open(&self)->bool { self.drawer.as_ref().is_some_and(|d|d.section==Section::Talk && d.owner==self.chat.key) && self.chat.relay.in_talk(self.chat.key) }
+
+    /// 正看着群聊，讨论还没完，写的话转给两位。
+    pub(super) fn speaking(&self)->bool { self.talk_open() && self.chat.relay.talk_live(self.chat.key) }
+
+    /// 换到群聊：两位的发言排在一起看，输入框里写的话转给两位。
+    pub(super) fn open_talk(&mut self) {
+        let key=self.chat.key;
+        let Some((title,history))=self.chat.relay.talk_view(key) else { return };
+        self.close_drawer();
+        self.chat.compose.confirm=None;
+        let signature=self.chat.relay.talk_mark(key).unwrap_or_default();
+        self.drawer=Some(Drawer::new(key,Section::Talk,Content { signature,title,history,actions:Vec::new(),task_row:None }));
+        self.sync_drawer();
+        unsafe { let _=InvalidateRect(Some(self.hwnd),None,false); }
+    }
+
+    fn sync_talk(&mut self) {
+        let key=self.chat.key;
+        let relay=&self.chat.relay;
+        let (mark,live,ending)=(relay.talk_mark(key),relay.talk_live(key),relay.talk_stopping());
+        let Some(mark)=mark else { self.close_drawer(); return };
+        let stale=self.drawer.as_ref().is_some_and(|d|d.signature!=mark);
+        let content=if stale { self.chat.relay.talk_view(key) } else { None };
+        let Some(d)=&mut self.drawer else { return };
+        (d.talking,d.ending)=(live,ending);
+        if let Some((title,history))=content { d.replace(Content { signature:mark,title,history,actions:Vec::new(),task_row:None }); }
+    }
+
     /// 收起抽屉。BTW 输入框的文字留给该会话下次打开；焦点在 BTW 输入框时还给主输入框，主草稿与排队都不动。
     pub(super) fn close_drawer(&mut self)->bool {
         let Some(d)=self.drawer.take() else { return false };
@@ -491,6 +548,7 @@ impl App {
     pub(super) fn sync_drawer(&mut self) {
         let Some(d)=&self.drawer else { return };
         if d.owner!=self.chat.key { return }
+        if d.section==Section::Talk { return self.sync_talk() }
         if d.section==Section::Btw { self.sync_btw(); }
         let Some(d)=&self.drawer else { return };
         let key=self.chat.relay.display_key();

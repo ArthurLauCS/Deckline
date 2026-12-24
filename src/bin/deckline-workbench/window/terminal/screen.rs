@@ -10,6 +10,10 @@ const INK:u32=0xe6e1d8;
 const SELECT:u32=0x3d4a5c;
 const TONES:[u32;16]=[0x2a2825,0xe06c6c,0x8fbf7f,0xd9b36c,0x7aa7e0,0xc08fd8,0x6cc0c0,0xcfc9bd,0x8a857b,0xf08a8a,0xa9d49a,0xecc988,0x9bc0f0,0xd5aae8,0x8cd6d6,0xf5f1e8];
 pub(super) const PAD:f32=10.;
+/// 右边滚动条占的宽度，也是能按住拖的范围。
+pub(super) const BAR:f32=14.;
+/// 查找到的文字垫的底色：其他处和当前这一处。
+const FOUND:[u32;2]=[0x5a4a1e,0xd9b36c];
 
 struct Proxy(mpsc::Sender<Event>);
 impl EventListener for Proxy { fn send_event(&self,e:Event) { let _=self.0.send(e); } }
@@ -31,15 +35,30 @@ pub(super) struct Screen {
     face:Option<Face>,
     area:Area,
     high:Option<u16>,
-    /// 按下的鼠标键：None 未按，Some(255) 是在选字，其余是正在上报给程序的键号。
+    /// 按下的鼠标键：None 未按，255 是在选字，254 是在拖滚动条，其余是正在上报给程序的键号。
     pressed:Option<u8>,
     clicks:(Option<Instant>,Point,u8),
     pub(super) title:String,
+    /// 正在拖滚动条：按下处离滑块顶端多远。程序自己管滚动时记的是上一次的位置。
+    grab:f32,
+    /// 鼠标停在滚动条上，画宽一点。
+    pub(super) hot:bool,
+    /// 历史里每次提问在第几行，从最早的一行数起，画在滚动条旁边。
+    asked:Vec<usize>,
+    find:Option<Find>,
 }
+
+/// CLI 里的查找。`at` 是当前这一处的行和起止格，行从最早的一行数起。
+struct Find { query:Vec<char>,at:Option<(usize,usize,usize)>,index:usize,total:usize }
+
+/// 输入框里还没发的内容。`part` 是框里装不下、只看得到后半截，`image` 是带着图片，文字存不下它。
+#[derive(Clone,Debug,Default,PartialEq)]
+pub(super) struct Composed { pub(super) text:String,pub(super) part:bool,pub(super) image:bool }
 
 /// 界面要做的事：送给程序的字节，或放进剪贴板的文字。
 #[derive(Default)]
 pub(super) struct Reply { pub(super) bytes:Vec<u8>,pub(super) copy:Option<String> }
+impl From<Vec<u8>> for Reply { fn from(bytes:Vec<u8>)->Self { Self { bytes,copy:None } } }
 
 fn face(fonts:&Rc<Fonts>)->Result<Face> {
     let size=fonts.metrics.project;
@@ -81,7 +100,7 @@ impl Screen {
         let (tx,events)=mpsc::channel();
         let area=Area { cols:80,rows:24 };
         let config=Config { scrolling_history:5000,..Default::default() };
-        Self { term:Term::new(config,&area,Proxy(tx)),parser:Processor::new(),events,face:None,area,high:None,pressed:None,clicks:(None,Point::default(),0),title:String::new() }
+        Self { term:Term::new(config,&area,Proxy(tx)),parser:Processor::new(),events,face:None,area,high:None,pressed:None,clicks:(None,Point::default(),0),title:String::new(),grab:0.,hot:false,asked:Vec::new(),find:None }
     }
 
     /// 按绘制区域算出行列，变了才返回新的大小。
@@ -148,8 +167,171 @@ impl Screen {
     /// 输入框里正好是这段文字。Codex 和 AGY 的输入框以 › 或 > 开头，上面那条横线有时和它连成一行。
     /// 最靠下的才是输入框，再往上的是以前发过的；它下面弹出的补全列表（文字后面带说明）跳过。
     pub(super) fn typed_in(&self,text:&str)->bool {
-        self.text().lines().rev().filter_map(|l|l.trim_start_matches(['─','│',' ']).strip_prefix(['›','>']).map(str::trim))
+        // Codex 会在命令后面同一行跟一句灰色说明，按输入框里的实字认。
+        self.composed().is_some_and(|c|c.text==text) || self.text().lines().rev().filter_map(|l|l.trim_start_matches(['─','│',' ']).strip_prefix(['›','>']).map(str::trim))
             .find(|s|*s==text || !s.starts_with(text)).is_some_and(|s|s==text)
+    }
+
+    /// 一格一格读这一行：第几格、什么字、是不是灰色的提示字。
+    fn cells(&self,line:i32)->impl Iterator<Item=(usize,char,bool)>+'_ {
+        let row=&self.term.grid()[Line(line)];
+        (0..self.area.cols).filter_map(move |i|{
+            let c=&row[Column(i)];
+            if c.flags.intersects(Flags::WIDE_CHAR_SPACER|Flags::LEADING_WIDE_CHAR_SPACER) { return None }
+            let faint=c.flags.contains(Flags::DIM) || matches!(c.fg,Color::Named(n) if n==NamedColor::BrightBlack || (NamedColor::DimBlack as usize..=NamedColor::DimWhite as usize).contains(&(n as usize)));
+            Some((i,if c.c=='\0' { ' ' } else { c.c },faint))
+        })
+    }
+
+    /// 输入框里还没发的字。三家的输入框都夹在两条横线之间，第一行以 ❯ › > 开头，光标停在里面；灰色的提示字不算。
+    /// 找不到输入框（菜单、选择题盖住了）时返回空，和「框里没有字」分得开。
+    pub(super) fn composed(&self)->Option<Composed> {
+        let rows=self.area.rows as i32;
+        let rule=|l:i32|self.cells(l).take(3).all(|(_,c,_)|c=='─');
+        let caret=self.term.grid().cursor.point.line.0;
+        let top=(0..caret).rev().find(|&l|rule(l))?;
+        let end=(caret+1..rows).find(|&l|rule(l)).unwrap_or(rows);
+        let mark=self.cells(top+1).next()?.1;
+        if !matches!(mark,'❯'|'›'|'>'|'!') { return None }
+        let mut out=Composed::default();
+        let wide=|c:char|(c as u32)>=0x2e80;
+        // 每行有字的部分，连同画到第几格。
+        let mut lines=Vec::new();
+        for l in top+1..end {
+            let mut text=String::new();
+            let mut right=2;
+            for (i,c,faint) in self.cells(l).filter(|v|v.0>=2) {
+                if faint { out.part|=l==top+1 && c=='↑' && i+4>self.area.cols; text.push(' '); continue }
+                text.push(c);
+                if c!=' ' { right=i+1+wide(c) as usize; }
+            }
+            lines.push((text.trim_end().to_owned(),right));
+        }
+        while lines.last().is_some_and(|l|l.0.is_empty()) { lines.pop(); }
+        for (i,(text,_)) in lines.iter().enumerate() {
+            if i>0 {
+                let (before,right)=&lines[i-1];
+                // 下一行的第一个词接在上一行末尾也放不下，说明是太长自动折的行，不是用户打的换行。
+                let (last,first)=(before.chars().last(),text.chars().next());
+                let word=match first { Some(c) if wide(c)=>2,_=>text.chars().take_while(|&c|c!=' ' && !wide(c)).count() };
+                let gap=!(last.is_none_or(wide) || first.is_none_or(wide));
+                if last.is_none() || first.is_none() || right+gap as usize+word+4<=self.area.cols { out.text.push('\n'); }
+                else if gap && (before.contains(' ') || right+4<self.area.cols) { out.text.push(' '); }
+            }
+            out.text.push_str(text);
+        }
+        if mark=='!' && !out.text.is_empty() { out.text.insert(0,'!'); }
+        while let Some(at)=out.text.find("[Image #") {
+            out.image=true;
+            let end=out.text[at..].find(']').map_or(out.text.len(),|n|at+n+1);
+            out.text.replace_range(at..end,"");
+        }
+        out.text.truncate(out.text.trim_end().len());
+        Some(out)
+    }
+
+    /// 历史加上当前画面一共多少行，和最早一行在网格里的编号。
+    fn span(&self)->(usize,i32) { let n=self.term.grid().history_size(); (n+self.area.rows,-(n as i32)) }
+
+    /// 重新数一遍每次提问在哪一行。最下面的输入框不算。
+    pub(super) fn note_questions(&mut self) {
+        let (total,first)=self.span();
+        let floor=self.composed().map_or(total,|_|total-self.area.rows+self.term.grid().cursor.point.line.0.max(1) as usize-1);
+        let found=(0..floor).filter(|&n|{
+            let mut row=self.cells(first+n as i32);
+            row.next().is_some_and(|c|matches!(c.1,'❯'|'›'|'>')) && row.next().is_some_and(|c|matches!(c.1,' '|'\u{a0}')) && row.next().is_some_and(|c|c.1!=' ' && !c.2)
+        }).collect();
+        self.asked=found;
+    }
+
+    /// 查找。`step` 为 0 是换了要找的字，从最新的往上找；正数往下，负数往上。
+    pub(super) fn find(&mut self,query:&str,step:i32) {
+        let query=query.trim().to_lowercase().chars().collect::<Vec<_>>();
+        if query.is_empty() { self.find=None; return }
+        let (total,first)=self.span();
+        let all=(0..total).flat_map(|n|self.matches(first+n as i32,&query).into_iter().map(move |(a,b)|(n,a,b))).collect::<Vec<_>>();
+        let before=self.find.take().filter(|f|f.query==query).and_then(|f|f.at);
+        let index=match before {
+            Some(at) if step>0=>all.iter().position(|v|*v>at).unwrap_or(0),
+            Some(at) if step<0=>all.iter().rposition(|v|*v<at).unwrap_or(all.len().saturating_sub(1)),
+            Some(at)=>all.iter().position(|v|*v>=at).unwrap_or(0),
+            None=>all.len().saturating_sub(1),
+        };
+        let at=all.get(index).copied();
+        if let Some((n,..))=at {
+            let want=(self.area.rows as i32/2-(first+n as i32)).clamp(0,-first);
+            self.term.scroll_display(Scroll::Delta(want-self.term.grid().display_offset() as i32));
+        }
+        self.find=Some(Find { query,at,index,total:all.len() });
+    }
+
+    /// 第几处、共几处。没在查找时为空。
+    pub(super) fn found(&self)->Option<(usize,usize)> { self.find.as_ref().map(|f|(if f.total==0 { 0 } else { f.index+1 },f.total)) }
+
+    /// 这一行里要找的字占哪几格。
+    fn matches(&self,line:i32,query:&[char])->Vec<(usize,usize)> {
+        let row=self.cells(line).flat_map(|(i,c,_)|c.to_lowercase().map(move |c|(i,c,c as u32>=0x2e80))).collect::<Vec<_>>();
+        let mut out=Vec::new();
+        let mut i=0;
+        while i+query.len()<=row.len() {
+            if row[i..i+query.len()].iter().zip(query).all(|(a,b)|a.1==*b) {
+                let last=row[i+query.len()-1];
+                out.push((row[i].0,last.0+1+last.2 as usize));
+                i+=query.len();
+            } else { i+=1; }
+        }
+        out
+    }
+
+    /// 程序自己管滚动（全屏画面）：没有位置可显示，滚动条做成一根可以上下拨的杆。
+    fn own_scroll(&self)->bool { self.mode(TermMode::ALT_SCREEN) && (self.term.mode().intersects(TermMode::MOUSE_MODE) || self.mode(TermMode::ALTERNATE_SCROLL)) }
+
+    /// 滑块的上边和长度，从终端区域顶端算起。没有可翻的内容时不画。
+    fn thumb(&self,h:f32)->Option<(f32,f32)> {
+        let track=(h-8.).max(1.);
+        if self.own_scroll() { let len=72f32.min(track); return Some((4.+(track-len)*0.5,len)) }
+        let history=self.term.grid().history_size();
+        if history<3 { return None }
+        let len=(track*self.area.rows as f32/(history+self.area.rows) as f32).clamp(36f32.min(track),track);
+        Some((4.+(track-len)*(1.-self.term.grid().display_offset() as f32/history as f32),len))
+    }
+
+    /// 鼠标在不在滚动条上。
+    pub(super) fn on_bar(&self,x:f32,y:f32,w:f32,h:f32)->bool { (w-BAR..w).contains(&x) && (0. ..h).contains(&y) && self.thumb(h).is_some() }
+
+    /// 把滑块拖到这个高度。程序自己管滚动时换成一格格的滚轮。
+    fn drag_bar(&mut self,y:f32,h:f32)->Reply {
+        if self.own_scroll() {
+            let steps=((y-self.grab)/14.) as i32;
+            if steps==0 { return Reply::default() }
+            self.grab+=steps as f32*14.;
+            let up=steps<0;
+            let data=if self.term.mode().intersects(TermMode::MOUSE_MODE) {
+                if self.mode(TermMode::SGR_MOUSE) { format!("\x1b[<{};2;2M",if up { 64 } else { 65 }).into_bytes() } else { vec![0x1b,b'[',b'M',32+if up { 64 } else { 65 },34,34] }
+            } else { match (self.mode(TermMode::APP_CURSOR),up) { (true,true)=>b"\x1bOA".to_vec(),(true,false)=>b"\x1bOB".to_vec(),(_,true)=>b"\x1b[A".to_vec(),_=>b"\x1b[B".to_vec() } };
+            return data.repeat(steps.unsigned_abs() as usize).into()
+        }
+        let Some((_,len))=self.thumb(h) else { return Reply::default() };
+        let room=(h-8.-len).max(1.);
+        let history=self.term.grid().history_size() as f32;
+        let want=(history*(1.-((y-self.grab-4.)/room).clamp(0.,1.))).round() as i32;
+        self.term.scroll_display(Scroll::Delta(want-self.term.grid().display_offset() as i32));
+        Reply::default()
+    }
+
+    /// 滚动条：滑块、每次提问的刻度、查找到的位置。
+    fn draw_bar(&self,p:&Paint,[left,top,w,h]:[f32;4]) {
+        let Some((y,len))=self.thumb(h) else { return };
+        let on=self.hot || self.pressed==Some(254);
+        let width=if on { 8. } else { 5. };
+        let x=left+w-width-3.;
+        if on { p.round(x-1.,top+4.,width+2.,h-8.,5.,0x1d1b19); }
+        p.round(x,top+y,width,len,width*0.5,if self.pressed==Some(254) { 0xa39c8f } else if on { 0x837c70 } else { 0x4d4841 });
+        if self.own_scroll() { for i in -1..=1 { p.fill(x+1.,top+y+len*0.5+i as f32*4.,width-2.,1.,BACK); } return }
+        let (total,_)=self.span();
+        let place=|n:usize|top+4.+(h-8.)*n as f32/total.max(1) as f32;
+        for &n in &self.asked { p.fill(x-5.,place(n),4.,2.,0x7a8fae); }
+        if let Some((n,..))=self.find.as_ref().and_then(|f|f.at) { p.fill(x-5.,place(n)-1.,4.+width,3.,FOUND[1]); }
     }
 
     /// 还一个字都没画出来。
@@ -170,6 +352,11 @@ impl Screen {
                 _=>INK,
             },hex),
         };
+        let first=self.span().1;
+        let marks=self.find.as_ref().map(|f|(0..self.area.rows as i32).flat_map(|r|{
+            let n=(r-offset-first) as usize;
+            self.matches(r-offset,&f.query).into_iter().map(move |(a,b)|(r,a,b,f.at==Some((n,a,b))))
+        }).collect::<Vec<_>>()).unwrap_or_default();
         let selection=content.selection;
         let cursor=content.cursor;
         struct Run { row:i32,col:usize,end:usize,ink:u32,back:u32,flags:Flags,text:Vec<u16> }
@@ -197,6 +384,7 @@ impl Screen {
             if c.flags.contains(Flags::DIM) { ink=blend(back,ink,0.62); }
             if c.flags.contains(Flags::INVERSE) { std::mem::swap(&mut ink,&mut back); }
             if selection.is_some_and(|s|s.contains_cell(&item,cursor.point,cursor.shape)) { back=SELECT; }
+            else if let Some(&(.., now))=marks.iter().find(|m|m.0==row && (m.1..m.2).contains(&col)) { back=FOUND[now as usize]; if now { ink=BACK; } }
             let end=col+1+wide as usize;
             let look=c.flags&(Flags::BOLD|Flags::ALL_UNDERLINES|Flags::STRIKEOUT|Flags::HIDDEN);
             let alone=wide || !steady(c.c) || c.zerowidth().is_some();
@@ -226,9 +414,10 @@ impl Screen {
             p.bubble(at[0],at[1],at[2],at[3],6.);
             p.paragraph(rect(at[0],at[1],at[2],at[3]),tr("回到最新 ↓","Latest ↓"),&p.fonts.caption,PAL.link);
         }
+        self.draw_bar(p,[left,top,w,h]);
     }
 
-    fn latest(&self,w:f32,h:f32)->[f32;4] { [w-108.,h-38.,96.,28.] }
+    fn latest(&self,w:f32,h:f32)->[f32;4] { [w-124.,h-38.,96.,28.] }
 
     /// 光标在窗口里的位置，输入法候选框跟着它走。
     pub(super) fn caret(&self,[left,top,..]:[f32;4])->(f32,f32) {
@@ -246,15 +435,17 @@ impl Screen {
         (viewport_to_point(self.term.grid().display_offset(),Point::new(row,Column((col as usize).min(self.area.cols-1)))),side)
     }
 
+    fn selected(&self)->Option<String> { self.term.selection_to_string().filter(|s|!s.is_empty()) }
+
     /// 有选中的文字就取走并取消选择。
     pub(super) fn take_selection(&mut self)->Option<String> {
-        let text=self.term.selection_to_string().filter(|s|!s.is_empty());
+        let text=self.selected();
         self.term.selection=None;
         text
     }
 
-    /// 鼠标消息，坐标从终端区域左上角算起。返回要送给程序的字节；按住 Shift 时总是选字。
-    pub(super) fn mouse(&mut self,msg:u32,x:f32,y:f32,w:f32,h:f32,delta:i32)->Vec<u8> {
+    /// 鼠标消息，坐标从终端区域左上角算起。程序要管鼠标的交给它，其余在这里选字，松开就复制。按住 Shift 时总是选字。
+    pub(super) fn mouse(&mut self,msg:u32,x:f32,y:f32,w:f32,h:f32,delta:i32)->Reply {
         let held=|k:VIRTUAL_KEY|unsafe { GetKeyState(k.0 as i32)<0 };
         let shift=held(VK_SHIFT);
         let reports=!shift && self.term.mode().intersects(TermMode::MOUSE_MODE);
@@ -268,10 +459,17 @@ impl Screen {
         match msg {
             WM_LBUTTONDOWN|WM_MBUTTONDOWN=>{
                 let [l,t,bw,bh]=self.latest(w,h);
-                if self.term.grid().display_offset()>0 && (l..l+bw).contains(&x) && (t..t+bh).contains(&y) { self.bottom(); return Vec::new() }
+                if self.term.grid().display_offset()>0 && (l..l+bw).contains(&x) && (t..t+bh).contains(&y) { self.bottom(); return Reply::default() }
+                if msg==WM_LBUTTONDOWN && self.on_bar(x,y,w,h) {
+                    let (t,len)=self.thumb(h).unwrap_or((0.,0.));
+                    self.pressed=Some(254);
+                    // 点空白处直接到那里，按住滑块接着拖。
+                    self.grab=if self.own_scroll() { y } else if (t..t+len).contains(&y) { y-t } else { len*0.5 };
+                    return self.drag_bar(y,h)
+                }
                 let key=if msg==WM_LBUTTONDOWN { 0 } else { 1 };
-                if reports { self.pressed=Some(key); return report(key,true,self.term.mode()) }
-                if key!=0 { return Vec::new() }
+                if reports { self.pressed=Some(key); return report(key,true,self.term.mode()).into() }
+                if key!=0 { return Reply::default() }
                 let again=self.clicks.0.is_some_and(|t|t.elapsed().as_millis()<450) && self.clicks.1==point;
                 self.clicks=(Some(Instant::now()),point,if again { self.clicks.2%3+1 } else { 1 });
                 let kind=[SelectionType::Simple,SelectionType::Semantic,SelectionType::Lines][self.clicks.2 as usize-1];
@@ -280,32 +478,37 @@ impl Screen {
                 self.pressed=Some(255);
             }
             WM_MOUSEMOVE=>match self.pressed {
+                Some(254)=>return self.drag_bar(y,h),
                 Some(255)=>{
                     if y<0. { self.term.scroll_display(Scroll::Delta(1)); } else if y>h { self.term.scroll_display(Scroll::Delta(-1)); }
                     let (point,side)=self.at(x,y);
                     if let Some(s)=&mut self.term.selection { s.update(point,side); }
                 }
-                Some(key) if self.term.mode().intersects(TermMode::MOUSE_DRAG|TermMode::MOUSE_MOTION)=>return report(key+32,true,self.term.mode()),
-                None if reports && self.mode(TermMode::MOUSE_MOTION)=>return report(35,true,self.term.mode()),
+                Some(key) if self.term.mode().intersects(TermMode::MOUSE_DRAG|TermMode::MOUSE_MOTION)=>return report(key+32,true,self.term.mode()).into(),
+                None if reports && self.mode(TermMode::MOUSE_MOTION)=>return report(35,true,self.term.mode()).into(),
                 _=>{}
             },
             WM_LBUTTONUP|WM_MBUTTONUP=>match self.pressed.take() {
-                Some(255)=>if self.term.selection.as_ref().is_some_and(Selection::is_empty) { self.term.selection=None; },
-                Some(key)=>return report(key,false,self.term.mode()),
+                Some(254)=>{}
+                Some(255)=>{
+                    if self.term.selection.as_ref().is_some_and(Selection::is_empty) { self.term.selection=None; }
+                    return Reply { copy:self.selected(),..Default::default() }
+                }
+                Some(key)=>return report(key,false,self.term.mode()).into(),
                 None=>{}
             },
             WM_MOUSEWHEEL=>{
                 let lines=(delta*3/120).unsigned_abs().max(1) as usize;
-                if reports { return report(if delta>0 { 64 } else { 65 },true,self.term.mode()).repeat(lines.div_ceil(3)) }
+                if reports { return report(if delta>0 { 64 } else { 65 },true,self.term.mode()).repeat(lines.div_ceil(3)).into() }
                 if self.mode(TermMode::ALT_SCREEN) && self.mode(TermMode::ALTERNATE_SCROLL) {
                     let key:&[u8]=match (self.mode(TermMode::APP_CURSOR),delta>0) { (true,true)=>b"\x1bOA",(true,false)=>b"\x1bOB",(_,true)=>b"\x1b[A",_=>b"\x1b[B" };
-                    return key.repeat(lines)
+                    return key.repeat(lines).into()
                 }
                 self.term.scroll_display(Scroll::Delta(if delta>0 { lines as i32 } else { -(lines as i32) }));
             }
             _=>{}
         }
-        Vec::new()
+        Reply::default()
     }
 
     pub(super) fn dragging(&self)->bool { self.pressed.is_some() }
@@ -381,6 +584,82 @@ mod tests {
         assert!(!asks(&format!("Press enter to continue\n{}","正文\n".repeat(9))));
     }
 
+    fn shown(cols:usize,rows:usize,text:&str)->Screen {
+        let mut s=Screen::new();
+        s.area=Area { cols,rows };
+        s.term.resize(s.area);
+        s.feed(text.replace('\n',"\r\n").as_bytes());
+        s
+    }
+
+    #[test]
+    fn unsent_text_is_read_back_from_all_three_input_boxes() {
+        let line="─".repeat(40);
+        // 光标停在输入框里，画完下面的状态行再回去，和真的一样。
+        let read=|mark:&str,body:&str,up:usize|{
+            let s=shown(40,16,&format!("以前的回答\n{line}\n{mark} {body}\n{line}\n  状态行\n  提示\x1b[{up}A\r"));
+            s.composed()
+        };
+        let text=|v:Option<Composed>|v.unwrap().text;
+        assert_eq!(text(read("❯","修一下登录","3".parse().unwrap())),"修一下登录");
+        // 灰色的提示字不算：Claude、Codex 用暗色，AGY 用亮黑。
+        assert_eq!(text(read("❯","\x1b[2mTry \"refactor\"\x1b[0m",3)),"");
+        assert_eq!(text(read(">","\x1b[90mAccept-edits mode\x1b[0m",3)),"");
+        // 自己打的换行留着，空行也在；太长折成两行的接回一行。
+        assert_eq!(text(read("›","第一行\n  第二行\n\n  第四行",3)),"第一行\n第二行\n\n第四行");
+        assert_eq!(text(read("›","aaaa bbbb cccc dddd eeee ffff gggg hhh\n  iiii jjjj",3)),"aaaa bbbb cccc dddd eeee ffff gggg hhh iiii jjjj");
+        assert_eq!(text(read("›",&format!("{}\n  很长",'很'.to_string().repeat(18)),3)),format!("{}很长","很".repeat(18)));
+        // 图片存不进文字，要说明带着图片。
+        let v=read("❯","看这张 [Image #1] 图",3).unwrap();
+        assert!(v.image && v.text=="看这张  图");
+        // 框里装不下时上面有个 ↑，只看得到后半截。
+        assert!(read("›",&format!("line 20{}\x1b[2m↑\x1b[0m\n  line 21"," ".repeat(30)),3).unwrap().part);
+        // 菜单盖住了输入框，和「没有字」不是一回事。
+        assert_eq!(shown(40,8,"Select model\n❯ 1. Opus\n  2. Sonnet").composed(),None);
+    }
+
+    #[test]
+    fn the_scroll_bar_drags_through_the_history() {
+        let mut s=shown(40,10,&(0..100).map(|i|format!("line {i}")).collect::<Vec<_>>().join("\n"));
+        let (w,h)=(400.,208.);
+        let (y,len)=s.thumb(h).unwrap();
+        assert!((y+len-204.).abs()<1. && len>=36.);
+        assert!(s.on_bar(w-4.,100.,w,h) && !s.on_bar(w-40.,100.,w,h));
+        // 按住滑块拖到顶，看到最早一行；松开后再动不会跟着走。
+        s.mouse(WM_LBUTTONDOWN,w-4.,y+5.,w,h,0);
+        s.mouse(WM_MOUSEMOVE,w-4.,-50.,w,h,0);
+        assert_eq!(s.term.grid().display_offset(),90);
+        s.mouse(WM_LBUTTONUP,w-4.,-50.,w,h,0);
+        s.mouse(WM_MOUSEMOVE,w-4.,200.,w,h,0);
+        assert_eq!(s.term.grid().display_offset(),90);
+        // 点空白处直接到那里。
+        s.mouse(WM_LBUTTONDOWN,w-4.,h-2.,w,h,0);
+        assert_eq!(s.term.grid().display_offset(),0);
+        s.mouse(WM_LBUTTONUP,w-4.,h-2.,w,h,0);
+        // 程序自己管滚动时换成滚轮，内容不多的画面不出现滚动条。
+        assert!(shown(40,10,"一行").thumb(h).is_none());
+        let mut s=shown(40,10,"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
+        s.mouse(WM_LBUTTONDOWN,w-4.,100.,w,h,0);
+        assert_eq!(s.mouse(WM_MOUSEMOVE,w-4.,70.,w,h,0).bytes,b"\x1b[<64;2;2M\x1b[<64;2;2M");
+    }
+
+    #[test]
+    fn finding_text_starts_at_the_newest_and_scrolls_to_it() {
+        let mut s=shown(40,10,&(0..100).map(|i|if i%30==0 { format!("报错 Error {i}") } else { format!("line {i}") }).collect::<Vec<_>>().join("\n"));
+        s.find("error",0);
+        assert_eq!((s.found(),s.term.grid().display_offset()),(Some((4,4)),5));
+        s.find("error",-1);
+        assert_eq!(s.found(),Some((3,4)));
+        assert!(s.term.grid().display_offset()>20);
+        for _ in 0..3 { s.find("error",-1); }
+        assert_eq!(s.found(),Some((4,4)));
+        assert_eq!(s.matches(-90,&['报','错']),[(0,4)]);
+        s.find("没有",0);
+        assert_eq!(s.found(),Some((0,0)));
+        s.find("",0);
+        assert_eq!(s.found(),None);
+    }
+
     #[test]
     fn colours_cover_the_whole_palette() {
         assert_eq!((indexed(16),indexed(231),indexed(196),indexed(232),indexed(255)),(0,0xffffff,0xff0000,0x080808,0xeeeeee));
@@ -425,14 +704,19 @@ mod tests {
         s.feed("你好 world".as_bytes());
         let (cell,row)=s.face.as_ref().map(|f|(f.cell,f.row)).unwrap();
         let y=4.+row*0.5;
-        s.mouse(WM_LBUTTONDOWN,PAD+0.1,y,700.,300.,0);
-        s.mouse(WM_MOUSEMOVE,PAD+cell*9.9,y,700.,300.,0);
-        s.mouse(WM_LBUTTONUP,PAD+cell*9.9,y,700.,300.,0);
+        // 松开就复制，选中的样子留着，右键和 Ctrl+C 还能再用。
+        let text=[(WM_LBUTTONDOWN,0.1),(WM_MOUSEMOVE,9.9),(WM_LBUTTONUP,9.9)].map(|(msg,at)|s.mouse(msg,PAD+cell*at,y,700.,300.,0).copy);
+        assert_eq!(text,[None,None,Some("你好 world".into())]);
         assert_eq!(s.take_selection().as_deref(),Some("你好 world"));
         assert_eq!(s.take_selection(),None);
+        // 只点一下没选字，不动剪贴板；双击选一个词也复制。
+        let mut click=||{ s.mouse(WM_LBUTTONDOWN,PAD+cell*6.2,y,700.,300.,0); s.mouse(WM_LBUTTONUP,PAD+cell*6.2,y,700.,300.,0).copy };
+        assert_eq!([click(),click()],[None,Some("world".into())]);
+        // 程序管鼠标时由它自己复制，之前留下的选区不重复放。
         s.feed(b"\x1b[?1000h\x1b[?1006h");
-        assert_eq!(s.mouse(WM_LBUTTONDOWN,PAD+cell*2.5,y,700.,300.,0),b"\x1b[<0;3;1M");
-        assert_eq!(s.mouse(WM_LBUTTONUP,PAD+cell*2.5,y,700.,300.,0),b"\x1b[<0;3;1m");
-        assert_eq!(s.mouse(WM_MOUSEWHEEL,PAD,y,700.,300.,120),b"\x1b[<64;1;1M");
+        assert_eq!(s.mouse(WM_LBUTTONDOWN,PAD+cell*2.5,y,700.,300.,0).bytes,b"\x1b[<0;3;1M");
+        let up=s.mouse(WM_LBUTTONUP,PAD+cell*2.5,y,700.,300.,0);
+        assert_eq!((up.bytes.as_slice(),up.copy),(b"\x1b[<0;3;1m".as_slice(),None));
+        assert_eq!(s.mouse(WM_MOUSEWHEEL,PAD,y,700.,300.,120).bytes,b"\x1b[<64;1;1M");
     }
 }

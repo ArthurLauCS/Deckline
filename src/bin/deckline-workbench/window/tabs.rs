@@ -18,10 +18,12 @@ fn only_running_tabs_pulse() {
     assert_ne!(status_dot(Running,true,0),status_dot(Running,true,6));
 }
 #[derive(Clone,Copy,PartialEq,Debug)]
-pub(super) enum Hit { Tab(usize),Close(usize),Add,Peer,Prev,Next,Back,View,Swap,Fold,Search,Clear,More }
+pub(super) enum Hit { Tab(usize),Close(usize),Add,Peer,Prev,Next,Back,View,Solo,Team,Swap,Fold,Search,Clear,More }
 
 /// 「聊天 | CLI」的宽度。
 const VIEW:f32=92.;
+/// 「单人 | 团队」的宽度。
+const MODE:f32=92.;
 /// 只放一栏时，标签后面「另有 2 条」这个按钮连同间隔的宽度。
 const PEER:f32=88.;
 
@@ -38,6 +40,10 @@ pub(super) struct Layout {
     pub peer:bool,
     pub back:bool,
     pub view:f32,
+    /// 「单人 | 团队」的左边界和宽度，队友栏和临时会话没有，宽度为 0。
+    pub mode:[f32;2],
+    /// 队友正在参加讨论，这个开关换成「各自 | 群聊」。
+    pub talk:bool,
     /// 团队分栏里「换到右边」或「收起队友」的左边界和宽度，没有时宽度为 0。
     pub seat:[f32;2],
     /// 队友栏的标签行不能新建会话。
@@ -84,6 +90,7 @@ impl Layout {
             Tab(i)=>return self.tab(i),Close(i)=>return self.close(i),
             Add=>return [self.add,4.,28.,28.],
             Peer=>return [self.add+if self.member { 0. } else { 32. },6.,PEER-8.,24.],
+            Solo|Team=>return [self.mode[0]+if hit==Team { self.mode[1]*0.5 } else { 0. },if self.compact { 6. } else { 42. },self.mode[1]*0.5,24.],
             Swap|Fold=>return [self.seat[0],if self.compact { 6. } else { 42. },self.seat[1],24.],
             Prev=>return [self.add-54.,4.,25.,28.],Next=>return [self.add-28.,4.,25.,28.],
             Back=>(if self.compact { self.seat[0].min(self.view)-34. } else { 6. },28.),View=>return [self.view,if self.compact { 6. } else { 42. },VIEW,24.],
@@ -132,7 +139,7 @@ impl App {
         }
         self.sessions.measured=cache;
         self.sessions.tab_width=width;
-        let need=width*l.slots.len() as f32+54.+VIEW+28.+68.+if l.back { 34. } else { 0. }+if self.sessions.peer.is_some() { PEER } else { 0. }+if l.seat[1]>0. { l.seat[1]+8. } else { 0. };
+        let need=width*l.slots.len() as f32+54.+VIEW+l.mode[1]+if l.mode[1]>0. { 8. } else { 0. }+28.+68.+if l.back { 34. } else { 0. }+if self.sessions.peer.is_some() { PEER } else { 0. }+if l.seat[1]>0. { l.seat[1]+8. } else { 0. };
         w>=need.max(600.)+if self.sessions.fits { 0. } else { 20. }
     }
 
@@ -169,11 +176,20 @@ impl App {
         let member=self.sessions.role==workspace::columns::Role::Member;
         let long=crate::language::is_en();
         let span=if self.sessions.role==workspace::columns::Role::Plain || self.sessions.search_open || self.sessions.peer.is_some() { 0. } else if member { if long { 78. } else { 82. } } else if long { 104. } else { 92. };
-        let seat=[if compact { view-span-8. } else if self.view_switch() && !self.board() { view+VIEW+8. } else { view-12. },span];
+        // 队友听队长的，没有自己的单人和团队。
+        let faces=self.view_switch() && !self.board();
+        let talk=self.chat.relay.in_talk(self.chat.key);
+        let mode=if faces && !self.sessions.search_open && (talk || !member && !self.chat.relay.background()) { MODE } else { 0. };
+        let next=if faces { view+VIEW+8. } else { view-12. };
+        let mode=[if compact { view-mode-8. } else { next },mode];
+        let next=if mode[1]>0. { mode[0]+MODE+8. } else { next };
+        // 栏太窄时换边只留箭头。
+        let span=if span==0. || compact || next+span<=tools-6. { span } else if member && next+44.<=tools-4. { 44. } else if next+28.<=tools-4. { 28. } else { 0. };
+        let seat=[if compact { if mode[1]>0. { mode[0]-span-8. } else { view-span-8. } } else { next },span];
         let confirm=slots.iter().copied().find(|&i|self.confirming(self.slot(i).key));
         let add=if overflow { w-36. } else { 10.+width*count as f32 }.max(if member && count==0 { 64. } else { 0. });
-        let peer=self.sessions.peer.is_some() && add+32.+PEER<=if compact { view-if back { 34. } else { 0. } } else { w };
-        Layout { confirm,slots,first,count,width,overflow,add,peer,back,view,seat,member,tools,compact,search:self.sessions.search_open }
+        let peer=self.sessions.peer.is_some() && add+32.+PEER<=if compact { seat[0]+8.-if back { 34. } else { 0. } } else { w };
+        Layout { confirm,slots,first,count,width,overflow,add,peer,back,view,mode,talk,seat,member,tools,compact,search:self.sessions.search_open }
     }
 
     pub(super) fn header_hit(&self,w:f32,x:f32,y:f32)->Option<Hit> {
@@ -193,6 +209,7 @@ impl App {
         } else {
             if layout.back && has(Back) { return Some(Back) }
             if self.view_switch() && !self.board() && has(View) { return Some(View) }
+            if layout.mode[1]>0. && let Some(hit)=[Solo,Team].into_iter().find(|&h|has(h)) { return Some(hit) }
             if layout.seat[1]>0. && has(Swap) { return Some(if layout.member { Fold } else { Swap }) }
         }
         if self.board() { return None }
@@ -256,6 +273,7 @@ impl App {
 
     pub(super) fn hide_search(&mut self) {
         self.sessions.search_open=false;
+        if let Some(t)=&mut self.chat.terminal { t.find("",0); }
         if let Some(r)=self.reading() { r.start_search(String::new()); }
         self.search.clear();
         self.search.hide();

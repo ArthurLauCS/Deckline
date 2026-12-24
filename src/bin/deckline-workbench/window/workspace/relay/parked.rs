@@ -17,6 +17,8 @@ impl Ticket {
         let role=j.people.iter().position(|p|p.key==key)?;
         if role==0 && j.step!=Step::Report { return None }
         let base=format!("{}-{}-{}-{}",j.id,j.token,number(j.step),role);
+        // 讨论的每一轮都是单独的一步。
+        let base=match &j.debate { Some(d) if role>0 && !d.rounds.is_empty()=>format!("{base}-d{}",d.rounds.len()+1),_=>base };
         // 规则 13：确认中断后的改发用新的一次性凭据（原凭据保留，Host 照常拒绝重复提交）。
         Some(match j.redo { Some((s,r,n)) if s==j.step && r==role=>format!("{base}-{n:x}"),_=>base })
     }
@@ -128,10 +130,10 @@ fn encode(disk:bool)->String {
                 // 规则 28：dir 是实际工作目录（Host 按它核对运行中的成员），space 是稳定工作区身份（通用对话为虚拟路径）。
                 jobs.push(format!(concat!(r#"{{"scope":"{}","token":{},"git":{},"dir":{},"space":{},"members":[{}],"id":{},"task":{},"step":{},"state":{},"ordered":{},"direct":{},"follow":{},"paused":{},"#,
                     r#""answers":[{}],"log":[{}],"carry":[{}],"branches":{},"handed":{},"dev":{},"expanded":{},"round":{},"renewal":{},"started":{},"#,
-                    r#""notes":[{}],"attached":[{}],"attachedReceived":{},"sends":{},"prepared":{},"redirect":{},"resend":{},"redo":{},"returned":[{}],"branchNotes":[{}],"branchReceived":[{},{}]}}"#),
+                    r#""ask":{},"debate":{},"notes":[{}],"attached":[{}],"attachedReceived":{},"sends":{},"prepared":{},"redirect":{},"resend":{},"redo":{},"returned":[{}],"branchNotes":[{}],"branchReceived":[{},{}]}}"#),
                     j.scope,j.token,j.git_pause.is_some(),quote(&key(crate::projects::real(&d.dir))),quote(&key(&d.dir)),members,quote(&j.id),quote(&j.question),number(j.step),state,j.ordered,j.direct,j.followup,!j.awake(),answers,log,carry,
                     branches,j.handed.as_ref().map_or("null".into(),|l|format!("[{}]",l.iter().map(usize::to_string).collect::<Vec<_>>().join(","))),dev,expanded,j.questions.park(),quote(j.renewal.as_deref().unwrap_or("")),j.started.unwrap_or(0),
-                    notes,attached,j.attached_received,j.sends,j.prepared.map_or("null".into(),|n|n.to_string()),redirect,resend,redo,returned,
+                    j.ask,j.debate.as_ref().map_or("null".into(),|d|d.park()),notes,attached,j.attached_received,j.sends,j.prepared.map_or("null".into(),|n|n.to_string()),redirect,resend,redo,returned,
                     branch_notes,j.branch_received[0],j.branch_received[1]));
             }
         }
@@ -342,6 +344,8 @@ fn bind(v:&Json,from_disk:bool)->Option<()> {
             _=>Branch::Failed(crate::language::tr("上次未交付","Not delivered")),
         }}));
     }
+    j.ask=v.get("ask").bool();
+    if v.get("debate")!=&Json::Null { j.parallel.as_ref()?; j.debate=Some(debate::Debate::resume(v.get("debate"))?); }
     // 07：交接名单随现场保存；旧现场没有这一项时为 None，按旧规则推断。
     if j.parallel.is_some() && matches!(v.get("handed"),Json::Arr(_)) {
         j.handed=Some(v.get("handed").arr().iter().map(|n|n.u64() as usize).filter(|&n|n<2).collect());

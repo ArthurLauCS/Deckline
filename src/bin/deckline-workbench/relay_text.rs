@@ -118,7 +118,9 @@ pub(crate) fn strip_rules(raw:&str)->Option<String> {
             let after=&text[at+rule.len()..];
             (after.is_empty() || after.starts_with(CARRY)).then_some((at,at+rule.len()))
         });
-        let Some((start,end))=fixed.or_else(||chain_at(&text)).or_else(||member_at(&text).map(|(a,b,_)|(a,b))) else { break };
+        let Some((mut start,end))=fixed.or_else(||chain_at(&text)).or_else(||member_at(&text).map(|(a,b,_)|(a,b))) else { break };
+        // 紧挨在约束前面的职责段是工作台按分工页加的，一起收起。段内没有空行，中间隔了空行的就是用户自己写的。
+        if let Some(at)=text[..start].rfind(crate::roles::MARK) && !text[at+crate::roles::MARK.len()..start].contains("\n\n") { start=at; }
         text.replace_range(start..end,"");
         changed=true;
     }
@@ -180,6 +182,13 @@ fn relay_prompts_split_task_and_replies_only_for_workbench_rules() {
     assert!(relay_prompt(&format!("{quoted}{}\n用户继续写",member_task("B18"))).is_none());
     assert!(relay_prompt(&format!("{quoted}{}",member_task("B 18"))).is_none());
     assert_eq!(strip_rules(&format!("{quoted}{}",member_task("B18"))).as_deref(),Some(quoted));
+    // 分工页设的职责跟在任务后面，重开历史时任务标题里不带它；用户自己引用的同名段落留着。
+    let duty=format!("{}先找问题\n不写任何文件。",crate::roles::MARK);
+    for rule in [SINGLE_HOP.to_owned(),CHAIN_LAST.to_owned(),chain_first("Codex",3),member_task("B18")] {
+        assert_eq!(relay_prompt(&format!("{quoted}{duty}{rule}")).unwrap().task.as_deref(),Some(quoted),"{rule}");
+        assert_eq!(strip_rules(&format!("{quoted}{duty}{rule}{CARRY}旧答复")),Some(format!("{quoted}{CARRY}旧答复")));
+    }
+    assert_eq!(strip_rules(&format!("{quoted}{duty}\n\n接着看{SINGLE_HOP}")),Some(format!("{quoted}{duty}\n\n接着看")));
 }
 
 // 规则 7：菜单接力的汇总说明带排版引导；旧说明的历史仍能还原成同样的标题。

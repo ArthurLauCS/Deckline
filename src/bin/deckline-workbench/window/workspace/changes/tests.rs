@@ -112,6 +112,7 @@ fn review_context_menu_uses_clicked_file_without_selecting_or_staging() {
 fn staged_and_unstaged_positions_and_notes_use_identity_after_reordering() {
     let (frame,[left,_])=build().unwrap();
     let _window=TestWindow(frame);
+    HABIT.set(Habit { wrap:false,..HABIT.get() });
     let patch=PATCH.replace("context",&"x".repeat(140));
     open_view(left.hwnd,Some(patch.into()),true).unwrap();
     loaded(0);
@@ -322,10 +323,11 @@ fn zen_keeps_source_lines_notes_windows_and_draft_across_displays() {
     assert!(zen());
     assert!(unsafe { !IsWindowVisible(left.hwnd).as_bool() && !IsWindowVisible(right.hwnd).as_bool() && IsWindowVisible(sidebar::window().unwrap()).as_bool() });
     send(WM_LBUTTONDOWN,280.,120.);
-    send(WM_MOUSEMOVE,315.,120.);
-    send(WM_LBUTTONUP,315.,120.);
+    send(WM_MOUSEMOVE,260.,120.);
+    send(WM_LBUTTONUP,260.,120.);
     draw();
-    assert_eq!(access(|m|m.file_width),Some(315.));
+    assert_eq!(access(|m|m.file_width),Some(260.));
+    let tool=|t:view::Tool|{ let [x,y,w,h]=access(|m|m.tools().find(|v|v.0==t).unwrap().1).unwrap(); click(x+w/2.,y+h/2.); };
     click(w-80.,132.);
     assert!(access(|m|m.selection).unwrap().is_none());
     send(WM_LBUTTONDOWN,405.,132.);
@@ -337,17 +339,17 @@ fn zen_keeps_source_lines_notes_windows_and_draft_across_displays() {
         let text=m.current_note().unwrap().render().unwrap();
         assert!(text.contains("旧行 9–10") && !text.contains("+new") && !text.contains("新行"));
     });
-    click(w-289.,20.);
+    tool(view::Tool::Unified);
     draw();
     access(|m|{ assert!(!m.is_split()); assert!(m.current_note().unwrap().render().unwrap().contains("旧行 9–10")); });
-    click(w-140.,20.);
+    tool(view::Tool::Zen);
     let (drawer,_)=draw();
     assert!(!zen() && drawer<=449.);
-    click(drawer-170.,20.);
+    tool(view::Tool::Zen);
     draw();
     assert!(zen());
     key(edit,13);
-    click(w-210.,20.);
+    tool(view::Tool::Split);
     draw();
     click(w-80.,106.);
     access(|m|{
@@ -745,6 +747,7 @@ fn horizontal_limits_follow_the_visible_lane_and_keep_the_last_screen() {
     open_view(left.hwnd,Some(patch.into()),true).unwrap();
     loaded(0);
     access(|m|{
+        HABIT.set(Habit { wrap:false,..HABIT.get() });
         m.split=true;
         m.draw().unwrap();
         assert!(m.hbar().is_none());
@@ -775,7 +778,7 @@ fn horizontal_limits_follow_the_visible_lane_and_keep_the_last_screen() {
         assert_eq!(m.column,end);
         m.event(WM_MOUSEWHEEL,WPARAM((120<<16)|4),LPARAM(0));
         assert_eq!(m.column,end-10);
-        m.event(WM_LBUTTONDOWN,WPARAM(0),pos(m.dimensions().0-22.,m.code_y()-12.));
+        m.event(WM_KEYDOWN,WPARAM(39),LPARAM(0));
         assert_eq!(m.column,end);
         m.column=0;
         m.query.replace("tail");
@@ -811,6 +814,7 @@ fn split_diff_merges_hunk_heads_and_caches_word_marks_across_scrolling() {
     open_view(left.hwnd,Some(WORDS.replace("same",&"x".repeat(512)).into()),true).unwrap();
     loaded(0);
     access(|m|{
+        HABIT.set(Habit { wrap:false,..HABIT.get() });
         m.split=true;
         m.draw().unwrap();
         assert!(m.is_split());
@@ -1191,6 +1195,142 @@ fn docked_panel_follows_the_chat_without_taking_the_focus() {
     let other=left.inspect(|a|{ a.git=false; assert!(a.create_slot()); a.chat.key });
     follow();
     assert!(window().is_none() && !showing(left.hwnd,other));
+}
+
+/// 按住改动栏左边的拖动条，拖到离当前位置 `dx` 的地方，中间停一下再松手。
+fn drag_grip(dx:f32)->Option<f32> {
+    let (hwnd,scale)=access(|m|{ m.draw().unwrap(); (m.hwnd,m.scale) }).unwrap();
+    let mut at=RECT::default();
+    unsafe { GetWindowRect(hwnd,&mut at).unwrap(); }
+    let send=|msg,dx:f32|unsafe {
+        let mut now=RECT::default();
+        GetWindowRect(hwnd,&mut now).unwrap();
+        let x=(at.left-now.left) as f32+(5.+dx)*scale;
+        SendMessageW(hwnd,msg,None,Some(LPARAM(((300.*scale) as isize)<<16|(x.round() as i32 as u16 as isize))));
+    };
+    send(WM_LBUTTONDOWN,0.);
+    send(WM_MOUSEMOVE,dx/2.);
+    send(WM_MOUSEMOVE,dx);
+    let tip=access(|m|{ m.draw().unwrap(); m.dimensions().0 });
+    send(WM_LBUTTONUP,dx);
+    tip
+}
+
+#[test]
+fn the_grip_resizes_folds_expands_and_resets_the_panel() {
+    let (_window,left)=docked();
+    let scale=unsafe { GetDpiForWindow(left.hwnd) } as f32/96.;
+    follow();
+    let width=||access(|m|{ m.draw().unwrap(); m.dimensions().0 }).unwrap();
+    let chat=||{ let mut r=RECT::default(); unsafe { GetClientRect(left.hwnd,&mut r).unwrap(); } r.right as f32/scale };
+    let auto=width();
+    assert!(auto>=448. && chat()>=456.,"默认两边都不挤：{auto} {}",chat());
+    drag_grip(-120.);
+    assert!((width()-auto-120.).abs()<2.,"往左拖变宽");
+    assert!((HABIT.get().drawer-auto-120.).abs()<2.);
+    // 拖得够宽时文件列表挪到左边，再宽就能并排。
+    drag_grip(-(830.-width()));
+    access(|m|{ m.draw().unwrap(); assert!(m.wide() && m.code_x()>200. && m.mode==Display::Drawer); }).unwrap();
+    assert!(chat()>=340.,"{}",chat());
+    drag_grip(9999.);
+    assert_eq!(access(|m|(m.collapsed,m.mode)),Some((true,Display::Drawer)),"往右拖过头折起来");
+    access(|m|m.collapsed=false).unwrap();
+    screens::resize().unwrap();
+    assert!(width()>800.,"展开后还是折起前的宽度");
+    drag_grip(-9999.);
+    assert!(zen(),"往左拖过头放大看");
+    present(Display::Drawer).unwrap();
+    let hwnd=access(|m|{ m.draw().unwrap(); m.hwnd }).unwrap();
+    unsafe { SendMessageW(hwnd,WM_LBUTTONDBLCLK,None,Some(LPARAM((300<<16)|4))); }
+    assert_eq!(HABIT.get().drawer,0.);
+    assert!((width()-auto).abs()<2.,"双击恢复自动宽度");
+    let saved=widths();
+    set_widths(&crate::json::Json::parse("[448,300]").unwrap());
+    let h=HABIT.get();
+    assert_eq!((h.drawer,h.tree,h.wrap,h.beside),(0.,300.,true,true),"以前保存的固定宽度改成自动");
+    set_widths(&crate::json::Json::parse(&saved).unwrap());
+    assert_eq!(widths(),saved);
+}
+
+#[test]
+fn the_chat_stays_beside_the_expanded_diff_and_can_be_hidden() {
+    let (_window,left)=docked();
+    HABIT.set(Habit { beside:true,..HABIT.get() });
+    follow();
+    present(Display::Zen).unwrap();
+    let scale=unsafe { GetDpiForWindow(left.hwnd) } as f32/96.;
+    let frame=screens::diff_host();
+    let place=|hwnd|{ let mut r=RECT::default(); unsafe { GetWindowRect(hwnd,&mut r).unwrap(); MapWindowPoints(None,Some(frame),std::slice::from_raw_parts_mut((&mut r as *mut RECT).cast(),2)); } r };
+    let panel=window().unwrap().0;
+    access(|m|{ m.draw().unwrap(); assert!(m.zen_beside()); }).unwrap();
+    assert!(shown(left.hwnd) && !screens::covered(left.hwnd),"会话看得见，新回复算看过");
+    let (chat,diff)=(place(left.hwnd),place(panel));
+    assert_eq!(chat.right,diff.left,"会话和改动挨着，没有缝也不重叠");
+    assert!(((chat.right-chat.left) as f32/scale-400.).abs()<2.);
+    drag_grip(-40.);
+    assert!((HABIT.get().chat-360.).abs()<2.,"往左拖，会话让出地方");
+    // 会话里换到另一条，改动跟着换，窗口不重建。
+    let second=left.inspect(|a|{ assert!(a.create_slot()); a.chat.key });
+    follow();
+    assert!(zen() && window().unwrap().0==panel && access(|m|m.key)==Some(second));
+    let (hwnd,scale,area)=access(|m|{ m.draw().unwrap(); (m.hwnd,m.scale,m.tools().find(|t|t.0==view::Tool::Chat).unwrap().1) }).unwrap();
+    click(hwnd,scale,area);
+    assert!(zen() && !shown(left.hwnd) && screens::covered(left.hwnd),"收起会话，改动占满");
+    let area=access(|m|{ m.draw().unwrap(); assert_eq!(m.grip(),0.); m.tools().find(|t|t.0==view::Tool::Chat).unwrap().1 }).unwrap();
+    click(hwnd,scale,area);
+    assert!(zen() && shown(left.hwnd));
+    // 会话拖到太窄就收起；窗口太窄时也自动收起，放宽后自己回来。
+    drag_grip(-9999.);
+    assert!(zen() && !shown(left.hwnd) && !HABIT.get().beside);
+    toggle_chat();
+    unsafe { SetWindowPos(frame,None,0,0,(860.*scale) as i32,820,SWP_NOMOVE|SWP_NOACTIVATE|SWP_NOZORDER).unwrap(); }
+    screens::resize().unwrap();
+    assert!(zen() && !shown(left.hwnd) && HABIT.get().beside);
+    unsafe { SetWindowPos(frame,None,0,0,1500,820,SWP_NOMOVE|SWP_NOACTIVATE|SWP_NOZORDER).unwrap(); }
+    screens::resize().unwrap();
+    assert!(shown(left.hwnd));
+    back(false);
+    assert!(!zen() && shown(left.hwnd));
+}
+
+#[test]
+fn long_lines_wrap_and_every_wrapped_row_selects_its_own_line() {
+    let (frame,[left,_])=build().unwrap();
+    let _window=TestWindow(frame);
+    let long=format!("let total = {}end;","value + ".repeat(60));
+    let patch=format!("diff --git a/w.rs b/w.rs\n--- a/w.rs\n+++ b/w.rs\n@@ -1,3 +1,3 @@ fn demo() {{\n-short\n+{long}\n next\n@@ -40 +40 @@\n+{}\n",(0..60).map(|i|format!("line {i}")).collect::<Vec<_>>().join("\n+"));
+    open_view(left.hwnd,Some(patch.into()),true).unwrap();
+    loaded(0);
+    access(|m|{
+        m.split=false;
+        m.draw().unwrap();
+        assert!(m.max_column()==0 && m.hbar().is_none(),"换行时没有横向滚动");
+        let rows=m.lines[2].folds(m.visible_columns()).1.len();
+        assert!(rows>1);
+        assert_eq!((m.visual(2),m.visual(3)),(2,2+rows));
+        let (scale,row,top)=(m.scale,m.fonts.metrics.diff_row(),m.code_y());
+        let pos=|m:&Panel,visual:usize|LPARAM((((top+(visual as f32+0.5)*row)*scale) as isize)<<16|(m.code_x()+200.) as isize);
+        for (visual,raw) in [(1,1),(2,2),(1+rows,2),(2+rows,3)] {
+            m.event(WM_LBUTTONDOWN,WPARAM(0),pos(m,visual));
+            m.event(WM_CAPTURECHANGED,WPARAM(0),LPARAM(0));
+            assert_eq!(m.selection,Some((raw,raw)),"第 {visual} 个可视行");
+        }
+        m.selection=None;
+        // 切换换行、并排时，最上面那行代码不动。
+        m.top=m.visual(6);
+        for tool in [view::Tool::Wrap,view::Tool::Wrap,view::Tool::Split,view::Tool::Unified] {
+            let [x,y,w,h]=m.tools().find(|t|t.0==tool).unwrap().1;
+            m.event(WM_LBUTTONDOWN,WPARAM(0),LPARAM((((y+h/2.)*scale) as isize)<<16|((x+w/2.)*scale) as isize));
+            m.draw().unwrap();
+            assert_eq!(m.top_line(),6,"{tool:?}");
+        }
+        // 上一处 / 下一处按改动块走。
+        m.top=0;
+        m.event(WM_KEYDOWN,WPARAM(0x76),LPARAM(0));
+        assert_eq!(m.top_line(),4);
+        assert!(m.hint.contains("2 / 2"));
+    }).unwrap();
+    dismiss();
 }
 
 #[test]

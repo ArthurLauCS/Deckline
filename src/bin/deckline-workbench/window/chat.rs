@@ -64,6 +64,10 @@ pub(super) struct Chat {
     pub(super) terminal:Option<super::terminal::Terminal>,
     /// 等这轮结束（或会话接回）后再做：切到 CLI、到了以后替用户输入的命令、发送草稿。
     pub(super) cli_wait:bool,
+    /// CLI 关了、还停在那一面时留着的画面。
+    pub(super) cli_left:Option<terminal::Left>,
+    /// CLI 关着时，它的输入框里还没发的字。
+    pub(super) cli_draft:String,
     pub(super) cli_typed:Option<String>,
     /// 点过发送、等条件齐了再发，记下当时的后台进程。后台重启过就作废，草稿不会自己发出去。
     pub(super) send_later:Option<u32>,
@@ -462,7 +466,7 @@ impl Chat {
             no_steer:false,
             #[cfg(not(test))]
             remote:Default::default(),
-            terminal:None,cli_wait:false,cli_typed:None,send_later:None,
+            terminal:None,cli_wait:false,cli_left:None,cli_draft:String::new(),cli_typed:None,send_later:None,
             number:1,key:next_key(),turn:0,explicit:false,subject:String::new(),relay:Default::default(),
             marks:Marks::default(),finished:None,outcome:None,
             path:PathBuf::new(),cold:false,question:None,saved_title:String::new(),
