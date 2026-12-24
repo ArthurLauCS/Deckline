@@ -160,10 +160,16 @@ impl Page {
     fn general(&self,s:&mut Sheet) {
         let now=saved();
         s.group(tr("新会话","New chats"));
-        let (cli,access)=(sidebar::prefers_cli(),sidebar::new_permission());
-        s.row(tr("打开方式","Open as"),vec![choice(tr("聊天","Chat"),!cli,Setting::Cli(false)),choice("CLI",cli,Setting::Cli(true))]);
+        let (open,access)=(sidebar::open_as(),sidebar::new_permission());
+        s.row(tr("打开方式","Open as"),vec![choice(tr("聊天","Chat"),open==Some(false),Setting::OpenAs(Some(false))),choice("CLI",open==Some(true),Setting::OpenAs(Some(true))),
+            choice(tr("跟上次一样","Same as last time"),open.is_none(),Setting::OpenAs(None))]);
         s.row(tr("工作方式","Mode"),start::flows(sidebar::flow()));
         s.row(tr("权限","Access"),[Permission::Read,Permission::Review,Permission::Full].into_iter().map(|v|choice(v.label(),v==access,Setting::Access(v))).collect());
+        s.group(tr("队友用哪一面干活","Where teammates work"));
+        for (lead,name) in [(false,tr("主对话在聊天里","Lead in the chat")),(true,tr("主对话在 CLI 里","Lead in the CLI"))] {
+            let cli=sidebar::mates_in_cli(lead);
+            s.row(name,vec![choice(tr("聊天","Chat"),!cli,Setting::Mates(lead,false)),choice("CLI",cli,Setting::Mates(lead,true))]);
+        }
         s.group(tr("会话","Chats"));
         s.row(tr("AI 忙时发消息","Message while busy"),vec![choice(tr("立即调整","Steer now"),now.redirect,Setting::Steer(true)),choice(tr("排队","Queue"),!now.redirect,Setting::Steer(false))]);
         s.row(tr("自动归档","Auto-archive"),restore::catalog::PERIODS.into_iter().map(|d|{

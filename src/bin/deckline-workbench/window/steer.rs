@@ -185,6 +185,7 @@ impl App {
         let seat=match self.target_for(target,mode) { Ok(s)=>s,Err(e)=>return Plan::Blocked(e) };
         // 后续执行人还没开始：立即调整与稍后发送一样，附在下一步任务里。
         if mode==Mode::Later || target==Target::Next { return Plan::Later(target) }
+        if workspace::relay::peek(self,&seat,|c|c.errand.is_some())==Some(true) { return Plan::Blocked(tr("队友在 CLI 里做这一步，补充直接在那边说；也可以改为稍后发送","The teammate is working in the CLI. Add it there, or use Send later.")) }
         let state=workspace::relay::peek(self,&seat,|c|(c.busy && !c.stopping && c.turn==seat.turn || c.busy && !c.stopping && target==Target::Owner,c.native_steer(),c.awaiting(),c.steering()));
         match state {
             None=>Plan::Blocked(tr("暂时读不到对方会话，请稍后再试","That chat is not reachable right now")),

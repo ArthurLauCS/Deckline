@@ -87,14 +87,19 @@ const TOOL:f32=34.;
 const DIFF:isize=7;
 /// 齿轮按钮，打开设置页。
 const SETTINGS:isize=8;
+/// 放大镜按钮，全部会话。标题栏一直在，标签和侧栏都看不到会话时也能从这里找回。
+const FIND:isize=9;
 
-/// 悬停的那一项在标题栏里的左边界和宽度：4 是时钟，5 是布局，6 是侧边栏，7 是改动，8 是设置。
+/// 窗口很窄时「± 改动」只留符号，把地方让给项目名。
+fn brief(width:i32,scale:f32)->bool { (width as f32)<760.*scale }
+
+/// 悬停的那一项在标题栏里的左边界和宽度：4 是时钟，5 是布局，6 是侧边栏，7 是改动，8 是设置，9 是全部会话。
 fn slot(hwnd:HWND,width:i32,scale:f32,span:i32,target:isize)->(i32,i32) {
     let mut left=width-(138.*scale).round() as i32-span;
     if target==4 { return (left,span) }
     for &id in tools(hwnd) {
         let en=crate::language::is_en();
-        let w=(match id { DIFF=>if en { 88. } else { 70. },_=>TOOL }*scale).round() as i32;
+        let w=(match id { DIFF if !brief(width,scale)=>if en { 88. } else { 70. },_=>TOOL }*scale).round() as i32;
         left-=w;
         if id==target { return (left,w) }
     }
@@ -104,9 +109,9 @@ fn slot(hwnd:HWND,width:i32,scale:f32,span:i32,target:isize)->(i32,i32) {
 /// 这个标题栏上从右往左有哪些工具按钮。侧边栏放到副屏后，主窗口就不用管它的收放；左右分窗时两个窗口各看各的改动。
 fn tools(hwnd:HWND)->&'static [isize] {
     match (hwnd==screens::frame(),screens::mode()) {
-        (true,screens::Mode::Overview)=>&[SETTINGS,5,DIFF],
-        (true,_)=>&[SETTINGS,5,DIFF,6],
-        (false,screens::Mode::Chats)=>&[DIFF],
+        (true,screens::Mode::Overview)=>&[SETTINGS,FIND,5,DIFF],
+        (true,_)=>&[SETTINGS,FIND,5,DIFF,6],
+        (false,screens::Mode::Chats)=>&[FIND,DIFF],
         _=>&[],
     }
 }
@@ -153,6 +158,7 @@ fn tip_lines(bar:HWND)->[String;2] {
                 tr("右键选择来源","Right-click for source").into()]
         }
         SETTINGS=>[tr("设置","Settings").into(),"Ctrl+,".into()],
+        FIND=>[tr("全部会话","All chats").into(),tr("Ctrl+P · CLI 里 Ctrl+Shift+P","Ctrl+P · Ctrl+Shift+P in the CLI").into()],
         6=>[if sidebar::folded() { tr("展开侧边栏","Show sidebar") } else { tr("收起侧边栏","Hide sidebar") }.into(),tr("项目和会话","Projects and chats").into()],
         _=>time::tip(),
     }
@@ -305,10 +311,14 @@ fn paint(bar:HWND,dc:HDC) {
             if id==DIFF {
                 // 改动栏开着时底边亮一条，再点一次收起；红点是还没看过的改动。
                 let state=button(hwnd);
-                let text=if state.turn { crate::language::tr("± 任务","± Task") } else { crate::language::tr("± 改动","± Changes") };
+                let text=if brief(width,scale) { "±" } else if state.turn { crate::language::tr("± 任务","± Task") } else { crate::language::tr("± 改动","± Changes") };
                 label(x,span,text,crate::fonts::FAMILY,SIZE.get().action,if !state.ready { PAL.track } else if state.open || target==id { PAL.text } else { PAL.muted },DT_CENTER);
                 if state.open { fill(x+px(8.),bottom-px(2.)-1,span-px(16.),px(2.),PAL.accent); }
                 if state.unseen { fill(x+span-px(9.),px(7.),px(5.),px(5.),PAL.neg); }
+                continue
+            }
+            if id==FIND {
+                label(x,span,"\u{e721}",icon_face(),14.,if target==id { PAL.text } else { PAL.muted },DT_CENTER);
                 continue
             }
             if id==SETTINGS {
@@ -409,7 +419,7 @@ fn painted_title_stores_its_exact_hover_area() {
             SelectObject(dc,old);
             let tool=(TOOL*scale).round() as i32;
             let diff=slot(frame,r.right,scale,span,DIFF).1;
-            for (x,expected) in [(edge,3),(edge-1,4),(edge-span,4),(edge-span-1,SETTINGS),(edge-span-tool-1,5),(edge-span-2*tool-1,DIFF),(edge-span-2*tool-diff-1,6),(edge-span-3*tool-diff-1,0)] {
+            for (x,expected) in [(edge,3),(edge-1,4),(edge-span,4),(edge-span-1,SETTINGS),(edge-span-tool-1,FIND),(edge-span-2*tool-1,5),(edge-span-3*tool-1,DIFF),(edge-span-3*tool-diff-1,6),(edge-span-4*tool-diff-1,0)] {
                 SendMessageW(bar,WM_MOUSEMOVE,None,Some(LPARAM((10<<16)|x as isize)));
                 assert_eq!(GetWindowLongPtrW(bar,GWLP_USERDATA),expected);
                 SendMessageW(bar,WM_PRINTCLIENT,Some(WPARAM(dc.0 as usize)),None);
@@ -529,6 +539,7 @@ fn title_event(bar:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
                 if pressed==5 { screens::command(hwnd,screens::PICK); return LRESULT(0) }
                 if pressed==DIFF { changes::toggle(hwnd); return LRESULT(0) }
                 if pressed==SETTINGS { center::toggle(); return LRESULT(0) }
+                if pressed==FIND { let _=sidebar::finder::open(bar); return LRESULT(0) }
                 if pressed==6 { sidebar::fold(); let _=InvalidateRect(Some(bar),None,false); return LRESULT(0) }
                 let cmd=match pressed {
                     1=>SC_CLOSE,2 if IsZoomed(hwnd).as_bool()=>SC_RESTORE,2=>SC_MAXIMIZE,3=>SC_MINIMIZE,

@@ -33,7 +33,7 @@ real=case in ('skills','teamcli') and os.environ.get('LAB_REAL')=='1'
 home,paths=os.environ['USERPROFILE'],os.environ['PATH']
 if case in ('terminal','editor'):agents=False
 # 多方协作的场景从团队会话出发，其余保持默认的单人。
-team=agents and case!='providers' and not case.startswith('terminal') or adjusting
+team=agents and case not in ('providers','finder') and not case.startswith('terminal') or adjusting
 if (agents or case in ('rapid','skills','welcome')) and not real:
     for n in ('claude','agy'):shutil.copy(lab/'shim.exe',root/(n+'.exe'))
 if adjusting:shutil.copy(lab/'shim.exe',root/'agy.exe')
@@ -42,7 +42,7 @@ os.environ.update(LAB_PY=sys.executable,LAB_AGENT=str(here/'mock.py'),LAB_CASE=c
 tool=shutil.which('git')
 for key in ['DECKLINE_REAL_GIT','DECKLINE_REAL_GLAB','DECKLINE_REAL_GH','CODEX_THREAD_ID','DECKLINE_GIT_AGENT']:os.environ.pop(key,None)
 if not real:(root/'codex.cmd').write_text('@echo off\n"'+sys.executable+'" -u "'+str(here/'mock.py')+'" codex'+' %*'+'\n')
-os.environ.update(DECKLINE_DATA_DIR=str(root),DECKLINE_HOST_PIPE=root.name,DECKLINE_HOST_IDLE_MS='3500',LOCALAPPDATA=str(root),APPDATA=str(root),USERPROFILE=str(root),HOME=str(root),CODEX_HOME=str(root/'codex'),PATH=str(root)+r';C:\Windows\System32;C:\Windows'+(';'+str(pathlib.Path(tool).parent) if case.startswith(('tour','split','skills')) else ''))
+os.environ.update(DECKLINE_DATA_DIR=str(root),DECKLINE_HOST_PIPE=root.name,DECKLINE_HOST_IDLE_MS='3500',LOCALAPPDATA=str(root),APPDATA=str(root),USERPROFILE=str(root),HOME=str(root),CODEX_HOME=str(root/'codex'),PATH=str(root)+r';C:\Windows\System32;C:\Windows'+(';'+str(pathlib.Path(tool).parent) if case.startswith(('tour','split','skills','finder')) else ''))
 if real:os.environ.update(USERPROFILE=home,HOME=home,PATH=paths);os.environ.pop('CODEX_HOME')
 # 不读取真实账号、启动器或宿主进程所在工作区的配置。
 config=root/'.claude'
@@ -163,9 +163,9 @@ def prefs(more=''):
     """写好界面设置。tour 留着默认布局，其余场景明确选两栏和第二块屏幕。"""
     wb.mkdir(parents=True,exist_ok=True)
     # toursmall 模拟旧版留下的双屏设置：没选过布局，升级后应回到一个窗口。
-    chosen='' if case in ('tour','tourcli','split','skills','teamchain','teampair','teamtalk','teamcli','terminalclear') else 'dock|true|true|626|0|0\n'+('' if case=='toursmall' else 'columns|'+os.environ.get('LAB_COLUMNS','2')+'\nreview|0\n')
+    chosen='' if case in ('tour','tourcli','split','skills','finder','teamchain','teampair','teamtalk','teamcli','teammates','terminalclear') else 'dock|true|true|626|0|0\n'+('' if case=='toursmall' else 'columns|'+os.environ.get('LAB_COLUMNS','2')+'\nreview|0\n')
     (wb/'projects.txt').write_text('theme|'+theme+'\nlanguage|'+os.environ.get('LAB_LANGUAGE','zh')+'\n'+chosen+more,encoding='utf8')
-if case!='welcome':prefs('team_flow|auto\n' if team else '')
+if case!='welcome':prefs(('team_flow|auto\n' if team else '')+('mates_of_chat|cli\nmates_of_cli|cli\n' if case=='teammates' or os.environ.get('LAB_MATES')=='cli' else ''))
 def snapshot():
     b=desk.read_bytes()
     if not b.startswith(b'DLWB3\0'):return json.loads(decode(b))
@@ -396,7 +396,7 @@ def extras():
         submit(d,'/new')
         settext(d,'SECOND-TAB')
         width,height=client(a)
-        first,second=60,385 if agent=='claude' else 300
+        first,second=60,350 if agent=='claude' else 200
         click(a,first,16)
         assert not text(d)
         settext(d,'DRAFT-KEPT')
@@ -1121,10 +1121,10 @@ def field(p,parent):
         if n.lower()=='edit':found.append((client(hw)[1],hw))
     return max(found)[1] if found else None
 def titlebar(p,h,name):
-    """标题栏右侧的按钮：设置、布局、改动、侧边栏。点在按钮中间。"""
+    """标题栏右侧的按钮：设置、全部会话、布局、改动、侧边栏。点在按钮中间。"""
     bar=child(p,h,'DecklineTitle')
-    wide=88 if os.environ.get('LAB_LANGUAGE')=='en' else 70
-    x=client(bar)[0]-138-52-dict(settings=17,layout=51,changes=68+wide//2,sidebar=68+wide+17)[name]
+    wide=34 if client(bar)[0]<760 else 88 if os.environ.get('LAB_LANGUAGE')=='en' else 70
+    x=client(bar)[0]-138-52-dict(settings=17,chats=51,layout=85,changes=102+wide//2,sidebar=102+wide+17)[name]
     click(bar,x,17)
 TABS=('start','look','layout','general','roles','prompts','skills','hooks','context','about')
 def settings(p):
@@ -1306,6 +1306,63 @@ def skills():
     check('再点一次按钮也能关掉',not page())
     stop(p,h)
     assert not wrong,wrong
+def finder():
+    """全部会话：开着的、停在 CLI 里还没答完的、关掉的都在一张单子里，能搜能跳，宽窗窄窗各看一遍。"""
+    sample()
+    bg=livehost()
+    p,h,d=start()
+    check,wrong=checker(p,h)
+    a=u.GetParent(d)
+    wait(lambda:'CONTROL initialize' in calls());time.sleep(1)
+    pop=lambda:child(p,h,'DecklineFinder')
+    def shown():
+        if not pop():titlebar(p,h,'chats')
+        m=wait(pop);time.sleep(.5);return m
+    touch('claude')
+    for i,said in enumerate(('登录页偶尔闪退，查一下是不是会话过期以后又跳了一次，顺便看看日志里有没有别的线索','把设置窗口改成独立窗口，保留原来的快捷键','第三条：发版说明写短一点')):
+        if i:submit(edit(p,a),'/new');time.sleep(1.1)
+        submit(edit(p,a),said);wait(lambda:calls().count('claude DONE')==i+1);time.sleep(.5)
+    submit(edit(p,a),'再短一点，三句话以内');wait(lambda:calls().count('claude DONE')==4);time.sleep(.5)
+    grab(h,'01-tabs')
+    m=shown();grab(h,'02-open')
+    check('弹出来就能打字',field(p,m))
+    # 往下一条，回车就过去
+    u.PostMessageW(m,0x100,13,0);time.sleep(.6);check('回车过去，弹层收起',not pop());grab(h,'03-went')
+    m=shown();settext(field(p,m),'闪退');time.sleep(.6);grab(h,'04-search')
+    settext(field(p,m),'RESULT-claude');time.sleep(1);grab(h,'05-body')
+    settext(field(p,m),'没有这样的会话');time.sleep(1);grab(h,'06-none')
+    u.PostMessageW(m,0x100,27,0);time.sleep(.4);check('Esc 收起',not pop())
+    # 关掉一条，再从这里打开
+    width,_=client(a);n=len(rows()[0]) if desk.exists() else 0
+    for wide,high in ((1000,700),(640,560),(1860,1000)):
+        u.SetWindowPos(h,0,0,0,wide,high,0x16);time.sleep(.6);shown();grab(h,'07-%d'%wide)
+        # 真的点击要过消息循环，弹层在那里先收起自己。
+        bar=child(p,h,'DecklineTitle');at=(17<<16)+client(bar)[0]-138-52-51
+        for m,b in ((513,1),(514,0)):u.PostMessageW(bar,m,b,at)
+        time.sleep(.5);check('再点一次按钮收起 %d'%wide,not pop())
+    stop(p,h)
+    assert not wrong,wrong
+def mates():
+    """主对话在聊天里派活，两位队友在各自的 CLI 里做：任务书放进输入框、答完自动交回、主对话汇总。"""
+    bg=livehost()
+    p,h,d=start()
+    check,wrong=checker(p,h)
+    wait(lambda:'agy catalog-ready' in calls());time.sleep(.6)
+    main,mate=columns(p,h);grab(h,'01-board')
+    submit(edit(p,main),'请让另外两位协作处理 LAB-ORDER')
+    wait(lambda:'agy CLI-TASK' in calls(),15);time.sleep(.8);grab(h,'02-working')
+    check('没有另外走聊天','agy WORK' not in calls())
+    touch('mate-agy');wait(lambda:'agy CLI-DONE' in calls())
+    wait(lambda:'codex CLI-TASK' in calls(),15);time.sleep(.8);grab(h,'03-second')
+    touch('mate-codex');report();grab(h,'04-done')
+    told=calls().split('REPORT ')[1]
+    check('两份答复都交给主对话','RESULT-gemini' in told and 'RESULT-codex' in told)
+    # 做完以后 CLI 还开着，能回到聊天看同一条
+    click(mate,*narrow(mate)['chat']);time.sleep(.8);grab(h,'05-chat')
+    u.SetWindowPos(h,0,0,0,1000,790,0x16);time.sleep(.6);grab(h,'06-1000')
+    stop(p,h)
+    r=next(c['relay'] for pane in rows() for c in pane if c and (c.get('relay') or {}).get('history'))['history'][-1];check('重开前已经交接',r['delivered'])
+    assert not wrong,wrong
 def welcome():
     """第一次用：自动打开「开始使用」，入门技能已经放好。什么都没点就关掉，再开也不再弹。"""
     sample()
@@ -1405,13 +1462,15 @@ def leadcli():
     stop(p,h)
     assert not wrong,wrong
 def reallead():
-    """真的三家：LAB_LEAD 指定谁当队长，在 CLI 里叫另外的人看一个有错的小文件，LAB_ASK=debate 时改成让两位争一个方案。每 15 秒留一张画面。"""
+    """真的三家：LAB_LEAD 指定谁当队长，在 CLI 里叫另外的人看一个有错的小文件，LAB_ASK=debate 时改成让两位争一个方案。每 15 秒留一张画面。
+    LAB_FACE=chat 时队长留在聊天里，LAB_MATES=cli 时队友在 CLI 里做。后一种要用 LAB_DIR 指一个三家都信任过的仓库目录，新目录会停在信任提示上。"""
     lead=os.environ.get('LAB_LEAD','claude')
     shop=root/'shop';shop.mkdir()
     (shop/'price.py').write_text('def total(items, vip):\n    """items 是 (单价, 数量)，会员打九折。"""\n    s = 0\n    for price, n in items:\n        s += price * n\n    return s * 1.1 if vip else s\n',encoding='utf8')
     (shop/'notes.md').write_text('订单列表一页 400 行，每行单独查一次客户名，一次 3 毫秒，打开一页要 1.3 秒。\n甲：客户名在内存里存 10 分钟，半天做完。乙：一次把这一页的客户名都查出来，一天做完。\n客户改名以后，客服要求马上看到新名字。\n',encoding='utf8')
     # agy 进没去过的目录要先点信任，会记进它的设置，所以它在仓库目录里测。
-    os.chdir(here.parents[1] if lead=='gemini' else shop)
+    os.chdir(os.environ.get('LAB_DIR') or (here.parents[1] if lead=='gemini' else shop))
+    chatting=os.environ.get('LAB_FACE')=='chat'
     name=os.path.relpath(shop/'price.py').replace('\\','/')
     if lead=='gemini':(wb/'projects.txt').write_text('theme|warm\nlanguage|zh\ndock|true|true|626|0|0\ncolumns|2\nreview|0\nteam_last|auto\n',encoding='utf8')
     p,h,d=start();time.sleep(12)
@@ -1420,12 +1479,14 @@ def reallead():
     at=lambda name:(header if client(main)[0]>=600 else narrow)(main)[name]
     if lead=='gemini':click(main,*at('team'));time.sleep(2)
     grab(h,'00-start')
-    click(main,*at('cli'));time.sleep(14);grab(h,'01-cli')
-    others={'claude':'Codex 和 Gemini 分头','codex':'Claude ','gemini':'Codex '}[lead]
+    if not chatting:click(main,*at('cli'));time.sleep(14);grab(h,'01-cli')
+    others=os.environ.get('LAB_WHO') or {'claude':'Codex 和 Gemini 分头','codex':'Claude ','gemini':'Codex '}[lead]
     ask='让'+others+'看 '+name+' 有没有错，只读，每人三句话以内回答，然后你用一句话总结。'
     if os.environ.get('LAB_ASK')=='debate':ask='让另外两位当面争一争 '+name.replace('price.py','notes.md')+' 里的甲和乙选哪个，每人每轮不超过 150 字，只读，最后你来裁决。'
-    for ch in ask:u.PostMessageW(main,258,ord(ch),1)
-    time.sleep(1);u.PostMessageW(main,258,13,1)
+    if chatting:submit(edit(p,main),ask)
+    else:
+        for ch in ask:u.PostMessageW(main,258,ord(ch),1)
+        time.sleep(1);u.PostMessageW(main,258,13,1)
     done=lambda:any((c.get('relay') or {}).get('history') and c['relay']['history'][-1].get('delivered') for pane in rows() for c in pane if c)
     for i in range(int(os.environ.get('LAB_TURNS','14'))):
         time.sleep(15);grab(h,'%02d-wait'%(i+2))
@@ -1747,6 +1808,8 @@ try:
     elif case in ('teamchain','teampair'):teamwork()
     elif case=='teamtalk':talk()
     elif case=='teamcli':reallead() if real else leadcli()
+    elif case=='teammates':mates()
+    elif case=='finder':finder()
     elif case.startswith('tour'):tour()
     elif agents:relay()
     else:other()

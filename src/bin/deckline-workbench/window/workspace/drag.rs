@@ -68,7 +68,7 @@ pub(in crate::window) fn event(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->bool {
         WM_LBUTTONDOWN=>{
             let (x,y)=point(hwnd,lp);
             let tab=with_app(hwnd,|a|match a.header_hit(a.size.0 as f32/a.scale,x,y) {
-                Some(tabs::Hit::Tab(i)) if a.chat.active && !a.slot(i).relay.background()=>Some((a.slot(i).key,a.tab_text(a.slot(i),180.))),
+                Some(tabs::Hit::Tab(i)) if a.chat.active && !a.slot(i).relay.background()=>Some((a.slot(i).key,a.tab_text(a.slot(i),true))),
                 _=>None,
             }).flatten();
             DRAG.set(tab.map(|(key,label)|Drag { from:hwnd,key,label,at:(x,y),live:false,over:None,cursor:None }));

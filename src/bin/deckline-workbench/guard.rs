@@ -43,7 +43,7 @@ fn wrapper(dir:&Path,base:&Path)->bool {
 // 完整权限的 Codex 进程不装守卫入口。去掉外层工作台留下的入口和转发变量，命令直接找到真实工具。
 // 新客户端只接收本次会话的工作台标识，保留客户端自己的全局策略及 Orca 身份核查。
 pub fn clear_session(cmd:&mut Command) {
-    for name in ["DECKLINE_GIT_SESSION","DECKLINE_GIT_AGENT","DECKLINE_GEMINI_DIR","DECKLINE_PIPE","DECKLINE_TOKEN","DECKLINE_EXE"] {
+    for name in ["DECKLINE_GIT_SESSION","DECKLINE_GIT_AGENT","DECKLINE_GEMINI_DIR","DECKLINE_GEMINI_FILES","DECKLINE_PIPE","DECKLINE_TOKEN","DECKLINE_EXE"] {
         cmd.env_remove(name);
     }
 }
@@ -90,7 +90,7 @@ pub fn codex(cmd:&mut Command)->Result<Commands,String> {
 fn clients_do_not_reuse_parent_dispatch_or_approval_identity() {
     let mut cmd=Command::new("git");
     cmd.env("ORCA_PANE_KEY","preserve");
-    for k in ["DECKLINE_TOKEN","DECKLINE_GIT_AGENT","DECKLINE_GEMINI_DIR"] {
+    for k in ["DECKLINE_TOKEN","DECKLINE_GIT_AGENT","DECKLINE_GEMINI_DIR","DECKLINE_GEMINI_FILES"] {
         cmd.env(k,"stale");
     }
     plain(&mut cmd).unwrap();

@@ -30,12 +30,15 @@ On the first launch on a machine, Deckline opens the **Get started** page in the
 
 - **Three-pane window**: Projects, worktrees, and chats on the left; sessions in the center; changes on the right. A title bar button hides or shows the sidebar.
 - **Switch between Chat and CLI**: Click **Chat | CLI** in the tab row or press ``Ctrl+` `` to switch views on the same session without duplicating it. Unsent drafts are preserved, and the CLI stays alive in the background for instant return.
+- **All chats**: Click the magnifier in the title bar or press `Ctrl+P` (`Ctrl+Shift+P` in the CLI) for one list of every open, closed, and archived chat across all projects. Search by title, message, project, branch, or full text, then press `Enter` to go there.
+- **Default view**: Under **General** settings, open new chats in the chat view, in the CLI, or in whichever you used last.
 - **Three access levels**: Switch **Read only**, **Ask first**, or **Full access** per session in the bottom bar.
 
 ### Team collaboration
 
 - **Solo and six team flows**: Toggle **Solo | Team** in the tab row. In Team mode, the current chat acts as lead and splits into main and teammate columns, with six built-in flows: **Auto**, **Build**, **Research**, **Review**, **Compare**, and **Debate**.
 - **Delegate from Chat or CLI**: Opening a team CLI attaches Deckline's built-in `deckline` dispatch tool for all three clients, letting the lead delegate and receive results directly without copy-pasting.
+- **Teammates in Chat or CLI**: Under **General** settings, choose where teammates work when the lead is in the chat, and when it is in the CLI. In CLI mode the next column shows the teammate's own CLI, and its answer goes back to the lead automatically.
 - **Availability and fallback**: When a client is missing, signed out, out of quota, or paused, the lead is told who is out, and work sent to someone unavailable is turned down right away instead of waiting. When two teammates are needed and only one other client is available, the lead's own client opens a second chat to cover the second role. Clients recover automatically once quota returns or a turn succeeds.
 - **Dispatch read/write checks**: The lead states whether teammates should edit files or only look. When it does not, Deckline reads the brief; naming an access mode or limiting the scope does not lock teammates to read-only. Teammates never exceed the access level of the chat that sent them.
 

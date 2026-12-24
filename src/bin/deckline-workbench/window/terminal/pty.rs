@@ -1,12 +1,14 @@
 //! Windows 伪终端。进程放进作业对象，关掉时连同它开出的子进程一起结束，不留后台残留。
-use std::{collections::BTreeMap,ffi::{OsStr,OsString},fs::File,io::{self,Write},os::windows::{ffi::OsStrExt,io::{AsRawHandle,FromRawHandle,OwnedHandle}},path::Path,process::Command};
-use windows::{core::{PCWSTR,PWSTR},Win32::{Foundation::*,System::{Console::*,JobObjects::*,Pipes::CreatePipe,Threading::*}}};
+use std::{collections::{BTreeMap,HashMap},ffi::{OsStr,OsString},fs::File,io::{self,Write},os::windows::{ffi::OsStrExt,io::{AsRawHandle,FromRawHandle,OwnedHandle}},path::Path,process::Command};
+use windows::{core::{PCWSTR,PWSTR},Win32::{Foundation::*,System::{Console::*,Diagnostics::ToolHelp::*,JobObjects::*,Pipes::CreatePipe,Threading::*}}};
 
 pub(super) struct Pty {
     console:HPCON,
     write:File,
     process:OwnedHandle,
     job:OwnedHandle,
+    /// 见过的进程，是不是一直陪着 CLI 的助手。
+    known:HashMap<u32,bool>,
 }
 unsafe impl Send for Pty {}
 
@@ -25,7 +27,7 @@ impl Pty {
             let (read,output)=pipe()?;
             let console=CreatePseudoConsole(COORD { X:cols as i16,Y:rows as i16 },HANDLE(input.as_raw_handle()),HANDLE(output.as_raw_handle()),0)?;
             match start(cmd,dir,console) {
-                Ok((process,job))=>Ok((Self { console,write:write.into(),process,job },read.into())),
+                Ok((process,job))=>Ok((Self { console,write:write.into(),process,job,known:Default::default() },read.into())),
                 Err(e)=>{ ClosePseudoConsole(console); Err(e) }
             }
         }
@@ -50,8 +52,17 @@ impl Pty {
         }
     }
 
-    /// 除去一直陪着 CLI 的助手进程，还剩几个。`own` 是工作台自己接上去的小工具。
-    pub(super) fn working(&self,own:&[u32])->usize { self.processes().into_iter().filter(|p|!own.contains(p) && !helper(*p)).count() }
+    /// 除去一直陪着 CLI 的助手进程，还剩几个。
+    pub(super) fn working(&mut self)->usize {
+        let alive=self.processes();
+        self.known.retain(|p,_|alive.contains(p));
+        // 有新进程时才查一遍谁开的它。
+        if alive.iter().any(|p|!self.known.contains_key(p)) {
+            let parents=parents(&alive);
+            for &p in &alive { self.known.entry(p).or_insert_with(||helper(p,&parents)); }
+        }
+        self.known.values().filter(|h|!**h).count()
+    }
 
     /// 程序已经退出时返回退出码。
     pub(super) fn exited(&self)->Option<u32> {
@@ -63,17 +74,30 @@ impl Pty {
 
 impl Drop for Pty { fn drop(&mut self) { unsafe { ClosePseudoConsole(self.console); } } }
 
-/// Codex 第一次用工具时开的助手会一直留到退出，控制台自带的窗口进程也是，都不是它在后台跑的任务。
-fn helper(pid:u32)->bool {
-    let mut path=[0u16;1024];
-    let mut n=path.len() as u32;
-    let ok=unsafe {
-        let Ok(p)=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,false,pid) else { return false };
-        let _close=owned(p);
-        QueryFullProcessImageNameW(p,PROCESS_NAME_WIN32,PWSTR(path.as_mut_ptr()),&mut n).is_ok()
-    };
-    let path=String::from_utf16_lossy(&path[..if ok { n as usize } else { 0 }]).to_lowercase();
-    path.ends_with(r"\codex-code-mode-host.exe") || path.ends_with(r"\conhost.exe")
+/// 终端里每个进程的名字，和是哪个进程开的它。
+fn parents(alive:&[u32])->HashMap<u32,(String,u32)> {
+    let mut found=HashMap::new();
+    unsafe {
+        let Ok(list)=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0) else { return found };
+        let _close=owned(list);
+        let mut e=PROCESSENTRY32W { dwSize:size_of::<PROCESSENTRY32W>() as u32,..Default::default() };
+        let mut more=Process32FirstW(list,&mut e).is_ok();
+        while more {
+            if alive.contains(&e.th32ProcessID) {
+                let len=e.szExeFile.iter().position(|&c|c==0).unwrap_or(0);
+                found.insert(e.th32ProcessID,(String::from_utf16_lossy(&e.szExeFile[..len]).to_lowercase(),e.th32ParentProcessID));
+            }
+            more=Process32NextW(list,&mut e).is_ok();
+        }
+    }
+    found
+}
+
+/// 会一直留到退出的助手，和它们自己开的进程，不是 CLI 在后台跑的任务：Codex 的工具助手和它的 JS 环境、控制台自带的窗口进程、
+/// 工作台接上去的派单和读文件小工具。有的要等开始答题才启动，机器忙时来得很晚，不能靠启动早晚来认。
+fn helper(pid:u32,parents:&HashMap<u32,(String,u32)>)->bool {
+    let up=|p:&u32|parents.get(p).map(|v|v.1);
+    std::iter::successors(Some(pid),up).take(16).any(|p|parents.get(&p).is_some_and(|v|["codex-code-mode-host.exe","node_repl.exe","conhost.exe","deckline-host.exe"].contains(&v.0.as_str())))
 }
 
 unsafe fn start(cmd:&Command,dir:&Path,console:HPCON)->io::Result<(OwnedHandle,OwnedHandle)> {
@@ -184,16 +208,20 @@ fn helpers_that_stay_with_the_client_are_not_background_tasks() {
     std::fs::create_dir_all(&dir).unwrap();
     let system=std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/PING.EXE");
     let mut left=Vec::new();
-    for name in ["codex-code-mode-host.exe","build.exe"] {
+    let shell=std::env::var_os("ComSpec").unwrap();
+    std::fs::copy(&shell,dir.join("node_repl.exe")).unwrap();
+    for name in ["codex-code-mode-host.exe","deckline-host.exe","build.exe","node_repl.exe"] {
         let exe=dir.join(name);
-        std::fs::copy(&system,&exe).unwrap();
-        let mut cmd=Command::new(std::env::var_os("ComSpec").unwrap());
-        cmd.arg("/d").arg("/c").arg(&exe).args(["-n","3","127.0.0.1"]);
-        let (pty,_read)=Pty::open(&cmd,&dir,(80,24)).unwrap();
+        let mut cmd=Command::new(&shell);
+        cmd.arg("/d").arg("/c");
+        // 最后一次由助手自己再开一个。
+        if name=="node_repl.exe" { cmd.arg(&exe).arg("/d").arg("/c").arg(dir.join("build.exe")); } else { std::fs::copy(&system,&exe).unwrap(); cmd.arg(&exe); }
+        cmd.args(["-n","3","127.0.0.1"]);
+        let (mut pty,_read)=Pty::open(&cmd,&dir,(80,24)).unwrap();
         let end=std::time::Instant::now()+std::time::Duration::from_secs(5);
-        while pty.processes().len()<2 { assert!(std::time::Instant::now()<end); std::thread::sleep(std::time::Duration::from_millis(20)); }
-        left.push((pty.working(&[]),pty.working(&pty.processes())));
+        while pty.processes().len()<if name=="node_repl.exe" { 3 } else { 2 } { assert!(std::time::Instant::now()<end); std::thread::sleep(std::time::Duration::from_millis(20)); }
+        left.push(pty.working());
     }
-    assert_eq!(left,[(1,0),(2,0)],"助手不算，真在跑的算，工作台自己的小工具不算");
+    assert_eq!(left,[1,1,2,1],"助手、工作台自己的小工具，和它们开的都不算，真在跑的算");
     let _=std::fs::remove_dir_all(dir);
 }

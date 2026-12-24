@@ -137,6 +137,8 @@ pub(super) struct Sessions {
     pub unsaved:Option<String>,
     pub slide:Option<(f32,Instant)>,
     pub pulses:std::collections::HashMap<u64,(Instant,bool)>,
+    /// 标签图标画到了动效时钟的哪一格，没有图标在动时为空。
+    pub beat:std::cell::Cell<Option<u64>>,
     saved:Option<Vec<Project>>,
     loading:Option<Receiver<Saved>>,
 }
@@ -193,7 +195,7 @@ impl App {
 
     /// 关闭页签、归档和恢复时统一判断未发内容，包括收起的顺便问草稿。
     pub(super) fn has_unsent(&self,c:&chat::Chat)->bool {
-        self.slot_draft(c) || c.backup_drafts().next().is_some() || c.has_saved_drafts() || !c.btw_pending().trim().is_empty()
+        self.slot_draft(c) || !c.cli_unsent().trim().is_empty() || c.backup_drafts().next().is_some() || c.has_saved_drafts() || !c.btw_pending().trim().is_empty()
             || if self.btw_bound==c.key { unsafe { GetWindowTextLengthW(self.btw_edit.hwnd)>0 } }
                 else { self.btw.get(&c.key).is_some_and(|l|!l.draft.is_empty()) }
     }
@@ -222,6 +224,13 @@ impl App {
         if c.has_spare() { crate::language::tr("待取回的草稿","Draft saved") } else { crate::language::tr("新对话","New chat") }
     }
 
+    /// 用户在这条会话里最近说的一句话。旧存档没有记下时，从已读出的记录里取。
+    pub(super) fn last_words<'a>(&'a self,c:&'a chat::Chat)->&'a str {
+        if !c.last.is_empty() || c.temporary { return &c.last }
+        let reader=if c.active { &self.reader } else { &c.parked };
+        reader.history.questions.last().and_then(|(_,s)|s.lines().find(|s|!s.trim().is_empty())).map_or("",|s|&s[..s.floor_char_boundary(240)])
+    }
+
     pub(super) fn listed(&self,c:&chat::Chat)->bool {
         if c.explicit || c.relay.present() || c.reviews.pending() { return true }
         if c.marks.pinned || c.marks.archived || !c.marks.name.is_empty() { return true }
@@ -235,7 +244,7 @@ impl App {
     }
 
     /// 聊过、写了草稿或正替别的会话干活，不是空白页签。
-    pub(super) fn filled(&self,c:&chat::Chat)->bool { c.relay.background() || self.conversed(c) || self.slot_draft(c) }
+    pub(super) fn filled(&self,c:&chat::Chat)->bool { c.relay.background() || self.conversed(c) || self.slot_draft(c) || !c.cli_unsent().trim().is_empty() }
 
     /// 已发生实际对话的主会话。空白页签、只有草稿的页签和协作专用会话不算。
     /// 只决定侧栏会话列表与会话目录，不影响页签本身和工作现场里草稿的保存。
@@ -243,7 +252,7 @@ impl App {
         if c.relay.background() { return false }
         let reader=if c.active { &self.reader } else { &c.parked };
         // 只看内存里的状态，不读文件：侧栏每次重画都会调用。已保存过的 Claude 项目会话一定有提问或处于待恢复。
-        c.turn!=0 || c.busy || c.unread || c.cold || !c.id.is_empty() || !reader.history.questions.is_empty() || c.last_reply.is_some()
+        c.turn!=0 || c.busy || c.unread || c.cold || c.cli_engaged() || !c.id.is_empty() || !reader.history.questions.is_empty() || c.last_reply.is_some()
             || c.tasks.pending().is_some() || c.relay.present()
             || c.project().is_some_and(|p|p.resume)
             || c.gemini.as_ref().is_some_and(|g|!g.id().is_empty() || g.usage().0>0)
@@ -292,9 +301,23 @@ impl App {
         c
     }
 
-    pub(super) fn create_slot(&mut self) -> bool {
+    /// 放下没读完的记录、详情和本地回放，随时都能换到别的会话。没读完的，回来时重新读。
+    pub(super) fn step_away(&mut self) {
         self.stop_reopening();
-        if !self.chat.active || self.chat.loading || self.details.is_some() { return false }
+        self.loading=None;
+        if self.details.take().is_some() { self.info.clear(); }
+        if self.replay.take().is_some() { unsafe { let _=KillTimer(Some(self.hwnd),super::REPLAY); } }
+        let c=&mut self.chat;
+        if !std::mem::take(&mut c.loading) { return }
+        // 从历史打开时服务一直没回应：放掉这次连接，晚到的结果不会落到别的会话上。
+        (c.rollout,c.listing,c.meter.loading)=(None,false,false);
+        if !c.busy { c.client=None; }
+        c.status=crate::language::tr("没读完，可以从历史重新打开","Not loaded. Open it again from history").into();
+    }
+
+    pub(super) fn create_slot(&mut self) -> bool {
+        if !self.chat.active { return false }
+        self.step_away();
         let c=self.new_slot();
         self.sessions.others.push(c);
         self.select_slot(self.sessions.others.len());
@@ -619,8 +642,9 @@ impl App {
     pub(super) fn select_slot_quietly(&mut self,n:usize) { self.select_tab(n,false); }
 
     fn select_tab(&mut self,n:usize,focus:bool) {
-        self.stop_reopening();
-        if !self.chat.active || self.chat.loading || self.details.is_some() { return }
+        if !self.chat.active { return }
+        // 点的就是正看着的这条时，让它接着读。
+        if n!=self.sessions.active { self.step_away(); }
         self.reset_saved();
         let active=self.sessions.active;
         self.chat.menu=false;
@@ -683,6 +707,7 @@ impl App {
         self.sync_draft_badge();
         self.info.clear();
         self.poll_files();
+        self.show_waiting_cli();
         self.cli_pending();
         workspace::settle_soon();
         if focus { self.focus_input(); }
@@ -766,7 +791,7 @@ impl App {
     pub(super) fn folded_previews(&self)->Vec<(u64,String)> {
         (0..=self.sessions.others.len()).map(|i|self.slot(i))
             .filter(|c|c.relay.background() && !c.active && !self.sessions.previews.contains(&c.key))
-            .map(|c|(c.key,self.tab_text(c,200.))).collect()
+            .map(|c|(c.key,self.tab_text(c,true))).collect()
     }
 
     pub(super) fn close_group(&mut self,key:u64,which:Close) {
@@ -936,7 +961,8 @@ impl App {
     /// 关闭后在列表里改过的名称、置顶、归档照旧。
     /// 留在列表里的一律从列表的最新记录重开，绝不拿本栏的旧副本顶替。
     pub(super) fn reopen_tab(&mut self) {
-        if !self.chat.active || self.chat.loading || self.details.is_some() { return }
+        if !self.chat.active { return }
+        self.step_away();
         while let Some(r)=self.sessions.recent.pop() {
             let copy=self.sessions.closed.iter().position(|c|c.key==r.key).map(|i|self.sessions.closed.remove(i));
             let Some((space,agent,id))=r.listed else {
@@ -977,7 +1003,8 @@ impl App {
             Ok(row)=>row,
             Err(_)=>{ catalog::put_back(entry); return Err(tr("本地记录暂时无法读取，会话仍留在列表里","Cannot read the saved record. The chat stays in the list.")) }
         };
-        if self.chat.loading || self.details.is_some() || self.loading.is_some() || self.replay.is_some() || workspace::restore::reopen_row(self,&row,history).is_err() {
+        self.step_away();
+        if workspace::restore::reopen_row(self,&row,history).is_err() {
             catalog::put_back(entry);
             return Err(tr("会话正忙或记录无法读取，请稍后重试","Chat busy or record unreadable. Try again."))
         }
@@ -1007,6 +1034,7 @@ impl App {
 
     pub(super) fn close_slot(&mut self,n:usize) {
         if n>self.sessions.others.len() { return }
+        if n==self.sessions.active { self.step_away(); }
         if !self.chat.active { self.switch(true); }
         let key=self.slot(n).key;
         let decision=self.decision(self.slot(n));
@@ -1179,7 +1207,7 @@ impl App {
                 else if c.busy { (crate::language::tr("生成中","Working"),PAL.pos) } else if c.disconnected { (crate::language::tr("已断开","Offline"),PAL.neg) }
                 else if c.unread { (crate::language::tr("新回复","Unread"),PAL.pos) }
                 else if self.slot_draft(c) || c.has_spare() { (crate::language::tr("有草稿","Draft"),PAL.link) }
-                else if c.asleep() { (crate::language::tr("已休眠","Idle"),PAL.muted) } else if c.active { (crate::language::tr("当前","Active"),PAL.text) } else { (crate::language::tr("已打开","Open"),PAL.muted) };
+                else if c.terminal.is_none() && c.asleep() { (crate::language::tr("已休眠","Idle"),PAL.muted) } else if c.active { (crate::language::tr("当前","Active"),PAL.text) } else { (crate::language::tr("已打开","Open"),PAL.muted) };
             p.line(16.,y+10.,101.,&format!("#{} {}",c.number,c.agent()),&f.single,if c.active { PAL.text } else { PAL.muted });
             let prefix=if c.marks.archived { crate::language::tr("已归档 · ","Archived · ") } else if c.marks.pinned { "★ " } else { "" };
             p.label(120.,y+10.,w-342.,&format!("{prefix}{title}"),&f.project,PAL.text);
@@ -1357,12 +1385,10 @@ mod tests {
         app.close_slot(1);
         assert!(app.confirming(app.chat.key));
         let (_tx,rx)=mpsc::channel();
+        // 原文还没展开完也不挡着关。
         app.details=Some(rx);
         app.close_slot(1);
-        assert_eq!(app.sessions.others.len(),2);
-        assert!(!app.create_slot());
-        app.details=None;
-        app.close_slot(1);
+        assert!(app.details.is_none());
         assert_eq!(app.chat.id,"one");
         assert_eq!(app.slot(1).id,"three");
         app.switch(false);

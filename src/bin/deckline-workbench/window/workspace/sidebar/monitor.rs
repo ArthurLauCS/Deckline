@@ -156,10 +156,10 @@ fn panel<T>(f:impl FnOnce(&mut Panel)->T) -> Option<T> {
     FLOATING.with(|cell|cell.try_borrow_mut().ok()?.as_mut().map(f))
 }
 
-fn tasks(selected:&Path,all:bool)->Vec<Task> {
+fn tasks(near:impl Fn(&Path)->bool)->Vec<Task> {
     let mut rows=Vec::new();
     DESKS.with_borrow(|ds|for (desk,d) in ds.iter().enumerate() {
-        if !all && d.dir!=selected { continue }
+        if !near(&d.dir) { continue }
         for cell in &d.apps {
             let Ok(a)=cell.try_borrow() else { continue };
             for slot in 0..=a.sessions.others.len() {
@@ -349,7 +349,7 @@ impl List {
 
         if self.head.key!=(f.metrics.body.to_bits(),crate::language::is_en()) { self.head=Head::measure(f); }
         if self.selected!=b.selected { self.selected=b.selected.clone(); self.top=0; }
-        let tasks=tasks(&b.selected,self.all);
+        let tasks=tasks(|d|self.all || b.same_project(d));
         frame(p,x,w,h,docked);
         let segs=self.segments();
         p.label(x+16.,9.,(segs[0][0]-24.).max(0.),crate::language::tr("任务进度","Tasks"),&f.project,PAL.text);
@@ -689,16 +689,16 @@ fn main_tasks_skip_dispatch_history_and_background_workers() {
     let root=current().unwrap().dir.clone();
     sample_workflow(left,right);
     left.inspect(|a|{ a.slot_mut(0).busy=true; a.slot_mut(1).unread=true; });
-    assert!(tasks(&root,true).is_empty());
+    assert!(tasks(|_|true).is_empty());
     relay::sample_progress(left,right);
-    assert!(tasks(&root,true).is_empty());
+    assert!(tasks(|_|true).is_empty());
     right.inspect(|a|a.chat.busy=true);
-    let rows=tasks(&root,false);
+    let rows=tasks(|d|d==root);
     assert_eq!(rows.len(),1);
     assert_eq!(rows[0].state,Change::Running);
-    assert!(tasks(&root.join("src"),false).is_empty());
+    assert!(tasks(|d|d==root.join("src")).is_empty());
     right.inspect(|a|{ a.chat.busy=false; a.chat.outcome=Some(Change::Failed); });
-    assert_eq!(tasks(&root,true)[0].state,Change::Failed);
+    assert_eq!(tasks(|_|true)[0].state,Change::Failed);
 }
 
 #[test]
@@ -771,14 +771,14 @@ fn current_filter_and_all_keep_unread_until_opened() {
     let mut list=List::default();
     let [current,all]=list.segments();
     assert!(list.toggle_at(all[0]+4.,20.) && list.all);
-    assert_eq!(tasks(&root.join("src"),list.all).len(),1);
+    assert_eq!(tasks(|d|list.all || d==root.join("src")).len(),1);
     assert!(list.toggle_at(current[0]+4.,20.) && !list.all);
     assert!(!list.toggle_at(20.,20.));
-    assert!(tasks(&root.join("src"),list.all).is_empty());
-    let rows=tasks(&root,false);
+    assert!(tasks(|d|list.all || d==root.join("src")).is_empty());
+    let rows=tasks(|d|d==root);
     assert_eq!(rows[0].state,Change::Unread);
     run_action(Action::Visit(rows[0].target));
-    assert!(tasks(&root,false).is_empty());
+    assert!(tasks(|d|d==root).is_empty());
 }
 
 #[test]

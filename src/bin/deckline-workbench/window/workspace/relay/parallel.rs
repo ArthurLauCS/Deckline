@@ -209,6 +209,7 @@ pub(super) fn replace(job:&Shared,source:Address,old:Address,agent:&str,epoch:u6
     if !bound(prior) || prior.busy || prior.awaiting() || prior.temporary || prior.stopping { return Err(changed) }
     if let Some(t)=crate::roles::AGENTS.iter().position(|a|*a==agent).and_then(crate::members::trouble) { return Err(if t==crate::members::Trouble::Paused { tr("这一家已暂停，先在设置的「团队」里恢复","That agent is paused. Resume it under Team in Settings") } else { tr("这一家现在用不了，换一家","That agent is unavailable. Pick another") }) }
     let access=job.borrow().stand_in(source,old,agent);
+    if agent=="Claude" && access==Permission::Read && !job.borrow().files.is_empty() { return Err(BLIND) }
     let mut fresh=menu::prepare(dst,agent,access)?;
     let addr=Address::at(dst,&fresh);
     if addr.access()!=access { return Err(changed) }
@@ -220,6 +221,8 @@ pub(super) fn replace(job:&Shared,source:Address,old:Address,agent:&str,epoch:u6
     prior.relay.past=job.borrow().lines();
     prior.relay.job=None;
     prior.relay.ended=now_ms();
+    // 原来那位排在队友栏里的，替补也排进去。
+    if dst.sessions.previews.contains(&old.key) { dst.sessions.previews.insert(fresh.key); }
     dst.sessions.others.push(fresh);
 
     let mut j=job.borrow_mut();
@@ -288,7 +291,7 @@ fn delayed(job:&Shared,addr:Address,accepted:bool) {
     with_app(addr.pane,|a|{
         let Some(n)=addr.locate(a) else { return };
         let c=a.slot(n);
-        if c.git_request().is_some() || c.tasks.pending().is_some() { return }
+        if c.git_request().is_some() || c.tasks.pending().is_some() || c.terminal.as_ref().is_some_and(|t|t.waiting()) { return }
         if let Some(Branch::Pending { warned,.. })=job.borrow_mut().branch_mut(addr.key,addr.turn) { *warned=true; }
         record(addr.pane,c,Change::Delayed,if accepted { "已接收，仍在等回复" } else { "还未确认接收，未重复发送" });
         repaint(job);

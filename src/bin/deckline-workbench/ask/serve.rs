@@ -20,7 +20,6 @@ pub fn serve() {
     let args=std::env::args().skip(2).collect::<Vec<_>>();
     let [pipe,pass,how]=&args[..] else { std::process::exit(2) };
     let link=Link { pipe:pipe.clone(),pass:pass.clone(),told:how=="told",hold:if how=="short" { SHORT } else { LONG } };
-    link.say(&format!("hello {}",std::process::id()));
     let (tx,rx)=mpsc::channel();
     std::thread::spawn(move ||for line in std::io::stdin().lock().lines() { let Ok(line)=line else { break }; if tx.send(line).is_err() { break } });
     let mut waits:Vec<Wait>=Vec::new();

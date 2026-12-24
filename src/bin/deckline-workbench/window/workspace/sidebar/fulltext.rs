@@ -34,9 +34,78 @@ pub(super) struct Search {
 }
 
 impl Search {
-    fn reset(&mut self) {
-        // 旧接收端立即丢弃。正在读取的会话允许读完，不再为每次按键多开一条读盘线程。
-        *self=Self { worker:self.worker.take(),..Self::default() };
+    /// 换了关键词，从头再搜。旧接收端立即丢弃；正在读取的会话允许读完，不再为每次按键多开一条读盘线程。
+    pub(super) fn reset(&mut self,pending:bool) {
+        *self=Self { worker:self.worker.take(),pending,..Self::default() };
+    }
+
+    /// 记下要搜哪些会话：`open` 挑开着的，`listed` 挑已关闭的。
+    fn begin(&mut self,q:&str,open:impl Fn(&App,&chat::Chat)->bool,listed:impl Fn(&restore::catalog::Entry)->bool) {
+        DESKS.with_borrow(|ds|for d in ds {
+            for cell in &d.apps {
+                let Ok(a)=cell.try_borrow() else { continue };
+                for c in std::iter::once(&a.chat).chain(&a.sessions.others) {
+                    if !open(&a,c) { continue }
+                    if c.cold {
+                        let (dir,id,path,p)=(a.directory.clone(),c.id.clone(),c.path.clone(),c.project().cloned());
+                        let notes=restore::turn_notes(c.agent(),p.as_ref().map_or(&id,|v|&v.id));
+                        let answer=archived(&c.relay,q);
+                        self.queued.push((c.key,Box::new(move |q|{
+                            let history=match p {
+                                Some(p)=>History::project_noted(&p,notes).ok(),
+                                None=>restore::codex_history(&dir,&id,&path,notes)
+                            };
+                            history.and_then(|mut h|scan(&mut h,&mut 0,q,None)).map(|s|(s,false)).or(answer)
+                        })));
+                    } else { self.open.push_back((Target::at(a.hwnd,c,None),0,Vec::new())); }
+                }
+            }
+        });
+        restore::catalog::each(|e|if listed(e) { self.queued.push((e.key,closed(e))); });
+        self.started=true;
+    }
+
+    /// 接着搜几毫秒，返回结果有没有变。
+    pub(super) fn step(&mut self,q:&str,open:impl Fn(&App,&chat::Chat)->bool,listed:impl Fn(&restore::catalog::Entry)->bool)->bool {
+        if !self.pending { return false }
+        if !self.started { self.begin(q,open,listed); }
+        let end=Instant::now()+std::time::Duration::from_millis(3);
+        self.launch(q);
+        let old=self.hits.len();
+        while let Some((t,mut at,mut outputs))=self.open.pop_front() {
+            with_app(t.pane,|a|{
+                let Some(i)=(0..=a.sessions.others.len()).find(|&i|a.slot(i).key==t.session) else { return };
+                let h=if a.slot(i).active { &mut a.reader.history } else { &mut a.slot_mut(i).parked.history };
+                if let Some(text)=scan(h,&mut at,q,Some((end,&mut outputs))) { self.hits.insert(t.session,(text,false)); }
+                else if at<h.rows.len() { self.open.push_front((t,at,outputs)); }
+                else {
+                    let answer=archived(&a.slot(i).relay,q);
+                    if !outputs.is_empty() {
+                        let current=std::sync::Arc::downgrade(&self.current);
+                        self.queued.push((t.session,Box::new(move |q|{
+                            let matcher=Matcher::new(q);
+                            for out in outputs {
+                                if current.strong_count()==0 { return None }
+                                if let Ok(rows)=out.load() && let Some(hit)=detail_hit(&rows,q,&matcher) { return Some((hit,false)) }
+                            }
+                            answer
+                        })));
+                    } else if let Some(hit)=answer { self.hits.insert(t.session,hit); }
+                }
+            });
+            if Instant::now()>=end { break }
+        }
+        while let Some(rx)=&self.disk {
+            match rx.try_recv() {
+                Ok((k,Some(text)))=>{ self.hits.insert(k,text); }
+                Ok((_,None))=>{}
+                Err(mpsc::TryRecvError::Empty)=>break,
+                Err(_)=>self.disk=None,
+            }
+        }
+        self.launch(q);
+        self.pending=!self.open.is_empty() || !self.queued.is_empty() || self.disk.is_some();
+        !self.pending || self.hits.len()!=old
     }
 
     fn launch(&mut self,query:&str) {
@@ -133,87 +202,22 @@ fn closed(e:&restore::catalog::Entry)->Load {
 
 impl Sidebar {
     pub(super) fn queue_search(&mut self) {
-        self.feed.body.reset();
-        self.feed.body.pending=!self.feed.search.is_empty();
+        let pending=!self.feed.search.is_empty();
+        self.feed.body.reset(pending);
         unsafe {
             let _=KillTimer(Some(self.hwnd),SCAN);
-            if self.feed.body.pending { SetTimer(Some(self.hwnd),SCAN,16,None); }
+            if pending { SetTimer(Some(self.hwnd),SCAN,16,None); }
         }
-    }
-
-    fn begin_search(&mut self) {
-        let mut jobs:Vec<(u64,Load)>=vec![];
-        let mut open=VecDeque::new();
-        DESKS.with_borrow(|ds|for d in ds {
-            if !self.in_scope(&d.dir).0 { continue }
-            for cell in &d.apps {
-                let Ok(a)=cell.try_borrow() else { continue };
-                for c in std::iter::once(&a.chat).chain(&a.sessions.others) {
-                    if c.temporary || !c.relay.background() && (c.marks.archived!=self.feed.archived || !a.conversed(c)) { continue }
-                    if c.cold {
-                        let (dir,id,path,p)=(a.directory.clone(),c.id.clone(),c.path.clone(),c.project().cloned());
-                        let notes=restore::turn_notes(c.agent(),p.as_ref().map_or(&id,|v|&v.id));
-                        let answer=archived(&c.relay,&self.feed.search);
-                        jobs.push((c.key,Box::new(move |q|{
-                            let history=match p {
-                                Some(p)=>History::project_noted(&p,notes).ok(),
-                                None=>restore::codex_history(&dir,&id,&path,notes)
-                            };
-                            history.and_then(|mut h|scan(&mut h,&mut 0,q,None)).map(|s|(s,false)).or(answer)
-                        })));
-                    } else { open.push_back((Target::at(a.hwnd,c,None),0,Vec::new())); }
-                }
-            }
-        });
-        restore::catalog::each(|e|if e.marks.archived==self.feed.archived && self.in_scope(&e.space).0 { jobs.push((e.key,closed(e))); });
-        let s=&mut self.feed.body;
-        s.started=true;
-        s.open=open;
-        s.queued=jobs;
     }
 
     pub(super) fn scan_text(&mut self) {
         if !self.feed.body.pending { return }
-        if !self.feed.body.started { self.begin_search(); }
-        let end=Instant::now()+std::time::Duration::from_millis(3);
-        let s=&mut self.feed.body;
-        s.launch(&self.feed.search);
-        let old=s.hits.len();
-        while let Some((t,mut at,mut outputs))=s.open.pop_front() {
-            with_app(t.pane,|a|{
-                let Some(i)=(0..=a.sessions.others.len()).find(|&i|a.slot(i).key==t.session) else { return };
-                let h=if a.slot(i).active { &mut a.reader.history } else { &mut a.slot_mut(i).parked.history };
-                if let Some(text)=scan(h,&mut at,&self.feed.search,Some((end,&mut outputs))) { s.hits.insert(t.session,(text,false)); }
-                else if at<h.rows.len() { s.open.push_front((t,at,outputs)); }
-                else {
-                    let answer=archived(&a.slot(i).relay,&self.feed.search);
-                    if !outputs.is_empty() {
-                        let current=std::sync::Arc::downgrade(&s.current);
-                        s.queued.push((t.session,Box::new(move |q|{
-                            let matcher=Matcher::new(q);
-                            for out in outputs {
-                                if current.strong_count()==0 { return None }
-                                if let Ok(rows)=out.load() && let Some(hit)=detail_hit(&rows,q,&matcher) { return Some((hit,false)) }
-                            }
-                            answer
-                        })));
-                    } else if let Some(hit)=answer { s.hits.insert(t.session,hit); }
-                }
-            });
-            if Instant::now()>=end { break }
-        }
-        while let Some(rx)=&s.disk {
-            match rx.try_recv() {
-                Ok((k,Some(text)))=>{ s.hits.insert(k,text); }
-                Ok((_,None))=>{}
-                Err(mpsc::TryRecvError::Empty)=>break,
-                Err(_)=>s.disk=None,
-            }
-        }
-        s.launch(&self.feed.search);
-        s.pending=!s.open.is_empty() || !s.queued.is_empty() || s.disk.is_some();
-        if !s.pending { unsafe { let _=KillTimer(Some(self.hwnd),SCAN); } }
-        if !s.pending || s.hits.len()!=old {
+        let mut body=std::mem::take(&mut self.feed.body);
+        let changed=body.step(&self.feed.search,|a,c|!c.temporary && self.in_scope(&a.space).0 && (c.relay.background() || c.marks.archived==self.feed.archived && a.conversed(c)),
+            |e|e.marks.archived==self.feed.archived && self.in_scope(&e.space).0);
+        self.feed.body=body;
+        if !self.feed.body.pending { unsafe { let _=KillTimer(Some(self.hwnd),SCAN); } }
+        if changed {
             self.feed.shown.clear();
             unsafe { let _=InvalidateRect(Some(self.hwnd),None,false); }
         }
@@ -228,11 +232,11 @@ fn stage4_only_latest_search_waits_for_the_previous_read() {
     s.queued.push((1,Box::new(move |_|{ begun.send(()).unwrap(); wait.recv().unwrap(); Some(("旧结果".into(),false)) })));
     s.launch("旧");
     start.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
-    s.reset();
+    s.reset(true);
     s.queued.push((2,Box::new(|_|panic!("不应读取中途被替换的关键词"))));
     s.launch("中");
     assert!(s.disk.is_none());
-    s.reset();
+    s.reset(true);
     s.queued.push((3,Box::new(|q|Some((q.to_owned(),false)))));
     release.send(()).unwrap();
     s.worker.take().unwrap().join().unwrap();

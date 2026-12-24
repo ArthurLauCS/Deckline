@@ -543,6 +543,7 @@ pub(super) fn mark_visible(frame:HWND) {
 
 fn dismiss_popups() {
     sidebar::menu::dismiss();
+    sidebar::finder::dismiss();
     picker::dismiss();
     skills::dismiss();
     if let Some(pair)=panes::visible() {

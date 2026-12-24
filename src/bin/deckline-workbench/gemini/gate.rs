@@ -46,6 +46,8 @@ const TEAM:&str="mcp_config.json";
 const BRIEF:&str="team.md";
 const TOLD:&str="told";
 const FILES:&str="DECKLINE_GEMINI_FILES";
+/// 终端一直开着，每次派单能多读的文件写在这里，做完就收回。
+const LENT:&str="files.json";
 
 const PATHS:[&str;7]=["Path","SearchPath","AbsolutePath","TargetFile","path","dir_path","file_path"];
 
@@ -200,7 +202,7 @@ pub(crate) fn hook(mode:&str,id:&str) {
             DENY
         }
         Some(j)=>{
-            let files=env::var(FILES).ok().and_then(|s|Json::parse(&s)).map_or_else(Vec::new,|v|v.arr().iter().filter_map(|s|s.str().map(str::to_owned)).collect());
+            let files=lent(Path::new(""));
             let mut result=decision(policy,&files,&j);
             if policy!=Access::Full && result!=DENY && env::var_os("DECKLINE_GEMINI_DIR").is_some_and(|dir|
                 crate::projects::key(Path::new(&dir))!=crate::projects::key(Path::new(field(&j,"cwd")))) {
@@ -212,6 +214,12 @@ pub(crate) fn hook(mode:&str,id:&str) {
         None=>DENY,
     };
     println!("{response}");
+}
+
+/// 这次派单多放行的项目外文件：终端里的随时会换，每次用工具都重新看；聊天里的一轮一换，启动时就定下。
+fn lent(dir:&Path)->Vec<String> {
+    fs::read_to_string(dir.join(LENT)).ok().or_else(||env::var(FILES).ok()).and_then(|s|Json::parse(&s))
+        .map_or_else(Vec::new,|v|v.arr().iter().filter_map(|s|s.str().map(str::to_owned)).collect())
 }
 
 /// CLI 最近一次报出的会话编号、是不是还在回答、报告的时刻（毫秒）和这一轮的提问。
@@ -231,10 +239,11 @@ fn brief(dir:&Path,j:&Json)->String {
 }
 
 /// 记下主会话的编号和忙闲。工作台按这份记录跟着 CLI 走。提问要写全：「只看不改」常常写在最后。
+/// 贴进去的提问里 agy 会夹许多空字符，去掉。
 fn report(j:&Json,state:&str) {
     if let Some(id)=lead(j) {
         let now=SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0,|d|d.as_millis());
-        let _=fs::write("seat",format!("{id} {state} {now} {}",field(j,"lastUserInput")));
+        let _=fs::write("seat",format!("{id} {state} {now} {}",field(j,"lastUserInput").replace('\0',"")));
     }
 }
 
@@ -290,6 +299,13 @@ impl Gate {
         Ok(Some(gate))
     }
 
+    /// 换成这次派单列出的项目外文件，当场生效。空的就是全部收回。
+    pub(crate) fn lend(&self,files:&[String])->bool {
+        let file=self.folder.join(LENT);
+        if files.is_empty() { return fs::remove_file(&file).is_ok() || !file.exists() }
+        fs::write(file,format!("[{}]",files.iter().map(|s|quote(s)).collect::<Vec<_>>().join(","))).is_ok()
+    }
+
     fn open(cmd:&mut Command,policy:Access,id:&str,btw:bool,watched:bool)->Checked<Self> {
         let full_id;
         let id=if policy==Access::Full && id.is_empty() { full_id=scope()?; full_id.as_str() } else { id };
@@ -325,7 +341,7 @@ impl Gate {
             fs::remove_file(&path).map_err(|_|UNAVAILABLE)?;
         }
         let rules=gate.rules.insert(OpenOptions::new().write(true).create_new(true).share_mode(1).open(path).map_err(|_|UNAVAILABLE)?);
-        for old in ["ready",long_prompt::RECEIPT].map(|n|gate.folder.join(n)) {
+        for old in ["ready",long_prompt::RECEIPT,LENT].map(|n|gate.folder.join(n)) {
             if old.try_exists().map_err(|_|UNAVAILABLE)? { fs::remove_file(old).map_err(|_|UNAVAILABLE)?; }
         }
         rules.write_all(hooks.as_bytes()).map_err(|_|UNAVAILABLE)?;
@@ -374,7 +390,7 @@ impl Drop for Gate {
             drop(rules);
             let _=fs::remove_file(self.folder.join("hooks.json"));
             for name in [TEAM,BRIEF,TOLD] { let _=fs::remove_file(self.folder.join(name)); }
-            for name in ["ready",long_prompt::RECEIPT,"seat"] { let _=fs::remove_file(self.folder.join(name)); }
+            for name in ["ready",long_prompt::RECEIPT,"seat",LENT] { let _=fs::remove_file(self.folder.join(name)); }
             if self.btw { let _=fs::remove_file(self.folder.join("blocked")); }
         }
         let _=fs::remove_dir(&self.folder);
@@ -579,6 +595,11 @@ mod tests {
         fs::write(&ready,"read").unwrap();
         assert!(g.verify().is_ok());
         assert!(fs::write(g.folder.join("hooks.json"),"bad").is_err());
+        // 终端里多放行的文件随派单换，做完当场收回。
+        let files=[r#"C:\资料\a "b".md"#.to_owned(),"C:/c.md".into()];
+        assert!(lent(&g.folder).is_empty() && g.lend(&files) && lent(&g.folder)==files);
+        assert!(g.lend(&files[1..]) && lent(&g.folder)==files[1..]);
+        assert!(g.lend(&[]) && lent(&g.folder).is_empty() && g.lend(&[]) && g.lend(&files));
         drop(g);
         assert!(!root.exists());
         drop(open(Access::Review).unwrap());

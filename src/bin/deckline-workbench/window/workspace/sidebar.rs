@@ -22,6 +22,7 @@ use organize::{Gesture,Command};
 use crate::deck::{Key,Target as DropTo};
 mod feed;
 mod fulltext;
+pub(super) mod finder;
 mod library;
 use feed::{Feed,Tab};
 use crate::profile::Flow;
@@ -221,8 +222,17 @@ pub(in crate::window) fn last_flow()->Flow {
     access(|b|b.shelf.reserved.get("team_last").and_then(|s|Flow::parse(s))).flatten().unwrap_or_default()
 }
 
-/// 用户平时停在哪一面：新会话直接开在那一面。
-pub(in crate::window) fn prefers_cli()->bool { access(|b|b.shelf.reserved.get("face").is_some_and(|s|s=="cli")).unwrap_or(false) }
+/// 新会话开在哪一面。选定了聊天或 CLI 就总是那一面，没选就跟着上次停的那一面。
+pub(in crate::window) fn open_as()->Option<bool> {
+    access(|b|b.shelf.reserved.get("open_as").and_then(|s|match s.as_str() { "cli"=>Some(true),"chat"=>Some(false),_=>None })).flatten()
+}
+pub(in crate::window) fn prefers_cli()->bool {
+    open_as().unwrap_or_else(||access(|b|b.shelf.reserved.get("face").is_some_and(|s|s=="cli")).unwrap_or(false))
+}
+
+/// 队友在哪一面干活。主对话在聊天里派的和在 CLI 里派的分开选，没选过都是聊天。
+pub(in crate::window) fn mates_in_cli(lead_in_cli:bool)->bool { access(|b|b.shelf.reserved.get(mates_key(lead_in_cli)).is_some_and(|s|s=="cli")).unwrap_or(false) }
+fn mates_key(lead_in_cli:bool)->&'static str { if lead_in_cli { "mates_of_cli" } else { "mates_of_chat" } }
 
 pub(in crate::window) fn remember_face(cli:bool) {
     access(|b|{
@@ -523,13 +533,16 @@ pub(super) fn shutdown() {
     monitor::close();
     if let Some(mut bar)=BAR.with_borrow_mut(Option::take) { bar.usage.close(); bar.flush(); }
     view::icons::release();
+    crate::window::agent_icon::release();
 }
 
 pub(super) fn revive(gfx:&Rc<Gfx>,fonts:&Rc<Fonts>)->Result<()> {
     desktop::close();
     monitor::close();
     open_with::close();
+    finder::dismiss();
     view::icons::release();
+    crate::window::agent_icon::release();
     access(|b|{
         gfx.adopt(&mut b.gfx,&mut b.surface,b.hwnd)?;
         b.fonts=fonts.clone();
@@ -1290,6 +1303,8 @@ pub(super) fn selected(dir:PathBuf) {
     let overlay=access(|b|b.overlay)==Some(true);
     access(|b| {
         b.selected=dir;
+        // 正文搜索是按归属范围找的，换了地方重新找一遍。
+        if !b.feed.search.is_empty() { b.queue_search(); }
         b.shift.clear();
         let page=if b.tab()==Tab::Chats { Tab::Chats } else { Tab::Trees };
         b.select_page(page);
@@ -1358,6 +1373,7 @@ fn appearance(theme:Theme,large:bool,save:bool)->Result<()> {
     changes::restyle(&fonts);
     center::restyle(&fonts);
     skills::restyle(&fonts);
+    finder::restyle(&fonts);
     monitor::restyle(&fonts);
     open_with::restyle();
     desktop::restyle(&fonts,previous);
@@ -1384,7 +1400,7 @@ fn run_action(action:Action) {
         Action::ChatFilter(b)=>{ access(|s|s.toggle_chat_filter(b)); redraw(); }
         Action::ChatScope(scope)=>{ access(|s|s.set_scope(scope)); redraw(); }
         Action::Reopen(key)=>{
-            if let Err(e)=feed::reopen(key) { error(e); }
+            if let Err(e)=feed::reopen(key) { feed::tell(e); }
             redraw();
         }
         Action::Bell=>{ let _=menu::bell(); }
@@ -1397,10 +1413,13 @@ fn run_action(action:Action) {
         Action::Organize(cmd)=>organize::apply(cmd),
         Action::Next=>next_item(),
         Action::Visit(t)=>{
-            if let Err(e)=feed::visit(t,None) { error(e); } else { fulltext::locate(t,t.session); }
+            if feed::visit(t,None).is_ok() { fulltext::locate(t,t.session); }
         }
         Action::Back=>{
-            if let Some(place)=access(|b|b.feed.back).flatten() && let Err(e)=feed::visit(place.target,Some(place)) { error(e); }
+            if let Some(place)=access(|b|b.feed.back).flatten() {
+                // 回不去的不再占着「返回」，下一次就退回之前的工作树。
+                if feed::visit(place.target,Some(place)).is_err() { access(|b|b.feed.back=None); }
+            }
         }
         Action::Page(tab)=>{
             restore::changed();

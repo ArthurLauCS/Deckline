@@ -165,8 +165,8 @@ pub(super) fn rollover(context:Option<(u64,u64,u64)>,count:u8,prompt:usize)->Opt
 
 pub(super) fn reusable(a:&App,c:&chat::Chat,id:&str)->bool {
     c.relay.dedicated && c.relay.latest==id && !c.temporary && !c.disconnected &&
-        !c.busy && !c.stopping && !c.queued() && !c.relay.live() && !c.loading && c.terminal.is_none() && !c.unread && c.tasks.pending().is_none() &&
-        !a.slot_draft(c) && !c.has_notes() && !c.has_spare() && !c.reviews.pending() && !c.marks.pinned && c.marks.name.is_empty()
+        !c.busy && !c.stopping && !c.queued() && !c.relay.live() && !c.loading && c.errand.is_none() && c.terminal.as_ref().is_none_or(|t|!t.in_use()) && !c.unread && c.tasks.pending().is_none() &&
+        !a.slot_draft(c) && c.cli_unsent().trim().is_empty() && !c.has_notes() && !c.has_spare() && !c.reviews.pending() && !c.marks.pinned && c.marks.name.is_empty()
 }
 
 #[test]

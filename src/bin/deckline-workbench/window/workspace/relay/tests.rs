@@ -2687,6 +2687,267 @@ fn the_lead_inside_a_cli_sends_work_out_and_gets_the_answers_back() {
 }
 
 #[test]
+fn teammates_do_their_step_inside_their_own_cli_when_the_user_chose_that() {
+    use crate::{ask,profile::Flow,window::terminal::tests::{fake_cli,nudge,stage_clis,staged}};
+    use sidebar::settings::{set,Setting};
+    let (_window,left,right)=setup();
+    set(Setting::Mates(true,true));
+    assert!(sidebar::mates_in_cli(true) && !sidebar::mates_in_cli(false),"两种情形分开选");
+    let (tx,orders)=mpsc::channel();
+    let seat=ask::Seat::open(ask::guide(Flow::Auto,"Claude"),move |o|tx.send(o).is_ok()).unwrap();
+    let say=|text:&str|ask::say(seat.pass(),text);
+    let cli=right.inspect(|a|{ a.chat.access=Permission::Full; a.chat.flow=Some(Flow::Auto); fake_cli(a) });
+    stage_clis();
+    let send=|text:&str|{ right.inspect(|a|cli.ask(a,"查一下")); let id=say(text)[1..].to_owned(); let o=orders.try_recv().unwrap(); right.inspect(|a|cli.order(a,o)); id };
+    let job=||right.inspect(|a|a.chat.relay.job.clone().unwrap());
+    let slot=|key:u64|left.inspect(|a|a.find_key(key).unwrap());
+    send("ask\nparallel Gemini,Codex\n查原因");
+    drive(&job(),Instant::now());
+    let peers=staged();
+    assert_eq!(peers.len(),2,"两位各开一个 CLI");
+    let keys=[1,2].map(|i|job().borrow().people[i].key);
+    left.inspect(|a|{
+        let task=peers[0].takes(a);
+        assert!(task.contains("查原因"),"{task}");
+        peers[1].takes(a);
+    });
+    for key in keys {
+        assert!(matches!(job().borrow().branch(key),Some(Branch::Pending { accepted:true,.. })),"对方开工才算收下");
+        let n=slot(key);
+        left.inspect(|a|{ let c=a.slot(n); assert!(c.shows_cli() && c.display(false)==Change::Running && !c.busy); });
+    }
+    // 一位答完，一位做到一半没了：都交回去，写明没答完的原因。
+    left.inspect(|a|{ peers[0].says(a,"先看了缓存\n\n","原因是缓存没清",true); peers[1].dies(a); });
+    let n=slot(keys[0]);
+    left.inspect(|a|{ let c=a.slot(n); assert!(c.errand.is_none() && c.terminal.is_some() && !c.unread,"做完 CLI 留着，交回去的不算未读"); });
+    drive(&job(),Instant::now());
+    drive(&job(),Instant::now());
+    let text=say("poll -");
+    assert!(text.contains("原因是缓存没清") && text.contains("没有答完") && text.contains("CLI 没了"),"{text}");
+    drive(&job(),Instant::now());
+    assert!(job().borrow().delivered && job().borrow().state==State::Ended);
+
+    // 用户在队友的 CLI 里打断：按没答完交，已经说的照样带上。
+    send("ask\none Claude\n再查一处");
+    drive(&job(),Instant::now());
+    let peer=staged().remove(0);
+    left.inspect(|a|{ peer.takes(a); peer.says(a,"","只查到一半",false); });
+    drive(&job(),Instant::now());
+    let text=say("poll -");
+    assert!(text.contains("只查到一半") && text.contains("被停止"),"{text}");
+
+    // 派出去以后主对话取消了这一步，还没放进去的就不放。
+    send("ask\none Codex\n不用做了");
+    drive(&job(),Instant::now());
+    let peer=staged().remove(0);
+    right.inspect(|a|a.chat.relay.cancel());
+    left.inspect(|a|{ peer.ready(a); nudge(a); });
+    assert!(left.inspect(|_|peer.got()).is_empty());
+    // 用户在里面写着字：等他发完，不混在一起。
+    send("ask\none Codex\n接着做");
+    drive(&job(),Instant::now());
+    let peer=staged().remove(0);
+    left.inspect(|a|{ peer.ready(a); peer.boxed(a,"我自己写的"); nudge(a); nudge(a); assert!(peer.got().is_empty()); peer.boxed(a,""); nudge(a); assert!(peer.got().is_empty(),"刚发出去，先看它有没有开始答"); nudge(a); assert!(peer.got().concat().contains("接着做")); });
+}
+
+/// 一位队长在右栏的 CLI 里，派出去的单由左栏的队友在自己的 CLI 里做。每次返回派出去的那位。
+fn cli_team()->(TestWindow,Pane,Pane,impl Fn(&str)->Option<crate::window::terminal::tests::Fake>,impl Fn()->String) {
+    use crate::{ask,profile::Flow,window::terminal::tests::{fake_cli,stage_clis,staged}};
+    use sidebar::settings::{set,Setting};
+    let (window,left,right)=setup();
+    set(Setting::Mates(true,true));
+    let (tx,orders)=mpsc::channel();
+    let seat=Rc::new(ask::Seat::open(ask::guide(Flow::Auto,"Claude"),move |o|tx.send(o).is_ok()).unwrap());
+    let cli=right.inspect(|a|{ a.chat.access=Permission::Full; a.chat.flow=Some(Flow::Auto); fake_cli(a) });
+    stage_clis();
+    let desk=seat.clone();
+    let send=move |text:&str|{
+        // 写着「接着问」的交给上次那位。
+        let follow=text.starts_with("接着问");
+        right.inspect(|a|cli.ask(a,if follow { "接着问刚才那位" } else { "查一下" }));
+        assert!(ask::say(seat.pass(),&format!("ask\none Codex{}\n{text}",if follow { " follow" } else { "" })).starts_with('+'));
+        let o=orders.try_recv().unwrap();
+        right.inspect(|a|cli.order(a,o));
+        drive(&right.inspect(|a|a.chat.relay.job.clone().unwrap()),Instant::now());
+        staged().pop()
+    };
+    let answer=move ||{
+        drive(&right.inspect(|a|a.chat.relay.job.clone().unwrap()),Instant::now());
+        let text=ask::say(desk.pass(),"poll -");
+        drive(&right.inspect(|a|a.chat.relay.job.clone().unwrap()),Instant::now());
+        text
+    };
+    (window,left,right,send,answer)
+}
+
+#[test]
+fn a_task_put_into_a_cli_is_never_sent_over_the_users_words_or_twice() {
+    use crate::window::terminal::tests::{by_hand,nudge,wait_long};
+    let (_window,left,right,send,answer)=cli_team();
+    let member=||right.inspect(|a|a.chat.relay.job.as_ref().unwrap().borrow().people[1].key);
+    let accepted=||right.inspect(|a|a.chat.relay.job.as_ref().unwrap().borrow().state==State::Received);
+    let gone=|key:u64|left.inspect(|a|a.slot(a.find_key(key).unwrap()).errand.is_none());
+
+    // 任务书刚放进去，用户自己按了回车：不再替他按，也认得出这一问就是派来的。
+    let peer=send("第一件事，查清楚缓存为什么没清").unwrap();
+    let key=member();
+    left.inspect(|a|{
+        peer.ready(a);
+        nudge(a);
+        assert!(peer.got().concat().contains("第一件事"));
+        by_hand(a,key);
+        peer.boxed(a,"[Pasted text #1 +9 lines]");
+        for _ in 0..4 { nudge(a); }
+        assert!(peer.got().is_empty(),"用户动过的不替他按回车");
+        peer.boxed(a,"");
+        nudge(a);
+        assert!(peer.got().is_empty(),"刚空出来，先看它有没有开始做，不急着再放");
+        peer.answers(a,"先用中文说。〔工作台派单〕第一件事，查清楚缓存为什么没清","不相干");
+    });
+    assert!(!gone(key) && !accepted(),"开头对不上的不算");
+    // 用户问的是别的事：等它答完，再把任务书放一遍，发出去也只有一次。
+    let text=left.inspect(|a|peer.takes(a));
+    assert!(text.contains("第一件事"));
+    assert!(accepted());
+    left.inspect(|a|peer.says(a,"","缓存在退出时清",true));
+    assert!(answer().contains("缓存在退出时清") && gone(key));
+
+    // 用户按了回车，问的正是这份任务书：直接算它收下，不放第二遍。
+    let peer=send("第二件事，看看日志").unwrap();
+    let key=member();
+    let text=left.inspect(|a|{
+        peer.ready(a);
+        nudge(a);
+        let text=peer.got().concat();
+        by_hand(a,key);
+        let task=text.trim_start_matches("\x1b[200~").trim_end_matches("\x1b[201~").to_owned();
+        peer.answers(a,&task,"日志正常");
+        for _ in 0..3 { nudge(a); }
+        assert!(peer.got().is_empty());
+        task
+    });
+    assert!(text.contains("第二件事") && answer().contains("日志正常") && gone(key));
+
+    // 框里一直是用户自己写的字：不混进去，等够了如实交回，字也不动。
+    let peer=send("第三件事").unwrap();
+    let key=member();
+    left.inspect(|a|{ peer.ready(a); peer.boxed(a,"我还没写完"); nudge(a); assert!(!a.slot(a.find_key(key).unwrap()).errand.is_none()); wait_long(a); assert!(peer.got().is_empty()); });
+    let text=answer();
+    assert!(gone(key) && text.contains("没有答完") && text.contains("有没发的字"),"{text}");
+    left.inspect(|a|assert_eq!(a.slot(a.find_key(key).unwrap()).cli_unsent(),"我还没写完"));
+
+    // 认不出输入框，或按了回车它一直不动，都不让主对话干等。
+    let peer=send("第四件事").unwrap();
+    left.inspect(|a|{ peer.ready(a); peer.screen(a,"\x1b[2J\x1b[H整页的面板"); nudge(a); assert!(peer.got().is_empty()); wait_long(a); });
+    assert!(answer().contains("认不出"));
+    let peer=send("第五件事").unwrap();
+    left.inspect(|a|{
+        peer.ready(a);
+        nudge(a);
+        peer.boxed(a,"[Pasted text #1 +9 lines]");
+        nudge(a);
+        nudge(a);
+        assert!(peer.got().concat().ends_with('\r'));
+        peer.boxed(a,"");
+        wait_long(a);
+    });
+    assert!(answer().contains("没看到它开始做"));
+}
+
+#[test]
+fn a_cli_closed_by_the_user_hands_the_step_back_and_a_question_in_it_reaches_the_lead() {
+    use crate::window::terminal::tests::{nudge,staged};
+    let (_window,left,right,send,answer)=cli_team();
+    // 还没放进去就被用户关了：不偷偷重开，如实交回。
+    let peer=send("第一件事").unwrap();
+    left.inspect(|a|{ peer.ready(a); peer.dies(a); });
+    assert!(staged().is_empty() && answer().contains("CLI 没了"));
+    let peer=send("第二件事").unwrap();
+    let key=right.inspect(|a|a.chat.relay.job.as_ref().unwrap().borrow().people[1].key);
+    // 刚打开就停在信任目录之类的问题上：主对话那边看得到是谁在等，点过去就是它。
+    left.inspect(|a|peer.wait(a));
+    right.inspect(|a|{
+        let item=a.chat.relay.attention(a.chat.key).expect("主对话要看得到");
+        assert_eq!(item.session,key);
+        assert!(matches!(a.chat.display(false),Change::Request(..)));
+    });
+    let target=right.inspect(|a|{ let kind=a.chat.display(false); sidebar::Target::display(a.hwnd,&a.chat,kind) });
+    sidebar::visit_request(target.pane,target.session,target.turn,target.request.unwrap()).unwrap();
+    let pane=if left.inspect(|a|a.find_key(key).is_some()) { left } else { right };
+    pane.inspect(|a|{ assert_eq!(a.chat.key,key); assert!(a.cli_visible() && a.info.is_empty(),"{}",a.info); });
+    pane.inspect(|a|{ peer.ready(a); nudge(a); assert!(peer.got().concat().contains("第二件事")); });
+    let lead=[left,right].into_iter().find(|p|p.inspect(|a|a.find_key(key).is_none())).unwrap();
+    lead.inspect(|a|assert!(a.chat.relay.attention(a.chat.key).is_none(),"答过就撤掉"));
+}
+
+#[test]
+fn a_teammate_asked_again_uses_the_new_model_and_a_cli_that_never_opens_is_reported() {
+    use crate::window::terminal::tests::{nudge,open_forever,staged};
+    let (_window,left,right,send,answer)=cli_team();
+    let peer=send("## **第一件事**：查 `a.rs`").unwrap();
+    let key=right.inspect(|a|a.chat.relay.job.as_ref().unwrap().borrow().people[1].key);
+    assert_eq!(right.inspect(|a|a.chat.relay.title().map(str::to_owned)).as_deref(),Some("派单 · 第一件事：查 a.rs"));
+    left.inspect(|a|{ peer.takes(a); peer.says(a,"","做完了",true); });
+    assert!(answer().contains("做完了"));
+    // 还是这一位、型号没变：直接在开着的 CLI 里接着做。
+    assert!(send("接着问第二件事").is_none());
+    left.inspect(|a|{ let text=peer.takes(a); assert!(text.contains("第二件事")); peer.says(a,"","也做完了",true); });
+    assert!(answer().contains("也做完了"));
+    // 换了型号：先关掉，这一步在新开的里面做。
+    left.inspect(|a|{ let n=a.find_key(key).unwrap(); let m=&mut a.slot_mut(n).meter; m.loading=true; m.next=Some(crate::codex::usage::Settings { model:"gpt-new".into(),effort:"low".into() }); });
+    assert!(send("接着问第三件事").is_none());
+    left.inspect(|a|{ assert_eq!(peer.got().last().map(String::as_str),Some("关闭")); peer.closes(a); });
+    let next=staged().pop().expect("要接着开");
+    left.inspect(|a|{ let n=a.find_key(key).unwrap(); assert!(!a.slot(n).meter.loading,"打开 CLI 会断开查型号的连接，不能一直写着正在读取"); });
+    left.inspect(|a|{ let text=next.takes(a); assert!(text.contains("第三件事")); next.says(a,"","第三件也好了",true); });
+    assert!(answer().contains("第三件也好了"));
+    // 框里留着用户没发的字的那位不再接活，免得混在一起。
+    left.inspect(|a|next.boxed(a,"我想补一句"));
+    let latest=right.inspect(|a|a.chat.relay.job.as_ref().unwrap().borrow().id.clone());
+    left.inspect(|a|{ let n=a.find_key(key).unwrap(); assert!(!archive::reusable(a,a.slot(n),&latest)); });
+
+    // CLI 一直停在打开中：等够了交回，不让主对话干等。
+    let _stuck=send("第四件事").unwrap();
+    left.inspect(|a|{ nudge(a); open_forever(a); });
+    let text=answer();
+    assert!(text.contains("没有答完") && text.contains("一直没打开"),"{text}");
+}
+
+#[test]
+fn a_chain_from_the_chat_runs_in_two_clis_and_can_go_back_to_the_chat() {
+    use crate::window::terminal::tests::{stage_clis,staged};
+    use sidebar::settings::{set,Setting};
+    let (_window,left,right)=setup();
+    set(Setting::Mates(false,true));
+    stage_clis();
+    let (owner,events,first)=Client::local_queue();
+    right.inspect(|a|{
+        a.chat.access=Permission::Full;
+        a.chat.client=Some(owner);
+        a.draft.replace("让 Gemini 实现，让 Claude 复核");
+        a.submit(a.hwnd);
+    });
+    let text=first().unwrap();
+    let nonce=text.split_once("DECKLINE_DISPATCH ").unwrap().1.split_whitespace().next().unwrap();
+    done(right,&events,&format!("DECKLINE_DISPATCH {nonce} chain Gemini,Claude write\nGemini 实现。Claude 只看不改，独立复核实际改动。"));
+    let job=right.inspect(|a|a.chat.relay.job.clone().unwrap());
+    assert!(job.borrow().cli);
+    drive(&job,Instant::now());
+    let one=staged().remove(0);
+    left.inspect(|a|{ one.takes(a); one.says(a,"","已经改好 a.rs",true); });
+    assert_eq!(job.borrow().step,Step::Review);
+    drive(&job,Instant::now());
+    let two=staged().remove(0);
+    let text=left.inspect(|a|two.takes(a));
+    assert!(text.contains("已经改好 a.rs"),"下一位看得到上一位的答复：{text}");
+    left.inspect(|a|two.says(a,"","复核通过",true));
+    assert_eq!(job.borrow().step,Step::Report);
+    drive(&job,Instant::now());
+    let report=first().unwrap();
+    assert!(report.contains("复核通过") && report.contains("已经改好 a.rs"),"汇总照旧发到聊天：{report}");
+}
+
+#[test]
 fn a_teammate_that_stops_halfway_still_hands_back_what_it_wrote_and_why() {
     use crate::{ask,operation::{Operation,State as Step},profile::Flow};
     let (_window,left,right)=setup();

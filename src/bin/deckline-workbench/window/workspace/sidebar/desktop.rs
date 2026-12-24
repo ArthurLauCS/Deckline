@@ -64,12 +64,13 @@ pub(in crate::window) fn deliverable()->Vec<(Change,String)> {
 
 pub(super) const UPDATE:u32=WM_APP+44;
 
-fn keep_mark(t:Target,kind:Change)->bool {
+fn keep_mark(mut t:Target,kind:Change)->bool {
+    feed::chase(&mut t);
     let Some((desk,index))=owner(t.pane) else { return false };
     let Ok(a)=desk.apps[index].try_borrow() else { return true };
     let Some(c)=std::iter::once(&a.chat).chain(&a.sessions.others).find(|c|c.key==t.session && c.turn==t.turn) else { return false };
     match kind {
-        Change::Request(id,_)=>!c.stopping && (c.git_request().is_some_and(|(k,_)|k==id) || c.tasks.items().any(|(k,..)|k==id)),
+        Change::Request(id,_)=>!c.stopping && (c.git_request().is_some_and(|(k,_)|k==id) || c.tasks.items().any(|(k,..)|k==id) || c.cli_request().is_some_and(|(k,_)|k==id)),
         Change::RelayDecision|Change::Asking=>c.display(false)==kind,
         Change::Delayed=>c.relay.overdue(c.key,c.turn),
         _=>true,
@@ -130,7 +131,9 @@ pub(super) fn record(b:&mut Sidebar,c:&chat::Chat,t:Target,kind:Change) {
     if arm && unsafe { SetTimer(Some(b.hwnd),TIMER,MERGE.as_millis() as u32,None) }==0 { q.clear(); }
 }
 
-fn valid(t:Target,kind:Change)->bool {
+fn valid(mut t:Target,kind:Change)->bool {
+    // 提醒攒着的几秒里，会话可能已经搬到另一栏。
+    feed::chase(&mut t);
     with_app(t.pane,|a|{
         let Some(c)=std::iter::once(&a.chat).chain(&a.sessions.others).find(|c|c.key==t.session && c.turn==t.turn) else { return false };
         if reading(t.pane,c) { return false }
@@ -319,7 +322,7 @@ fn card_event(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
                     if changes::zen() { changes::dismiss(); }
                     if let Some(t)=target { screens::show_target(t.pane); run_action(Action::Visit(t)); }
                     else {
-                        if let Some(bar)=access(|b|{ b.collapsed=false; b.overlay=true; b.hwnd }) { screens::show_target(bar); }
+                        if let Some(bar)=access(|b|{ b.collapsed=false; b.overlay=true; b.feed.filter=None; b.hwnd }) { screens::show_target(bar); }
                         run_action(Action::Page(Tab::Inbox));
                         let _=screens::resize();
                     }

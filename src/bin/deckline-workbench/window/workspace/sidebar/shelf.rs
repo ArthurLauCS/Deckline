@@ -107,7 +107,7 @@ impl Shelf {
         let mut group=None;
         for (tag,value) in text.lines().filter_map(|s|s.split_once('|')) {
             // reading_font 是「纯等宽 / 阅读双字体」开关，写入时随保留项保存，读回也必须认。
-            if matches!(tag,"theme"|"density"|"clock_tz2"|"font_size"|"reading_font"|"heat_single"|"heat_dual"|"monitor_all"|"team_flow"|"team_last"|"team_skills"|"face"|"columns"|"main_side"|"review"|"settings_place") { self.reserved.insert(tag.into(),value.into()); }
+            if matches!(tag,"theme"|"density"|"clock_tz2"|"font_size"|"reading_font"|"heat_single"|"heat_dual"|"monitor_all"|"team_flow"|"team_last"|"team_skills"|"face"|"open_as"|"mates_of_chat"|"mates_of_cli"|"columns"|"main_side"|"review"|"settings_place") { self.reserved.insert(tag.into(),value.into()); }
             else if tag=="worktree-root" {
                 if Path::new(value).is_absolute() && !value.contains('|') { self.worktree_root=Some(value.into()); }
             }

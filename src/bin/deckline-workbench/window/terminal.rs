@@ -10,7 +10,8 @@ mod session;
 #[cfg(test)]
 pub(super) mod tests;
 use screen::{Composed,Screen};
-use session::{Input,Out,Output,State,Target};
+use session::{Said,Input,Out,Output,State,Target,same_question};
+pub(super) use session::kept;
 
 pub(super) const OUTPUT:u32=WM_APP+196;
 /// 程序声明一帧没画完后，最多等这么久就先显示。
@@ -20,6 +21,8 @@ const PRESS:usize=0x5242;
 const EDGE:f32=6.;
 /// 左右和输入框、底栏按钮对齐。
 const SIDE:f32=16.;
+/// 派给队友 CLI 的一步，闲着这么多秒还没有动静就如实交回，不让主对话一直等。
+const STUCK:u64=60;
 /// 切回聊天后，闲着的 CLI 再留这么多秒；停在后台标签里的留得久一些。
 const KEEP:[u64;2]=[180,900];
 
@@ -69,6 +72,42 @@ pub(super) struct Terminal {
     orders:u8,
     /// 已经叫它去取过结果的任务，不重复叫。
     called:String,
+    /// 工作台替主对话开的，或正拿来给主对话干活：不算用户自己在用。
+    hired:bool,
+    /// 放进任务书以后，用户又动过这个输入框。里面的字归他，不替他发，也不清掉。
+    touched:bool,
+    /// 关掉是为了马上按新的要求重开，里面还有一步等着做。
+    again:bool,
+    /// 这一次停下来等用户的编号，提醒和跳转靠它认出是不是同一次。
+    asks:u64,
+}
+
+/// 工作台交给队友 CLI 的一份活：先放进输入框，看到真的在里面才按回车，答完由工作台交回主对话。
+pub(super) struct Errand {
+    text:String,
+    /// 侧栏和提醒里显示的一句话。
+    summary:String,
+    /// 改文件前先记下现在的样子，记完才开工。
+    before:Option<thread::JoinHandle<()>>,
+    tries:u8,
+    at:Instant,
+    /// 上次看到输入框里的字，两次一样才算放稳了。
+    seen:String,
+    pressed:bool,
+    taken:bool,
+    said:Option<Said>,
+    /// 从什么时候起闲着又没有动静。
+    still:Instant,
+    /// 做不成的原因，等着交回主对话。
+    stuck:Option<&'static str>,
+    /// 这一步的一次性凭据，第一次按回车前用掉，读回旧现场也不会再发一遍。
+    pass:Option<String>,
+}
+impl Errand {
+    /// CLI 里刚开始的这一问是不是这份活。用户动过输入框的，要看问的就是这份任务书。
+    fn is(&self,question:&str,touched:bool)->bool {
+        self.tries>0 && (same_question(question,&self.text) || self.pressed && !touched && question!=tr("后台任务有了结果","A background task finished"))
+    }
 }
 
 /// CLI 关掉以后留在那一面的最后画面和一句说明，不自动翻回聊天。
@@ -118,6 +157,13 @@ impl Terminal {
         // 已经发往旧地方的那次通知可能落空，补一次。
         self.out.posted.store(false,Release);
         self.out.wake();
+    }
+
+    /// 用户自己往里输入。工作台不再替他敲，也不碰框里的字。
+    fn by_hand(&mut self) {
+        self.sent=None;
+        self.touched=true;
+        self.screen.bottom();
     }
 
     pub(super) fn find(&mut self,query:&str,step:i32) { self.screen.find(query,step); }
@@ -189,7 +235,7 @@ impl Terminal {
     pub(super) fn idle(&self)->bool { !self.closing && !self.busy() }
 
     /// 用户正在里面做事，聊天这边先别动这条会话。
-    pub(super) fn in_use(&self)->bool { !self.viewing_chat || !self.idle() || self.background }
+    pub(super) fn in_use(&self)->bool { !self.viewing_chat && !self.hired || !self.idle() || self.background }
 
     /// 关掉会打断正在做的事时，返回要告诉用户的话。
     pub(super) fn interrupts(&self)->Option<&'static str> {
@@ -249,7 +295,8 @@ pub(super) fn draw_switch(p:&Paint,[l,y,width,height]:[f32;4],names:[&str;2],sec
 impl chat::Chat {
     /// 正看着聊天时，CLI 一答完就把新问答读进来。Gemini 的问答要关掉 CLI 才读得到。
     fn read_from_cli(&mut self) {
-        let Some(t)=self.terminal.as_mut().filter(|t|t.viewing_chat && t.unseen && !t.busy()) else { return };
+        // 主对话的活还没交回去，先不动它。
+        let Some(t)=self.terminal.as_mut().filter(|t|t.viewing_chat && t.unseen && !t.busy() && self.errand.is_none()) else { return };
         if self.gemini.is_some() { t.close(); return }
         t.unseen=false;
         self.read_again();
@@ -267,14 +314,29 @@ impl chat::Chat {
 
     /// 用户在 CLI 里提了问。里面的一轮和聊天里的一轮一样，记进侧栏、进度和提醒。`seen` 是用户正看着这条会话。
     fn cli_asked(&mut self,hwnd:HWND,seen:bool,question:&str) {
+        let touched=self.terminal.as_ref().is_some_and(|t|t.touched);
+        let errand=self.errand.as_mut().filter(|e|!e.taken).and_then(|e|{
+            e.taken=e.is(question,touched);
+            // 是用户自己问的别的事：等它答完，再把任务书放一遍。
+            if !e.taken { (e.pressed,e.at)=(false,Instant::now()); }
+            e.taken.then(||e.summary.clone())
+        });
+        if errand.is_some() { self.relay.accept(self.key,self.turn); }
+        let question=errand.as_deref().unwrap_or(question);
         // 工作台替用户叫它取结果、后台任务来的通知，都不是新的提问，原来的限制和派单次数照旧。
         let own=!question.starts_with(crate::ask::CALL) && question!=tr("后台任务有了结果","A background task finished");
         if let Some(t)=&mut self.terminal {
             t.asked=true;
             if own { (t.question,t.orders)=(question.into(),0); }
         }
-        if own { self.set_subject(question); }
+        if own {
+            self.set_subject(question);
+            // 和在聊天里发消息一样，接着用的会话不再归档。
+            if std::mem::take(&mut self.marks.archived) { workspace::restore::changed(); }
+        }
         if self.saved_title.is_empty() { self.saved_title=self.subject.clone(); }
+        // 问过话，Claude 那边就有了这条会话的记录：第一轮还没答完就退出，重开也接得上。
+        if let Some(p)=self.claude.as_mut().and_then(|s|s.project.as_mut()) { p.resume=true; }
         self.started=Some(Instant::now());
         self.outcome=None;
         self.finished=None;
@@ -292,6 +354,10 @@ impl chat::Chat {
         let now=t.now();
         if now==was { return }
         t.since=Instant::now();
+        if now==State::Waiting { t.asks=next_key(); }
+        // 替主对话做事时停下来的，主对话那边也要看得到。
+        workspace::relay::sync_request(self);
+        let Some(t)=&mut self.terminal else { return };
         match now {
             State::Busy=>{
                 self.started.get_or_insert_with(Instant::now);
@@ -300,7 +366,9 @@ impl chat::Chat {
             State::Waiting=>workspace::record(hwnd,self,Change::Asking,self.cli_note()),
             State::Idle|State::Opening|State::Menu=>{
                 self.started=None;
-                if std::mem::take(&mut t.asked) {
+                // 替主对话干活的，答完由 `errand_done` 交回去再记，不在这里报「已完成」。
+                let given=self.errand.as_ref().is_some_and(|e|e.taken);
+                if std::mem::take(&mut t.asked) && !given {
                     self.unread|=!seen;
                     workspace::record(hwnd,self,Change::Done,&self.subject);
                 }
@@ -325,8 +393,24 @@ impl chat::Chat {
     /// 聊天这边要说的 CLI 情况，没有时为空。
     pub(super) fn cli_note(&self)->&'static str { self.terminal.as_ref().and_then(|t|t.note()).unwrap_or_default() }
 
+    /// CLI 停下来等用户选的这一次。
+    pub(super) fn cli_request(&self)->Option<(u64,&'static str)> { self.terminal.as_ref().filter(|t|t.waiting()).map(|t|(t.asks,tr("等你确认","Needs you"))) }
+
+    /// 工作台自己的提问和修改审批画在聊天那一面，停在 CLI 的翻过来。
+    pub(super) fn face_chat(&mut self) {
+        match &mut self.terminal {
+            Some(t) if !t.viewing_chat=>(t.viewing_chat,t.since)=(true,Instant::now()),
+            Some(_)=>{}
+            None=>{ self.cli_left=None; self.cli_wait=false; }
+        }
+        self.read_from_cli();
+    }
+
+    /// CLI 里正在做事，或停下来等用户。第一轮还没答完时，聊天这边什么都还没有，全靠它认出这不是空白标签。
+    pub(super) fn cli_engaged(&self)->bool { self.terminal.as_ref().is_some_and(|t|t.asked || t.background || t.busy()) }
+
     /// 正在做事：聊天在回答、有子代理，或 CLI 在回答。
-    pub(super) fn working(&self)->bool { self.busy || self.agents>0 || self.terminal.as_ref().is_some_and(|t|t.busy()) }
+    pub(super) fn working(&self)->bool { self.busy || self.agents>0 || self.errand.is_some() || self.terminal.as_ref().is_some_and(|t|t.busy()) }
 
     /// 有内容才重读，刚开又退出的空会话保持原样。
     fn read_again(&mut self) {
@@ -336,12 +420,102 @@ impl chat::Chat {
         };
     }
 
+    /// 这份活有结果了：答完、又真的闲下来，或者放不进去。没等到最后的答复时再等一阵，仍没有就按没答完交。
+    fn errand_over(&self)->bool {
+        let (Some(e),Some(t))=(&self.errand,&self.terminal) else { return false };
+        e.stuck.is_some() || e.taken && t.now()==State::Idle && !t.held() && (e.said.is_some() || t.since.elapsed().as_secs()>=45)
+    }
+
+    /// 这份活不在 CLI 里等了：把它交出来，多放行的项目外文件当场收回。
+    fn end_errand(&mut self)->Option<Errand> {
+        let e=self.errand.take()?;
+        if self.gemini.is_some() && let Some(t)=&self.terminal { let _=t.input.try_send(Input::Files(Vec::new())); }
+        Some(e)
+    }
+
+    /// 把活放进 CLI 的输入框并发出去，返回多少毫秒后再来看一眼，零是不用再看。
+    /// 三家刚打开的几秒会丢掉文字，长的会缩成一个占位。看到输入框里有字了才按回车，按过以后绝不再放第二遍。
+    /// 放进去以后用户动过输入框，就由他自己发或清掉。闲着太久没有动静的如实交回。
+    fn place_errand(&mut self)->u32 {
+        let live=self.relay.live();
+        let Some(e)=&mut self.errand else { return 0 };
+        if e.taken || e.stuck.is_some() { return 1000 }
+        let Some(t)=self.terminal.as_mut().filter(|t|!t.closing) else { return 350 };
+        if e.before.as_ref().is_some_and(|b|!b.is_finished()) { return 150 }
+        e.before=None;
+        // 主对话已经取消这一步，还没放进去的就不放了。
+        if !live && e.tries==0 { self.end_errand(); return 0 }
+        if t.state==State::Opening && e.tries==0 && e.at.elapsed().as_secs()>=3*STUCK { e.stuck=Some(tr("它的 CLI 一直没打开，任务书没有放进去","Its CLI never finished opening, so the task was not sent")); return 350 }
+        // 停在信任目录之类的问题上、开着菜单，或正在答用户自己问的，都等它闲下来。
+        if t.state!=State::Idle || t.held() { e.still=Instant::now(); return 350 }
+        let stuck=e.still.elapsed().as_secs()>=STUCK;
+        let waited=e.at.elapsed().as_millis();
+        // 正在替用户敲命令、放回草稿，或整页的面板盖着输入框，都等一等。
+        let ready=t.typed.is_none() && t.sent.is_none() && t.refill.is_none() && t.screen.takes_paste();
+        let Some(now)=t.screen.composed().filter(|_|ready) else {
+            if stuck { e.stuck=Some(tr("认不出它 CLI 的输入框，任务书没能放进去。可以改成在聊天里做","Its CLI input box was not recognized, so the task was not sent. Switch teammates to Chat")); }
+            return 350
+        };
+        let empty=now==Composed::default();
+        if e.pressed {
+            // 回车有时会被吞掉，还是那份任务书就再按一次。
+            let ours=!empty && now.text==e.seen && !t.touched;
+            if stuck {
+                if ours { t.send(vec![0x15;8]); }
+                e.stuck=Some(tr("任务书已经发给它，但一直没看到它开始做。请到它的 CLI 里看一眼","The task was sent but it never started. Check its CLI"));
+            } else if ours && live && waited>=2000 { e.at=Instant::now(); t.send(b"\r".to_vec()); }
+            return 700
+        }
+        if empty {
+            // 刚刚还有字、现在没了：可能是用户自己发出去的，等一等看它有没有开始做，免得再放一遍。
+            if !e.seen.is_empty() { e.seen.clear(); e.at=Instant::now(); return 700 }
+            if e.tries>0 && waited<if t.touched { 6000 } else { 2500 } { return 350 }
+            if !live { self.end_errand(); return 0 }
+            if stuck { e.stuck=Some(tr("任务书一直放不进它 CLI 的输入框","The task could not be put into its CLI")); return 700 }
+            e.tries=e.tries.saturating_add(1);
+            e.at=Instant::now();
+            t.touched=false;
+            let text=std::mem::take(&mut e.text);
+            t.paste(&text);
+            e.text=text;
+            return 700
+        }
+        let same=std::mem::replace(&mut e.seen,now.text.clone())==now.text;
+        // 框里是用户自己写的，或他改过的任务书：等他发完或清掉。
+        if e.tries==0 || t.touched {
+            if !live { self.end_errand(); return 0 }
+            if !same { e.still=Instant::now(); }
+            else if stuck { e.stuck=Some(tr("它的 CLI 输入框里有没发的字，任务书没有替你发出去","Its CLI has unsent text, so the task was not sent")); }
+            return 700
+        }
+        if !same || waited<700 { return 350 }
+        if !live { t.send(vec![0x15;8]); self.end_errand(); return 0 }
+        if let Some(tag)=e.pass.take() && crate::receipt::claim(&tag).is_err() {
+            t.send(vec![0x15;8]);
+            e.stuck=Some(tr("这一步已经派出过，或派单记录存不下来，没有重复发送","Step already submitted or record unavailable. Nothing resent"));
+            return 700
+        }
+        e.pressed=true;
+        (e.at,e.still)=(Instant::now(),Instant::now());
+        t.send(b"\r".to_vec());
+        700
+    }
+
+    /// CLI 里的 Git 确认弹窗靠这份登记找到是哪条会话。每一问重新登记，上一问拒绝过的不算到这一问头上。
+    fn watch_git(&mut self,hwnd:HWND,dir:&std::path::Path) {
+        if self.provider()!=Agent::Codex || self.access==Permission::Full { return }
+        self.guard_label=None;
+        let title=[&self.marks.name,&self.saved_title,&self.subject].into_iter().find(|s|!s.is_empty()).map_or("",|s|s.as_str());
+        let title=format!("#{} · {}",self.number,title.chars().filter(|c|!c.is_control()).take(72).collect::<String>());
+        if !self.id.is_empty() { self.guard_label=publish_guard("Codex",&self.id,&title,dir,workspace::main_frame(),hwnd); }
+    }
+
     /// 收掉放久了没用的 CLI，省内存。停在 CLI 画面的，回到这个标签时自动重开。
     pub(super) fn rest_cli(&mut self,now:Instant,shown:bool) {
         let active=self.active;
         let Some(t)=&mut self.terminal else { return };
         // 输入框里带着图片的不收：图片存不下来。
-        if t.busy() || t.background || t.seen.image || active && shown && !t.viewing_chat { t.since=now; return }
+        if self.errand.is_some() || t.busy() || t.background || t.seen.image || active && shown && !t.viewing_chat { t.since=now; return }
         if !t.viewing_chat && active || now.saturating_duration_since(t.since).as_secs()<KEEP[!t.viewing_chat as usize] { return }
         self.cli_wait|=!t.viewing_chat;
         t.close();
@@ -351,9 +525,20 @@ impl chat::Chat {
 impl App {
     pub(super) fn cli_visible(&self)->bool { self.chat.active && !self.chat.menu && self.chat.shows_cli() }
 
-    /// 用户从侧栏或提醒过来处理选择题：停在聊天那一面的，翻到 CLI。
+    /// 用户来到这条会话，CLI 正停着等他选：停在聊天那一面的，翻到 CLI。工作台自己的提问在聊天那一面，反过来翻。
+    /// 不算用户自己切的，也不抢别处的光标。
     pub(super) fn show_waiting_cli(&mut self) {
-        if self.chat.active && self.chat.terminal.as_ref().is_some_and(|t|t.viewing_chat && t.waiting()) { self.toggle_cli(); }
+        if !self.chat.active || self.chat.menu { return }
+        if self.chat.tasks.pending().is_some() {
+            if self.chat.shows_cli() { self.chat.face_chat(); self.motion.change_page(self.hwnd); }
+            return
+        }
+        let Some(t)=self.chat.terminal.as_mut().filter(|t|t.viewing_chat && t.waiting()) else { return };
+        t.viewing_chat=false;
+        t.since=Instant::now();
+        if self.sessions.search_open { self.hide_search(); }
+        self.motion.change_page(self.hwnd);
+        if unsafe { GetFocus() }==self.draft.hwnd { self.focus_input(); }
     }
 
     /// CLI 面板在窗口里的位置。
@@ -397,6 +582,7 @@ impl App {
 
     /// 型号、权限或协作方式换过了：闲着就带着没发的字重开，新的才生效。正在答的等它答完，返回这次有没有动手。
     fn renew_cli(&mut self)->bool {
+        if self.chat.errand.is_some() { return false }
         let setup=self.chat.cli_setup();
         let open=self.chat.meter.open();
         let Some(t)=self.chat.terminal.as_mut().filter(|t|!t.viewing_chat && !t.closing && t.setup!=setup) else { return false };
@@ -477,35 +663,51 @@ impl App {
             self.show_header_info();
             return
         }
-        let target=match Target::new(&self.chat,&self.directory) {
-            Ok(t)=>t,Err(e)=>{ self.info=e; self.show_header_info(); return }
-        };
+        if let Err(e)=self.launch_cli(typed,None) { self.info=e; self.show_header_info(); return }
+        self.chat.meter.close();
+        self.files.close();
+        workspace::remember_face(true);
+        self.motion.change_page(self.hwnd);
+        self.focus_input();
+    }
+
+    /// 把 CLI 开起来。`hire` 是替主对话开的，不当队长，也不动用户正看着的画面和光标。
+    fn launch_cli(&mut self,typed:Option<String>,hire:Option<session::Hire>)->session::Checked<()> {
+        let target=Target::new(&self.chat,&self.directory)?;
+        let setup=self.chat.cli_setup();
         // 聊天这边先放手，两边不会同时写同一条会话。
         self.chat.sleep_if_idle();
         self.chat.client=None;
+        self.chat.meter.cancel_inspection();
         let mut screen=Screen::new();
         let [_,_,w,h]=self.cli_area(self.size.0 as f32/self.scale,self.size.1 as f32/self.scale);
+        // 收在后面、还没摆过的那一栏没有大小，先按平常的来，露出来再改。
+        let (w,h)=if w<240. || h<160. { (900.,520.) } else { (w,h) };
         let _=screen.fit(&self.fonts,w,h);
         let size=screen.size();
         let (input,rx)=mpsc::sync_channel(256);
         let (tx,output)=mpsc::sync_channel(64);
         let out=Out { tx,hwnd:std::sync::Arc::new((self.hwnd.0 as isize).into()),key:std::sync::Arc::new(self.chat.key.into()),posted:Default::default() };
         let worker=out.clone();
-        let team=self.chat.flow.map(|f|crate::ask::guide(f,self.chat.agent()));
-        if thread::Builder::new().name("cli".into()).spawn(move ||{
-            let result=target.run(size,rx,&worker,team);
+        let team=self.chat.flow.filter(|_|hire.is_none()).map(|f|crate::ask::guide(f,self.chat.agent()));
+        let hired=hire.is_some();
+        #[cfg(test)]
+        let staged=tests::stage(&worker,self.chat.key,rx);
+        #[cfg(not(test))]
+        let staged=Some(rx);
+        if let Some(rx)=staged && thread::Builder::new().name("cli".into()).spawn(move ||{
+            let result=target.run(size,rx,&worker,team,hire);
             let _=worker.tx.send(Output::End(result));
             worker.wake();
-        }).is_err() { self.info=tr("没有足够资源打开 CLI","Not enough resources to open the CLI").into(); return }
-        self.chat.meter.close();
-        self.files.close();
-        workspace::remember_face(true);
+        }).is_err() { return Err(tr("没有足够资源打开 CLI","Not enough resources to open the CLI").into()) }
+        self.chat.cli_left=None;
+        self.chat.cli_wait=false;
         let draft=std::mem::take(&mut self.chat.cli_draft);
         self.chat.terminal=Some(Terminal { agent:self.chat.agent(),screen,input,output,out,state:State::Opening,viewing_chat:false,closing:false,unseen:false,since:Instant::now(),
             asking:false,ready:false,asked:false,background:false,warned:false,typed,sent:None,setup,then_remove:false,handled:false,
-            pastes:Vec::new(),seen:Composed::default(),kept:None,refill:(!draft.is_empty()).then(||(draft,0,Instant::now())),question:String::new(),orders:0,called:String::new() });
-        self.motion.change_page(self.hwnd);
-        self.focus_input();
+            pastes:Vec::new(),seen:Composed::default(),kept:None,refill:(!draft.is_empty()).then(||(draft,0,Instant::now())),question:String::new(),orders:0,called:String::new(),hired,touched:false,again:false,asks:0 });
+        self.chat.watch_git(self.hwnd,&self.directory);
+        Ok(())
     }
 
     /// 等着做的事现在能做了就做：切到 CLI，或把刚才点了发送的草稿发出去。
@@ -513,7 +715,8 @@ impl App {
         if self.renew_cli() { return true }
         self.chat.send_later=self.chat.send_later.filter(|&host|host==crate::bridge::host_pid());
         // 单屏时收在后面的那一栏先不开，露出来再开。
-        let open=self.chat.cli_wait && !workspace::covered(self.hwnd);
+        // 队友栏的说明盖着的那条也不开，免得它在看不见的地方问要不要信任目录。
+        let open=self.chat.cli_wait && !workspace::covered(self.hwnd) && !self.board();
         if !(open || self.chat.send_later.is_some()) || workspace::leaving() || !self.can_switch_permission() || updates::replacing(self.chat.agent()).is_some() { return false }
         if !open && self.first_problem().is_some() && self.chat.meter.waiting_models() { return false }
         if open {
@@ -552,7 +755,9 @@ impl App {
     /// Codex 和 AGY 刚打开的几秒会丢掉文字，或收下文字不理回车。看到命令真的在输入框里才按回车，没有就清空重敲，最多看 40 次。
     fn press_enter(&mut self) {
         let mut wait=0;
-        for t in std::iter::once(&mut self.chat).chain(&mut self.sessions.others).filter_map(|c|c.terminal.as_mut()) {
+        for c in std::iter::once(&mut self.chat).chain(&mut self.sessions.others) {
+            wait=wait.max(c.place_errand());
+            let Some(t)=c.terminal.as_mut() else { continue };
             if t.put_back() { wait=wait.max(350); }
             let held=t.held();
             let Some((text,tries,pressed))=&mut t.sent else { continue };
@@ -570,6 +775,7 @@ impl App {
             wait=wait.max(if there { 700 } else { 350 });
         }
         if wait>0 { unsafe { SetTimer(Some(self.hwnd),PRESS,wait,None); } }
+        self.collect_errands();
     }
 
     fn cli_output(&mut self,key:u64)->bool {
@@ -587,7 +793,20 @@ impl App {
                     if let Some(text)=reply.copy { let _=copy(hwnd,&text); }
                 }
                 Ok(Output::State(state))=>{ c.cli_changed(hwnd,seen,|t|t.state=state); c.read_from_cli(); }
-                Ok(Output::Asked(question))=>{ t.screen.note_questions(); c.cli_asked(hwnd,seen,&question); }
+                Ok(Output::Asked(question))=>{
+                    t.screen.note_questions();
+                    c.watch_git(hwnd,&self.directory);
+                    c.cli_asked(hwnd,seen,&question);
+                    workspace::restore::claim(&self.space,c.agent(),&workspace::restore::catalog::session_id(c));
+                }
+                Ok(Output::Said(said))=>{
+                    let touched=t.touched;
+                    // 答得很快的那轮可能没单独报开始。已经完整答完的，不被用户后来问的别的事盖掉。
+                    if let Some(e)=c.errand.as_mut().filter(|e|e.taken && e.said.as_ref().is_none_or(|s|!s.whole) || !e.taken && e.is(&said.question,touched)) {
+                        e.said=Some(said);
+                        if !std::mem::replace(&mut e.taken,true) { c.relay.accept(c.key,c.turn); }
+                    }
+                }
                 Ok(Output::Background(left))=>{ t.background=left; t.warned=false; workspace::notify(); }
                 Ok(Output::Turn)=>{
                     t.unseen=true;
@@ -598,6 +817,7 @@ impl App {
                 }
                 Ok(Output::Started(id,path))=>{
                     if let Some(g)=&mut c.gemini { g.adopt(&id,&self.directory); } else { c.id=id; c.path=path; }
+                    c.watch_git(hwnd,&self.directory);
                     workspace::restore::changed();
                 }
                 Ok(Output::Order(order))=>{
@@ -617,8 +837,10 @@ impl App {
                     if t.look() { workspace::restore::changed(); }
                     // 正在敲命令时由定时器控制快慢，每来一次输出就重敲会把次数很快用完。
                     let waits=t.sent.is_none() && t.refill.as_ref().is_some_and(|r|r.1==0);
+                    let errand=c.errand.is_some();
                     if active { self.type_command(); }
                     if waits { self.press_enter(); }
+                    if errand { self.collect_errands(); }
                     return active
                 }
                 Err(_)=>{ self.cli_ended(key,Err(tr("CLI 已断开，原聊天已保留","CLI disconnected. The chat is kept.").into())); return active }
@@ -657,24 +879,13 @@ impl App {
     /// CLI 里用 /clear、/new 或 /resume 换了会话：页签跟着换过去，原来那条收进会话列表，两边各是各的记录。
     fn cli_moved(&mut self,key:u64,id:String,path:PathBuf,turns:session::Turns) {
         let Some(n)=self.find_key(key) else { return };
-        // 派出去的活还没做完：页签不换，结果照样回到这里。原来那条另编一个号，收进会话列表。
-        if self.slot(n).relay.live() {
-            let dir=self.directory.clone();
-            let fresh=self.next_number();
-            let own=std::mem::replace(&mut self.slot_mut(n).number,fresh);
-            let _=workspace::restore::catalog::remember(self,self.slot(n));
-            let c=self.slot_mut(n);
-            c.number=own;
-            c.follow_id(&id,path,&dir);
-            if let Some(t)=&mut c.terminal { t.screen.new_session(); t.unseen=true; }
-            workspace::notify();
-            return
-        }
+        // 派出去的活还没做完，或这一栏正看着本地预览：页签不换，在原地改跟新会话。
+        if self.slot(n).relay.live() || !self.chat.active { return self.follow_here(n,&id,path,turns) }
         let back=(n!=self.sessions.active).then_some(self.chat.key);
+        let focus=unsafe { GetFocus() };
         if back.is_some() { self.select_slot_quietly(n); }
         let dir=self.directory.clone();
-        // 栏里正忙着读别的记录，换不了页签：留在原页签里改跟新会话。
-        if self.chat.key!=key || self.chat.loading || self.details.is_some() { self.slot_mut(n).follow_id(&id,path,&dir); return }
+        if self.chat.key!=key { return self.follow_here(n,&id,path,turns) }
         if let Some(g)=&mut self.chat.gemini && !turns.is_empty() { g.import_cli(turns); self.reader=Reader::new(History::gemini(g,&dir)); }
         let (agent,access,number)=(self.chat.agent(),self.chat.access,self.chat.number);
         let (flow,next,settings)=(self.chat.flow,self.chat.meter.next.clone(),self.chat.cli_settings());
@@ -706,12 +917,45 @@ impl App {
         self.sessions.active=n;
         let old=n+1;
         self.slot_mut(old).number=fresh;
+        workspace::restore::claim(&self.space,agent,&id);
         if self.filled(self.slot(old)) {
-            if self.remove_slot(old,false) { self.info=tr("CLI 换了新会话，原来的收进了会话列表","The CLI moved to another conversation. The previous one is in the chat list").into(); }
+            // 没能收进列表的，关闭时已经写明还能怎么找回，不改口说收好了。
+            if self.remove_slot(old,false) && self.sessions.recent.last().is_some_and(|r|r.listed.is_some()) {
+                self.info=tr("CLI 换了新会话，原来的收进了会话列表","The CLI moved to another conversation. The previous one is in the chat list").into();
+            }
         } else { self.sessions.others.remove(n); }
         self.show_header_info();
-        self.focus_input();
-        if let Some(i)=back.and_then(|key|self.find_key(key)) { self.select_slot_quietly(i); }
+        if let Some(i)=back.and_then(|key|self.find_key(key)) {
+            self.select_slot_quietly(i);
+            // 用户正在别的会话里打字，换完还回去。
+            if !focus.is_invalid() { unsafe { let _=SetFocus(Some(focus)); } }
+        } else { self.focus_input(); }
+        workspace::notify();
+    }
+
+    /// 页签不换，原地改跟新会话。原来那条另编一个号，先收进会话列表，两边各用各的正文文件。
+    fn follow_here(&mut self,n:usize,id:&str,path:PathBuf,turns:session::Turns) {
+        let dir=self.directory.clone();
+        let fresh=self.next_number();
+        let c=self.slot_mut(n);
+        let own=std::mem::replace(&mut c.number,fresh);
+        if let Some(g)=&mut c.gemini { g.import_cli(turns); }
+        let kept=workspace::restore::catalog::remember(self,self.slot(n));
+        let c=self.slot_mut(n);
+        c.number=own;
+        if !matches!(kept,Ok(Some(_))) {
+            c.status=tr("CLI 换了新会话，原来的没能收进会话列表，可以在 CLI 里用 /resume 找回","The CLI moved to another conversation. The previous one could not be listed; find it with /resume").into();
+        }
+        c.closed_file.clear();
+        c.local_id.clear();
+        // Gemini 的问答就存在会话里，新会话从空的开始。
+        if let Some(g)=&mut c.gemini { *g=crate::gemini::Session::with_access(g.access()); }
+        c.follow_id(id,path,&dir);
+        if let Some(t)=&mut c.terminal { t.screen.new_session(); t.unseen=true; }
+        let (agent,active)=(c.agent(),n==self.sessions.active);
+        if self.chat.gemini.is_some() && active && self.chat.active { self.reader=Reader::new(History::gemini(self.chat.gemini.as_ref().unwrap(),&dir)); }
+        workspace::restore::claim(&self.space,agent,id);
+        workspace::restore::changed();
         workspace::notify();
     }
 
@@ -722,9 +966,13 @@ impl App {
         let dir=self.directory.clone();
         let Some(c)=std::iter::once(&mut self.chat).chain(&mut self.sessions.others).find(|c|c.key==key) else { return };
         let Some(mut t)=c.terminal.take() else { return };
+        // 工作台自己关掉要按新的要求重开的：活还没交出去，接着开。用户关的、意外断开的不重开。
+        let reopen=t.again && !t.then_remove && !workspace::leaving() && c.errand.as_ref().is_some_and(|e|!e.pressed);
         // 答到一半就没了，不能当成答完。
         let cut=t.asked && t.busy() && !t.closing;
         // 用户自己退出的，输入框本来就清空了；工作台关的和意外断开的都把没发的字留下，下次打开放回去。
+        // 框里还没发出去的任务书是工作台放的，不当成用户的草稿。
+        if let Some(e)=c.errand.as_mut().filter(|e|e.tries>0 && !e.taken && !t.touched) { (e.tries,t.kept)=(0,Some(String::new())); e.seen.clear(); }
         c.cli_draft=match t.kept.take() { Some(text)=>text,None if cut || result.is_err()=>t.draft(),None=>String::new() };
         c.started=None;
         let mut error=None;
@@ -744,7 +992,8 @@ impl App {
         }
         if cut && error.is_none() { error=Some(tr("CLI 在回答中途退出了","The CLI exited in the middle of an answer").into()); }
         // 不在眼前时出的错也要留下来，侧栏和提醒里看得到。
-        if let Some(e)=&error && (cut || !seen) {
+        let failure=error.clone();
+        if let Some(e)=&error && (cut || !seen) && c.errand.is_none() {
             c.status=e.clone();
             c.subject=e.clone();
             c.outcome=Some(Change::Partial);
@@ -761,7 +1010,111 @@ impl App {
         }
         workspace::restore::changed();
         workspace::notify();
+        let why=if reopen { self.on_slot(key,|a|a.hire_cli()).and_then(|r|r.err()) } else { Some(failure.unwrap_or_else(||tr("CLI 已经退出","The CLI exited").into())) };
+        if let Some(why)=why { self.errand_done(key,Some(why)); }
+        if let Some(n)=self.find_key(key).filter(|&n|self.slot(n).terminal.is_none()) {
+            let c=self.slot_mut(n);
+            c.guard_label=None;
+            c.sync_guard(hwnd);
+            workspace::relay::sync_request(c);
+        }
         if t.then_remove && let Some(n)=self.find_key(key) { self.close_slot(n); }
+    }
+
+    /// 临时把那条会话换到手上，做完换回去。用户正看着的画面和输入框不动。
+    fn on_slot<R>(&mut self,key:u64,f:impl FnOnce(&mut Self)->R)->Option<R> {
+        let n=self.find_key(key)?;
+        let other=(n!=self.sessions.active).then(||n-usize::from(n>self.sessions.active));
+        if let Some(i)=other { std::mem::swap(&mut self.chat,&mut self.sessions.others[i]); }
+        let result=f(self);
+        if let Some(i)=other { std::mem::swap(&mut self.chat,&mut self.sessions.others[i]); }
+        Some(result)
+    }
+
+    fn hire_cli(&mut self)->session::Checked<()> {
+        let files=self.chat.relay.files(self.chat.key);
+        self.launch_cli(None,Some(session::Hire { files }))?;
+        unsafe { SetTimer(Some(self.hwnd),PRESS,350,None); }
+        Ok(())
+    }
+
+    /// 主对话派来的一步在 CLI 里做：没开就先开，任务书放进它的输入框发出去。轮次、接收和交回都和聊天里派活一样。
+    /// 调用时这条会话已经换到手上。
+    pub(super) fn send_errand(&mut self,text:String,summary:&str)->session::Checked<()> {
+        if updates::replacing(self.chat.agent()).is_some() { return Err(tr("这一家正在更新，没有派出去","This client is updating. Nothing sent.").into()) }
+        let (files,setup)=(self.chat.relay.files(self.chat.key),self.chat.cli_setup());
+        let gemini=self.chat.gemini.is_some();
+        match &mut self.chat.terminal {
+            // 正在关，或型号换过了：关掉重开，这一步在新开的里面做。
+            Some(t) if t.closing || t.setup!=setup=>{ t.again=true; t.close(); }
+            Some(t)=>{
+                // 活在 CLI 里做，停在聊天那一面的翻过来。
+                (t.hired,t.viewing_chat,t.since)=(true,false,Instant::now());
+                if gemini { let _=t.input.try_send(Input::Files(files)); }
+            }
+            None=>self.hire_cli()?,
+        }
+        let task=self.chat.relay.task().unwrap_or_default();
+        let before=task.prepare(&self.directory,self.git).and_then(|f|thread::Builder::new().name("cli-before".into()).spawn(f).ok());
+        let c=&mut self.chat;
+        c.task=task;
+        c.turn=next_key();
+        c.last_reply=Some(String::new());
+        c.earlier.clear();
+        (c.complete,c.outcome,c.finished,c.failed_reason)=(false,None,None,None);
+        c.tasks=Default::default();
+        c.relay.remember_task(&mut c.tasks,summary);
+        c.patch=Default::default();
+        c.patch_seen=0;
+        c.activity.set(workspace::restore::catalog::now());
+        c.set_subject(summary);
+        let now=Instant::now();
+        c.errand=Some(Errand { text,summary:summary.into(),before,tries:0,at:now,seen:String::new(),pressed:false,taken:false,said:None,still:now,stuck:None,pass:c.relay.order_tag(c.key) });
+        workspace::restore::changed();
+        unsafe { SetTimer(Some(self.hwnd),PRESS,120,None); }
+        Ok(())
+    }
+
+    /// 队友在 CLI 里答完、又真的闲下来了，把答复交回去。
+    fn collect_errands(&mut self) {
+        let done=(0..=self.sessions.others.len()).map(|i|self.slot(i)).filter(|c|c.errand_over()).map(|c|(c.key,c.errand.as_ref().and_then(|e|e.stuck))).collect::<Vec<_>>();
+        for (key,why) in done { self.errand_done(key,why.map(str::to_owned)); }
+    }
+
+    /// 这份活有了结果：答完的交回主对话，中途断了的写明原因。`why` 是没做完的原因。
+    fn errand_done(&mut self,key:u64,why:Option<String>) {
+        self.on_slot(key,|a|{
+            let Some(e)=a.chat.end_errand() else { return };
+            let said=e.said.unwrap_or_default();
+            // 答完以后才退出的，照样算答完。
+            let done=said.whole;
+            // 和聊天里一样记下这一家能不能用。接口报错只有短短一句，长的是没写完的答复。
+            if done { crate::members::worked(a.chat.agent()); }
+            else if said.last.chars().count()<300 { crate::members::failed(a.chat.agent(),&said.last); }
+            let c=&mut a.chat;
+            (c.last_reply,c.earlier,c.complete)=(Some(said.last),said.earlier,done);
+            c.finished=Some(Instant::now());
+            c.started=None;
+            c.outcome=(!done).then_some(Change::Stopped);
+            c.failed_reason=why.filter(|_|!done);
+            let late=done && c.relay.late_member(c.key,c.turn);
+            let result=workspace::relay::finish(a,done);
+            let c=&mut a.chat;
+            let held=matches!(result,Ok(true)) && c.relay.held(c.key).is_some();
+            if !c.relay.live() { c.task.finish(); }
+            let change=match result {
+                Err(reason)=>{ c.status=reason.into(); c.subject=reason.into(); Change::Partial }
+                Ok(true)=>Change::Session(if held { "已收到" } else { "已交接" }),
+                Ok(false) if late=>Change::Session("迟到回复"),
+                Ok(false)=>if done { Change::Done } else { Change::Stopped },
+            };
+            c.outcome=Some(change);
+            workspace::record(a.hwnd,&a.chat,change,&a.chat.subject);
+            // 停在聊天那一面的，这时才把新问答读进来。
+            a.chat.read_from_cli();
+        });
+        workspace::restore::changed();
+        workspace::notify();
     }
 
     /// 只画 CLI 那部分：标签行和底栏沿用聊天的位置，切换时不跳。
@@ -911,9 +1264,7 @@ impl App {
                 let data=t.screen.key(wp.0,ctrl,shift,alt);
                 t.handled=data.is_some();
                 let data=data?;
-                // 用户自己动手了，不再替他输入。
-                t.sent=None;
-                t.screen.bottom();
+                t.by_hand();
                 t.send(data);
                 redraw()
             }
@@ -924,8 +1275,7 @@ impl App {
                 if c==3 && shift { return Some(LRESULT(0)) }
                 if c==22 { self.paste_cli(); return redraw() }
                 let data=t.screen.typed(c,msg==WM_SYSCHAR);
-                t.sent=None;
-                t.screen.bottom();
+                t.by_hand();
                 t.send(data);
                 redraw()
             }
@@ -985,7 +1335,7 @@ impl App {
     /// 把一段文字放进 CLI 的输入框，不提交。CLI 还没准备好，或不认整段粘贴时返回假。
     pub(super) fn type_into_cli(&mut self,text:&str)->bool {
         let Some(t)=self.chat.terminal.as_mut().filter(|t|!t.closing && t.state!=State::Opening && t.screen.takes_paste()) else { return false };
-        t.screen.bottom();
+        t.by_hand();
         t.paste(text);
         true
     }
@@ -994,7 +1344,7 @@ impl App {
     pub(super) fn give_cli_files(&mut self,files:&[PathBuf]) {
         let Some(t)=&mut self.chat.terminal else { return };
         let text=files.iter().map(|f|{ let s=f.to_string_lossy(); if s.contains(' ') { format!("\"{s}\" ") } else { format!("{s} ") } }).collect::<String>();
-        t.screen.bottom();
+        t.by_hand();
         t.paste(&text);
     }
 
@@ -1002,8 +1352,7 @@ impl App {
         let text=attachments::clipboard::terminal_text(self.hwnd);
         let Some(t)=&mut self.chat.terminal else { return };
         // 剪贴板里是图片时让 CLI 自己去取，Claude 用 Alt+V，另外两家用 Ctrl+V。
-        t.sent=None;
-        t.screen.bottom();
+        t.by_hand();
         match text { Some(s)=>t.paste(&s),None if t.agent=="Claude"=>t.send(b"\x1bv".to_vec()),None=>t.send(vec![22]) }
     }
 }

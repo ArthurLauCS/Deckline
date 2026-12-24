@@ -322,9 +322,10 @@ fn chats_list_only_real_conversations_and_follow_the_worktree_scope() {
     pane.inspect(|a|a.chat.unread=true);
     access(|b|{
         assert!(b.tab()==Tab::Chats);
-        assert_eq!(b.feed.scope,feed::Scope::Tree);
+        assert_eq!(b.feed.scope,feed::Scope::Project,"默认看整个项目");
+        b.feed.scope=feed::Scope::Tree;
         let rows=b.chats();
-        assert_eq!(rows.len(),1,"默认只看当前工作树");
+        assert_eq!(rows.len(),1,"只看当前工作树");
         assert_eq!(rows[0].kind,Change::Unread);
         b.draw().unwrap();
         // 宽窄栏顶部都有范围按钮，直接点一下依次切换；窄栏只把归档收进「⋯」筛选菜单。
@@ -870,6 +871,7 @@ fn previewing_a_request_keeps_both_editors_and_an_expired_target_is_safe() {
     let (_window,[left,right])=setup();
     let root=current().unwrap().dir.clone();
     let request=right.inspect(|a|question(a,"预览徽章规则"));
+    let request_chat=right.inspect(|a|a.chat.key);
     run_action(Action::Open(root.join("src")));
     let mixed=panes::view();
     let pair=panes::visible().unwrap();
@@ -890,9 +892,10 @@ fn previewing_a_request_keeps_both_editors_and_an_expired_target_is_safe() {
         b.click(b.list_left()+b.list_width()-125.,b.tree_y()-16.).unwrap()
     }).unwrap();
     run_action(stale);
-    assert_eq!(panes::view(),mixed);
+    // 请求已经处理掉了，照样带到那条会话，说明一声；两边没发的字都不动。
+    assert_ne!(panes::view(),mixed);
+    right.inspect(|a|assert!(a.chat.key==request_chat && !a.chat.tasks.answering() && a.info.contains("已处理")));
     for p in pair { assert_eq!(p.inspect(|a|a.draft.text()),"不要换掉"); }
-    assert!(key_down(&MSG { wParam:WPARAM(27),..Default::default() },false));
     assert_eq!(access(|b|b.feed.peek.is_none()),Some(true));
 }
 
@@ -939,7 +942,8 @@ fn withdrawn_request_and_reused_slot_cannot_redirect_a_click() {
     });
     let stale=access(|b|b.click(40.,b.tree_y()+10.).unwrap()).unwrap();
     run_action(stale);
-    assert!(access(|b|b.notice.contains("撤回")).unwrap());
+    // 说明写在会话那一栏上，后来的另一个请求不会被顺手点开。
+    assert!(panes[0].inspect(|a|a.info.contains("撤回")));
     assert_eq!(with_app(panes[0].hwnd,|a|a.chat.tasks.answering()),Some(false));
     click_row(0);
     with_app(panes[0].hwnd,|a| {
@@ -952,7 +956,7 @@ fn withdrawn_request_and_reused_slot_cannot_redirect_a_click() {
     });
     run_action(Action::Page(Tab::Log));
     click_row(0);
-    assert!(access(|b|b.notice.contains("已关闭")).unwrap());
+    assert!(with_app(panes[0].hwnd,|a|a.info.contains("已关闭")).unwrap());
     assert_eq!(with_app(panes[0].hwnd,|a|a.draft.text()).unwrap(),"已经换了会话");
 }
 
@@ -1154,9 +1158,9 @@ fn restored_collaboration_filters_by_task_and_keeps_the_original_worker() {
         assert_eq!(a.chat.key,target.session);
         assert!(a.chat.relay.belongs("AA123456"));
         assert!(!a.chat.relay.belongs("other"));
-        assert_eq!(a.header_layout(680.).count,2);
-        a.close_slot(a.sessions.active);
+        // 跳过去的当场就分好栏：这一栏是队友栏，只列这位主对话的队友。
         assert_eq!(a.header_layout(680.).count,1);
+        a.close_slot(a.sessions.active);
         assert!(a.slot(1).relay.belongs("AA123456"));
     });
 }

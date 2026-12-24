@@ -41,7 +41,7 @@ impl App {
         for addr in peers { self.sessions.previews.insert(addr.key); }
         restore::changed();
         settle_soon();
-        if !front || self.slot_draft(&self.chat) || self.chat.tasks.answering() { return }
+        if !front || columns::typing(self) { return }
         if let Some(n)=peers[0].locate(self) {
             self.switch_quietly();
             self.select_slot_quietly(n);
@@ -53,7 +53,7 @@ impl App {
     /// 新一轮派单时收起这位主对话上一轮已经做完的队友，队友栏只留本轮的。有草稿、改过名、置顶或等处理的留着。
     fn fold_previous(&mut self,owner:&Ticket,peers:&[Address]) {
         let done=(0..=self.sessions.others.len()).map(|i|self.slot(i)).filter(|c|c.relay.background() && owner.leads(c) && !peers.iter().any(|p|p.key==c.key)
-            && !c.busy && !c.stopping && !c.queued() && !c.relay.live() && c.terminal.is_none() && c.tasks.pending().is_none() && !self.has_unsent(c)
+            && !c.busy && !c.stopping && !c.queued() && !c.relay.live() && c.errand.is_none() && c.terminal.as_ref().is_none_or(|t|!t.in_use()) && c.tasks.pending().is_none() && !self.has_unsent(c)
             && !c.reviews.pending() && !c.marks.pinned && c.marks.name.is_empty()).map(|c|c.key).collect::<Vec<_>>();
         for key in done { self.sessions.previews.remove(&key); }
     }
@@ -204,7 +204,6 @@ impl App {
         }
         // Claude 只读时自己限定只看项目目录，没法单独放行一个文件，派出去也是白跑。
         let blind=|agent:&str,mode:Permission|agent=="Claude" && mode==Permission::Read && cli.as_ref().is_some_and(|c|!c.2.is_empty());
-        const BLIND:&str="只读的 Claude 读不到项目外的文件。把要用的内容写进 task，或者不派给它";
         // 上一版后台收不了文件清单，只有 Gemini 要靠它放行。
         if cli.as_ref().is_some_and(|c|!c.2.is_empty()) && [Some(proposal.first),proposal.second].contains(&Some("Gemini")) && crate::bridge::handshake().is_ok_and(|c|c&crate::wire::caps::FILES==0) {
             return Err("正在运行的后台是旧版，Gemini 读不了项目外的文件。请用户等任务都结束后彻底退出工作台，再重新打开")
@@ -257,6 +256,7 @@ impl App {
         j.renewal=renewal;
         j.ordered=true;
         j.ask=ask;
+        j.cli=sidebar::mates_in_cli(ask);
         j.step=Step::Work;
         j.log.push(format!("已派单 · {route}"));
         if proposal.parallel { j.parallel=Some([Branch::Ready,Branch::Ready]); j.handed=Some(Vec::new()); j.state=State::Parallel; }

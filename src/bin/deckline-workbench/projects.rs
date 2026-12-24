@@ -76,8 +76,8 @@ fn linked_primary(dir:&Path)->Option<PathBuf> {
 }
 
 pub fn add_open(list:&mut Vec<Project>,dir:PathBuf) {
-    if !dir.is_dir() || list.iter().flat_map(|p|&p.trees).any(|t|key(&t.dir)==key(&dir)) { return }
-    let tree=Tree::folder(dir);
+    if !real(&dir).is_dir() || list.iter().flat_map(|p|&p.trees).any(|t|key(&t.dir)==key(&dir)) { return }
+    let tree=if is_general(&dir) { Tree::general_of(real(&dir)) } else { Tree::folder(dir) };
     insert(list,tree);
 }
 

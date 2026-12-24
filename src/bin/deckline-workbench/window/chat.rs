@@ -62,6 +62,8 @@ pub(super) struct Chat {
     #[cfg(not(test))]
     pub remote:remote::Resume,
     pub(super) terminal:Option<super::terminal::Terminal>,
+    /// 主对话派来、正在 CLI 里做的一步。
+    pub(super) errand:Option<super::terminal::Errand>,
     /// 等这轮结束后再做：切到 CLI、到了以后替用户输入的命令、发送草稿。
     pub(super) cli_wait:bool,
     /// CLI 关了、还停在那一面时留着的画面。
@@ -80,6 +82,8 @@ pub(super) struct Chat {
     pub cold:bool,
     pub question:Option<usize>,
     pub saved_title:String,
+    /// 用户最近一次说的话，只留一行。查找会话时靠它认。
+    pub last:String,
     pub key:crate::protocol::SessionId,
     pub turn:crate::protocol::TurnId,
     pub(super) started:Option<Instant>,
@@ -123,7 +127,7 @@ pub(super) struct Chat {
     pub tasks: tasks::Tasks,
     pub menu: bool,
     pub loading: bool,
-    rollout:Option<(Entry,Receiver<History>)>,
+    pub(super) rollout:Option<(Entry,Receiver<History>)>,
     pub(super) woken:bool,
     pub listing: bool,
     pub unread: bool,
@@ -233,7 +237,8 @@ impl Chat {
         if let Some(item)=self.relay.attention(self.key) { return Change::Request(item.request,item.label) }
         if self.relay.needs_decision(self.key) { return Change::RelayDecision }
         if self.terminal.as_ref().is_some_and(|t|t.waiting()) { return Change::Asking }
-        let idle=if self.asleep() { Change::Session("已休眠") }
+        // 聊天那边的进程已经收掉，CLI 还开着，就不算休眠。
+        let idle=if self.terminal.is_none() && self.asleep() { Change::Session("已休眠") }
             else if self.outcome==Some(Change::Stopped) { Change::Stopped }
             else { Change::Session(if self.active { "当前" } else { "已打开" }) };
         [
@@ -253,7 +258,7 @@ impl Chat {
         ].into_iter().flatten().min_by_key(|state|state.priority()).unwrap_or(idle)
     }
 
-    fn sync_guard(&mut self,pane:HWND)->bool {
+    pub(super) fn sync_guard(&mut self,pane:HWND)->bool {
         let handle=self.guard_label.as_ref().and_then(|s|s.pending_handle());
         if self.git_wait.as_ref().map(|v|v.1)==handle { return false }
         let pending=self.guard_label.as_ref().and_then(|s|s.pending());
@@ -444,11 +449,21 @@ impl Chat {
     /// 正在等用户审批。
     pub(super) fn awaiting(&self)->bool { self.tasks.pending().is_some() || self.git_request().is_some() }
 
+    /// 正在回答，正文里会动的位置跟着动效时钟走。等用户审批时静止。
+    pub(super) fn ticking(&self)->bool { self.busy && self.started.is_some() && !self.awaiting() }
+
     pub fn polling(&self) -> bool {
         self.busy || self.loading || self.listing || self.meter.loading || self.woken
     }
 
+    /// 用户说了一句话。
     pub(super) fn set_subject(&mut self,text:&str) {
+        self.note_subject(text);
+        if !self.temporary { self.last=text.lines().find(|s|!s.trim().is_empty()).unwrap_or("").trim().chars().take(80).collect(); }
+    }
+
+    /// 「最近动态」这一行，用户的话和 AI 的答复都会写在这里。
+    pub(super) fn note_subject(&mut self,text:&str) {
         self.subject=if self.claude.is_some() && self.temporary { "Claude 临时会话".into() }
             else { text.lines().next().unwrap_or("").trim().chars().take(80).collect::<String>().replace("**","").replace('`',"") };
     }
@@ -468,10 +483,10 @@ impl Chat {
             no_steer:false,
             #[cfg(not(test))]
             remote:Default::default(),
-            terminal:None,cli_wait:false,cli_left:None,cli_draft:String::new(),cli_typed:None,send_later:None,
+            terminal:None,errand:None,cli_wait:false,cli_left:None,cli_draft:String::new(),cli_typed:None,send_later:None,
             number:1,key:next_key(),turn:0,explicit:false,subject:String::new(),relay:Default::default(),
             marks:Marks::default(),finished:None,outcome:None,
-            path:PathBuf::new(),cold:false,question:None,saved_title:String::new(),
+            path:PathBuf::new(),cold:false,question:None,saved_title:String::new(),last:String::new(),
             draft_origin:None,draft_present:false,
             queued:None,redirect:None,
             active:false, busy:false, stopping:false, status:"等待发送".into(), meter:initial_meter(), client:None,
@@ -537,6 +552,7 @@ impl App {
         chat.cold=false;
         chat.question=None;
         chat.saved_title.clear();
+        chat.last.clear();
         chat.outcome=None;
         chat.finished=None;
         chat.turn=0;
@@ -1207,24 +1223,15 @@ impl App {
             self.chat.work_second=second;
             ticked|=!self.chat.awaiting() && workspace::shown(hwnd);
         }
-        // 后台只合并数据，只有待操作、结束等可见状态变化才触发重绘。
-        let layout=(animate && !self.sessions.others.is_empty()).then(||self.header_layout(self.size.0 as f32/self.scale));
+        // 后台只合并数据，只有待操作、结束等可见状态变化才触发重绘。标签图标有自己的节拍。
         for i in 0..self.sessions.others.len() {
             if !self.sessions.others[i].polling() { continue }
             std::mem::swap(&mut self.chat,&mut self.sessions.others[i]);
-            let slot=i+usize::from(i>=self.sessions.active);
-            let visible=layout.as_ref().is_some_and(|l|l.visible().any(|s|s==slot));
-            let last=self.chat.pulse;
-            changed|=self.poll_chat(24,visible,tick);
-            if last!=self.chat.pulse && let Some(ref l)=layout {
-                let [x,y,w,h]=l.tab(slot);
-                let px=|n:f32|(n*self.scale).round() as i32;
-                let rect=RECT {left:px(x),top:px(y),right:px(x+w),bottom:px(y+h)};
-                unsafe { let _=InvalidateRect(Some(hwnd),Some(&rect),false); }
-                self.pulse.mark();
-            }
+            changed|=self.poll_chat(24,false,tick);
             std::mem::swap(&mut self.chat,&mut self.sessions.others[i]);
         }
+        // CLI 里跑的 Git 也会弹确认，那时聊天自己没有在轮询。
+        for c in std::iter::once(&mut self.chat).chain(&mut self.sessions.others).filter(|c|c.terminal.is_some()) { changed|=c.sync_guard(hwnd); }
         // 动效相位变了才连标签行一起重画；只跨秒时只重画秒数所在的位置。
         if phase && !changed { self.pulse_redraw(hwnd); }
         else if ticked && !changed { self.second_redraw(hwnd); }
@@ -1241,11 +1248,8 @@ impl App {
         let pending=self.chat.tasks.pending();
         // 计时的整秒变化不在这里算作整窗格更新，由 poll 只重画会动的位置。
         let mut update=false;
-        // 等待审批是静止状态：点环和标签圆点都不动，不发脉冲。相位变化只记下，由 poll 只重画会动的位置。
-        if visible && self.chat.started.is_some() && self.chat.busy && !self.chat.awaiting()
-            && (self.chat.active || !self.chat.unread && !self.chat.relay.needs_decision(self.chat.key)) {
-            self.chat.pulse=tick as u128;
-        }
+        // 等待审批是静止状态：点环不动，不发脉冲。相位变化只记下，由 poll 只重画会动的位置。
+        if visible && self.chat.ticking() { self.chat.pulse=tick as u128; }
         let mut stopped = false;
         let mut completed=false;
         let running = self.chat.busy;
@@ -1588,7 +1592,7 @@ impl App {
                     .take_while(|r|!matches!(r.kind,history::Kind::Answer|history::Kind::User|history::Kind::Tool))
                     .find(|r|matches!(r.kind,history::Kind::Text|history::Kind::Heading|history::Kind::Markdown(_)) && !r.text.trim().is_empty()) {
                     let line=row.text.trim().chars().take(80).collect::<String>();
-                    self.chat.set_subject(&line);
+                    self.chat.note_subject(&line);
                 }
             }
             self.chat.meter.end_step();

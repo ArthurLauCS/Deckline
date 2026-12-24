@@ -65,6 +65,9 @@ pub(super) fn wake(pane:Pane,read:bool) {
         // 只定位不清未读，滚到底看完或再次离开时才算已读。
         if read && reading(pane.hwnd,&a.chat) { a.revisit(); a.acknowledge(); }
         a.motion.change_page(pane.hwnd);
+        // 收起来的时候 CLI 可能放久了自己关掉，或者停下来等人选。露出来就接着开、翻到它。
+        a.show_waiting_cli();
+        a.cli_pending();
     });
     unsafe { let _=InvalidateRect(Some(pane.hwnd),None,false); }
 }
@@ -156,7 +159,11 @@ pub(super) fn display(next:usize,read:[bool;2]) -> Result<()> {
             // 切回项目时与切回页签同一判断：离开前停在末尾的定位到第一条未读，不直接跳底吞掉未读；
             // 只定位不清未读，滚到底看完或再次离开时才算已读。
             if read[side] && reading(hwnd,&a.chat) { a.revisit(); a.acknowledge(); }
-            if changed { a.motion.change_page(hwnd); }
+            if changed {
+                a.motion.change_page(hwnd);
+                a.show_waiting_cli();
+                a.cli_pending();
+            }
         });
         unsafe { let _=InvalidateRect(Some(hwnd),None,false); }
     }
@@ -173,7 +180,7 @@ pub(super) fn open(dir:&Path,focus:Option<usize>) -> Result<()> {
     }
     let old=view();
     let side=focus.unwrap_or_else(||landing(next,LAST.get()));
-    arrive(next,side)?;
+    arrive(next,side,[true;2])?;
     if next!=old {
         PREVIOUS.with_borrow_mut(|stack| {
             if stack.len()>=32 { stack.remove(0); }
@@ -190,16 +197,16 @@ fn landing(next:usize,same:usize)->usize {
 }
 
 /// 分栏要按落脚的那一栏来定，先记下再换。
-fn arrive(next:usize,side:usize)->Result<()> {
+pub(super) fn arrive(next:usize,side:usize,read:[bool;2])->Result<()> {
     let last=LAST.replace(side);
-    display(next,[true;2]).inspect_err(|_|LAST.set(last))
+    display(next,read).inspect_err(|_|LAST.set(last))
 }
 
 fn back(side:usize) {
     if sidebar::return_from_visit() { return }
     let Some(index)=PREVIOUS.with_borrow(|s|s.last().copied()) else { return };
     let side=landing(index,side);
-    if arrive(index,side).is_err() { return sidebar::error("无法返回，当前会话已保留") }
+    if arrive(index,side,[true;2]).is_err() { return sidebar::error("无法返回，当前会话已保留") }
     PREVIOUS.with_borrow_mut(|s| { s.pop(); });
     sidebar::selected(current().unwrap().dir.clone());
     locate(side);
@@ -272,7 +279,17 @@ pub(in crate::window) fn click(hwnd:HWND,lp:LPARAM) -> bool {
         Swap=>columns::swap(),
         Fold=>columns::fold(),
         Peer if columns::lead().is_some()=>columns::open_team(),
-        Peer=>locate(1-side),
+        // 按钮亮着金色时直接去等人的那一条，不只是换一栏。
+        Peer=>{
+            let asking=other_pane(hwnd,|a|(0..=a.sessions.others.len()).map(|i|a.slot(i)).filter(|c|!c.marks.archived).find_map(|c|{
+                let state=c.display(false);
+                (state.priority()==0).then(||sidebar::Target::display(a.hwnd,c,state))
+            })).flatten();
+            match asking {
+                Some(t)=>{ let _=match t.request { Some(key)=>sidebar::visit_request(t.pane,t.session,t.turn,key),None=>sidebar::visit_step(t.pane,t.session,t.turn) }; }
+                None=>locate(1-side),
+            }
+        }
         Add=>if sidebar::menu::tab_menu(hwnd,x).is_err() { feedback(hwnd,"无法打开对话菜单"); },
         _=>return false,
     }

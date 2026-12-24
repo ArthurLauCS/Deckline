@@ -35,7 +35,7 @@ type Deliver=Arc<dyn Fn(Order)->bool+Send+Sync>;
 
 /// 开着的 CLI，和它们派出去的单。
 #[derive(Default)]
-struct Desk { seats:HashMap<String,(String,Deliver)>,slips:Vec<Slip>,tools:Vec<(String,u32)> }
+struct Desk { seats:HashMap<String,(String,Deliver)>,slips:Vec<Slip> }
 
 fn desk()->std::sync::MutexGuard<'static,Desk> {
     static DESK:OnceLock<Mutex<Desk>>=OnceLock::new();
@@ -73,7 +73,6 @@ impl Seat {
     }
 
     /// 这个 CLI 启动的小工具是哪几个进程。它们一直开着，不算 CLI 留在后台的任务。
-    pub fn tools(&self)->Vec<u32> { desk().tools.iter().filter(|t|t.0==self.pass).map(|t|t.1).collect() }
 
     /// 小工具的启动命令。`how` 是 `told` 时说明已经另外给过，工具里不再重复；是 `short` 时这家等不了太久，要分几次等。
     fn server(&self,how:&str)->Option<(String,String)> {
@@ -104,9 +103,7 @@ impl Seat {
 
 impl Drop for Seat {
     fn drop(&mut self) {
-        let mut d=desk();
-        d.seats.remove(&self.pass);
-        d.tools.retain(|t|t.0!=self.pass);
+        desk().seats.remove(&self.pass);
     }
 }
 
@@ -118,7 +115,6 @@ fn reply(raw:&str)->String {
     let mut d=desk();
     let Some((guide,deliver))=d.seats.get(pass).cloned() else { return GONE.into() };
     match words.next() {
-        Some("hello")=>{ if let Some(pid)=words.next().and_then(|s|s.parse().ok()) { d.tools.push((pass.into(),pid)); } "+".into() }
         Some("guide")=>format!("+{guide}"),
         Some("ask")=>{
             if let Some(s)=d.slips.iter().rev().find(|s|s.owner==pass && matches!(s.step,Step::Open(_))) { return format!("!任务 {} 还没做完，先用 wait 取它的结果",s.id) }
@@ -216,8 +212,6 @@ fn a_cli_can_only_use_its_own_open_seat_and_gets_long_answers_in_parts() {
     let seat=Seat::open("说明".into(),move |o|tx.send(o).is_ok()).unwrap();
     let pass=seat.pass().to_owned();
     assert_eq!(say(&pass,"guide"),"+说明");
-    say(&pass,"hello 4321");
-    assert_eq!(seat.tools(),[4321]);
     assert!(say("别人","guide").starts_with('!'));
     assert!(say(&pass,"ask\nparallel Codex\n任务").starts_with('!'),"两位的派法只写一个名字不收");
     let id=say(&pass,"ask readonly\nparallel Codex,Claude\n查清原因")[1..].to_owned();

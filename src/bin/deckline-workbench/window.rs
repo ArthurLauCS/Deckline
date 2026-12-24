@@ -16,7 +16,6 @@ use windows::{core::{w, Result, PWSTR}, Win32::{
 /// 两栏合在一个窗口里并排时一律是双栏，左右对话分屏时每栏各占一个窗口才是单栏。
 fn single_column(hwnd:HWND)->bool { workspace::single_column(hwnd) }
 
-#[cfg(test)]
 fn publish_guard(agent:&str,id:&str,title:&str,dir:&std::path::Path,main:HWND,pane:HWND)->Option<crate::guard::Session> {
     crate::guard::Session::publish(agent,id,title,dir,main.0 as isize,pane.0 as isize)
 }
@@ -87,6 +86,7 @@ mod steer;
 mod links;
 mod toolbar;
 mod tabs;
+mod agent_icon;
 mod drawer;
 mod btw;
 const REPLAY: usize = 1;
@@ -491,7 +491,7 @@ impl App {
         // 只有真实在看时才记录读到哪一行；视口到了新内容才算已读。未读分割线随会话画出。
         let reading=self.shows_reply() && workspace::reading(hwnd,&self.chat) && !self.chat.replaying && self.chat.pending_unread.is_none();
         let scrolling=self.reader.scrolling();
-        if self.cli_visible() && workspace::reading(hwnd,&self.chat) { self.acknowledge(); }
+        if workspace::reading(hwnd,&self.chat) { workspace::looked(hwnd,self.chat.key); if self.cli_visible() { self.acknowledge(); } }
         // 滚动事件刚改变位置，可见行还是上一帧的。等排版完成后再判断未读。
         if reading && !scrolling {
             self.acknowledge();
@@ -523,11 +523,18 @@ impl App {
             if [self.draft.hwnd,self.answer.hwnd].contains(&focus) { unsafe { let _=SetFocus(Some(hwnd)); } }
             self.place_header(w,dpi as u32)?;
             self.place_btw(dpi as u32,None)?;
-            self.pulse=Default::default();
+            // 只有标签图标换了一格时，只重画那几个图标，不带着整个画面重画。
+            let mut dirty=self.pulse.take(size,self.buffer_width,self.scale,dragging);
+            (self.pulse.areas,self.pulse.seconds)=Default::default();
             self.gfx.bind(&swap,dpi)?;
             let (gfx,fonts)=(self.gfx.clone(),self.fonts.clone());
-            unsafe { gfx.dc.BeginDraw(); gfx.dc.Clear(Some(&color(PAL.bg))); }
+            let batch=if dirty.is_some() { gfx.begin_dirty(&self.pulse.frame)? } else { None };
+            let partial=batch.is_some();
+            if !partial { unsafe { gfx.dc.BeginDraw(); gfx.dc.Clear(Some(&color(PAL.bg))); } }
             let p=Paint { gfx:&gfx,fonts:&fonts,press:self.motion.depth() };
+            if partial { p.fill(0.,0.,w,h,PAL.bg); }
+            #[cfg(test)]
+            if partial { self.pulse.partial_frames+=1; }
             let result=if self.board() { self.draw_board(&p,w,h); Ok(()) } else { self.draw_cli(&p,w,h) };
             self.toolbar(&p,w);
             if !self.board() {
@@ -538,9 +545,13 @@ impl App {
             if !self.board() { self.draw_commands(&p,w,h); }
             if !self.draw_header_info(&p,w) { self.control_tip(&p,w,h); self.tab_tip(&p,w); }
             workspace::drag::draw(&p,self,w,h);
-            unsafe { gfx.dc.EndDraw(None,None)?; }
+            let ended=if let (Some(batch),Some((clip,_)))=(batch,&dirty) { gfx.end_dirty(batch,clip) } else { unsafe { gfx.dc.EndDraw(None,None) } };
+            let keep=ended.is_ok() && result.is_ok() && self.sessions.beat.get().is_some();
+            if !keep { self.pulse.frame=None; }
+            ended?;
             result?;
-            return gfx.present(&swap)
+            if keep { gfx.keep_frame(&mut self.pulse.frame)?; }
+            return match &mut dirty { Some((_,rects)) if partial=>gfx.present_dirty(&swap,rects),_=>gfx.present(&swap) }
         }
         self.reader.nav_preference=workspace::questions(self.side).or(self.reader.nav_preference);
         let left=self.input_left(w);
@@ -615,6 +626,11 @@ impl App {
             let docked=drawer.filter(|f|f.docked).map_or(w,|f|f.x);
             self.reader.single=single_column(self.hwnd);
             let result=self.reader.draw(&p,docked,h-composer-bar-self.feedback_height());
+            // 记录长的要读一会儿，中间写明在读，不是空的。
+            if (self.chat.loading || self.chat.cold && !self.chat.disconnected) && self.reader.history.rows.is_empty() {
+                let top=self.header_height();
+                p.paragraph(rect(0.,top,docked,(h-composer-bar-top).max(0.)),crate::language::tr("正在读取记录…","Loading the chat…"),&fonts.caption,PAL.muted);
+            }
             if result.is_ok() && self.chat.active && let Some(work)=&work && let Some((x,y,width))=self.reader.work_line() {
                 // 覆盖式抽屉压住工作行时，只按露出的宽度排字；露出不足一条简写时视为看不见，由状态条接管。
                 let width=working::visible_width(x,y,width,drawer);
@@ -847,6 +863,7 @@ impl App {
             return true
         }
         if msg==WM_TIMER && wp.0==btw::TIMER { return self.btw_poll() }
+        if msg==WM_TIMER && wp.0==tabs::BEAT { self.beat(); return false }
         if msg==WM_KEYDOWN && wp.0==27 && self.drawer.as_ref().is_some_and(|d|d.owner==self.chat.key && d.section!=drawer::Section::Talk) {
             self.close_drawer();
             unsafe { let _=InvalidateRect(Some(hwnd),None,false); }

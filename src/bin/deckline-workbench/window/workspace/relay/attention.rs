@@ -76,7 +76,7 @@ pub(in crate::window) fn sync_request(c:&chat::Chat) {
     if !matches!(j.state,State::Parallel|State::Sent|State::Received) { return }
     let Some(i)=j.people.iter().position(|a|(a.key,a.turn)==(c.key,c.turn)) else { return };
     if i==0 { return }
-    let item=c.local_request();
+    let item=c.local_request().or_else(||c.cli_request());
     if j.pending[i]==item { return }
     j.pending[i]=item;
     // 用户阅读审批内容所花的时间不计入客户端无响应时长。
