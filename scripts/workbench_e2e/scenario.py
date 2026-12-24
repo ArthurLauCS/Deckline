@@ -27,14 +27,14 @@ ui=release/'deckline-workbench.exe'
 host=release/'deckline-host.exe'
 os.environ['LAB_HOST']=str(host)
 adjusting=case.startswith(('restrict','withdraw'))
-agents=not adjusting and case not in ('native','late','quota','restart','restarthalf','delay','rapid','tour','tourcli','toursmall','split','image','stress','scroll','ask','queue','swap','layout','quit','wrong','crash','reboot','taskbar','skills')
+agents=not adjusting and case not in ('native','late','quota','restart','restarthalf','delay','rapid','tour','tourcli','toursmall','split','image','stress','scroll','ask','queue','swap','layout','quit','wrong','crash','reboot','taskbar','skills','welcome')
 # 只给开发时看效果用。skills 改用本机真实的技能目录和客户端，全部只读，不发消息；teamcli 让真的三家协作一次，会用掉一点额度。
 real=case in ('skills','teamcli') and os.environ.get('LAB_REAL')=='1'
 home,paths=os.environ['USERPROFILE'],os.environ['PATH']
 if case in ('terminal','editor'):agents=False
 # 多方协作的场景从团队会话出发，其余保持默认的单人。
 team=agents and case!='providers' and not case.startswith('terminal') or adjusting
-if (agents or case=='rapid' or case=='skills') and not real:
+if (agents or case in ('rapid','skills','welcome')) and not real:
     for n in ('claude','agy'):shutil.copy(lab/'shim.exe',root/(n+'.exe'))
 if adjusting:shutil.copy(lab/'shim.exe',root/'agy.exe')
 if case in ('git','deny'):shutil.copy(lab/'shim.exe',root/'git.exe')
@@ -165,7 +165,7 @@ def prefs(more=''):
     # toursmall 模拟旧版留下的双屏设置：没选过布局，升级后应回到一个窗口。
     chosen='' if case in ('tour','tourcli','split','skills','teamchain','teampair','teamtalk','teamcli','terminalclear') else 'dock|true|true|626|0|0\n'+('' if case=='toursmall' else 'columns|'+os.environ.get('LAB_COLUMNS','2')+'\nreview|0\n')
     (wb/'projects.txt').write_text('theme|'+theme+'\nlanguage|'+os.environ.get('LAB_LANGUAGE','zh')+'\n'+chosen+more,encoding='utf8')
-prefs('team_flow|auto\n' if team else '')
+if case!='welcome':prefs('team_flow|auto\n' if team else '')
 def snapshot():
     b=desk.read_bytes()
     if not b.startswith(b'DLWB3\0'):return json.loads(decode(b))
@@ -1126,7 +1126,10 @@ def titlebar(p,h,name):
     wide=88 if os.environ.get('LAB_LANGUAGE')=='en' else 70
     x=client(bar)[0]-138-52-dict(settings=17,layout=51,changes=68+wide//2,sidebar=68+wide+17)[name]
     click(bar,x,17)
-TABS=('look','layout','general','roles','skills','context','about')
+TABS=('start','look','layout','general','roles','prompts','skills','hooks','context','about')
+def settings(p):
+    """设置是主窗口上面的独立窗口。"""
+    return next((hw for hw,n in windows(p.pid) if n=='DecklineSkillCenter'),None)
 def settings_tab(m,at,to):
     """设置页里按 Tab 键换标签，返回换到的那个。"""
     for _ in range((TABS.index(to)-TABS.index(at))%len(TABS)):u.PostMessageW(m,0x100,9,1);time.sleep(.12)
@@ -1230,7 +1233,10 @@ def library():
     for i in range(24):write(f'.claude/skills/note-{i:02}/SKILL.md',skill(f'note-{i:02}','第 %d 份笔记，写着一段比较长的介绍，看列表放不下时怎么截断'%i))
     write('.claude/skills/review/SKILL.md',skill('review','审查当前改动，找出实际问题并给出位置'))
     write('.claude/skills/collab/SKILL.md',skill('collab','三家协作的分工'))
-    write('.claude/settings.json',json.dumps(dict(model='opus',effortLevel='medium',skillOverrides={'note-03':'off','note-04':'user-invocable-only'})))
+    write('.claude/settings.json',json.dumps(dict(model='opus',effortLevel='medium',skillOverrides={'note-03':'off','note-04':'user-invocable-only'},
+        hooks=dict(PreToolUse=[dict(matcher='Bash|PowerShell',hooks=[dict(type='command',command='cmd /d /c %USERPROFILE%/.claude/hooks/guard.cmd')])],Stop=[dict(hooks=[dict(type='command',command='cmd /d /c %USERPROFILE%/.claude/hooks/gone.cmd')])]))))
+    write('.claude/hooks/guard.cmd','')
+    write('.gemini/config/hooks.json',json.dumps(dict(guard=dict(PreToolUse=[dict(matcher='run_command',hooks=[dict(type='command',command='cmd /c exit 0')])]))))
     git('init','-q','-b','main');git('add','.');git('commit','-qm','skills: 第一版')
     write('.claude/skills/review/SKILL.md',skill('review','审查当前改动，找出实际问题并给出位置','先跑测试再看代码\n每条写明触发步骤'))
     git('commit','-qam','review: 要求先跑测试\n\n上次只看代码漏了一个运行时才出现的错误。',at='2026-12-05T09:00:00')
@@ -1243,62 +1249,74 @@ def library():
     write('.codex/AGENTS.md','# 规则\n用简体中文回答。\n')
     write('work/.agents/skills/build/SKILL.md',skill('build','这个项目怎么编译'))
 def skills():
-    """设置页：每个标签都看一遍，技能能筛选、搜索、看详情和更新记录，宽窗窄窗各看一遍。"""
+    """设置窗口：每一页都看一遍，技能能筛选、搜索、看详情和更新记录，宽窗窄窗各看一遍。"""
     sample()
     if real:os.chdir(os.environ.get('LAB_DIR',here.parents[1]))
     else:library()
     bg=livehost()
     p,h,d=start()
     check,wrong=checker(p,h)
-    page=lambda:child(p,h,'DecklineSkillCenter')
+    page=lambda:settings(p)
     pane=u.GetParent(d)
     u.SetWindowPos(h,0,0,0,1500,940,0x16);time.sleep(.6)
-    titlebar(p,h,'settings');m=wait(page);time.sleep(18 if real else 1.6)
-    check('会话让位给设置页',not u.IsWindowVisible(pane))
-    at=['look']
+    titlebar(p,h,'settings');m=wait(page);time.sleep(1.6)
+    check('设置是单独的窗口，会话还在原处',u.IsWindowVisible(pane) and u.GetAncestor(m,2)==m)
+    at=['start']
     def tab(name):at[0]=settings_tab(m,at[0],name)
-    for name in ('look','layout','general','about'):tab(name);grab(h,'00-'+name)
-    tab('skills');grab(h,'01-skills')
-    def size(wide,name):u.SetWindowPos(h,0,0,0,wide,820,0x16);time.sleep(.5);grab(h,name)
+    for name in ('start','look','layout','general','prompts','hooks','about'):tab(name);time.sleep(.3);grab(m,'00-'+name)
+    tab('skills');time.sleep(18 if real else 1.6);grab(m,'01-skills')
+    def size(wide,name,high=780):u.SetWindowPos(m,0,0,0,wide,high,0x16);time.sleep(.5);grab(m,name)
     if real:
-        for t,name in (('roles','02-roles'),('context','03-context')):tab(t);grab(h,name)
-        tab('skills')
-        for wide in (1180,900,600):size(wide,'04-skills-%d'%wide)
-        for wide in (900,600):
-            u.SetWindowPos(h,0,0,0,wide,820,0x16)
-            for t in ('roles','context'):tab(t);grab(h,'05-%s-%d'%(t,wide))
+        for t,name in (('roles','02-roles'),('context','03-context')):tab(t);grab(m,name)
+        for wide in (1300,900,660):
+            for t in ('start','roles','skills','hooks','context'):tab(t);size(wide,'04-%s-%d'%(t,wide))
         stop(p,h);return
     asked=calls()
     check('三家都问过',all(s in asked for s in ('CONTROL get_context_usage','skills/list','session/new')))
     # 搜索只留下对得上的，再点中它看更新记录
     box=next(hw for hw,n in windows(p.pid,m) if n.lower()=='edit' and u.IsWindowVisible(hw))
-    settext(box,'review');time.sleep(.5);grab(h,'02-search')
-    u.SetWindowPos(h,0,0,0,1700,1200,0x16);time.sleep(.5);grab(h,'03-detail')
-    # 从下往上点更新记录，第一条写了原因的在改动栏里打开
-    width,height=client(m);panel=lambda:child(p,h,'DecklineChanges')
+    settext(box,'review');time.sleep(.5);grab(m,'02-search')
+    size(1500,'03-detail',1200)
+    # 从下往上点更新记录，改了什么在它下面展开
+    width,height=client(m)
+    # 展开后有绿色的新增行，悬停不会带来绿色。
+    green=lambda:sum(n for n,(r,g,b) in grab(m,'03-diff').getcolors(1<<24) if g>r+30 and g>b+30)
+    before=green()
     for y in range(height-30,height//2,-14):
-        click(m,width-160,y)
-        if panel():break
-    time.sleep(.8);check('点更新记录打开那一次的改动',panel() and page());grab(h,'03-diff')
-    if panel():difftool(panel(),'close')
-    check('关掉改动后还在设置页',page() and not panel())
+        click(m,width-160,y);time.sleep(.45)
+        if green()>before+60:break
+    check('点更新记录，在下面展开那一次的改动',green()>before+60)
     # 上下键能换技能
-    u.PostMessageW(m,0x100,40,1);time.sleep(.4);grab(h,'04-next')
-    for t,name in (('roles','05-roles'),('context','06-context')):tab(t);grab(h,name)
+    u.PostMessageW(m,0x100,40,1);time.sleep(.4);grab(m,'04-next')
+    u.SetWindowPos(m,0,0,0,1080,780,0x16)
+    for t,name in (('roles','05-roles'),('context','06-context')):tab(t);grab(m,name)
     tab('roles')
     settext(next(hw for hw,n in windows(p.pid,m) if n.lower()=='edit' and u.IsWindowVisible(hw)),'只改 src 目录')
     tab('skills')
     saved=json.loads((root/'Deckline/Workbench/Team/分工.json').read_text(encoding='utf8'))
     check('补充要求存下来了',saved['codex']['note']=='只改 src 目录')
     settext(box,'');time.sleep(.3)
-    for wide in (1100,820,560):size(wide,'07-skills-%d'%wide)
+    for wide in (1300,900,660):size(wide,'07-skills-%d'%wide)
     for t in TABS:
-        if t!='skills':tab(t);size(560,'08-%s-560'%t)
-    # 按 Esc 回到会话，输入框照常能用
+        if t!='skills':tab(t);size(660,'08-%s-660'%t,520)
+    # 按 Esc 只关设置，会话一直都在
     u.PostMessageW(m,0x100,27,1);time.sleep(.6)
-    check('退出后会话回来了',not page() and u.IsWindowVisible(pane));grab(h,'10-back')
+    check('Esc 关掉设置',not page() and u.IsWindowVisible(pane));grab(h,'10-back')
     titlebar(p,h,'settings');wait(page);titlebar(p,h,'settings');time.sleep(.4)
-    check('再点一次按钮也能收起',not page())
+    check('再点一次按钮也能关掉',not page())
+    stop(p,h)
+    assert not wrong,wrong
+def welcome():
+    """第一次用：自动打开「开始使用」，入门技能已经放好。什么都没点就关掉，再开也不再弹。"""
+    sample()
+    bg=livehost()
+    p,h,d=start()
+    check,wrong=checker(p,h)
+    m=wait(lambda:settings(p));time.sleep(1.5);grab(m,'01-welcome');grab(h,'02-main')
+    team=root/'Deckline/Workbench/Team'
+    check('入门技能放好了',sorted(f.name for f in (team/'skills').iterdir())==sorted(['写任务书','独立复核','合并结论']))
+    stop(p,h)
+    p,h,d=start();time.sleep(1);check('第二次打开不再弹',not settings(p))
     stop(p,h)
     assert not wrong,wrong
 def narrow(a,back=0):
@@ -1436,7 +1454,7 @@ def tour():
     layouts=lambda:child(p,h,'DecklineLayouts')
     panel=lambda:child(p,h,'DecklineChanges')
     side=lambda:child(p,h,'DecklineProjects')
-    settings=lambda:json.loads(json.dumps(dict(l.split('|',1) for l in (wb/'projects.txt').read_text(encoding='utf8').splitlines() if '|' in l)))
+    kept=lambda:json.loads(json.dumps(dict(l.split('|',1) for l in (wb/'projects.txt').read_text(encoding='utf8').splitlines() if '|' in l)))
     column=lambda n:u.GetParent(edit(p,h,n))
     def head(name):click(a,*header(a)[name])
     def diff():titlebar(p,h,'changes')
@@ -1524,11 +1542,11 @@ def tour():
             click(side(),x,height-32);time.sleep(.3);grab(h,name);click(side(),x,height-32)
         check('看完进度和额度还在原会话',shown(d))
         # 设置
-        page=lambda:child(p,h,'DecklineSkillCenter')
-        click(side(),width-40,height-20);m=wait(page);time.sleep(.5);check('侧边栏齿轮打开设置页',m)
-        at='look'
-        for name in TABS:at=settings_tab(m,at,name);grab(h,'18-settings-'+name)
-        u.PostMessageW(m,0x100,27,1);time.sleep(.4);check('Esc 退出设置页',not page() and shown(d))
+        page=lambda:settings(p)
+        click(side(),width-40,height-20);m=wait(page);time.sleep(.5);check('侧边栏齿轮打开设置',m)
+        at='start'
+        for name in TABS:at=settings_tab(m,at,name);grab(m,'18-settings-'+name)
+        u.PostMessageW(m,0x100,27,1);time.sleep(.4);check('Esc 关掉设置',not page() and shown(d))
     elif case=='toursmall':
         frames=lambda:len([1 for hw,n in windows(p.pid) if n in ('DecklineWorkbench','DecklineSecond')])
         check('旧的双屏设置回到一个窗口',frames()==1 and panes()==1)
@@ -1644,7 +1662,7 @@ def tour():
         head('chat');check('最后回到聊天',shown(d))
         head('cli');check('最后再进 CLI',not shown(d))
     stop(p,h)
-    print(settings())
+    print(kept())
     assert bg.poll() is None and not wrong,wrong
 def other():
     global ui
@@ -1725,6 +1743,7 @@ try:
     elif case=='scroll':scroll()
     elif case=='split':split()
     elif case=='skills':skills()
+    elif case=='welcome':welcome()
     elif case in ('teamchain','teampair'):teamwork()
     elif case=='teamtalk':talk()
     elif case=='teamcli':reallead() if real else leadcli()
@@ -1735,7 +1754,7 @@ try:
 except:
     # 留一张失败时的画面。
     for win,name in windows(procs[-1].pid) if procs else []:
-        if name in ('DecklineWorkbench','DecklineSecond'):grab(win,'failed'+name[8:])
+        if name in ('DecklineWorkbench','DecklineSecond','DecklineSkillCenter'):grab(win,'failed'+name[8:])
     print(calls()[-1600:])
     print([(f.name,f.stat().st_size) for f in sorted(wb.iterdir()) if f.is_file()])
     if desk.exists():print(str(rows())[:1300])
