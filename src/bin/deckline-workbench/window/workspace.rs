@@ -846,7 +846,7 @@ fn step(msg:&mut MSG)->bool {
                         match msg.wParam.0 {
                             87=>a.close_slot(a.sessions.active),
                             84 if shift=>a.reopen_tab(),
-                            _=>a.add_agent(a.chat.agent(),a.sessions.mode),
+                            _=>{ a.add_agent(a.chat.agent(),a.sessions.mode); }
                         }
                         restore::changed();
                     });

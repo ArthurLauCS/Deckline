@@ -193,13 +193,9 @@ impl Usage {
 
     pub(super) fn readiness(&self,agent:&str)->&'static str {
         use crate::language::tr;
-        let installed=match agent {
-            "Claude"=>crate::claude_exe::find().is_some(),
-            "Gemini"=>crate::gemini::acp::executable().is_some(),
-            _=>crate::codex::executable().is_some(),
-        };
-        if !installed { return tr("未安装","Not installed") }
-        let a=&self.accounts[NAMES.iter().position(|&s|s==agent).unwrap_or(0)];
+        let i=NAMES.iter().position(|&s|s==agent).unwrap_or(0);
+        if !crate::members::installed(i) { return tr("未安装","Not installed") }
+        let a=&self.accounts[i];
         match a.status {
             "未登录"|"登录过期"=>tr("需登录","Sign in"),
             "查询受限"=>tr("查询受限，请稍后刷新","Rate limited. Retry later"),
@@ -275,6 +271,7 @@ impl Usage {
                 self.accounts[i].samples.clear();
                 self.accounts[i].periods=periods;
             }
+            if let Fetch::Ok(windows)=&result { crate::members::reading(i,&windows.iter().filter(|w|matches!(w.kind,Kind::Session|Kind::Week)).map(|w|(w.pct,w.resets)).collect::<Vec<_>>()); }
             self.accounts[i].receive(result,clock::now());
             self.remaining-=1;
         }

@@ -331,13 +331,14 @@ impl App {
         self.chat.explicit=true;
     }
 
-    pub(super) fn add_agent(&mut self,agent:&str,mode:Mode) {
+    /// 开成了返回真。
+    pub(super) fn add_agent(&mut self,agent:&str,mode:Mode)->bool {
         if !mode.supports(agent) {
             self.info=crate::language::tr("Gemini 暂不支持临时会话，请切换模式","Gemini has no temporary chats. Pick another mode.").into();
-            return
+            return false
         }
         let placeholder=self.sessions.others.is_empty() && !self.listed(&self.chat) && !self.occupied() && !self.chat.has_notes();
-        if !self.open_agent(agent,mode,placeholder) { return }
+        if !self.open_agent(agent,mode,placeholder) { return false }
         if matches!(mode,Mode::Saved|Mode::Confirm|Mode::Full) { workspace::remember_permission(self.chat.access); }
         if placeholder && agent!="Codex" {
             self.chat.number=self.sessions.others.remove(0).number;
@@ -350,6 +351,7 @@ impl App {
         if workspace::prefers_cli() && !self.chat.temporary { self.open_cli(None); }
         self.focus_input();
         workspace::notify();
+        true
     }
 
     // 任务接手也使用正常新建入口，但不能改写用户下次新建的默认权限。

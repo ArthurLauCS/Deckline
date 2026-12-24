@@ -74,6 +74,7 @@ impl App {
         p.line(left,top,width,tr("分工方式","How to split"),&f.single_bold,PAL.text);
         let rows=self.board_rows(w,h,mates.len());
         let roles=crate::roles::load();
+        let troubles=crate::members::troubles();
         let skills=workspace::center::counts(self.hwnd,&self.directory);
         let head=|x:f32,y:f32,width:f32,text:&str|{
             p.fill(x+12.,y-30.,width-24.,1.,PAL.line);
@@ -98,7 +99,8 @@ impl App {
                     if let Some(n)=skills { p.line_end(x+width-12.,line,edge,&if crate::language::is_en() { format!("{} skills ›",n[i]) } else { format!("{} 个技能 ›",n[i]) },&f.single,PAL.link); }
                     let about=roles[i].line();
                     let about=match (a.name()==agent,about.is_empty()) { (true,true)=>tr("队长","Lead").into(),(true,false)=>format!("{} · {about}",tr("队长","Lead")),(false,true)=>tr("不限","Any").into(),_=>about };
-                    p.line(x+22.+name,line,(width-name-edge-26.).max(0.),&about,&f.single,PAL.muted);
+                    let (about,ink)=match troubles[i] { Some(t)=>(t.label(),PAL.gold),None=>(about,PAL.muted) };
+                    p.line(x+22.+name,line,(width-name-edge-26.).max(0.),&about,&f.single,ink);
                 }
                 Row::Mate(i)=>{
                     let m=&mates[i];
@@ -182,7 +184,7 @@ pub(super) fn skill_names()->Vec<String> {
 }
 
 pub(super) fn edit_rules()->String {
-    match profile::rules_file() { Ok(path)=>links::open_file(&path,None).into(),Err(e)=>format!("{} · {e}",tr("无法打开分工约定","Cannot open the team rules")) }
+    match crate::kit::Piece::Rules.edit() { Ok(path)=>links::open_file(&path,None).into(),Err(e)=>format!("{} · {e}",tr("无法打开分工约定","Cannot open the team rules")) }
 }
 
 #[test]

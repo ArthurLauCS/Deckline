@@ -130,10 +130,10 @@ fn encode(disk:bool)->String {
                 // dir 是实际工作目录，space 是稳定工作区身份。
                 jobs.push(format!(concat!(r#"{{"scope":"{}","token":{},"git":{},"dir":{},"space":{},"members":[{}],"id":{},"task":{},"step":{},"state":{},"ordered":{},"direct":{},"follow":{},"paused":{},"#,
                     r#""answers":[{}],"log":[{}],"carry":[{}],"branches":{},"handed":{},"dev":{},"expanded":{},"round":{},"renewal":{},"started":{},"#,
-                    r#""ask":{},"files":[{}],"partial":[{}],"debate":{},"notes":[{}],"attached":[{}],"attachedReceived":{},"sends":{},"prepared":{},"redirect":{},"resend":{},"redo":{},"returned":[{}],"branchNotes":[{}],"branchReceived":[{},{}]}}"#),
+                    r#""ask":{},"watch":{},"files":[{}],"partial":[{}],"debate":{},"notes":[{}],"attached":[{}],"attachedReceived":{},"sends":{},"prepared":{},"redirect":{},"resend":{},"redo":{},"returned":[{}],"branchNotes":[{}],"branchReceived":[{},{}]}}"#),
                     j.scope,j.token,j.git_pause.is_some(),quote(&key(crate::projects::real(&d.dir))),quote(&key(&d.dir)),members,quote(&j.id),quote(&j.question),number(j.step),state,j.ordered,j.direct,j.followup,!j.awake(),answers,log,carry,
                     branches,j.handed.as_ref().map_or("null".into(),|l|format!("[{}]",l.iter().map(usize::to_string).collect::<Vec<_>>().join(","))),dev,expanded,j.questions.park(),quote(j.renewal.as_deref().unwrap_or("")),j.started.unwrap_or(0),
-                    j.ask,j.files.iter().map(|s|quote(s)).collect::<Vec<_>>().join(","),
+                    j.ask,j.watch,j.files.iter().map(|s|quote(s)).collect::<Vec<_>>().join(","),
                     j.partial.iter().map(|p|p.as_ref().map_or("null".into(),|(why,said)|format!("[{},{}]",quote(why),quote(said)))).collect::<Vec<_>>().join(","),
                     j.debate.as_ref().map_or("null".into(),|d|d.park()),notes,attached,j.attached_received,j.sends,j.prepared.map_or("null".into(),|n|n.to_string()),redirect,resend,redo,returned,
                     branch_notes,j.branch_received[0],j.branch_received[1]));
@@ -347,6 +347,7 @@ fn bind(v:&Json,from_disk:bool)->Option<()> {
         }}));
     }
     j.ask=v.get("ask").bool();
+    j.watch=v.get("watch").u64() as u8;
     j.files=v.get("files").arr().iter().filter_map(|s|s.str().map(str::to_owned)).collect();
     for (slot,p) in j.partial.iter_mut().zip(v.get("partial").arr()) {
         if let [why,said]=p.arr() { *slot=Some((why.str()?.into(),said.str()?.into())); }

@@ -2590,11 +2590,28 @@ fn duties_set_on_the_team_page_travel_with_the_task_and_cap_its_access() {
 }
 
 #[test]
+fn an_order_to_edit_still_keeps_the_reviewer_read_only() {
+    let (_window,_left,right)=setup();
+    let (owner,events,first)=Client::local_queue();
+    right.inspect(|a|{
+        a.chat.access=Permission::Full;
+        a.chat.client=Some(owner);
+        a.draft.replace("让 Gemini 实现，让 Claude 复核");
+        a.submit(a.hwnd);
+    });
+    let text=first().unwrap();
+    let nonce=text.split_once("DECKLINE_DISPATCH ").unwrap().1.split_whitespace().next().unwrap();
+    done(right,&events,&format!("DECKLINE_DISPATCH {nonce} chain Gemini,Claude write\nGemini 实现。Claude 只看不改，独立复核实际改动。"));
+    let people=right.inspect(|a|a.chat.relay.job.clone().unwrap()).borrow().people.clone();
+    assert_eq!([people[1].access(),people[2].access()],[Permission::Full,Permission::Read]);
+}
+
+#[test]
 fn the_lead_inside_a_cli_sends_work_out_and_gets_the_answers_back() {
     use crate::{ask,profile::Flow};
     let (_window,left,right)=setup();
     let (tx,orders)=mpsc::channel();
-    let seat=ask::Seat::open(ask::guide(Flow::Auto),move |o|tx.send(o).is_ok()).unwrap();
+    let seat=ask::Seat::open(ask::guide(Flow::Auto,"Claude"),move |o|tx.send(o).is_ok()).unwrap();
     let say=|text:&str|ask::say(seat.pass(),text);
     let cli=right.inspect(|a|{ a.chat.access=Permission::Full; a.chat.flow=Some(Flow::Auto); crate::window::terminal::tests::fake_cli(a) });
     // 派一张单，返回任务号。
@@ -2613,6 +2630,20 @@ fn the_lead_inside_a_cli_sends_work_out_and_gets_the_answers_back() {
         drive(&job,Instant::now());
         drive(&job,Instant::now());
     };
+    // 明说要改文件，派的人却全都只能看：不派空单，说清卡在哪。
+    right.inspect(|a|cli.ask(a,"让 Gemini 查原因，只查不改"));
+    send("ask writable\none Gemini\n修好");
+    assert!(say("poll -").contains("用户这次说了只看不改"));
+    right.inspect(|a|{ cli.ask(a,"让 Gemini 修好"); a.chat.access=Permission::Read; });
+    send("ask writable\none Gemini\n修好");
+    assert!(say("poll -").contains("这条会话是只读"));
+    right.inspect(|a|a.chat.access=Permission::Full);
+    let mut roles=crate::roles::Roles::default();
+    roles[2].read_only=true;
+    crate::roles::save(&roles).unwrap();
+    send("ask writable\none Gemini\n修好");
+    assert!(say("poll -").contains("职责"));
+    crate::roles::save(&Default::default()).unwrap();
     right.inspect(|a|cli.ask(a,"只让 Gemini 和 Claude 查原因，只查不改"));
     send("ask\none Codex\n查原因");
     assert!(say("poll -").starts_with("F没有派出去"),"用户只点了两家，不能派给第三家");
@@ -2660,7 +2691,7 @@ fn a_teammate_that_stops_halfway_still_hands_back_what_it_wrote_and_why() {
     use crate::{ask,operation::{Operation,State as Step},profile::Flow};
     let (_window,left,right)=setup();
     let (tx,orders)=mpsc::channel();
-    let seat=ask::Seat::open(ask::guide(Flow::Auto),move |o|tx.send(o).is_ok()).unwrap();
+    let seat=ask::Seat::open(ask::guide(Flow::Auto,"Claude"),move |o|tx.send(o).is_ok()).unwrap();
     let say=|text:&str|ask::say(seat.pass(),text);
     let cli=right.inspect(|a|{ a.chat.access=Permission::Full; a.chat.flow=Some(Flow::Auto); crate::window::terminal::tests::fake_cli(a) });
     let send=|text:&str|{ right.inspect(|a|cli.ask(a,"查一下")); let id=say(text)[1..].to_owned(); let o=orders.try_recv().unwrap(); right.inspect(|a|cli.order(a,o)); id };
@@ -2749,7 +2780,8 @@ fn a_teammate_that_stops_halfway_still_hands_back_what_it_wrote_and_why() {
         j.finish(a,900,false,None);
         j.finish(b,900,true,Some("查到两处"));
     }
-    // 重开工作台再接回来，半份正文、原因和文件清单都在。
+    shared.borrow_mut().watch=4;
+    // 重开工作台再接回来，半份正文、原因、只看的限制和文件清单都在。
     let people=shared.borrow().people.clone();
     left.inspect(|a|for p in &people[1..] { let n=a.find_key(p.key).unwrap(); a.slot_mut(n).turn=900; });
     let state=park();
@@ -2757,7 +2789,7 @@ fn a_teammate_that_stops_halfway_still_hands_back_what_it_wrote_and_why() {
     resume_parked(&state);
     let shared=job();
     assert_eq!(shared.borrow().partial[0],Some(("超过一小时没有新进度".into(),"查到一处".into())));
-    assert_eq!(shared.borrow().files,[exe.clone()]);
+    assert_eq!((shared.borrow().files.clone(),shared.borrow().watch),(vec![exe.clone()],4));
     // 正文已经算进答复里的，只留原因。
     shared.borrow_mut().keep_reason(saved_key);
     assert_eq!(shared.borrow().partial[0].as_ref().unwrap().1,"");
@@ -3609,6 +3641,21 @@ fn replacement_keeps_the_successful_reply_and_rejects_stale_confirmation() {
     let epoch=POWER_EPOCH.get();
     assert!(parallel::replace(&job,source,kept,"Claude",epoch).is_err());
     assert!(parallel::replace(&job,source,old,"Claude",epoch.wrapping_add(1)).is_err());
+    // 暂停了的换不上来。
+    let mut roles=crate::roles::Roles::default();
+    roles[1].paused=true;
+    crate::roles::save(&roles).unwrap();
+    assert!(parallel::replace(&job,source,old,"Claude",epoch).is_err());
+    // 派单时说了只看的、职责里只看不改的，换上来也只能看，不沿用原来那位的写权限。
+    let full=|a:Address|Address { mode:"完整权限",..a };
+    let can=|agent:&str|job.borrow().stand_in(full(source),full(old),agent);
+    roles[1].paused=false;
+    roles[2].read_only=true;
+    crate::roles::save(&roles).unwrap();
+    job.borrow_mut().watch=2;
+    assert_eq!([can("Codex"),can("Claude"),can("Gemini")],[Permission::Full,Permission::Read,Permission::Read]);
+    job.borrow_mut().watch=0;
+    crate::roles::save(&Default::default()).unwrap();
     parallel::replace(&job,source,old,"Claude",epoch).unwrap();
     assert!(parallel::replace(&job,source,old,"Claude",epoch).is_err());
     let new=job.borrow().people[1];

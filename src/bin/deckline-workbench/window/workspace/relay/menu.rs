@@ -552,7 +552,13 @@ pub(in crate::window) fn open(from:HWND) {
                     let tr=crate::language::tr;
                     for agent in peers(addr.agent) {
                         let mut item=Row::label(format!("{} → {agent} · {}",addr.seat(),tr("替换失败成员","Replace failed member")));
-                        item.children.push(Row::label(format!("{} · {}",tr("新建会话","New chat"),addr.mode_label())));
+                        // 用不了的说清原因，不给确认。
+                        if let Some(t)=crate::roles::AGENTS.iter().position(|a|*a==agent).and_then(crate::members::trouble) {
+                            item.children.push(Row::label(t.label()));
+                            rows.push(item);
+                            continue
+                        }
+                        item.children.push(Row::label(format!("{} · {}",tr("新建会话","New chat"),j.stand_in(source,addr,agent).label())));
                         item.children.push(Row::label(tr("保留另一份回复，请先核对已有改动","Other reply kept. Check previous changes first.")));
                         item.children.push(Row::action(format!("{} {agent}",tr("确认仅补发失败项给","Confirm sending failed task only to")),from,
                             Command::Replace(job.clone(),source,addr,agent,j.epoch)));

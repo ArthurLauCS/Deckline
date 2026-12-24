@@ -491,7 +491,7 @@ impl App {
         let (tx,output)=mpsc::sync_channel(64);
         let out=Out { tx,hwnd:std::sync::Arc::new((self.hwnd.0 as isize).into()),key:std::sync::Arc::new(self.chat.key.into()),posted:Default::default() };
         let worker=out.clone();
-        let team=self.chat.flow.map(crate::ask::guide);
+        let team=self.chat.flow.map(|f|crate::ask::guide(f,self.chat.agent()));
         if thread::Builder::new().name("cli".into()).spawn(move ||{
             let result=target.run(size,rx,&worker,team);
             let _=worker.tx.send(Output::End(result));

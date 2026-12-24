@@ -165,6 +165,14 @@ impl Job {
     }
 }
 
+impl Job {
+    /// 换上来的人用什么权限：不超过原来那位和队长，派单时的限制和他自己的职责也照算。
+    pub(super) fn stand_in(&self,source:Address,old:Address,agent:&str)->Permission {
+        let access=old.access().capped(source.access());
+        if (self.watch|crate::roles::read_only()) & crate::dispatch::agent_bit(agent)!=0 { Permission::Read } else { access }
+    }
+}
+
 impl Ticket {
     pub(in crate::window) fn peers(&self,key:u64)->Option<[(String,&'static str,u64);2]> {
         let j=self.job.as_ref()?.borrow();
@@ -199,7 +207,8 @@ pub(super) fn replace(job:&Shared,source:Address,old:Address,agent:&str,epoch:u6
     let slot=old.locate(dst).ok_or(changed)?;
     let prior=dst.slot(slot);
     if !bound(prior) || prior.busy || prior.awaiting() || prior.temporary || prior.stopping { return Err(changed) }
-    let access=old.access().capped(source.access());
+    if let Some(t)=crate::roles::AGENTS.iter().position(|a|*a==agent).and_then(crate::members::trouble) { return Err(if t==crate::members::Trouble::Paused { tr("这一家已暂停，先在设置的「团队」里恢复","That agent is paused. Resume it under Team in Settings") } else { tr("这一家现在用不了，换一家","That agent is unavailable. Pick another") }) }
+    let access=job.borrow().stand_in(source,old,agent);
     let mut fresh=menu::prepare(dst,agent,access)?;
     let addr=Address::at(dst,&fresh);
     if addr.access()!=access { return Err(changed) }

@@ -91,6 +91,8 @@ struct Job {
     ask:bool,
     /// 派单时列出的项目外文件，队友这一单里可以读。
     files:Vec<String>,
+    /// 派单时谁只能看。中途换人，换上来的那位也照这份限制。
+    watch:u8,
     /// CLI 派的单里没答完的队友：具体原因，和已经写出来的正文。
     partial:[Option<(String,String)>;2],
     pending:[Option<(u64,&'static str)>;3],
@@ -194,7 +196,7 @@ pub(in crate::window) struct Seat { pub key:u64, pub turn:u64, pub pane:HWND, pu
 impl Job {
     fn new(id:String,people:Vec<Address>,question:String)->Self {
         let scope=people.first().and_then(|a|owner(a.pane)).map_or(0,|(d,_)|crate::guard::Scope::stamp(crate::projects::real(&d.dir)));
-        Self { scope,task:Default::default(),token:next_key(),id,people,question,ended:0,entry:None,renewal:None,carry:Vec::new(),pending:[None;3],direct:false,ordered:false,ask:false,files:Vec::new(),partial:[None,None],followup:false,delivered:false,parallel:None,debate:None,expanded:None,development:None,step:Step::Plan,state:State::Ready,paused:false,git_pause:None,epoch:POWER_EPOCH.get(),
+        Self { scope,task:Default::default(),token:next_key(),id,people,question,ended:0,entry:None,renewal:None,carry:Vec::new(),pending:[None;3],direct:false,ordered:false,ask:false,files:Vec::new(),watch:0,partial:[None,None],followup:false,delivered:false,parallel:None,debate:None,expanded:None,development:None,step:Step::Plan,state:State::Ready,paused:false,git_pause:None,epoch:POWER_EPOCH.get(),
             since:Instant::now(),begun:Instant::now(),started:Some(now_ms()),warned:false,unsettled:Vec::new(),handed:None,answers:Vec::new(),log:Vec::new(),failure:None,questions:Default::default(),confirming:None,loading:None,
             notes:Vec::new(),attached:Vec::new(),attached_received:false,sends:0,prepared:None,redirect:None,resend:None,redo:None,returned:Vec::new(),branch_notes:Default::default(),branch_received:[false;2],defaults:Vec::new(),release:None }
     }

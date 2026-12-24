@@ -169,8 +169,14 @@ impl App {
             else if c.relay.live() { Err("上一次派的活还没做完，先用 wait 取它的结果") }
             else {
                 let offer=Offer { repo:crate::guard::Scope::stamp(&self.directory),source:Address::at(self,c),tree:self.directory.clone(),epoch:POWER_EPOCH.get(),continuation:true,targets:crate::dispatch::named(question) };
-                let mask=crate::dispatch::read_only(question) | if order.read_only { 7 } else { 0 };
-                self.order(offer,order.proposal,Some((order.id,mask,order.files)))
+                let mask=crate::dispatch::read_only(question) | crate::dispatch::watchers(&order.proposal,order.read_only);
+                // 要改文件的任务，派出去的人全都只能看，做完也是白跑，当场说清卡在哪。
+                let p=&order.proposal;
+                let stuck=|mask:u8|(crate::dispatch::agent_bit(p.first)|p.second.map_or(0,crate::dispatch::agent_bit)) & !mask==0;
+                if order.read_only==Some(false) && offer.source.access()==Permission::Read { Err("这条会话是只读，队友也只能只读。要他们改文件，请用户先把权限改成「改动前询问」或「完整权限」；只调查就把 read_only 写成 true") }
+                else if order.read_only==Some(false) && stuck(mask) { Err("用户这次说了只看不改，队友不能改文件。只调查就把 read_only 写成 true；用户其实要改的话，先问清楚") }
+                else if order.read_only==Some(false) && stuck(mask | crate::roles::read_only()) { Err("用户在「职责」里把要派的人设成了只看不改。换一位能改文件的，或请用户在「职责」里取消只看不改") }
+                else { self.order(offer,order.proposal,Some((order.id,mask,order.files))) }
             };
         if let Some(i)=other { std::mem::swap(&mut self.chat,&mut self.sessions.others[i]); }
         result
@@ -180,6 +186,7 @@ impl App {
     fn order(&mut self,offer:Offer,proposal:Proposal,cli:Option<(String,u8,Vec<String>)>)->Check<()> {
         if cli.is_none() { self.check_adjustment(&proposal)?; }
         if !crate::dispatch::matches_targets(offer.targets,&proposal) { return Err(Failure::Target.message()) }
+        if crate::members::refuse(&proposal).is_some() { return Err(crate::language::tr("要派的那一家现在用不了，未发送。原因在设置的「团队」里","That agent is unavailable. Nothing sent. See Team in Settings")) }
         let (desk,side)=owner(self.hwnd).ok_or("原项目已关闭")?;
         if offer.repo!=crate::guard::Scope::stamp(&self.directory) { return Err("仓库、分支或远端配置已变化，请重新核对派单") }
         if offer.source!=Address::at(self,&self.chat) || offer.epoch!=POWER_EPOCH.get() || offer.tree!=crate::projects::real(&desk.dir) || self.directory!=crate::projects::real(&desk.dir) ||
@@ -190,7 +197,11 @@ impl App {
         let mut fresh=Vec::new();
         let mut carry=Vec::new();
         let mut renewal=None;
-        let read_only=cli.as_ref().map_or(self.chat.tasks.read_only_order,|c|c.1) | crate::dispatch::read_only(&proposal.body) | crate::roles::read_only();
+        let read_only=cli.as_ref().map_or_else(||self.chat.tasks.read_only_order | crate::dispatch::watchers(&proposal,proposal.read_only),|c|c.1) | crate::roles::read_only();
+        // 队长说了要改文件，派出去的人却全都只能看，不白跑一趟。CLI 派的单在前面已经说清了原因。
+        if cli.is_none() && proposal.read_only==Some(false) && (offer.source.access()==Permission::Read || (crate::dispatch::agent_bit(proposal.first)|proposal.second.map_or(0,crate::dispatch::agent_bit)) & !read_only==0) {
+            return Err(crate::language::tr("要改文件，但会话、这次的要求或「团队」里的职责限定了只读，未发送","This needs edits, but the chat, your request or the Team roles allow reading only. Nothing sent"))
+        }
         // Claude 只读时自己限定只看项目目录，没法单独放行一个文件，派出去也是白跑。
         let blind=|agent:&str,mode:Permission|agent=="Claude" && mode==Permission::Read && cli.as_ref().is_some_and(|c|!c.2.is_empty());
         const BLIND:&str="只读的 Claude 读不到项目外的文件。把要用的内容写进 task，或者不派给它";
@@ -238,6 +249,7 @@ impl App {
         if !files.is_empty() { body+=&format!("\n\n〔项目外可以读的文件，只有这几个，只能读〕\n{}",files.join("\n")); }
         let mut j=Job::new(id[..8].into(),people,body);
         j.files=files;
+        j.watch=read_only;
         if self.chat.task.done() { self.chat.task=Default::default(); self.chat.patch_seen=0; }
         j.task=self.chat.task.clone();
         j.direct=true;
@@ -313,8 +325,9 @@ impl Job {
                 (Some((why,_)),_)=>text+=&format!("\n\n〔{} {round}没有答完〕\n原因：{why}",p.seat()),
                 (None,Some(Branch::Failed(reason)))=>text+=&format!("\n\n〔{} 没有答完〕\n原因：{reason}",p.seat()),
                 (None,Some(Branch::Ready|Branch::Pending { .. }))=>text+=&format!("\n\n〔{} 还没答完，没有等它〕",p.seat()),
-                _=>{}
+                _=>continue,
             }
+            if let Some(next)=crate::members::advice(p.agent) { text+=&format!("\n{next}"); }
         }
         text
     }

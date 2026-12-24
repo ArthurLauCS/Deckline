@@ -35,7 +35,11 @@ impl Duty {
 pub struct Reading { pub name:String,pub path:PathBuf }
 
 #[derive(Clone,Debug,Default,PartialEq,Eq)]
-pub struct Role { pub duty:Duty,pub note:String,pub skills:Vec<Reading>,pub read_only:bool }
+pub struct Role {
+    pub duty:Duty,pub note:String,pub skills:Vec<Reading>,pub read_only:bool,
+    /// 用户让这一家先歇着，不给它派活。
+    pub paused:bool,
+}
 
 /// 顺序是 Codex、Claude、Gemini。
 pub type Roles=[Role;3];
@@ -43,7 +47,7 @@ pub type Roles=[Role;3];
 pub const AGENTS:[&str;3]=["Codex","Claude","Gemini"];
 
 impl Role {
-    fn plain(&self)->bool { *self==Self::default() }
+    fn plain(&self)->bool { *self==Self { paused:self.paused,..Self::default() } }
 
     /// 列表里的一行：职责、只读、补充要求和要先读的技能。没设过为空。
     pub fn line(&self)->String {
@@ -102,14 +106,14 @@ fn read(path:&Path)->Roles {
     let Some(j)=fs::read_to_string(path).ok().and_then(|s|Json::parse(&s)) else { return Default::default() };
     AGENTS.map(|a|{
         let r=j.get(&a.to_lowercase());
-        Role { duty:Duty::parse(r.get("duty").str().unwrap_or_default()),note:r.get("note").str().unwrap_or_default().chars().take(4000).collect(),read_only:r.get("read_only").bool(),
+        Role { duty:Duty::parse(r.get("duty").str().unwrap_or_default()),note:r.get("note").str().unwrap_or_default().chars().take(4000).collect(),read_only:r.get("read_only").bool(),paused:r.get("paused").bool(),
             skills:r.get("skills").arr().iter().filter_map(|s|Some(Reading { name:s.get("name").str()?.into(),path:s.get("path").str()?.into() })).take(16).collect() }
     })
 }
 
 pub fn save(roles:&Roles)->std::io::Result<()> {
     let path=file().ok_or(std::io::ErrorKind::NotFound)?;
-    let text=AGENTS.iter().zip(roles).map(|(a,r)|format!(r#"  {}:{{"duty":"{}","note":{},"read_only":{},"skills":[{}]}}"#,quote(&a.to_lowercase()),r.duty.key(),quote(&r.note),r.read_only,
+    let text=AGENTS.iter().zip(roles).map(|(a,r)|format!(r#"  {}:{{"duty":"{}","note":{},"read_only":{},"paused":{},"skills":[{}]}}"#,quote(&a.to_lowercase()),r.duty.key(),quote(&r.note),r.read_only,r.paused,
         r.skills.iter().map(|s|format!(r#"{{"name":{},"path":{}}}"#,quote(&s.name),quote(&s.path.display().to_string()))).collect::<Vec<_>>().join(","))).collect::<Vec<_>>().join(",\n");
     fs::create_dir_all(path.parent().unwrap())?;
     // 先写临时文件再换上，写到一半断电也不会丢掉原来的分工。
@@ -122,13 +126,15 @@ pub fn save(roles:&Roles)->std::io::Result<()> {
 fn duties_reach_both_the_lead_and_the_teammate() {
     let mut roles=Roles::default();
     assert!(guide(&roles).is_empty() && brief_of(&roles,"Codex").is_empty(),"没设过就和以前一样");
-    roles[0]=Role { duty:Duty::Build,note:"只改 src\n\n别动界面".into(),skills:vec![],read_only:false };
-    roles[1]=Role { duty:Duty::Review,note:String::new(),skills:vec![Reading { name:"审查清单".into(),path:"C:/s/SKILL.md".into() }],read_only:true };
+    roles[0]=Role { duty:Duty::Build,note:"只改 src\n\n别动界面".into(),..Default::default() };
+    roles[1]=Role { duty:Duty::Review,note:String::new(),skills:vec![Reading { name:"审查清单".into(),path:"C:/s/SKILL.md".into() }],read_only:true,paused:true };
     let guide=guide(&roles);
     assert!(guide.contains("- Codex：负责写代码；只改 src 别动界面。") && guide.contains("- Claude：负责挑错；只看不改") && !guide.contains("Gemini：") && !guide.contains("\n\n"),"{guide}");
     let own=brief_of(&roles,"Claude");
     assert!(own.starts_with(MARK) && own.contains("找实际问题") && own.contains("不写任何文件") && own.contains("审查清单（C:/s/SKILL.md）"),"{own}");
     assert!(brief_of(&roles,"Gemini").is_empty());
+    roles[2].paused=true;
+    assert!(brief_of(&roles,"Gemini").is_empty(),"只是暂停，不算设过职责");
     let dir=std::env::temp_dir().join(format!("deckline-roles-{}",std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let path=dir.join("分工.json");

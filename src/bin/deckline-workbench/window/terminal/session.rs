@@ -175,10 +175,9 @@ impl Target {
     }
 }
 
-/// 去掉外层 CLI 会话留下的标记，新开的 CLI 不会把自己当成别人的子任务。
 fn clean(cmd:&mut Command) {
-    crate::dispatch::Endpoint::configure(cmd,None);
-    for k in ["CODEX_THREAD_ID","CODEX_SESSION_ID","CODEX_TOOL_CALL_ID","CLAUDECODE","CLAUDE_CODE_ENTRYPOINT","CLAUDE_CODE_SESSION_ID","NO_COLOR"] { cmd.env_remove(k); }
+    crate::dispatch::detach(cmd);
+    cmd.env_remove("NO_COLOR");
     cmd.env("TERM","xterm-256color").env("COLORTERM","truecolor").env("FORCE_COLOR","3");
 }
 

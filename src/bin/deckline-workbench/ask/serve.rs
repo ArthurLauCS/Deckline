@@ -6,7 +6,7 @@ use std::{io::{BufRead,Write},sync::mpsc::{self,RecvTimeoutError},time::{Duratio
 const LONG:Duration=Duration::from_secs(50*60);
 const SHORT:Duration=Duration::from_secs(150);
 
-const TOOLS:&str=r#"[{"name":"ask","description":"把任务交给队友（另外两家 AI），等他们做完，返回他们的答复。队友会出现在工作台的队友栏，用户能看到过程。","inputSchema":{"type":"object","properties":{"to":{"type":"array","items":{"type":"string","enum":["Codex","Claude","Gemini"]},"minItems":1,"maxItems":2,"description":"交给谁。chain 按先后顺序写"},"mode":{"type":"string","enum":["one","parallel","chain","debate"],"description":"one 交给一位，parallel 两位分头做，chain 前一位做完交给后一位，debate 两位拿证据互相反驳几轮、由你裁决。不写时一位按 one，两位按 parallel"},"task":{"type":"string","description":"完整任务书，让没看过本对话的人能直接开工：背景、要做什么、可以改哪些文件、不能碰什么、怎样算完成、用什么格式交回"},"read_only":{"type":"boolean","description":"只调查或复核、不许改文件时写 true"},"files":{"type":"array","items":{"type":"string"},"maxItems":32,"description":"任务要读、但不在项目里的文件，逐个写绝对路径。只放行写到的这些文件，只能读。只读的 Claude 读不到项目外的文件，派给它时把要用的内容写进 task"},"follow":{"type":"string","description":"接着问同一任务的同一位队友时，写上次的八位任务号"}},"required":["to","task"]}},{"name":"wait","description":"接着等上一次派的任务，或取它的结果。等待中断、结果没取完时用，不会重派。","inputSchema":{"type":"object","properties":{"id":{"type":"string","description":"八位任务号，不写就是最近一次"},"part":{"type":"integer","description":"结果分几段时，取第几段"}}}}]"#;
+const TOOLS:&str=r#"[{"name":"ask","description":"把任务交给队友（另外两家 AI），等他们做完，返回他们的答复。队友会出现在工作台的队友栏，用户能看到过程。","inputSchema":{"type":"object","properties":{"to":{"type":"array","items":{"type":"string","enum":["Codex","Claude","Gemini"]},"minItems":1,"maxItems":2,"description":"交给谁。chain 按先后顺序写"},"mode":{"type":"string","enum":["one","parallel","chain","debate"],"description":"one 交给一位，parallel 两位分头做，chain 前一位做完交给后一位，debate 两位拿证据互相反驳几轮、由你裁决。不写时一位按 one，两位按 parallel"},"task":{"type":"string","description":"完整任务书，让没看过本对话的人能直接开工：背景、要做什么、可以改哪些文件、不能碰什么、怎样算完成、用什么格式交回"},"read_only":{"type":"boolean","description":"只调查或复核、不许改文件时写 true，要队友改文件时写 false"},"files":{"type":"array","items":{"type":"string"},"maxItems":32,"description":"任务要读、但不在项目里的文件，逐个写绝对路径。只放行写到的这些文件，只能读。只读的 Claude 读不到项目外的文件，派给它时把要用的内容写进 task"},"follow":{"type":"string","description":"接着问同一任务的同一位队友时，写上次的八位任务号"}},"required":["to","task"]}},{"name":"wait","description":"接着等上一次派的任务，或取它的结果。等待中断、结果没取完时用，不会重派。","inputSchema":{"type":"object","properties":{"id":{"type":"string","description":"八位任务号，不写就是最近一次"},"part":{"type":"integer","description":"结果分几段时，取第几段"}}}}]"#;
 
 struct Link { pipe:String,pass:String,told:bool,hold:Duration }
 impl Link {
@@ -89,7 +89,7 @@ fn order(a:&Json)->String {
     let count=if files.is_empty() { String::new() } else { format!(" {}",files.len()) };
     // 一行一个文件。带换行的路径本来就不存在，换成问号让工作台退回。
     let files=files.iter().map(|s|s.replace(['\r','\n'],"?")+"\n").collect::<String>();
-    format!("ask{}{count}\n{files}{mode} {}{follow}\n{}",if a.get("read_only").bool() { " readonly" } else { "" },to.join(","),a.get("task").str().unwrap_or_default())
+    format!("ask{}{count}\n{files}{mode} {}{follow}\n{}",match a.get("read_only") { Json::Bool(true)=>" readonly",Json::Bool(false)=>" writable",_=>"" },to.join(","),a.get("task").str().unwrap_or_default())
 }
 
 impl Wait {
@@ -134,6 +134,7 @@ fn tool_arguments_become_one_valid_order() {
     assert_eq!((head.as_str(),p.first,p.second,p.follow,p.task.as_deref()),("ask","Gemini",None,true,Some("AB12CD34")));
     assert_eq!(order(&Json::parse(r#"{"to":["Gemini"],"task":"查","read_only":true,"files":["C:\\a b\\x.md","D:\\y\n.md"]}"#).unwrap()),"ask readonly 2\nC:\\a b\\x.md\nD:\\y?.md\none Gemini\n查");
     assert!(parse(r#"{"to":["Codex","Claude"],"task":"分头查"}"#).1.unwrap().parallel,"两位没写方式就分头做");
+    assert_eq!(parse(r#"{"to":["Codex"],"task":"改","read_only":false}"#).0,"ask writable");
     assert!(parse(r#"{"to":[],"task":"x"}"#).1.is_none() && parse(r#"{"to":["Codex"],"task":" "}"#).1.is_none() && parse(r#"{"to":["Codex","Codex"],"task":"x"}"#).1.is_none());
     assert_eq!(Json::parse(TOOLS).unwrap().arr().len(),2);
 }

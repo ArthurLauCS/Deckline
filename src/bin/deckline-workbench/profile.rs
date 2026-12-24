@@ -1,7 +1,7 @@
 //! 单人和团队两种工作方式。单人会话就是三家原生用法，不附加任何约定，团队专用技能也不出现。
 //! 团队会话在同样的原生能力上多出队友派单、分工流程和团队技能，全部只对这一条会话生效，不改动三家自己的配置。
-use crate::{json::quote,language::tr};
-use std::{fs,io,path::PathBuf};
+use crate::{json::quote,kit::Piece,language::tr};
+use std::{fs,path::PathBuf};
 
 /// 团队会话的分工流程。
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
@@ -32,8 +32,8 @@ impl Flow {
             Self::Debate=>tr("两位当面争，队长裁决","Two argue, lead decides"),
         }
     }
-    /// 交给队长的流程说明。
-    fn steps(self)->&'static str {
+    /// 自带的流程说明。交给队长的是 `kit` 里那份，用户可以改。
+    pub(crate) fn steps(self)->&'static str {
         match self {
             Self::Auto=>"按任务自己选分工。要读大量资料或代码时用 parallel 分头查；要找全的，例如查错，用 parallel 让两位各自完整查一遍，再由你核实合并；改动较大时用 chain 先实现再审查；结论影响大时用 one 请一位队友独立复核；两条可行路线各有明显得失、没有明显优胜者，又无需互相反驳时，用 parallel 让两位按同一任务书只读、独立出方案，由你列出两案得失并推荐一个；方案有争议、选错代价大时用 debate 让两位当面争，它要花好几倍的时间和额度，读代码或跑一下就能确定的不用争。简单提问和小改动自己做完，不派单。",
             Self::Build=>"先由你读代码、定方案并写好任务书，再用 chain 派给两位队友：第一位按任务书实现，第二位对照任务书审查实际改动。收到结果后由你处理审查意见并收尾。",
@@ -56,10 +56,11 @@ pub struct Profile {
 }
 
 impl Profile {
-    pub fn new(flow:Option<Flow>,hide:Vec<String>)->Self {
+    /// `lead` 是这条会话用的那一家，团队里由它当队长。
+    pub fn new(flow:Option<Flow>,hide:Vec<String>,lead:&str)->Self {
         match flow {
             None=>Self { team:false,hide,guide:String::new() },
-            Some(flow)=>Self { team:true,hide:Vec::new(),guide:guide(flow) },
+            Some(flow)=>Self { team:true,hide:Vec::new(),guide:guide(flow,lead) },
         }
     }
     /// Claude 会话设置里的技能开关。
@@ -92,7 +93,7 @@ pub fn native_command(text:&str)->bool {
 /// 默认只在团队会话里出现的技能。
 pub const TEAM_SKILLS:&str="collab";
 
-const RULES:&str="你是这条会话的队长，另外两家 AI 是队友。用户打开团队模式，就是授权你在这条会话里把工作派给队友，不用再征求同意；用户说不派，本轮就不派。
+pub(crate) const RULES:&str="你是这条会话的队长，另外两家 AI 是队友。用户打开团队模式，就是授权你在这条会话里把工作派给队友，不用再征求同意；用户说不派，本轮就不派。
 - 派单前先弄清目标、相关文件和验收办法。任务书要让没看过本对话的人直接开工，写明背景、要做什么、可以改哪些文件、不能碰什么、怎样算完成、用什么格式交回。
 - 两位队友不能同时修改同一个文件。调查和复核一律只读。
 - 队友的结果会送回给你。你负责核对事实、处理分歧、补完剩余工作，再给用户一份完整答复，写明谁做了什么、哪些已经验证、哪些还没有。
@@ -100,28 +101,13 @@ const RULES:&str="你是这条会话的队长，另外两家 AI 是队友。用�
 
 pub(crate) fn folder()->Option<PathBuf> {
     #[cfg(test)]
-    { Some(std::env::temp_dir().join(format!("deckline-team-{}",std::process::id()))) }
+    { Some(std::env::temp_dir().join(format!("deckline-team-{}-{:?}",std::process::id(),std::thread::current().id()).replace(['(',')'],""))) }
     #[cfg(not(test))]
     { std::env::var_os("LOCALAPPDATA").map(PathBuf::from).filter(|p|p.is_absolute()).map(|p|p.join("Deckline/Workbench/Team")) }
 }
 
 /// 只属于团队的技能目录。
 pub fn skill_folder()->Option<PathBuf> { folder().map(|d|d.join("skills")) }
-
-/// 分工约定。用户改过就用用户那份，没有或清空时用默认内容。
-fn rules()->String {
-    folder().and_then(|d|fs::read_to_string(d.join("分工约定.md")).ok()).map(|s|s.trim_start_matches('\u{feff}').trim().to_owned())
-        .filter(|s|!s.is_empty() && s.len()<=32*1024).unwrap_or_else(||RULES.into())
-}
-
-/// 打开分工约定供编辑。第一次打开时先写入默认内容。
-pub fn rules_file()->io::Result<PathBuf> {
-    let dir=folder().ok_or(io::ErrorKind::NotFound)?;
-    fs::create_dir_all(dir.join("skills"))?;
-    let file=dir.join("分工约定.md");
-    if !file.try_exists()? { fs::write(&file,RULES)?; }
-    Ok(file)
-}
 
 /// 只属于团队的技能放在工作台自己的目录里，三家的技能菜单都看不到，由队长按需读取。
 fn skills()->String {
@@ -135,8 +121,8 @@ fn skills()->String {
 }
 
 // 阅读区按固定的派单约定段落隐藏这些文字，段落里不能出现空行。
-fn guide(flow:Flow)->String {
-    let text=format!("{}{}{}\n本次流程「{}」。{}",rules(),crate::roles::guide(&crate::roles::load()),skills(),flow.label(),flow.steps());
+fn guide(flow:Flow,lead:&str)->String {
+    let text=format!("{}{}{}{}\n本次流程「{}」。{}",Piece::Rules.text(),crate::members::roster(lead),crate::roles::guide(&crate::roles::load()),skills(),flow.label(),Piece::Flow(flow).text());
     text.lines().filter(|l|!l.trim().is_empty()).collect::<Vec<_>>().join("\n")
 }
 
@@ -147,25 +133,25 @@ impl crate::wire::Wire for Profile {
 
 #[test]
 fn solo_adds_nothing_and_team_carries_an_editable_guide() {
-    let solo=Profile::new(None,vec!["collab".into()]);
+    let solo=Profile::new(None,vec!["collab".into()],"Claude");
     assert!(!solo.team && solo.guide.is_empty());
     assert_eq!(solo.claude_overrides(),r#""collab":"off""#);
     assert_eq!(solo.codex_skills(),r#"{"name":"collab","enabled":false}"#);
     let list=solo.gemini_folder().unwrap().join(".agents/skills.json");
     assert_eq!(fs::read_to_string(list).unwrap(),r#"{"exclude":["collab"]}"#);
-    assert!(Profile::new(None,vec![]).gemini_folder().is_none());
+    assert!(Profile::new(None,vec![],"Claude").gemini_folder().is_none());
     for flow in Flow::ALL {
         assert_eq!(Flow::parse(flow.key()),Some(flow));
-        let team=Profile::new(Some(flow),vec!["collab".into()]);
+        let team=Profile::new(Some(flow),vec!["collab".into()],"Claude");
         assert!(team.team && team.hide.is_empty() && team.guide.contains(flow.steps()) && team.guide.contains("你是这条会话的队长"));
         assert!(!team.guide.contains("\n\n"));
     }
-    let file=rules_file().unwrap();
+    let file=Piece::Rules.edit().unwrap();
     fs::write(&file,"\u{feff}只派给 Codex。\n\n\n第二条").unwrap();
     let dir=file.parent().unwrap();
     fs::create_dir_all(dir.join("skills/审查清单")).unwrap();
     fs::write(dir.join("skills/审查清单/SKILL.md"),"---\nname: x\n---").unwrap();
-    let text=Profile::new(Some(Flow::Review),vec![]).guide;
+    let text=Profile::new(Some(Flow::Review),vec![],"Claude").guide;
     assert!(text.starts_with("只派给 Codex。\n第二条\n团队技能在 ") && text.contains("审查清单。"),"{text}");
     let mut bytes=Vec::new();
     crate::wire::Wire::put(&solo,&mut bytes);

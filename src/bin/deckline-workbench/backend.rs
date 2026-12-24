@@ -30,6 +30,10 @@ mod profile;
 #[allow(dead_code)]
 mod roles;
 #[allow(dead_code)]
+mod members;
+#[allow(dead_code)]
+mod kit;
+#[allow(dead_code)]
 mod dispatch;
 #[allow(dead_code)]
 mod ask;

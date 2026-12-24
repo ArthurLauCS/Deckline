@@ -1010,7 +1010,7 @@ fn menu_event(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
                                 a.info.clear();
                                 if !a.chat.active { a.switch(true); }
                                 match action {
-                                    TabCommand::Add(agent,mode)=>a.add_agent(agent,mode),
+                                    TabCommand::Add(agent,mode)=>{ a.add_agent(agent,mode); }
                                     TabCommand::Access(access)=>a.switch_permission(access),
                                     TabCommand::Team(flow)=>a.set_flow(flow),
                                     TabCommand::TeamSkill(name,team)=>{

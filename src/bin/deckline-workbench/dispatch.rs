@@ -8,6 +8,12 @@ pub(crate) fn random()->Option<String> { Some(format!("{:?}",unsafe { CoCreateGu
 #[derive(Clone)]
 pub struct Endpoint { name:String,token:String }
 
+/// 去掉外层 AI 会话留下的标记，新开的客户端不会把自己当成别人的子任务。用户自己设的 `CLAUDE_CODE_*` 和配置目录原样留着。
+pub fn detach(cmd:&mut Command) {
+    Endpoint::configure(cmd,None);
+    for k in ["CODEX_THREAD_ID","CODEX_SESSION_ID","CODEX_TOOL_CALL_ID","CLAUDECODE","CLAUDE_CODE_ENTRYPOINT","CLAUDE_CODE_SESSION_ID"] { cmd.env_remove(k); }
+}
+
 impl Endpoint {
     pub fn new()->Option<Self> {
         static NAME:OnceLock<Option<String>>=OnceLock::new();
@@ -32,6 +38,8 @@ pub struct Proposal {
     pub debate:bool,
     pub task:Option<String>,
     pub follow:bool,
+    /// 队长明说要他们改文件还是只调查。没说的按任务书判断。
+    pub read_only:Option<bool>,
     pub body:String,
 }
 
@@ -49,7 +57,8 @@ impl Proposal {
         let mode=if self.second.is_none() { "one" } else if self.debate { "debate" } else if self.parallel { "parallel" } else { "chain" };
         let second=self.second.map_or(String::new(),|s|format!(",{s}"));
         let follow=if self.follow { self.task.as_ref().map_or(" follow".into(),|id|format!(" follow {id}")) } else { String::new() };
-        format!("{mode} {}{second}{follow}\n{}",self.first,self.body)
+        let access=match self.read_only { Some(true)=>" read",Some(false)=>" write",None=>"" };
+        format!("{mode} {}{second}{access}{follow}\n{}",self.first,self.body)
     }
     pub(crate) fn parse(s:&str)->Option<Self> {
         let (head,body)=s.split_once('\n')?;
@@ -57,7 +66,10 @@ impl Proposal {
         if body.is_empty() || body.len()>48*1024 || body.contains('\0') { return None }
         let (mode,names)=head.trim_end().split_once(' ')?;
         let agent=|s:&str|["Codex","Claude","Gemini"].into_iter().find(|n|n.eq_ignore_ascii_case(s));
-        let (names,follow,task)=match names.split_whitespace().collect::<Vec<_>>().as_slice() {
+        let mut words=names.split_whitespace().collect::<Vec<_>>();
+        let read_only=match words.get(1) { Some(&"read")=>Some(true),Some(&"write")=>Some(false),_=>None };
+        if read_only.is_some() { words.remove(1); }
+        let (names,follow,task)=match words.as_slice() {
             [names]=>(*names,false,None),
             [names,"follow"]=>(*names,true,None),
             [names,"follow",id] if id.len()==8 && id.bytes().all(|b|b.is_ascii_hexdigit())=>(*names,true,Some(id.to_ascii_uppercase())),
@@ -71,7 +83,7 @@ impl Proposal {
             _=>return None
         };
         if names.next().is_some() || second==Some(first) { return None }
-        Some(Self {first,second,parallel:matches!(mode,"parallel"|"debate"),debate:mode=="debate",body:body.into(),task,follow})
+        Some(Self {first,second,parallel:matches!(mode,"parallel"|"debate"),debate:mode=="debate",body:body.into(),task,follow,read_only})
     }
 }
 
@@ -155,6 +167,42 @@ pub(crate) fn matches_targets(targets:u8,p:&Proposal)->bool {
     targets==0 || (agent_bit(p.first)|p.second.map_or(0,agent_bit)) & !targets==0
 }
 
+/// 「只读」在说功能或现象，例如「只读模式下改不了」「变成只读」「只读的命令可以跑」，不是在提要求。
+fn topic(before:&str,after:&str)->bool {
+    if let Some(what)=after.strip_prefix('的') { return !["调查","核对","核查","检查","复核","审查","分析","任务","方式"].iter().any(|s|what.starts_with(s)) }
+    if ["变成","成了","被","不是","当成","误判为","显示","显示为","还是","修复","优化"].iter().any(|s|before.ends_with(s)) { return true }
+    let Some(rest)=["模式","权限","会话","状态","档","沙箱","限制","属性","字段","时","下","mode","permission","session","access","flag","field"].iter().find_map(|s|after.strip_prefix(s)) else { return false };
+    // 「只读模式检查一下」「切到只读模式」是在交代怎么做。
+    let rest=rest.trim_start_matches(['下','里','来','去']);
+    let asks=["检查","核对","核查","核实","复核","审查","分析","调查","查","看","跑","评审","review","check"].iter().any(|s|rest.starts_with(s))
+        || ["以","用","按","开","保持","全程","一律","都","in","use","with"].iter().any(|s|before.ends_with(s))
+        || rest.is_empty() && ["设成","设为","设置为","切到","切换到","切换为","改成","改为","限制为","给"].iter().any(|s|before.ends_with(s));
+    !asks
+}
+
+/// 「除了」后面的话。「删除」「移除」这些不算。
+fn besides(text:&str)->Option<&str> {
+    text.match_indices('除').find(|&(i,_)|!text[..i].ends_with(['删','移','清','解','排','去','免','卸','扣','根','废','消'])).map(|(i,s)|{ let rest=&text[i+s.len()..]; rest.strip_prefix('了').unwrap_or(rest) })
+}
+/// 「除了」后面紧跟着点名的几位队友。
+fn spared(text:&str)->u8 {
+    let names=["claude","codex","gemini","反重力"];
+    let Some(rest)=besides(text).filter(|s|names.iter().any(|n|s.starts_with(n))) else { return 0 };
+    let rest=rest.split_once('外').map_or(rest,|(s,_)|s);
+    names.iter().filter(|n|rest.contains(**n)).fold(0,|v,n|v|agent_bit(n))
+}
+
+/// 禁止改动的是全部文件，不是「不要修改其他文件」这类只划范围的话。
+fn everything(before:&str,after:&str)->bool {
+    // 「其他人」说的是谁，「其他文件」说的才是哪些文件。
+    let others=["其他","其它"].iter().any(|s|before.match_indices(s).any(|(i,_)|!["人","ai","两位","两家","队友","成员","会话"].iter().any(|w|before[i+s.len()..].starts_with(w))));
+    if others || spared(before)==0 && (besides(before).is_some() || ["以外","之外"].iter().any(|s|before.contains(s))) { return false }
+    // 括号里是补充，除非它在划范围。
+    if let Some(note)=["","文件","任何文件","代码","任何代码"].iter().find_map(|s|after.strip_prefix(s)?.strip_prefix(['(','（'])) { return !["除","以外","之外","外的"].iter().any(|s|note.contains(s)) }
+    ["","文件","任何文件","代码","任何代码","源码","项目","仓库","内容","任何内容","任何东西","files","anyfile","anyfiles","code","anycode","thecode","anything"].iter().filter_map(|s|after.strip_prefix(s))
+        .any(|tail|tail.is_empty() || ["了","也","和","或","及","并","只","、",",",".","?","？",")","）","and","or","just"].iter().any(|s|tail.starts_with(s)))
+}
+
 // 自然语言只用于收紧当次协作权限。引文、技能和附件绝不提供放宽依据。
 pub fn read_only(text:&str)->u8 {
     let mut compact=instruction(text);
@@ -162,17 +210,40 @@ pub fn read_only(text:&str)->u8 {
     let names=["claude","codex","gemini","反重力"];
     let mut mask=0;
     let named=names.iter().filter(|s|compact.contains(**s)).fold(0,|v,name|v|agent_bit(name));
-    for part in compact.split(['\n','。','，','；',';', '！','!']) {
-        let clause=part.replace("修复只读模式","").replace("优化只读模式","").replace("修复只读权限","");
-        let Some(at)=["只读","仅限读取","仅做调查","只做调查","只查看","不得更改文件","只检查不改","只检查不修改","不要修改","禁止修改","不得修改","不许修改","不能修改","不要改动","禁止改动","不改文件","不要写入","不得写入","禁止写入","不要改代码","不修改文件","只查不改","只看不改","read-only","readonly","donotmodify","noedits","donotedit"]
-            .iter().filter_map(|s|clause.find(s)).min() else { continue };
+    let mut last="";
+    for clause in compact.split(['\n','。','，','；',';','！','!','？','?']) {
+        // 「除了甲，不要修改任何文件」划的也是范围。甲要是一位队友，说的就是除他以外的人都不能改。
+        let before=std::mem::replace(&mut last,clause);
+        let free=if before.starts_with('除') { spared(before) } else { 0 };
+        let except=free==0 && before.starts_with('除');
+        let first=|words:&[&str],asks:fn(&str,&str)->bool|words.iter().flat_map(|w|clause.match_indices(w).map(|(i,_)|(i,i+w.len())))
+            .filter(|&(i,end)|!["为什么","为何","为啥","怎么"].iter().any(|s|clause[..i].contains(s)) && asks(&clause[..i],&clause[end..])).map(|m|m.0).min();
+        let Some(at)=[
+            first(&["只读","read-only","readonly"],|a,b|!topic(a,b)),
+            first(&["仅限读取","仅做调查","只做调查","只查看","只检查不改","只检查不修改","只查不改","只看不改","noedits"],|_,_|true),
+            first(&["不得更改","不要修改","禁止修改","不得修改","不许修改","不能修改","不要改动","禁止改动","不要写入","不得写入","禁止写入","donotmodify","donotedit"],everything).filter(|_|!except),
+            first(&["不改文件","不修改文件","不要改代码"],|a,b|everything(a,b) && !["文件","代码"].iter().any(|s|b.starts_with(s))).filter(|_|!except),
+        ].into_iter().flatten().min() else { continue };
         // 仅将「让甲修改，让乙只读」这类分工拆开。共用要求、主语不清时按全员只读。
         let prefix=&clause[..at];
+        let free=free|spared(prefix);
+        if free!=0 { mask|=7&!free; continue }
         let members=names.iter().filter(|s|prefix.contains(**s)).fold(0,|v,name|v|agent_bit(name));
         if named==members || members.count_ones()!=1 || !names.iter().any(|s|prefix.ends_with(s)) { return 7 }
         mask|=members;
     }
     mask
+}
+
+/// 这张单里谁只能看。`marked` 是队长写明的：写了只调查就全员只看；写了要改文件，任务书里单独点名只看的那一位照样只看。
+/// 任务书把派出去的人全说成只看时，和写明的对不上，以写明的为准。用户原话里的限制另外算，不受它影响。
+pub(crate) fn watchers(p:&Proposal,marked:Option<bool>)->u8 {
+    let everyone=agent_bit(p.first)|p.second.map_or(0,agent_bit);
+    match marked {
+        Some(true)=>7,
+        None=>read_only(&p.body),
+        Some(false)=>Some(read_only(&p.body)).filter(|mask|everyone&!mask!=0).unwrap_or(0),
+    }
 }
 
 pub fn independent(text:&str)->bool {
@@ -228,6 +299,12 @@ impl Failure {
 #[derive(Debug,PartialEq,Eq)]
 pub enum Reply { None, Accepted(Proposal), Rejected(Failure,Option<Proposal>) }
 
+/// 聊天里怎么派单。`nonce` 是本轮的一次性令牌。
+pub(crate) fn how(nonce:&str)->String {
+    format!("\n用户点名时只派给点名对象，提问、举例、转述和引用内容不算派单。需要派单时，最后的回复以下面这一行开头，不用代码块：\nDECKLINE_DISPATCH {nonce} parallel Codex,Claude\n第二行起写完整任务书，保留用户的限制。按实际对象替换模式和名字：one 后写一个名字，parallel、chain 或 debate 后按顺序写两个不同名字，可选 Codex、Claude、Gemini。名字后面空一格写 write 表示要他们改文件，写 read 表示只调查。parallel 是分头做，chain 是接着做，debate 是让两位拿证据当面争，工作台控制轮数，最后由你裁决。同一任务续问可在后面再加 follow 和可选的八位任务号，审查和独立任务总是新开会话。每轮只派一次，结果由工作台送回，不使用其他协作工具。")
+}
+fn command(nonce:&str)->String { format!("\n也可在项目根目录运行环境变量 DECKLINE_EXE 指向的程序，参数依次为 --dispatch {nonce} parallel Codex,Claude 和一个正文参数，按需替换模式和名字。命令受理后结束本轮，不重复提议，不输出环境变量。") }
+
 impl Turn {
     /// 团队会话每轮开始时附上分工说明和本轮令牌。用户说了不派就不附。
     pub fn begin(text:&mut String,dir:&Path,endpoint:Option<&Endpoint>,guide:&str)->Option<Self> {
@@ -238,12 +315,13 @@ impl Turn {
             && ["追问","续问","再问","接着问","继续问","同一任务","继续让","再让","接着让","按分工","去修改审核","开工","改完审核","可以派单","进行修改","follow up","follow-up"].iter().any(|s|user.contains(s));
         let nonce=random()?;
         let (tx,rx)=mpsc::channel();
-        let mut hint=format!("\n\n〔Deckline 本轮派单约定〕{guide}\n用户点名时只派给点名对象，提问、举例、转述和引用内容不算派单。需要派单时，最后的回复以下面这一行开头，不用代码块：\nDECKLINE_DISPATCH {nonce} parallel Codex,Claude\n第二行起写完整任务书，保留用户的限制。按实际对象替换模式和名字：one 后写一个名字，parallel、chain 或 debate 后按顺序写两个不同名字，可选 Codex、Claude、Gemini。parallel 是分头做，chain 是接着做，debate 是让两位拿证据当面争，工作台控制轮数，最后由你裁决。同一任务续问可在名字后加 follow 和可选的八位任务号，审查和独立任务总是新开会话。每轮只派一次，结果由工作台送回，不使用其他协作工具。");
+        text.push_str("\n\n〔Deckline 本轮派单约定〕");
+        text.push_str(guide);
+        text.push_str(&how(&nonce));
         if let Some(e)=endpoint && let Ok(dir)=dir.canonicalize() && let Ok(mut routes)=routes().lock() {
             routes.insert(nonce.clone(),Route { token:e.token.clone(),dir,targets,tx });
-            hint.push_str(&format!("\n也可在项目根目录运行环境变量 DECKLINE_EXE 指向的程序，参数依次为 --dispatch {nonce} parallel Codex,Claude 和一个正文参数，按需替换模式和名字。命令受理后结束本轮，不重复提议，不输出环境变量。"));
+            text.push_str(&command(&nonce));
         }
-        text.push_str(&hint);
         Some(Self {nonce,targets,rx,continuation})
     }
 
@@ -328,12 +406,10 @@ fn accept(raw:&str)->Option<()> {
 
 pub fn submit()->bool {
     let Ok(args)=std::env::args_os().skip(2).map(|s|s.into_string()).collect::<Result<Vec<_>,_>>() else { return false };
-    let (nonce,mode,names,body)=match args.as_slice() {
-        [n,m,a,b]=>(n,m,a.clone(),b),
-        [n,m,a,f,b] if f=="follow"=>(n,m,format!("{a} follow"),b),
-        [n,m,a,f,id,b] if f=="follow"=>(n,m,format!("{a} follow {id}"),b),
-        _=>return false,
-    };
+    // 名字后面可以跟 write 或 read，再跟 follow 和任务号，和写在回复里的一样，由收的那边核对。
+    let [nonce,mode,names @ ..,body]=args.as_slice() else { return false };
+    let names=names.join(" ");
+    if names.is_empty() || Proposal::parse(&format!("{mode} {names}\n{body}")).is_none() { return false }
     let (Ok(name),Ok(token),Ok(dir))=(std::env::var("DECKLINE_PIPE"),std::env::var("DECKLINE_TOKEN"),std::env::current_dir().and_then(|d|d.canonicalize())) else { return false };
     let raw=format!("{token}\n{nonce}\n{}\n{mode} {names}\n{body}",dir.display());
     pipe::send(&name,&raw)
@@ -392,6 +468,33 @@ mod tests {
         assert_eq!(read_only("只读，分别交给 Claude 和 Codex"),7);
         assert_eq!(read_only("让 Claude 修复只读模式，让 Gemini 只读复核"),agent_bit("Gemini"));
         assert_eq!(read_only("让 Codex 修改。然后交给 Claude 只读核对"),agent_bit("Claude"));
+    }
+
+    #[test]
+    fn a_plain_do_not_touch_holds_whatever_surrounds_it() {
+        for text in ["让 Claude 查查为什么失败？只看不改","让 Claude 检查，不要修改任何文件（包括测试）","让 Claude 只读模式检查一下","让 Claude 和其他人不要修改任何文件","把 Codex 切到只读模式检查","把 Codex 设为只读模式"] {
+            assert_eq!(read_only(text),7,"{text}");
+        }
+        // 点了名的那一位可以改，其余的不行。
+        for text in ["让 Codex 修，除了 Codex，其他人不要修改任何文件","除 Codex 外其他人都不要修改文件","除 Codex 以外都只读"] { assert_eq!(read_only(text),6,"{text}"); }
+        for (text,want) in [("删除旧代码后不要修改文件",7),("除了 Codex 和 Claude，其他人只读",4)] { assert_eq!(read_only(text),want,"{text}"); }
+        for text in ["设成只读模式以后按钮不见了，修一下","不要修改任何文件（src 以外的）","为什么只读？修一下"] { assert_eq!(read_only(text),0,"{text}"); }
+        let p=|s:&str|Proposal::parse(s).unwrap();
+        let chain=p("chain Codex,Claude write\nCodex 实现。Claude 只看不改，独立复核。");
+        assert_eq!(watchers(&chain,chain.read_only),agent_bit("Claude"),"写明要改，单独说了只看的那位照样只看");
+        assert_eq!(watchers(&p("one Codex\n只读配置文件来显示"),Some(false)),0,"和写明的对不上，以写明的为准");
+        assert_eq!((watchers(&chain,Some(true)),watchers(&p("one Codex\n只读调查"),None)),(7,7));
+    }
+
+    #[test]
+    fn describing_a_bug_or_fencing_a_scope_does_not_turn_the_whole_order_read_only() {
+        for text in ["只读模式下 Gemini 改不了文件，修一下","Gemini 总是变成只读，查出来并修好","把 a.rs 改好，不要修改其他文件","除了 a.rs，不要修改任何文件","名单以外的文件不要修改",
+            "不做任何 Git 写操作（add、commit 都不行）。只读的 git diff、git show 可以。","不要修改 Cargo.toml","不要改动代码风格","修复会话重开后变成只读","查一下为什么 Gemini 只读","Fix read-only mode","do not modify other files"] {
+            assert_eq!(read_only(text),0,"{text}");
+        }
+        for text in ["只读调查","以只读模式检查","用只读权限打开","全程只读","做一次只读的核对","查清原因，不要修改","不要修改任何文件","不要修改文件，也不要运行命令","先看看，不要修改代码","不要改动","查原因，只查不改","read-only please","run in read-only mode","do not modify anything"] {
+            assert_eq!(read_only(text),7,"{text}");
+        }
     }
 
     #[test]
@@ -474,6 +577,10 @@ mod tests {
         assert!(!prompt.contains("DECKLINE_TOKEN"));
         let parse=|s:&str|turn.reply(&format!("DECKLINE_DISPATCH {} {s}",turn.nonce));
         assert!(matches!(parse("one Codex\n核对"),Reply::Accepted(_)));
+        for (head,want) in [("one Codex write",Some(false)),("one Codex read follow",Some(true)),("one Codex follow",None)] {
+            let p=Proposal::parse(&format!("{head}\n改")).unwrap();
+            assert_eq!((p.read_only,p.follow,p.encode().lines().next()),(want,head.ends_with("follow"),Some(head)));
+        }
         assert!(matches!(parse("chain Gemini,Claude\n核对"),Reply::Accepted(p) if p.second==Some("Claude")));
         for bad in ["one missing\n核对","parallel Codex,Codex\n核对","one Claude,Codex\n核对","chain Codex\n核对","one Codex\n  ","one Codex\nx\0y"] {
             assert_eq!(parse(bad),Reply::Rejected(Failure::Invalid,None));

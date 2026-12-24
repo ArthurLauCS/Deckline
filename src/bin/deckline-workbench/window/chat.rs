@@ -310,7 +310,7 @@ impl Chat {
 
     /// 这一轮按哪种方式送出。协作中的成员和收尾轮照样看得到团队技能，但不再派单。
     pub(super) fn profile(&self)->Profile {
-        if self.relay.live() { Profile { team:true,..Default::default() } } else { Profile::new(self.flow,workspace::team_skills()) }
+        if self.relay.live() { Profile { team:true,..Default::default() } } else { Profile::new(self.flow,workspace::team_skills(),self.agent()) }
     }
 
     pub fn mode(&self)->&'static str {
@@ -1480,6 +1480,7 @@ impl App {
                     if let Some(p)=chat.claude.as_mut().and_then(|s|s.project.as_mut()) { p.resume=true; }
                     if let Some(stats)=&mut chat.meter.claude { stats.add(chat.meter.claude_turn.take()); }
                     chat.complete=chat.tasks.end_turn(chat.stopping,chat.last_reply.as_deref());
+                    crate::members::worked(chat.agent());
                     chat.unsent=None;
                     chat.busy=false;
                     chat.status=chat.tasks.summary();
@@ -1501,6 +1502,7 @@ impl App {
                     // 还没受理就失败的，仍留在已归档里。
                     chat.unarchive_pending=false;
                     chat.failed_reason=Some(error.clone());
+                    crate::members::failed(chat.agent(),&error);
                     chat.meter.count_claude();
                     chat.outcome=Some(Change::Failed);
                     record(self.hwnd,chat,Change::Failed,&error);

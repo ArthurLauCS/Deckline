@@ -20,14 +20,14 @@ const GONE:&str="!这个 CLI 和工作台断开了，请用户重新打开 CLI";
 
 const HOW:&str="你现在在终端里。派单用 deckline 的 ask 工具，它等队友做完，把答复直接交给你。用户点名时只派给点名对象，提问、举例、转述不算派单。\
 to 写队友名字；mode 写 one（交给一位）、parallel（两位分头做）、chain（两位接着做）或 debate（两位拿证据当面争，工作台控制轮数，最后由你裁决）。\
-task 写完整任务书，保留用户的限制；只调查或复核时 read_only 写 true；要读项目外的文件，把绝对路径逐个写进 files。一次提问里最多派 4 次。等待中断了就用 wait 取结果，不要重派。队友的活不要用自带的子代理代替。";
+task 写完整任务书，保留用户的限制；只调查或复核时 read_only 写 true，要他们改文件时写 false；要读项目外的文件，把绝对路径逐个写进 files。一次提问里最多派 4 次。等待中断了就用 wait 取结果，不要重派。队友的活不要用自带的子代理代替。";
 
 /// Gemini 的工具要隔一层叫，开场清单里也看不到，得把叫法写全。
 const CALLING:&str="ask 和 wait 已经接好，直接用 call_mcp_tool 叫：ServerName 写 deckline，ToolName 写 ask，Arguments 里写 to（名字数组）、mode、task、read_only，要读项目外的文件时加 files（绝对路径数组），接着问同一位时再加 follow（上次的八位任务号）；\
 wait 的 Arguments 写 id，结果分段时加 part。不用去翻配置文件和源码找它。以后要是叫不到 deckline，就是用户关掉了团队模式，你自己做完。";
 
-/// 一张派单。`files` 是任务要读、但不在项目里的文件。
-pub struct Order { pub id:String,pub proposal:Proposal,pub read_only:bool,pub files:Vec<String> }
+/// 一张派单。`read_only` 是队长明说的，没写时按任务书的字面判断。`files` 是任务要读、但不在项目里的文件。
+pub struct Order { pub id:String,pub proposal:Proposal,pub read_only:Option<bool>,pub files:Vec<String> }
 
 enum Step { Open(String),Done(String),Failed(String) }
 struct Slip { id:String,owner:String,step:Step,taken:bool }
@@ -43,13 +43,21 @@ fn desk()->std::sync::MutexGuard<'static,Desk> {
 }
 
 /// 给 CLI 里队长的说明：和聊天里同一份分工约定，外加在终端里怎么派。
-pub fn guide(flow:Flow)->String {
-    let mut text=Profile::new(Some(flow),Vec::new()).guide;
+/// `lead` 是这个 CLI 是哪一家。
+pub fn guide(flow:Flow,lead:&str)->String {
+    let mut text=Profile::new(Some(flow),Vec::new(),lead).guide;
     if let Some((at,_))=text.char_indices().nth(GUIDE) {
         text.truncate(at);
         text.push_str("\n（分工约定太长，后面的没放进来，完整内容见工作台的分工约定文件。）");
     }
     format!("{text}\n{HOW}")
+}
+
+/// 实际会发给队长的全文，给用户看。CLI 和聊天派单的办法不一样，聊天里的令牌每轮都换。
+pub fn shown(flow:Flow,lead:&str,cli:bool)->String {
+    if !cli { return format!("{}{}",Profile::new(Some(flow),Vec::new(),lead).guide,crate::dispatch::how(crate::language::tr("〔本轮令牌〕","[token]"))) }
+    let text=guide(flow,lead);
+    if lead=="Gemini" { format!("{text}\n{CALLING}") } else { text }
 }
 
 /// 一个开着的 CLI。关掉以后它的工具就叫不动人了。
@@ -114,7 +122,7 @@ fn reply(raw:&str)->String {
         Some("guide")=>format!("+{guide}"),
         Some("ask")=>{
             if let Some(s)=d.slips.iter().rev().find(|s|s.owner==pass && matches!(s.step,Step::Open(_))) { return format!("!任务 {} 还没做完，先用 wait 取它的结果",s.id) }
-            // 第一行后面可以写 readonly 和文件个数，接着一行一个文件，再往后才是派单。
+            // 第一行后面可以写 readonly 或 writable 和文件个数，接着一行一个文件，再往后才是派单。
             let flags=words.collect::<Vec<_>>();
             let count=flags.iter().find_map(|s|s.parse::<usize>().ok()).unwrap_or(0);
             if count>FILES { return format!("!没有派出去：files 最多写 {FILES} 个") }
@@ -126,13 +134,14 @@ fn reply(raw:&str)->String {
                 body=rest;
             }
             let Some(proposal)=Proposal::parse(body) else { return "!没有派出去：to 写一到两个不同的名字（Codex、Claude、Gemini），parallel、chain、debate 要写两个，task 不能空，也不能超过 48 KB".into() };
+            if let Some(why)=crate::members::refuse(&proposal) { return format!("!没有派出去：{why}") }
             let Some(id)=random().map(|s|s[..8].to_owned()) else { return "!工作台没能建立任务号".into() };
             // 留最近的三十多张，断线重取用得上。
             if d.slips.len()>32 { d.slips.remove(0); }
             d.slips.push(Slip { id:id.clone(),owner:pass.into(),step:Step::Open("正在派单".into()),taken:false });
             drop(d);
             // 界面在另一条线程，锁着表等它会互相卡住。
-            if deliver(Order { id:id.clone(),proposal,read_only:flags.contains(&"readonly"),files }) { format!("+{id}") } else { fail(&id,"CLI 正在关闭"); GONE.into() }
+            if deliver(Order { id:id.clone(),proposal,read_only:flags.iter().find_map(|s|match *s { "readonly"=>Some(true),"writable"=>Some(false),_=>None }),files }) { format!("+{id}") } else { fail(&id,"CLI 正在关闭"); GONE.into() }
         }
         Some("poll")=>{
             let (id,part)=(words.next().unwrap_or("-"),words.next().and_then(|s|s.parse::<usize>().ok()).unwrap_or(1));
@@ -213,7 +222,7 @@ fn a_cli_can_only_use_its_own_open_seat_and_gets_long_answers_in_parts() {
     assert!(say(&pass,"ask\nparallel Codex\n任务").starts_with('!'),"两位的派法只写一个名字不收");
     let id=say(&pass,"ask readonly\nparallel Codex,Claude\n查清原因")[1..].to_owned();
     let order=rx.try_recv().unwrap();
-    assert_eq!((order.id.as_str(),order.read_only,order.proposal.parallel,order.proposal.body.as_str()),(id.as_str(),true,true,"查清原因"));
+    assert_eq!((order.id.as_str(),order.read_only,order.proposal.parallel,order.proposal.body.as_str()),(id.as_str(),Some(true),true,"查清原因"));
     assert!(say(&pass,"ask\none Codex\n再来一个").contains("还没做完"),"一次只跑一张单");
     assert!(order.files.is_empty());
     progress(&id,"Codex 正在做");
@@ -240,7 +249,7 @@ fn a_cli_can_only_use_its_own_open_seat_and_gets_long_answers_in_parts() {
     assert!(rx.try_recv().is_err());
     let id=say(&pass,&format!("ask readonly 1\n{exe}\none Codex\n查"))[1..].to_owned();
     let order=rx.try_recv().unwrap();
-    assert_eq!((order.files,order.read_only,order.proposal.body.as_str()),(vec![exe.to_owned()],true,"查"));
+    assert_eq!((order.files,order.read_only,order.proposal.body.as_str()),(vec![exe.to_owned()],Some(true),"查"));
     done(&id,"查完了".into());
     assert_eq!(say(&pass,"poll -"),"D查完了");
     // 工作台重开以后，做完和没做成的凭任务号都能取回。
@@ -254,7 +263,7 @@ fn a_cli_can_only_use_its_own_open_seat_and_gets_long_answers_in_parts() {
 #[test]
 fn every_client_gets_the_team_tool_in_its_own_format() {
     use crate::json::Json;
-    let seat=Seat::open(guide(Flow::Auto),|_|true).unwrap();
+    let seat=Seat::open(guide(Flow::Auto,"Claude"),|_|true).unwrap();
     let args=|f:&dyn Fn(&mut Command)|{ let mut c=Command::new("x"); f(&mut c); c.get_args().map(|s|s.to_str().unwrap().to_owned()).collect::<Vec<_>>() };
     let claude=args(&|c|seat.claude(c));
     let config=Json::parse(&claude[3]).unwrap();

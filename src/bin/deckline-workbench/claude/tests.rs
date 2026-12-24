@@ -8,7 +8,7 @@ fn project_sessions_keep_every_native_feature() {
         p.access=access;
         for resume in [false,true] {
             p.resume=resume;
-            p.profile=crate::profile::Profile::new((!resume).then_some(crate::profile::Flow::Auto),vec!["collab".into()]);
+            p.profile=crate::profile::Profile::new((!resume).then_some(crate::profile::Flow::Auto),vec!["collab".into()],"Claude");
             let cmd=command("claude.exe".into(),Some(&p),&Settings::default()).unwrap();
             let args=cmd.get_args().map(|s|s.to_str().unwrap()).collect::<Vec<_>>();
             for flag in ["--setting-sources","--strict-mcp-config","--disable-slash-commands","--system-prompt","--append-system-prompt","--safe-mode"] { assert!(!args.contains(&flag),"{flag}"); }

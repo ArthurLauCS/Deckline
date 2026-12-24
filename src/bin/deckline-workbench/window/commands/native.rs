@@ -159,7 +159,7 @@ fn gemini_commands(dir:&Path,hide:&[String])->Query<Vec<Entry>> {
 
 fn gemini_list<T>(dir:&Path,hide:&[String],pick:impl Fn(&Json)->Option<T>)->Query<Vec<T>> {
     let exe=client("Gemini").ok_or_else(unavailable)?;
-    let folder=crate::profile::Profile::new(None,hide.to_vec()).gemini_folder().map(|p|p.display().to_string());
+    let folder=crate::profile::Profile::new(None,hide.to_vec(),"Gemini").gemini_folder().map(|p|p.display().to_string());
     let mut args=vec!["acp","--stdio","--disable-telemetry"];
     if let Some(dir)=&folder { args.extend(["--add-dir",dir]); }
     let hello=r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"deckline","version":"0.3.0"}}}"#;
