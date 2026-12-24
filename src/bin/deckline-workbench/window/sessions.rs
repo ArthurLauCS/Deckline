@@ -224,6 +224,13 @@ impl App {
         if c.has_spare() { crate::language::tr("待取回的草稿","Draft saved") } else { crate::language::tr("新对话","New chat") }
     }
 
+    /// 用户在这条会话里最近说的一句话。旧存档没有记下时，从已读出的记录里取。
+    pub(super) fn last_words<'a>(&'a self,c:&'a chat::Chat)->&'a str {
+        if !c.last.is_empty() || c.temporary { return &c.last }
+        let reader=if c.active { &self.reader } else { &c.parked };
+        reader.history.questions.last().and_then(|(_,s)|s.lines().find(|s|!s.trim().is_empty())).map_or("",|s|&s[..s.floor_char_boundary(240)])
+    }
+
     pub(super) fn listed(&self,c:&chat::Chat)->bool {
         if c.explicit || c.relay.present() || c.reviews.pending() { return true }
         if c.marks.pinned || c.marks.archived || !c.marks.name.is_empty() { return true }

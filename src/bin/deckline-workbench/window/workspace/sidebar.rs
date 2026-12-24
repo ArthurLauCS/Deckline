@@ -22,6 +22,7 @@ use organize::{Gesture,Command};
 use crate::deck::{Key,Target as DropTo};
 mod feed;
 mod fulltext;
+pub(super) mod finder;
 mod library;
 use feed::{Feed,Tab};
 use crate::profile::Flow;
@@ -539,6 +540,7 @@ pub(super) fn revive(gfx:&Rc<Gfx>,fonts:&Rc<Fonts>)->Result<()> {
     desktop::close();
     monitor::close();
     open_with::close();
+    finder::dismiss();
     view::icons::release();
     crate::window::agent_icon::release();
     access(|b|{
@@ -1371,6 +1373,7 @@ fn appearance(theme:Theme,large:bool,save:bool)->Result<()> {
     changes::restyle(&fonts);
     center::restyle(&fonts);
     skills::restyle(&fonts);
+    finder::restyle(&fonts);
     monitor::restyle(&fonts);
     open_with::restyle();
     desktop::restyle(&fonts,previous);

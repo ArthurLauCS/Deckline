@@ -328,9 +328,9 @@ fn capture(a:&App,c:&chat::Chat,current:bool,images:&mut [usize;2],patches:&mut 
     }};
     let gemini=c.gemini.as_ref().map_or_else(||"null".into(),|s|s.save_with_budget(images));
     Ok(format!(concat!(r#"{{"handoffTurn":{},"subscription":{},"number":{},"highest":{},"waiting":{},"relay":{},"gemini":{},"claude":{},"id":{},"path":{},"review":{},"full":{},"current":{},"question":{},"title":{},"name":{},"pin":{},"archive":{},"#,
-        r#""preview":{},"folded":{},"cli":{},"cliDraft":{},"meter":{},"explicit":{},"team":{},"redirect":{},"unread":{},"outcome":{},"origin":{},"excerpt":{},"draft":{},"btw":{},"unsent":{},"start":{},"end":{},"spare":[{}],"reviews":{},"activity":{},"position":{},"unreadAt":{},"closedFile":{},"localId":{}}}"#),
+        r#""preview":{},"folded":{},"cli":{},"cliDraft":{},"meter":{},"explicit":{},"team":{},"redirect":{},"unread":{},"outcome":{},"origin":{},"excerpt":{},"draft":{},"btw":{},"unsent":{},"start":{},"end":{},"spare":[{}],"reviews":{},"activity":{},"position":{},"unreadAt":{},"closedFile":{},"localId":{},"last":{}}}"#),
         if c.relay.live() {c.turn} else {0},subscription,c.number,a.sessions.highest.get(),relay::waiting(a,c),c.relay.snapshot(),gemini,c.claude.is_some(),quote(id),path(&c.path),c.access==Permission::Review,c.access==Permission::Full,current,question.map_or(0,|q|q+1),quote(title),quote(&c.marks.name),
-        c.marks.pinned,c.marks.archived,a.sessions.previews.contains(&c.key),columns::folded(c.key),c.cli_wait || c.shows_cli(),quote(&c.cli_unsent()),preferences::meter(c),c.explicit,c.flow.map_or("null".into(),|f|quote(f.key())),c.redirect.map_or("null",|v|if v { "true" } else { "false" }),c.unread,outcome,quote(origin),quote(excerpt),body,quote(&btw),unsent,selection.0,selection.1,spare.join(","),c.reviews.snapshot(patches)?,c.activity.get(),position,unread_at,quote(&c.closed_file),quote(&c.local_id)))
+        c.marks.pinned,c.marks.archived,a.sessions.previews.contains(&c.key),columns::folded(c.key),c.cli_wait || c.shows_cli(),quote(&c.cli_unsent()),preferences::meter(c),c.explicit,c.flow.map_or("null".into(),|f|quote(f.key())),c.redirect.map_or("null",|v|if v { "true" } else { "false" }),c.unread,outcome,quote(origin),quote(excerpt),body,quote(&btw),unsent,selection.0,selection.1,spare.join(","),c.reviews.snapshot(patches)?,c.activity.get(),position,unread_at,quote(&c.closed_file),quote(&c.local_id),quote(a.last_words(c))))
 }
 
 // v2 增加会话 reviews、relay 的派单历史和后台标记。v1 缺失字段均按空值读取，不恢复执行权。
@@ -680,6 +680,7 @@ fn load_row(a:&mut App,v:&Json,n:usize,history:bool)->io::Result<u64> {
     }
     preferences::load(c,v.get("meter"));
     c.saved_title=value(v,"title").into();
+    c.last=value(v,"last").into();
     c.marks=chat::Marks { name:value(v,"name").into(),pinned:v.get("pin").bool(),archived:v.get("archive").bool() };
     c.outcome=match v.get("outcome").u64() { 1=>Some(Change::Failed),2=>Some(Change::Partial),3=>Some(Change::Stopped),4=>Some(Change::Closed),5=>Some(Change::Interrupted),6=>Some(Change::Interrupted),_=>None };
     if c.outcome==Some(Change::Interrupted) { c.status=crate::language::tr("上次执行结果待核对，未自动重发","Check the last result. Nothing was resent.").into(); }

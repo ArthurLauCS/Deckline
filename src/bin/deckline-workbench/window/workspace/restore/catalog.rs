@@ -19,6 +19,8 @@ pub(in crate::window) struct Entry {
     pub id:String,
     pub number:u32,
     pub title:String,
+    /// 用户最近一次说的话。
+    pub last:String,
     /// 权限的稳定值，显示时再翻译。
     pub mode:String,
     pub activity:u64,
@@ -292,7 +294,7 @@ pub(in crate::window) fn remember(a:&App,c:&chat::Chat)->io::Result<Option<Strin
         .or_else(||valid_file(&c.closed_file).then(||c.closed_file.clone())).unwrap_or_default();
     let mut entry=Entry {
         key:next_key(),space:a.space.clone(),side:a.side,agent:c.agent().into(),id,number:c.number,
-        title:title.chars().take(200).collect(),mode:c.mode_key().into(),activity:if c.activity.get()==0 { now() } else { c.activity.get() },
+        title:title.chars().take(200).collect(),last:a.last_words(c).chars().take(80).collect(),mode:c.mode_key().into(),activity:if c.activity.get()==0 { now() } else { c.activity.get() },
         marks:c.marks.clone(),draft:a.has_unsent(c),unread:c.unread,peers:c.relay.recorded_peers(),file,
     };
     let id=entry.id.clone();
@@ -461,8 +463,8 @@ pub(super) fn save()->Vec<String> {
 fn format_entry(t:&str,e:&Entry,inline:&BTreeMap<String,String>)->String {
     let peers=e.peers.iter().map(|(side,number,agent,id)|format!("[{side},{number},{},{}]",quote(agent),quote(id))).collect::<Vec<_>>().join(",");
     let body=match inline.get(t) { Some(row)=>format!(r#""row":{}"#,quote(row)),None=>format!(r#""file":{}"#,quote(&e.file)) };
-    format!(r#"{{"space":{},"side":{},"agent":{},"id":{},"number":{},"title":{},"mode":{},"activity":{},"name":{},"pin":{},"archive":{},"draft":{},"unread":{},"peers":[{peers}],{body}}}"#,
-        path(&e.space),e.side,quote(&e.agent),quote(&e.id),e.number,quote(&e.title),quote(&e.mode),e.activity,quote(&e.marks.name),e.marks.pinned,e.marks.archived,e.draft,e.unread)
+    format!(r#"{{"space":{},"side":{},"agent":{},"id":{},"number":{},"title":{},"last":{},"mode":{},"activity":{},"name":{},"pin":{},"archive":{},"draft":{},"unread":{},"peers":[{peers}],{body}}}"#,
+        path(&e.space),e.side,quote(&e.agent),quote(&e.id),e.number,quote(&e.title),quote(&e.last),quote(&e.mode),e.activity,quote(&e.marks.name),e.marks.pinned,e.marks.archived,e.draft,e.unread)
 }
 
 /// 读出一条目录记录：(目录身份, 记录, 内嵌的整条记录)。损坏或不合规的返回 None。
@@ -481,7 +483,7 @@ fn parse(v:&Json)->Option<(String,Entry,Option<String>)> {
     }).collect();
     let entry=Entry {
         key:next_key(),space:space.clone(),side:v.get("side").u64().min(1) as usize,agent:agent.into(),id:id.into(),
-        number:(v.get("number").u64().clamp(1,100_000_000)) as u32,title:value(v,"title").into(),mode:value(v,"mode").into(),
+        number:(v.get("number").u64().clamp(1,100_000_000)) as u32,title:value(v,"title").into(),last:value(v,"last").into(),mode:value(v,"mode").into(),
         activity:v.get("activity").u64(),
         marks:chat::Marks { name:value(v,"name").into(),pinned:v.get("pin").bool(),archived:v.get("archive").bool() },
         draft:v.get("draft").bool() || inline.is_some_and(row_unsent),unread:v.get("unread").bool(),peers,file:if valid_file(file) { file.into() } else { String::new() },
@@ -511,7 +513,7 @@ pub(super) fn load(list:&Json) {
 
 #[cfg(test)]
 pub(in crate::window) fn insert_for_test(space:&Path,side:usize,agent:&str,id:&str,title:&str,activity:u64,row:&str)->u64 {
-    let mut entry=Entry { key:next_key(),space:space.into(),side,agent:agent.into(),id:id.into(),number:90,title:title.into(),mode:"完整权限".into(),
+    let mut entry=Entry { key:next_key(),space:space.into(),side,agent:agent.into(),id:id.into(),number:90,title:title.into(),last:String::new(),mode:"完整权限".into(),
         activity,marks:Default::default(),draft:false,unread:false,peers:Vec::new(),file:String::new() };
     let key=entry.key;
     let t=tag(space,agent,id);

@@ -82,6 +82,8 @@ pub(super) struct Chat {
     pub cold:bool,
     pub question:Option<usize>,
     pub saved_title:String,
+    /// 用户最近一次说的话，只留一行。查找会话时靠它认。
+    pub last:String,
     pub key:crate::protocol::SessionId,
     pub turn:crate::protocol::TurnId,
     pub(super) started:Option<Instant>,
@@ -454,7 +456,14 @@ impl Chat {
         self.busy || self.loading || self.listing || self.meter.loading || self.woken
     }
 
+    /// 用户说了一句话。
     pub(super) fn set_subject(&mut self,text:&str) {
+        self.note_subject(text);
+        if !self.temporary { self.last=text.lines().find(|s|!s.trim().is_empty()).unwrap_or("").trim().chars().take(80).collect(); }
+    }
+
+    /// 「最近动态」这一行，用户的话和 AI 的答复都会写在这里。
+    pub(super) fn note_subject(&mut self,text:&str) {
         self.subject=if self.claude.is_some() && self.temporary { "Claude 临时会话".into() }
             else { text.lines().next().unwrap_or("").trim().chars().take(80).collect::<String>().replace("**","").replace('`',"") };
     }
@@ -477,7 +486,7 @@ impl Chat {
             terminal:None,errand:None,cli_wait:false,cli_left:None,cli_draft:String::new(),cli_typed:None,send_later:None,
             number:1,key:next_key(),turn:0,explicit:false,subject:String::new(),relay:Default::default(),
             marks:Marks::default(),finished:None,outcome:None,
-            path:PathBuf::new(),cold:false,question:None,saved_title:String::new(),
+            path:PathBuf::new(),cold:false,question:None,saved_title:String::new(),last:String::new(),
             draft_origin:None,draft_present:false,
             queued:None,redirect:None,
             active:false, busy:false, stopping:false, status:"等待发送".into(), meter:initial_meter(), client:None,
@@ -543,6 +552,7 @@ impl App {
         chat.cold=false;
         chat.question=None;
         chat.saved_title.clear();
+        chat.last.clear();
         chat.outcome=None;
         chat.finished=None;
         chat.turn=0;
@@ -1582,7 +1592,7 @@ impl App {
                     .take_while(|r|!matches!(r.kind,history::Kind::Answer|history::Kind::User|history::Kind::Tool))
                     .find(|r|matches!(r.kind,history::Kind::Text|history::Kind::Heading|history::Kind::Markdown(_)) && !r.text.trim().is_empty()) {
                     let line=row.text.trim().chars().take(80).collect::<String>();
-                    self.chat.set_subject(&line);
+                    self.chat.note_subject(&line);
                 }
             }
             self.chat.meter.end_step();

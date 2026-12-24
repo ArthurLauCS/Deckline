@@ -491,7 +491,7 @@ impl App {
         // 只有真实在看时才记录读到哪一行；视口到了新内容才算已读。未读分割线随会话画出。
         let reading=self.shows_reply() && workspace::reading(hwnd,&self.chat) && !self.chat.replaying && self.chat.pending_unread.is_none();
         let scrolling=self.reader.scrolling();
-        if self.cli_visible() && workspace::reading(hwnd,&self.chat) { self.acknowledge(); }
+        if workspace::reading(hwnd,&self.chat) { workspace::looked(hwnd,self.chat.key); if self.cli_visible() { self.acknowledge(); } }
         // 滚动事件刚改变位置，可见行还是上一帧的。等排版完成后再判断未读。
         if reading && !scrolling {
             self.acknowledge();

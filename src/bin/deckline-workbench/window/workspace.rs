@@ -95,6 +95,9 @@ pub(super) fn in_sight(hwnd:HWND)->bool {
     unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(GetAncestor(hwnd,GA_ROOT)).as_bool() }
 }
 
+/// 用户正看着的是哪一条，两栏时只认光标所在的那一栏。
+pub(super) fn looked(hwnd:HWND,key:u64) { if panes::focus().is_some_and(|(p,_)|p.hwnd==hwnd) { sidebar::finder::looked(key); } }
+
 pub(super) fn reading(hwnd:HWND,chat:&chat::Chat)->bool {
     !screens::covered(hwnd) && chat.active && (!chat.cold || chat.shows_cli()) && !chat.loading && !chat.menu && !chat.meter.open() && !chat.tasks.open() && foreground(hwnd)
         && unsafe { !IsWindowVisible(hwnd).as_bool() || GetForegroundWindow()==GetAncestor(hwnd,GA_ROOT) }
@@ -745,6 +748,7 @@ fn shutdown() {
     changes::shutdown();
     center::shutdown();
     skills::dismiss();
+    sidebar::finder::dismiss();
     restore::reset();
     sidebar::shutdown();
     let decks=DESKS.with_borrow_mut(std::mem::take);
@@ -811,7 +815,7 @@ fn step(msg:&mut MSG)->bool {
             return true
         }
         if msg.message==WM_KEYDOWN && msg.wParam.0==27 && (splitter::cancel() || drag::cancel()) { return true }
-        if sidebar::open_with::input(msg) || skills::input(msg) || changes::input(msg) || center::input(msg) || sidebar::menu::input(msg) || screens::menu_input(msg) { return true }
+        if sidebar::open_with::input(msg) || sidebar::finder::input(msg) || skills::input(msg) || changes::input(msg) || center::input(msg) || sidebar::menu::input(msg) || screens::menu_input(msg) { return true }
         sidebar::monitor::outside(msg);
         if msg.message==WM_KEYDOWN && msg.wParam.0==27 && sidebar::monitor::escape() { return true }
         if msg.message==WM_SYSKEYDOWN && msg.wParam.0==VK_DOWN.0 as usize && msg.lParam.0&(1<<29)!=0 {
@@ -833,6 +837,11 @@ fn step(msg:&mut MSG)->bool {
             return true
         }
         if msg.message==WM_KEYDOWN {
+            // 全部会话。CLI 在前面时按 Ctrl+Shift+P，Ctrl+P 归 CLI。
+            if ctrl && msg.wParam.0==0x50 {
+                if msg.lParam.0&(1<<30)==0 { let _=sidebar::finder::open(msg.hwnd); }
+                return true
+            }
             if ctrl && !shift && matches!(msg.wParam.0,0x31|0x32) {
                 panes::locate(columns::at(msg.wParam.0-0x31));
                 return true
