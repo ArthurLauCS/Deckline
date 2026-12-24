@@ -3,6 +3,8 @@ use crate::{codex::Event,protected::protect,wire::{Data,Wire,MAX_FRAME}};
 use std::{fs,io::{self,Write},path::PathBuf};
 
 fn folder()->io::Result<PathBuf> {
+    // 测试不往用户自己的派单记录里写。
+    if cfg!(test) { return Ok(std::env::temp_dir().join(format!("deckline-orders-{}",std::process::id()))) }
     let dir=std::env::var_os("LOCALAPPDATA").map(PathBuf::from).filter(|p|p.is_absolute()).ok_or(io::ErrorKind::InvalidInput)?;
     Ok(dir.join("Deckline/Workbench/Orders"))
 }

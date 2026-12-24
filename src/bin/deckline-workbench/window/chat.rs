@@ -62,6 +62,8 @@ pub(super) struct Chat {
     #[cfg(not(test))]
     pub remote:remote::Resume,
     pub(super) terminal:Option<super::terminal::Terminal>,
+    /// 主对话派来、正在 CLI 里做的一步。
+    pub(super) errand:Option<super::terminal::Errand>,
     /// 等这轮结束后再做：切到 CLI、到了以后替用户输入的命令、发送草稿。
     pub(super) cli_wait:bool,
     /// CLI 关了、还停在那一面时留着的画面。
@@ -123,7 +125,7 @@ pub(super) struct Chat {
     pub tasks: tasks::Tasks,
     pub menu: bool,
     pub loading: bool,
-    rollout:Option<(Entry,Receiver<History>)>,
+    pub(super) rollout:Option<(Entry,Receiver<History>)>,
     pub(super) woken:bool,
     pub listing: bool,
     pub unread: bool,
@@ -233,7 +235,8 @@ impl Chat {
         if let Some(item)=self.relay.attention(self.key) { return Change::Request(item.request,item.label) }
         if self.relay.needs_decision(self.key) { return Change::RelayDecision }
         if self.terminal.as_ref().is_some_and(|t|t.waiting()) { return Change::Asking }
-        let idle=if self.asleep() { Change::Session("已休眠") }
+        // 聊天那边的进程已经收掉，CLI 还开着，就不算休眠。
+        let idle=if self.terminal.is_none() && self.asleep() { Change::Session("已休眠") }
             else if self.outcome==Some(Change::Stopped) { Change::Stopped }
             else { Change::Session(if self.active { "当前" } else { "已打开" }) };
         [
@@ -253,7 +256,7 @@ impl Chat {
         ].into_iter().flatten().min_by_key(|state|state.priority()).unwrap_or(idle)
     }
 
-    fn sync_guard(&mut self,pane:HWND)->bool {
+    pub(super) fn sync_guard(&mut self,pane:HWND)->bool {
         let handle=self.guard_label.as_ref().and_then(|s|s.pending_handle());
         if self.git_wait.as_ref().map(|v|v.1)==handle { return false }
         let pending=self.guard_label.as_ref().and_then(|s|s.pending());
@@ -471,7 +474,7 @@ impl Chat {
             no_steer:false,
             #[cfg(not(test))]
             remote:Default::default(),
-            terminal:None,cli_wait:false,cli_left:None,cli_draft:String::new(),cli_typed:None,send_later:None,
+            terminal:None,errand:None,cli_wait:false,cli_left:None,cli_draft:String::new(),cli_typed:None,send_later:None,
             number:1,key:next_key(),turn:0,explicit:false,subject:String::new(),relay:Default::default(),
             marks:Marks::default(),finished:None,outcome:None,
             path:PathBuf::new(),cold:false,question:None,saved_title:String::new(),
@@ -1217,6 +1220,8 @@ impl App {
             changed|=self.poll_chat(24,false,tick);
             std::mem::swap(&mut self.chat,&mut self.sessions.others[i]);
         }
+        // CLI 里跑的 Git 也会弹确认，那时聊天自己没有在轮询。
+        for c in std::iter::once(&mut self.chat).chain(&mut self.sessions.others).filter(|c|c.terminal.is_some()) { changed|=c.sync_guard(hwnd); }
         // 动效相位变了才连标签行一起重画；只跨秒时只重画秒数所在的位置。
         if phase && !changed { self.pulse_redraw(hwnd); }
         else if ticked && !changed { self.second_redraw(hwnd); }

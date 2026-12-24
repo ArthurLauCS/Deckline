@@ -23,8 +23,10 @@ pub(in crate::window::workspace) enum Setting {
     /// 标题栏时钟按哪个时区走，空的是本地时间。
     Zone(String),
     MoreZones,
-    /// 新会话开在 CLI 还是聊天、单人还是团队、用哪档权限。
-    Cli(bool),
+    /// 新会话开在 CLI 还是聊天，空的是跟上次一样；单人还是团队、用哪档权限。
+    OpenAs(Option<bool>),
+    /// 队友在 CLI 里还是聊天里干活：前一个是主对话在不在 CLI 里。
+    Mates(bool,bool),
     Flow(Option<Flow>),
     Access(Permission),
     Steer(bool),
@@ -95,7 +97,9 @@ pub(in crate::window::workspace) fn set(setting:Setting)->String {
         Setting::ResetSizes=>{ splitter::reset(); screens::dock::reset(); return tr("各栏宽度已还原","Sizes reset").into() }
         Setting::Zone(zone)=>{ set_clock_zone(zone); chrome::redraw(); }
         Setting::MoreZones=>chrome::choose_zone(),
-        Setting::Cli(on)=>remember_face(on),
+        Setting::OpenAs(None)=>{ access(|b|{ b.shelf.reserved.remove("open_as"); b.save_later(); }); }
+        Setting::OpenAs(Some(cli))=>keep("open_as",if cli { "cli" } else { "chat" }),
+        Setting::Mates(lead,cli)=>keep(mates_key(lead),if cli { "cli" } else { "chat" }),
         Setting::Flow(flow)=>remember_flow(flow),
         Setting::Access(value)=>remember_permission(value),
         Setting::Steer(on)=>set_redirect(on),

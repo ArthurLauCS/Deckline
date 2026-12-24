@@ -27,6 +27,12 @@ pub(super) fn server(exe:&Path,dir:&Path)->Option<String> {
     Some(format!(r#"{{"name":"{SERVER}","command":{},"args":["--files",{}],"env":[]}}"#,quote(exe.to_str()?),quote(dir.to_str()?)))
 }
 
+/// 终端里只读的那位用的：写进附加目录的工具配置，和放进会话里的说明。
+pub(crate) fn watched(dir:&Path)->Option<(String,String)> {
+    let exe=env::current_exe().ok()?.with_file_name("deckline-host.exe");
+    Some((format!(r#"{{"mcpServers":{{"{SERVER}":{{"command":{},"args":["--files",{}]}}}}}}"#,quote(exe.to_str()?),quote(dir.to_str()?)),HOW.into()))
+}
+
 /// 界面上照普通的搜索和查看目录显示。
 pub(super) fn shown<'a>(name:&'a str,args:&'a Json)->(&'a str,&'a Json) {
     if name!="call_mcp_tool" || field(args,"ServerName")!=SERVER { return (name,args) }

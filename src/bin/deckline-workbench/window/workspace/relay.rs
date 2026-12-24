@@ -40,6 +40,7 @@ const MAX_REPLY:usize=128*1024;
 const MAX_REPORT:usize=256*1024;
 const LONG_REPLY:&str="回复超过 128 KB，未自动回传。请查看原文，选中部分内容再复制到草稿";
 const EMPTY_REPLY:&str="最终回复为空，未发送给下一位";
+const BLIND:&str="只读的 Claude 读不到项目外的文件。把要用的内容写进 task，或者不派给它";
 use crate::relay_text::REPORT_RULE;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -89,6 +90,8 @@ struct Job {
     ordered:bool,
     /// CLI 里的队长派的，答复交回 CLI，不发到聊天里。
     ask:bool,
+    /// 队友在 CLI 里做，不在聊天里。派单时按设置定下，中途改设置不影响这一单。
+    cli:bool,
     /// 派单时列出的项目外文件，队友这一单里可以读。
     files:Vec<String>,
     /// 派单时谁只能看。中途换人，换上来的那位也照这份限制。
@@ -196,7 +199,7 @@ pub(in crate::window) struct Seat { pub key:u64, pub turn:u64, pub pane:HWND, pu
 impl Job {
     fn new(id:String,people:Vec<Address>,question:String)->Self {
         let scope=people.first().and_then(|a|owner(a.pane)).map_or(0,|(d,_)|crate::guard::Scope::stamp(crate::projects::real(&d.dir)));
-        Self { scope,task:Default::default(),token:next_key(),id,people,question,ended:0,entry:None,renewal:None,carry:Vec::new(),pending:[None;3],direct:false,ordered:false,ask:false,files:Vec::new(),watch:0,partial:[None,None],followup:false,delivered:false,parallel:None,debate:None,expanded:None,development:None,step:Step::Plan,state:State::Ready,paused:false,git_pause:None,epoch:POWER_EPOCH.get(),
+        Self { scope,task:Default::default(),token:next_key(),id,people,question,ended:0,entry:None,renewal:None,carry:Vec::new(),pending:[None;3],direct:false,ordered:false,ask:false,cli:sidebar::mates_in_cli(false),files:Vec::new(),watch:0,partial:[None,None],followup:false,delivered:false,parallel:None,debate:None,expanded:None,development:None,step:Step::Plan,state:State::Ready,paused:false,git_pause:None,epoch:POWER_EPOCH.get(),
             since:Instant::now(),begun:Instant::now(),started:Some(now_ms()),warned:false,unsettled:Vec::new(),handed:None,answers:Vec::new(),log:Vec::new(),failure:None,questions:Default::default(),confirming:None,loading:None,
             notes:Vec::new(),attached:Vec::new(),attached_received:false,sends:0,prepared:None,redirect:None,resend:None,redo:None,returned:Vec::new(),branch_notes:Default::default(),branch_received:[false;2],defaults:Vec::new(),release:None }
     }
@@ -638,7 +641,9 @@ pub(in crate::window) struct Ticket {
 impl Ticket {
     fn bind(&mut self,job:&Shared,role:&str) {
         self.dedicated=false;
-        self.title=format!("{} · {}",role,job.borrow().question.trim().lines().next().unwrap_or("").chars().take(50).collect::<String>());
+        // 任务书常用 Markdown 起头，标题里不带那些记号，单子里好认。
+        let first=job.borrow().question.trim().lines().next().unwrap_or("").trim_start_matches(['#',' ']).replace("**","").replace('`',"");
+        self.title=format!("{role} · {}",first.chars().take(50).collect::<String>());
         self.job=Some(job.clone());
         self.past.clear();
     }
@@ -1078,10 +1083,12 @@ pub(in crate::window) fn finish(app:&mut App,done:bool)->Check<bool> {
         let j=job.borrow();
         if let Some(dev)=j.development.as_ref().filter(|d|d.pending.is_some()) {
             chat.tasks.ask_edit(key,dev.target.name().into(),dev.preview(&j));
+            chat.face_chat();
             chat.status=crate::language::tr("请核对修改内容，尚未写入","Review the edits. Not written yet.").into();
         } else {
             let (title,question)=j.pending_text();
             chat.tasks.ask_relay(key,title,question);
+            chat.face_chat();
             chat.status=crate::language::tr("接力需要你回答，后续步骤等待中","The relay needs your answer. Next steps are waiting.").into();
         }
     }
@@ -1178,7 +1185,7 @@ fn blocker(c:&chat::Chat,archive_blocks:bool)->Option<&'static str> {
     else if archive_blocks && c.marks.archived { Some(tr("已归档","Archived")) }
     else if c.disconnected { Some(tr("连接不可用","Disconnected")) }
     else if c.tasks.pending().is_some() { Some(tr("待你处理","Needs your attention")) }
-    else if c.busy || c.stopping || c.queued() { Some(tr("工作中","Busy")) }
+    else if c.busy || c.stopping || c.queued() || c.errand.is_some() { Some(tr("工作中","Busy")) }
     else if c.terminal.as_ref().is_some_and(|t|t.in_use()) { Some(tr("正在 CLI 里使用","Open in the CLI")) }
     else if c.cold || c.loading { Some(tr("请先打开","Open first")) }
     else if c.unread { Some(tr("有未读回复","Unread reply")) }
@@ -1272,6 +1279,8 @@ thread_local! {
 }
 
 fn retag(job:&Shared,i:usize,outcome:chat::Retag) {
+    // 在 CLI 里做的，正文里没有这一步的标记。
+    if i>0 && job.borrow().cli { return }
     let request={ let j=job.borrow(); let addr=j.people[i]; Retarget { key:addr.key,job:j.id.clone(),turn:addr.turn,step:i,total:j.people.len()-1,outcome } };
     let pane=job.borrow().people[i].pane;
     RETAGS.with_borrow_mut(|list|{
@@ -1336,8 +1345,10 @@ fn send_step(job:&Shared,addr:Address)->Check<Option<u64>> {
     let a=&mut *app;
     let n=addr.locate(a).ok_or("原会话或轮次已更换，未改投其他会话")?;
     if job.borrow().ordered && job.borrow().step==Step::Report && a.slot(n).busy { return Ok(None) }
-    if a.slot(n).loading || a.slot(n).terminal.as_ref().is_some_and(|t|t.in_use()) { return Ok(None) }
-    if a.slot(n).cold && !a.slot(n).disconnected {
+    // 协作专用的会话可以在 CLI 里做。那边忙着或有没发的字，由 CLI 那一侧等到闲下来再放。
+    let hired=job.borrow().cli && a.slot(n).relay.dedicated && a.slot(n).key!=job.borrow().people[0].key;
+    if !hired && (a.slot(n).loading || a.slot(n).terminal.as_ref().is_some_and(|t|t.in_use())) { return Ok(None) }
+    if !hired && a.slot(n).cold && !a.slot(n).disconnected {
         if job.borrow().state==State::Parallel { return Err("会话已休眠，未发送") }
         let mut j=job.borrow_mut();
         let rx=j.loading.get_or_insert_with(||restore::local_history(a.slot(n),&a.directory,None));
@@ -1357,7 +1368,7 @@ fn send_step(job:&Shared,addr:Address)->Check<Option<u64>> {
     }
     // 从「已归档」打开的发起会话自己发第一步时照常发出，后台确认受理后才回到活跃列表。
     let owner=c.key==job.borrow().people[0].key;
-    let usable=if owner { source_available(c) } else { available(c) };
+    let usable=if owner { source_available(c) } else if hired { !(c.temporary || c.marks.archived || c.disconnected || c.busy || c.stopping || c.queued() || c.errand.is_some()) } else { available(c) };
     if !usable || !c.relay.job.as_ref().is_some_and(|s|Rc::ptr_eq(job,s)) {
         return Err("原接力会话已不可用，后续未发送")
     }
@@ -1395,8 +1406,8 @@ fn send_step(job:&Shared,addr:Address)->Check<Option<u64>> {
     let server_default=a.chat.relay.dedicated && a.chat.key!=job.borrow().people[0].key && problem.is_some();
     // 用户自己的会话首发时仍确认不了配置的，不以空配置代发，如实停在这一步。
     let unconfirmed=if a.chat.relay.dedicated { None } else { problem };
-    let sent=match unconfirmed { Some(reason)=>Err(reason.to_owned()), None=>a.send_relay(text,&summary,original) };
-    if sent.is_ok() && server_default { job.borrow_mut().defaults.push(a.chat.key); }
+    let sent=match unconfirmed { _ if hired=>a.send_errand(text,&summary), Some(reason)=>Err(reason.to_owned()), None=>a.send_relay(text,&summary,original) };
+    if sent.is_ok() && server_default && !hired { job.borrow_mut().defaults.push(a.chat.key); }
     let turn=a.chat.turn;
     if let Some(i)=other { std::mem::swap(&mut a.chat,&mut a.sessions.others[i]); }
     if let Err(reason)=sent {
@@ -1462,7 +1473,7 @@ fn drive(job:&Shared,now:Instant) {
         let alerted=with_app(addr.pane,|a|{
             let Some(n)=addr.locate(a) else { return false };
             let c=a.slot(n);
-            if c.git_request().is_some() || c.tasks.pending().is_some() { return false }
+            if c.git_request().is_some() || c.tasks.pending().is_some() || c.terminal.as_ref().is_some_and(|t|t.waiting()) { return false }
             job.borrow_mut().warned=true;
             record(addr.pane,c,Change::Delayed,if state==State::Sent { "还未确认接收，未重复发送" } else { "已接收，仍在等回复" });
             true

@@ -327,8 +327,8 @@ fn a_client_can_sit_out_and_the_new_chat_flow_is_chosen_at_the_start() {
     assert_eq!((with_app(main,|a|a.chat.flow).unwrap(),sidebar::flow()),(Some(Flow::Review),None));
     with_app(main,|a|{ a.chat.flow=None; a.chat.loading=true; });
     press(page,&Act::TeamChat);
-    assert_eq!((with_app(main,|a|{ a.chat.loading=false; a.chat.flow }).unwrap(),sidebar::flow()),(None,None));
-    assert!(!access(|p|p.hint.clone()).unwrap().is_empty());
+    // 正在读记录也不挡着新开。
+    assert_eq!((with_app(main,|a|a.chat.flow).unwrap(),sidebar::flow()),(Some(Flow::Review),None));
     // 要让 AI 代劳的说明只进输入框，不发出去。
     press(page,&Act::Ask(crate::kit::Help::Hook));
     let (draft,busy)=with_app(main,|a|(a.draft.text(),a.chat.busy)).unwrap();

@@ -5,9 +5,10 @@ use std::collections::VecDeque;
 #[derive(Clone,Copy,PartialEq,Eq,Default)]
 pub(super) enum Tab { #[default] Trees, Inbox, Chats, Log }
 
-/// 会话页的归属范围。默认只看当前工作树；失效目录的会话只在「全部项目」里出现。
+/// 会话页的归属范围。默认看整个项目：主工作树和通用对话是同一个文件夹，只看一处会以为会话没了。
+/// 失效目录的会话只在「全部项目」里出现。
 #[derive(Clone,Copy,PartialEq,Eq,Default,Debug)]
-pub(super) enum Scope { #[default] Tree, Project, All }
+pub(super) enum Scope { Tree, #[default] Project, All }
 
 impl Scope {
     pub(super) const ALL:[Scope;3]=[Self::Tree,Self::Project,Self::All];
@@ -275,17 +276,22 @@ impl Sidebar {
                 }
             }
         };
-        let here=key(&self.selected);
         let visible=match self.feed.scope {
             Scope::All=>true,
             _ if lost=>false,
-            Scope::Tree=>k==here,
-            Scope::Project=>k==here || {
-                let project=self.tree_index.get(&k).map(|v|v.0);
-                project.is_some() && project==self.tree_index.get(&here).map(|v|v.0)
-            },
+            Scope::Tree=>k==key(&self.selected),
+            Scope::Project=>self.same_project(dir),
         };
         (visible,lost)
+    }
+
+    /// 和正看着的工作树是不是同一个项目。
+    pub(super) fn same_project(&self,dir:&Path)->bool {
+        let (k,here)=(key(dir),key(&self.selected));
+        k==here || {
+            let project=self.tree_index.get(&k).map(|v|v.0);
+            project.is_some() && project==self.tree_index.get(&here).map(|v|v.0)
+        }
     }
 
     fn query_hit(&self,text:&str,task:Option<String>)->bool {
@@ -502,12 +508,12 @@ pub(in crate::window::workspace) fn next_item() {
     }).unwrap_or_default();
     let mut skipped=None;
     for target in candidates {
-        match visit(target,None) {
+        match go(target,None) {
             Ok(())=>{ skipped=None; break }
             Err(e)=>skipped=Some(e),
         }
     }
-    if let Some(reason)=skipped { error(reason); }
+    if let Some(reason)=skipped { tell(reason); }
     redraw();
 }
 
@@ -548,16 +554,32 @@ pub(super) fn reopen(key:u64)->std::result::Result<(),&'static str> {
 }
 
 /// 会话现在在哪一栏。分栏时会搬到另一栏。
-fn chase(target:&mut Target) {
+pub(super) fn chase(target:&mut Target) {
     if let Some((desk,index))=owner(target.pane) && other_pane(target.pane,|a|a.find_key(target.session).is_some())==Some(true) { target.pane=desk.panes[1-index].hwnd; }
 }
 
-// 同一槽位可重新开会话，队列也可旋转。只认原会话和原请求，失效时保持现有窗口。
-pub(super) fn visit(mut target:Target,back:Option<Place>) -> std::result::Result<(),&'static str> {
+/// 没能跳过去的原因，写在用户正看着的那一栏上。侧栏收起来时，只写在侧栏里等于没说。
+pub(super) fn tell(reason:&str) {
+    if let Some((pane,_))=panes::focus() { feedback(pane.hwnd,reason); }
+}
+
+/// 去到那条会话，去不了就当面说为什么。
+pub(super) fn visit(target:Target,back:Option<Place>)->std::result::Result<(),&'static str> {
+    go(target,back).inspect_err(|e|tell(e))
+}
+
+/// 那条会话真的在用户眼前：所在的栏露着，前面是它，没有被队友栏的说明盖住。
+fn landed(target:Target)->bool {
+    !screens::covered(target.pane) && with_app(target.pane,|a|a.chat.key==target.session && !a.board())==Some(true)
+}
+
+// 同一槽位可重新开会话，队列也可旋转。只认原会话；请求已经处理掉的，照样带用户到那条会话。
+fn go(mut target:Target,back:Option<Place>)->std::result::Result<(),&'static str> {
     chase(&mut target);
     let Some((desk,index))=owner(target.pane) else { return Err(crate::language::tr("工作区已关闭","Workspace closed")) };
+    let mut stale=false;
     {
-        let a=desk.apps[index].borrow();
+        let Ok(a)=desk.apps[index].try_borrow() else { return Err(crate::language::tr("会话正忙，请重试","Chat busy. Try again.")) };
         let Some(slot)=(0..=a.sessions.others.len()).find(|&i|a.slot(i).key==target.session) else { return Err(crate::language::tr("这条会话已关闭或已更换","Chat closed or replaced")) };
         let chat=a.slot(slot);
         if back.is_none() && !chat.stopping && chat.turn==target.turn && let Some((k,hwnd,_))=&chat.git_wait && target.request==Some(*k) {
@@ -570,18 +592,22 @@ pub(super) fn visit(mut target:Target,back:Option<Place>) -> std::result::Result
             }
             return Err(crate::language::tr("Git 确认已结束","Git confirmation ended"))
         }
-        if a.chat.loading || a.details.is_some() || a.loading.is_some() || a.replay.is_some() {
-            return Err(crate::language::tr("请等加载完成或先停止本地回放","Wait for loading or stop playback"))
-        }
+        // 停在 CLI 里等确认的，到了那边翻到 CLI 就是，没有要另外打开的问题。
+        if back.is_none() && target.request.is_some() && target.request==chat.cli_request().map(|r|r.0) { target.request=None; }
         if back.is_none() && let Some(k)=target.request && (chat.turn!=target.turn || chat.stopping || !chat.tasks.items().any(|(id,_,_)|id==k)) {
-            return Err(crate::language::tr("该请求已处理或已撤回","Request resolved or withdrawn"))
+            target.request=None;
+            stale=true;
         }
     }
     let from=origin();
+    splitter::cancel();
+    // 全屏看改动时会话收着，先让它露出来。
+    if changes::zen() && !changes::beside(target.pane) { changes::reveal_chats(); }
     let view=if let Some(place)=back { place.view } else {
         DESKS.with_borrow(|ds|ds.iter().position(|d|Rc::ptr_eq(d,&desk))).ok_or(crate::language::tr("工作区已关闭","Workspace closed"))?
     };
-    if view!=panes::view() { panes::display(view,[false;2]).map_err(|_|crate::language::tr("工作树切换失败","Cannot switch worktree"))?; }
+    // 分栏按落脚的那一栏来定，先记下目标在哪一栏再换。
+    if view!=panes::view() { panes::arrive(view,index,[false;2]).map_err(|_|crate::language::tr("工作树切换失败","Cannot switch worktree"))?; }
     // 切换项目会重新分栏，会话换了栏，序号也跟着变。
     chase(&mut target);
     if let Some((_,index))=owner(target.pane) { panes::show(index,false); }
@@ -591,6 +617,8 @@ pub(super) fn visit(mut target:Target,back:Option<Place>) -> std::result::Result
         let unchanged=back.is_some_and(|p|a.chat.key==target.session && a.chat.active!=p.preview && a.chat.tasks.current_key()==target.request);
         if !unchanged {
             let unread=a.chat.unread;
+            // 那一栏正在读别的记录或回放：先放下，不让它挡着。
+            if slot!=a.sessions.active || !a.chat.active { a.step_away(); }
             if !a.chat.active {
                 a.switch(true);
                 if slot!=a.sessions.active { a.chat.unread=unread; }
@@ -614,9 +642,25 @@ pub(super) fn visit(mut target:Target,back:Option<Place>) -> std::result::Result
         if a.shows_reply() { a.revisit(); }
         let visible=a.shows_reply() || a.cli_visible();
         a.acknowledge();
-        let focus=back.map(|p|p.focus).unwrap_or(if a.chat.tasks.answering() { a.answer.hwnd } else { a.hwnd });
+        let focus=back.map(|p|p.focus).unwrap_or(if a.chat.tasks.answering() { a.answer.hwnd } else if a.cli_visible() { a.hwnd } else { a.draft.hwnd });
         Some((focus,visible || target.request.is_some() && a.chat.tasks.open()))
     }).flatten().ok_or(crate::language::tr("会话正忙，请重试","Chat busy. Try again."))?;
+    // 分栏会跟着前面的会话重新安排，它可能被判成队友栏整个盖住，或收在没露出来的那一栏。到了以后再核对一遍。
+    columns::follow();
+    chase(&mut target);
+    if back.is_none() && !landed(target) {
+        if let Some((_,index))=owner(target.pane) {
+            if with_app(target.pane,|a|a.chat.relay.background())==Some(false) { columns::claim(index); }
+            chase(&mut target);
+            if let Some((_,index))=owner(target.pane) { panes::show(index,false); }
+        }
+        if !landed(target) { return Err(crate::language::tr("会话正忙，请重试","Chat busy. Try again.")) }
+    }
+    // 会话可能刚搬到另一栏，光标跟过去。
+    let focus=if back.is_some() { focus } else { with_app(target.pane,|a|if a.chat.tasks.answering() { a.answer.hwnd } else if a.cli_visible() { a.hwnd } else { a.draft.hwnd }).unwrap_or(focus) };
+    // 停在 CLI 的，趁露出来接着开。
+    with_app(target.pane,App::cli_pending);
+    if stale { feedback(target.pane,crate::language::tr("该请求已处理或已撤回","Request resolved or withdrawn")); }
     access(|b| {
         b.selected=current().unwrap().dir.clone();
         b.feed.peek=None;

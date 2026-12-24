@@ -31,6 +31,8 @@ pub(super) struct Layout {
     pub overflow:bool,
     pub add:f32,
     pub peer:bool,
+    /// 「另有 N 条」的宽度，窄栏里只写数字。
+    peer_width:f32,
     pub back:bool,
     pub view:f32,
     /// 「单人 | 团队」的左边界和宽度，队友栏和临时会话没有，宽度为 0。
@@ -100,7 +102,7 @@ impl Layout {
         let (left,width)=match hit {
             Tab(i)=>return self.tab(i),Close(i)=>return self.close(i),
             Add=>return [self.add,4.,28.,28.],
-            Peer=>return [self.add+if self.member { 0. } else { 32. },6.,PEER-8.,24.],
+            Peer=>return [self.add+if self.member { 0. } else { 32. },6.,self.peer_width-8.,24.],
             Solo|Team=>return [self.mode[0]+if hit==Team { self.mode[1]*0.5 } else { 0. },if self.compact { 6. } else { 42. },self.mode[1]*0.5,24.],
             Swap|Fold=>return [self.seat[0],if self.compact { 6. } else { 42. },self.seat[1],24.],
             Prev=>return [self.add-54.,4.,25.,28.],Next=>return [self.add-28.,4.,25.,28.],
@@ -160,7 +162,8 @@ impl App {
         use workspace::columns::Role::*;
         let c=self.slot(i);
         match self.sessions.role {
-            Member=>self.sessions.team.contains(&c.key),
+            // 用户自己开的会话没能搬走时，标签照样留着，不会没了入口。
+            Member=>self.sessions.team.contains(&c.key) || !c.relay.background() && !c.marks.archived && self.filled(c),
             _ if i==self.sessions.active=>true,
             Main if c.relay.background()=>false,
             _ if c.relay.background()=>self.sessions.previews.contains(&c.key),
@@ -172,8 +175,11 @@ impl App {
         let mut slots=(0..=self.sessions.others.len()).filter(|&i|self.on_strip(i)).collect::<Vec<_>>();
         slots.sort_by_key(|&i|!self.slot(i).marks.pinned);
         let len=slots.len();
-        let overflow=(w-46.)<108.*len as f32;
-        let available=(w-if overflow { 100. } else { 46. }).max(1.);
+        // 另一栏的入口先占好位置，标签再多也挤不掉它。
+        let peer_width=if w<440. { 48. } else { PEER };
+        let room=w-if self.sessions.peer.is_some() { peer_width } else { 0. };
+        let overflow=(room-46.)<108.*len as f32;
+        let available=(room-if overflow { 100. } else { 46. }).max(1.);
         let count=((available/108.).floor() as usize).clamp(1,len.max(1)).min(len);
         // 标签少时放宽单个标签，整行有空就多显示标题。
         let width=(available/count.max(1) as f32).min(match count { 0..=2=>280.,3=>220.,_=>180. });
@@ -197,9 +203,9 @@ impl App {
         let span=if compact || next+span<=tools-4. { span } else { 0. };
         let seat=[if compact { if mode[1]>0. { mode[0]-span-8. } else { view-span-8. } } else { next },span];
         let confirm=slots.iter().copied().find(|&i|self.confirming(self.slot(i).key));
-        let add=if overflow { w-36. } else { 10.+width*count as f32 }.max(if member && count==0 { 64. } else { 0. });
-        let peer=self.sessions.peer.is_some() && add+32.+PEER<=if compact { seat[0]+8.-if back { 34. } else { 0. } } else { w };
-        Layout { confirm,slots,first,count,width,overflow,add,peer,back,view,mode,talk,seat,member,tools,compact,search:self.sessions.search_open }
+        let add=if overflow { room-36. } else { 10.+width*count as f32 }.max(if member && count==0 { 64. } else { 0. });
+        let peer=self.sessions.peer.is_some() && (!compact || add+32.+PEER<=seat[0]+8.-if back { 34. } else { 0. });
+        Layout { confirm,slots,first,count,width,overflow,add,peer,peer_width,back,view,mode,talk,seat,member,tools,compact,search:self.sessions.search_open }
     }
 
     pub(super) fn header_hit(&self,w:f32,x:f32,y:f32)->Option<Hit> {
@@ -317,7 +323,10 @@ impl App {
     /// 图标换到下一格。只重画在动的那几个图标，窗口在后台但看得见时也照常动。
     pub(super) fn beat(&mut self) {
         let Some(drawn)=self.sessions.beat.get() else { return };
-        if drawn==working::clock() || self.strip_follows_chat() || !workspace::in_sight(self.hwnd) { return }
+        // 看不见时一秒看一眼就够，露出来再恢复快的。
+        if !workspace::in_sight(self.hwnd) { unsafe { SetTimer(Some(self.hwnd),BEAT,1000,None); } return }
+        if drawn==working::clock() || self.strip_follows_chat() { return }
+        if drawn.abs_diff(working::clock())>3 { unsafe { SetTimer(Some(self.hwnd),BEAT,33,None); } }
         let l=self.header_layout(self.size.0 as f32/self.scale);
         let mut moving=false;
         for i in l.visible() {
@@ -407,15 +416,18 @@ impl App {
             let [x,y,w,h]=l.area(Hit::Peer);
             if self.motion.hovered()==Some([x,y,w,h]) { p.round(x,y,w,h,4.,PAL.hover); }
             if state.priority()<5 { p.round(x+4.,y+9.,6.,6.,3.,state.label().1); }
-            p.paragraph(rect(x+8.,y,w-8.,h),&self.peer_text(n),&f.caption,PAL.muted);
+            p.paragraph(rect(x+8.,y,w-8.,h),&self.peer_text(n,l.peer_width<PEER),&f.caption,PAL.muted);
         }
     }
 
     /// 只放一栏时，标签后面那个按钮上的字。
-    fn peer_text(&self,n:usize)->String {
+    fn peer_text(&self,n:usize,short:bool)->String {
         use crate::language::tr;
         use workspace::columns::Role::*;
         match self.sessions.role {
+            Main if short=>format!("{n} ›"),
+            Member if short=>"‹".into(),
+            Plain if short=>format!("+{n}"),
             Main if n==0=>format!("{} ›",tr("队友","Team")),
             Main=>format!("{} {n} ›",tr("队友","Team")),
             Member=>format!("‹ {}",tr("主对话","Lead")),

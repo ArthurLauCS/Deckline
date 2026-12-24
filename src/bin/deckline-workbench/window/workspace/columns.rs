@@ -64,13 +64,26 @@ fn team(a:&App)->bool {
 /// 这一栏前面是用户自己开的会话，不能拿来放队友。选了两栏时，新开还没用的也算。
 fn taken(a:&App)->bool { !a.chat.relay.background() && (a.filled(&a.chat) || a.chat.explicit && !screens::prefers_single()) }
 
+/// 用户点开的队友，派活的那条已经关了：没有人带它，单独看，不塞进别人的队友栏。
+fn orphan(member:&App,other:&App)->bool {
+    let c=&member.chat;
+    c.relay.background() && member.sessions.previews.contains(&c.key) && !(0..=other.sessions.others.len()).map(|i|other.slot(i)).any(|l|l.relay.leads(c) && !l.marks.archived)
+}
+
 fn find_lead(apps:&[&App;2])->Option<usize> {
-    let own=|i:usize|team(apps[i]) && !taken(apps[1-i]);
+    let own=|i:usize|team(apps[i]) && !taken(apps[1-i]) && !orphan(apps[1-i],apps[i]);
     // 点到队友栏上时，主对话还是原来那条。
     if let Some(l)=lead() && own(l) { return Some(l) }
     let side=panes::side();
     if own(side) { return Some(side) }
     (apps[side].chat.relay.background() && own(1-side)).then_some(1-side)
+}
+
+/// 用户点名要看这一栏里自己的会话：这一栏就不再当队友栏，由它重新决定谁是主对话。
+pub(super) fn claim(side:usize) {
+    if lead().is_some_and(|l|l!=side) { LEAD.set(None); }
+    panes::settle_on(side);
+    follow();
 }
 
 /// 一条消息处理完后，按现在的会话重新决定怎么分栏。
@@ -152,17 +165,22 @@ fn dress(desk:&Desk,lead:Option<usize>) {
     }
 }
 
+/// 正在这一栏里写东西：聊天草稿、提问的回答，或 CLI 里没发的字。
+pub(super) fn typing(a:&App)->bool { a.slot_draft(&a.chat) || a.chat.tasks.answering() || a.cli_visible() && !a.chat.cli_unsent().trim().is_empty() }
+
 /// 队友栏先看等用户处理的，其次看正在干活的。正在给某位队友写话时不换走。
 fn pick(b:&mut App,keys:&[u64]) {
-    let typing=b.slot_draft(&b.chat) || b.chat.tasks.answering();
+    let typing=typing(b);
     let find=|b:&App,f:&dyn Fn(&chat::Chat)->bool|(0..=b.sessions.others.len()).rev().find(|&i|keys.contains(&b.slot(i).key) && f(b.slot(i)));
-    let waiting=find(b,&|c|c.tasks.pending().is_some()).map(|i|(i,(b.slot(i).key,b.slot(i).tasks.items().next().map_or(0,|v|v.0))));
+    let waiting=find(b,&|c|c.tasks.pending().is_some() || c.cli_request().is_some())
+        .map(|i|(i,(b.slot(i).key,b.slot(i).tasks.items().next().map(|v|v.0).or_else(||b.slot(i).cli_request().map(|r|r.0)).unwrap_or(0))));
     let mut next=None;
     if let Some((i,stamp))=waiting { if RAISED.replace(stamp)!=stamp && !typing { next=Some(i); } } else { RAISED.set((0,0)); }
     if next.is_none() && !keys.contains(&b.chat.key) { next=find(b,&|c|c.working()).or_else(||find(b,&|_|true)); }
     if let Some(i)=next.filter(|&i|i!=b.sessions.active) {
         b.switch_quietly();
         b.select_slot_quietly(i);
+        b.show_waiting_cli();
     }
 }
 
@@ -239,10 +257,10 @@ fn take(a:&mut App,key:u64)->Option<chat::Chat> {
     Some(c)
 }
 
-/// 搬来会话后，原先占位的空白标签不再留着。
+/// 搬来会话后，原先占位的空白标签不再留着。开着 CLI 的不是占位，里面可能正停在信任目录之类的问题上。
 fn drop_blank(b:&mut App) {
     let keep=b.chat.key;
-    let blank=(0..=b.sessions.others.len()).map(|i|b.slot(i)).filter(|c|c.key!=keep && !b.filled(c) && !c.loading && !b.has_unsent(c) && !c.reviews.pending() && !c.marks.pinned && c.marks.name.is_empty()).map(|c|c.key).collect::<Vec<_>>();
+    let blank=(0..=b.sessions.others.len()).map(|i|b.slot(i)).filter(|c|c.key!=keep && !b.filled(c) && c.terminal.is_none() && c.cli_left.is_none() && !c.loading && !b.has_unsent(c) && !c.reviews.pending() && !c.marks.pinned && c.marks.name.is_empty()).map(|c|c.key).collect::<Vec<_>>();
     for key in blank { if let Some(mut c)=take(b,key) { c.client=None; } }
 }
 

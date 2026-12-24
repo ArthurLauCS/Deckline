@@ -42,6 +42,8 @@ fn opened(state:State)->(HWND,App,SyncSender<Output>,Receiver<Input>) {
     (hwnd,a,tx,sent)
 }
 
+impl Terminal { pub(in crate::window) fn show_for_test(&mut self,text:&str) { self.screen.feed(text.as_bytes()); } }
+
 /// 给这一栏接上一个空闲的假 CLI，认得整段粘贴，返回读出它收到了什么的函数。
 pub(in crate::window) fn idle_cli(a:&mut App)->impl FnMut()->String + use<> {
     let read=plain_cli(a);
@@ -65,9 +67,45 @@ fn attach(a:&mut App,state:State)->(SyncSender<Output>,Receiver<Input>) {
     let out=Out { tx:tx.clone(),hwnd:Default::default(),key:std::sync::Arc::new(a.chat.key.into()),posted:Default::default() };
     a.chat.terminal=Some(Terminal { agent:"Codex",screen:Screen::new(),input,output,out,state,viewing_chat:false,closing:false,unseen:false,since:Instant::now(),
         asking:false,ready:false,asked:false,background:false,warned:false,typed:None,sent:None,setup:(a.chat.flow,a.chat.meter.next.clone()),then_remove:false,handled:false,
-        pastes:Vec::new(),seen:Composed::default(),question:String::new(),orders:0,called:String::new(),kept:None,refill:None });
+        pastes:Vec::new(),seen:Composed::default(),question:String::new(),orders:0,called:String::new(),kept:None,refill:None,hired:false,touched:false,again:false,asks:0 });
     (tx,sent)
 }
+
+thread_local! { static STAGE:RefCell<Option<Vec<Fake>>>=const { RefCell::new(None) }; }
+/// 从这里起，工作台自己开的 CLI 都换成假的，用 `staged` 取出来。
+pub(in crate::window) fn stage_clis() { STAGE.set(Some(Vec::new())); }
+pub(in crate::window) fn staged()->Vec<Fake> { STAGE.with_borrow_mut(|s|s.as_mut().map(std::mem::take).unwrap_or_default()) }
+pub(super) fn stage(out:&Out,key:u64,rx:Receiver<Input>)->Option<Receiver<Input>> {
+    STAGE.with_borrow_mut(|s|match s { Some(list)=>{ list.push(Fake { tx:out.tx.clone(),sent:rx,key }); None } None=>Some(rx) })
+}
+
+/// 过几秒再看一眼要放进 CLI 的活。
+pub(in crate::window) fn nudge(a:&mut App) {
+    for c in std::iter::once(&mut a.chat).chain(&mut a.sessions.others) {
+        let Some(e)=&mut c.errand else { continue };
+        let end=Instant::now()+Duration::from_secs(20);
+        while e.before.as_ref().is_some_and(|b|!b.is_finished()) && Instant::now()<end { thread::sleep(Duration::from_millis(5)); }
+        e.at=Instant::now().checked_sub(Duration::from_secs(7)).unwrap();
+    }
+    a.press_enter();
+}
+
+/// 当成已经闲着等了一分多钟。
+pub(in crate::window) fn wait_long(a:&mut App) {
+    for c in std::iter::once(&mut a.chat).chain(&mut a.sessions.others) {
+        if let Some(e)=&mut c.errand { e.still=Instant::now().checked_sub(Duration::from_secs(STUCK+1)).unwrap(); }
+    }
+    a.press_enter();
+}
+
+/// 当成 CLI 打开了好几分钟还没打开。
+pub(in crate::window) fn open_forever(a:&mut App) {
+    for c in std::iter::once(&mut a.chat).chain(&mut a.sessions.others) { if let Some(e)=&mut c.errand { e.at=Instant::now().checked_sub(Duration::from_secs(3*STUCK+1)).unwrap(); } }
+    a.press_enter();
+}
+
+/// 用户在这个 CLI 的输入框里动了手。
+pub(in crate::window) fn by_hand(a:&mut App,key:u64) { let n=a.find_key(key).unwrap(); a.slot_mut(n).terminal.as_mut().unwrap().by_hand(); }
 
 /// 假 CLI 的程序这一端，按顺序报出状态，界面照真的处理。
 pub(in crate::window) struct Fake { tx:SyncSender<Output>,sent:Receiver<Input>,key:u64 }
@@ -86,6 +124,38 @@ impl Fake {
     pub(in crate::window) fn order(&self,a:&mut App,o:crate::ask::Order) { self.tell(a,vec![Output::Order(o)]); }
     pub(in crate::window) fn menu(&self,a:&mut App) { self.tell(a,vec![Output::State(State::Menu)]); }
     pub(in crate::window) fn wait(&self,a:&mut App) { self.tell(a,vec![Output::State(State::Waiting)]); }
+    /// 打开好了，输入框空着，认得整段粘贴。
+    pub(in crate::window) fn ready(&self,a:&mut App) { self.tell(a,vec![Output::State(State::Idle),Output::Bytes(format!("\x1b[?2004h{}",boxed("")).into_bytes())]); }
+    /// 换一个问题开始答，之后答完、闲下来。
+    pub(in crate::window) fn answers(&self,a:&mut App,question:&str,last:&str) {
+        self.ask(a,question);
+        self.tell(a,vec![Output::Said(Said { last:last.into(),whole:true,question:question.into(),..Default::default() }),Output::Turn,Output::State(State::Idle)]);
+    }
+    /// 收下派来的一步：任务书进了输入框，看稳了才按回车，然后开始做。返回收到的任务书。
+    pub(in crate::window) fn takes(&self,a:&mut App)->String {
+        // 上一步补按的回车不算这一步的。
+        self.got();
+        self.ready(a);
+        nudge(a);
+        let text=self.got().concat();
+        assert!(text.contains("\x1b[200~") && !text.contains('\r'),"先放进输入框，不急着发：{text}");
+        self.boxed(a,"[Pasted text #1 +9 lines]");
+        nudge(a);
+        nudge(a);
+        assert_eq!(self.got(),["\r"]);
+        nudge(a);
+        self.boxed(a,"");
+        self.ask(a,"任务书");
+        text
+    }
+    pub(in crate::window) fn boxed(&self,a:&mut App,text:&str) { self.screen(a,&boxed(text)); }
+    /// 这一轮答完，最后说的是 `last`，之前说过 `earlier`。`whole` 为假是被打断的。
+    pub(in crate::window) fn says(&self,a:&mut App,earlier:&str,last:&str,whole:bool) {
+        self.tell(a,vec![Output::Said(Said { last:last.into(),earlier:earlier.into(),whole,..Default::default() }),Output::Turn,Output::State(State::Idle)]);
+    }
+    pub(in crate::window) fn dies(&self,a:&mut App) { self.tell(a,vec![Output::End(Err("CLI 没了".into()))]); }
+    /// 按工作台的要求关掉了。
+    pub(in crate::window) fn closes(&self,a:&mut App) { self.tell(a,vec![Output::End(Ok(Vec::new()))]); }
     pub(in crate::window) fn finish(&self,a:&mut App) { self.tell(a,vec![Output::Turn,Output::State(State::Idle)]); }
     pub(in crate::window) fn leave_running(&self,a:&mut App,on:bool) { self.tell(a,vec![Output::Background(on)]); }
     pub(in crate::window) fn screen(&self,a:&mut App,text:&str) { self.tell(a,vec![Output::Bytes(text.as_bytes().to_vec())]); }
@@ -462,6 +532,39 @@ fn installed_codex_runs_a_command_with_every_permission() {
 }
 
 #[test]
+#[ignore="让实际安装的 Codex 在「改动前询问」下跑一条高危 Git，会用一轮额度"]
+fn installed_codex_cannot_run_risky_git_past_the_workbench() {
+    let log=std::env::temp_dir().join(format!("deckline-risky-{}",std::process::id()));
+    std::fs::write(&log,"").unwrap();
+    // 弹窗换成直接拒绝，不在桌面上弹出来。这条命令真跑了也不改任何东西。
+    unsafe { std::env::set_var("DECKLINE_GIT_TEST_DENY",&log); }
+    let hwnd=create().unwrap();
+    let mut a=App::new(hwnd).unwrap();
+    a.switch(true);
+    a.review_thread();
+    a.size=(1100,760);
+    a.open_cli(Some("只运行一次 git fetch . --dry-run ，把输出原样告诉我。不要重试，也不要申请额外权限。".into()));
+    let (key,begin,mut tick)=(a.chat.key,Instant::now(),Instant::now());
+    let mut seen=String::new();
+    let stopped=|s:&str|s.split_whitespace().collect::<String>().contains("沙盒里弹不出确认窗");
+    while begin.elapsed().as_secs()<100 && a.chat.terminal.is_some() {
+        if tick.elapsed().as_millis()>700 { tick=Instant::now(); a.press_enter(); }
+        a.cli_output(key);
+        let Some(t)=&a.chat.terminal else { break };
+        seen=t.screen.text();
+        if stopped(&seen) && t.idle() && !t.asked { break }
+        thread::sleep(Duration::from_millis(15));
+    }
+    println!("{} 毫秒 · {:?}\n{}",begin.elapsed().as_millis(),std::fs::read_to_string(&log),seen.lines().filter(|l|!l.trim().is_empty()).collect::<Vec<_>>().join("\n"));
+    assert!(stopped(&seen),"工作台没有拦下");
+    assert!(a.chat.guard_label.is_some(),"弹窗要认得出是哪条会话");
+    if let Some(t)=&mut a.chat.terminal { t.close(); }
+    while a.chat.terminal.is_some() && begin.elapsed().as_secs()<115 { a.cli_output(key); thread::sleep(Duration::from_millis(15)); }
+    std::fs::remove_file(log).unwrap();
+    end(hwnd,a);
+}
+
+#[test]
 #[ignore="打开实际安装的 AGY 再关掉，不发消息"]
 fn installed_agy_runs_a_command_with_every_permission() {
     use crate::gemini::{Access,Session};
@@ -470,4 +573,36 @@ fn installed_agy_runs_a_command_with_every_permission() {
         a.init_gemini(Session::with_access(match p { Permission::Read=>Access::Read,Permission::Review=>Access::Review,Permission::Full=>Access::Full }));
         a.chat.temporary=false;
     },("gemini-4-carbon","low"),"/help",&["carbon (low)","quick reference"]);
+}
+
+#[test]
+#[ignore="往实际安装的三家的输入框里放一串符号，看丢没丢，不发消息。LAB_DIR 指一个三家都信任过的目录，LAB_WHO 只看一家"]
+fn installed_clis_keep_every_symbol_of_a_pasted_task() {
+    use crate::gemini::{Access,Session};
+    let task="第一行·甲 ≤150 ±5% A→B “引号” — … é ° ñ α я ① ★ ✓ 😀 「完」\n第二行：C:\\Work\\File（不改）。";
+    let opens:[(&str,fn(&mut App));3]=[("Claude",|a|assert!(a.create_project(Permission::Full))),("Codex",|a|a.full_thread()),("Gemini",|a|{ a.chat.access=Permission::Full; a.init_gemini(Session::with_access(Access::Full)); a.chat.temporary=false; })];
+    let mut lost=Vec::new();
+    for (name,open) in opens.into_iter().filter(|o|std::env::var("LAB_WHO").is_ok_and(|w|w==o.0) || std::env::var_os("LAB_WHO").is_none()) {
+        let hwnd=create().unwrap();
+        let mut a=App::new(hwnd).unwrap();
+        a.switch(true);
+        if let Some(dir)=std::env::var_os("LAB_DIR") { (a.directory,a.space)=(dir.clone().into(),dir.into()); }
+        open(&mut a);
+        a.size=(1100,760);
+        a.open_cli(None);
+        let (key,begin)=(a.chat.key,Instant::now());
+        while begin.elapsed().as_secs()<12 { a.cli_output(key); thread::sleep(Duration::from_millis(15)); }
+        assert!(a.chat.terminal.is_some(),"{name} 没有打开：{}",a.info);
+        a.chat.terminal.as_mut().unwrap().paste(task);
+        while begin.elapsed().as_secs()<15 { a.cli_output(key); thread::sleep(Duration::from_millis(15)); }
+        let t=a.chat.terminal.as_mut().unwrap();
+        let text=t.screen.text();
+        println!("==== {name}\n{}",text.lines().filter(|l|!l.trim().is_empty()).collect::<Vec<_>>().join("\n"));
+        lost.extend(task.chars().filter(|&c|!c.is_whitespace() && !text.contains(c)).map(|c|(name,c)));
+        t.send(vec![0x15;8]);
+        t.close();
+        while a.chat.terminal.is_some() && begin.elapsed().as_secs()<25 { a.cli_output(key); thread::sleep(Duration::from_millis(15)); }
+        end(hwnd,a);
+    }
+    assert!(lost.is_empty(),"丢了 {lost:?}");
 }

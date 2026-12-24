@@ -40,10 +40,7 @@ pub(super) fn pick_layout(hwnd:HWND) {
 pub(super) fn join(hwnd:HWND) {
     unsafe { let _=PostMessageW(Some(GetAncestor(hwnd,GA_ROOT)),screens::JOIN,WPARAM(0),LPARAM(0)); }
 }
-pub(super) use sidebar::{record,Change,seen,visited};
-
-#[cfg(test)]
-pub(super) use sidebar::main_frame;
+pub(super) use sidebar::{main_frame,record,Change,seen,visited};
 pub(super) use sidebar::{branch,redirect};
 pub(super) use sidebar::shelf::extension;
 pub(super) use sidebar::{file_preferences,new_permission,remember_permission,questions,set_questions,flow,remember_flow,prefers_cli,remember_face,team_skills};

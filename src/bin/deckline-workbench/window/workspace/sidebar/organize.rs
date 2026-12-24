@@ -271,7 +271,7 @@ pub(super) fn menu(id:Key,point:(f32,f32)) {
                     if screens::single() { items.push((crate::language::tr("打开工作树","Open worktree").into(),Command::Open(tree.dir.clone(),panes::side()))); }
                     else {
                         for (side,label) in [crate::language::tr("打开工作树并定位左栏","Open worktree on left"),crate::language::tr("打开工作树并定位右栏","Open worktree on right")].iter().enumerate() {
-                            items.push((label.to_string(),Command::Open(tree.dir.clone(),side)));
+                            items.push((label.to_string(),Command::Open(tree.dir.clone(),columns::at(side))));
                         }
                     }
                 }

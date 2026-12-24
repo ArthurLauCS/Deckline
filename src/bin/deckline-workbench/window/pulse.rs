@@ -428,6 +428,45 @@ mod tests {
         unsafe { DestroyWindow(hwnd).unwrap(); }
     }
 
+    // 停在 CLI 那一面时，别的标签在转也只重画那几个图标，CLI 画面沿用上一帧。
+    #[test]
+    fn a_moving_tab_icon_does_not_repaint_the_cli_face() {
+        use super::super::{motion,terminal::tests::idle_cli,workspace::FRONT};
+        let hwnd=create().unwrap();
+        let mut a=App::new(hwnd).unwrap();
+        a.size=(1100,760);
+        a.switch(true);
+        assert!(a.create_slot());
+        let _cli=idle_cli(&mut a);
+        let enabled=motion::enabled();
+        motion::enable(true);
+        FRONT.set(Some(true));
+        a.draw(hwnd).unwrap();
+        assert!(a.cli_visible() && a.pulse.frame.is_none(),"没有东西在动就不留上一帧");
+        a.sessions.others[0].agents=1;
+        a.draw(hwnd).unwrap();
+        let (w,h,before)=pixels(&a);
+        // 图标换一格，同时 CLI 里也来了新内容：这一帧只动图标，CLI 的留给它自己那次重画。
+        a.chat.terminal.as_mut().unwrap().show_for_test("第一行\r\n第二行");
+        a.sessions.beat.set(Some(u64::MAX));
+        a.beat();
+        let strip=RECT { left:0,top:0,right:w as i32,bottom:34 };
+        a.pulse.dirty=Some(vec![strip]);
+        a.draw(hwnd).unwrap();
+        assert_eq!(a.pulse.partial_frames,1);
+        let (_,_,after)=pixels(&a);
+        assert!((0..after.len()).filter(|&i|i/w as usize>=34).all(|i|after[i]==before[i]),"CLI 画面沿用上一帧");
+        a.pulse.dirty=Some(vec![RECT { left:0,top:0,right:w as i32,bottom:h as i32 }]);
+        a.draw(hwnd).unwrap();
+        assert_eq!(a.pulse.partial_frames,1,"CLI 自己有新内容时画整帧");
+        let (_,_,full)=pixels(&a);
+        assert!((0..full.len()).any(|i|full[i]!=after[i]));
+        FRONT.set(None);
+        motion::enable(enabled);
+        drop(a);
+        unsafe { DestroyWindow(hwnd).unwrap(); }
+    }
+
     // 没有动效相位变化、只跨秒时，标签行不在失效范围内，只重画工作行、状态条和底栏计时。
     #[test]
     fn a_bare_second_tick_leaves_the_tab_row_alone() {

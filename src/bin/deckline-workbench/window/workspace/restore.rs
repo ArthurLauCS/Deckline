@@ -197,6 +197,15 @@ impl App {
             c.status=crate::language::tr("上轮中断，未找到本地回复。下次发送时尝试恢复原会话","Interrupted before local save. Next send will resume the original session.").into();
             return
         }
+        // 第一轮没答完就退出，或 /clear 以后还没说过话：工作台没有它的问答，但会话是好的，CLI 照样接得上。
+        let waiting=c.cli_wait;
+        if history.is_none() && let Some(p)=c.claude.as_mut().and_then(|s|s.project.as_mut()).filter(|p|!p.saved() && (waiting || crate::window::terminal::kept(p))) {
+            p.resume=crate::window::terminal::kept(p);
+            c.cold=false;
+            c.status=if p.resume { crate::language::tr("之前的问答在 CLI 里","Earlier turns are in the CLI").into() } else { String::new() };
+            self.cli_pending();
+            return
+        }
         let Some(history)=history else {
             c.disconnected=true;
             c.status=crate::language::tr("找不到匹配的记录，草稿已保留，请从历史恢复","No matching record found. Draft kept; restore from history.").into();
@@ -738,7 +747,7 @@ fn needs_recovery(d:&Json)->bool { d.get("panes").arr().iter().flat_map(Json::ar
 /// 这条记录里有没有不能丢的内容。
 fn worth(v:&Json)->bool {
     let draft=v.get("draft");
-    v.get("subscription").get("turn").u64()!=0 || v.get("unsent").get("text").str().is_some() || !value(draft,"text").is_empty() || !draft.get("files").arr().is_empty() || !v.get("spare").arr().is_empty() || !value(v,"btw").is_empty()
+    v.get("subscription").get("turn").u64()!=0 || !value(v,"cliDraft").trim().is_empty() || v.get("unsent").get("text").str().is_some() || !value(draft,"text").is_empty() || !draft.get("files").arr().is_empty() || !v.get("spare").arr().is_empty() || !value(v,"btw").is_empty()
         || !v.get("gemini").get("turns").arr().is_empty() || matches!(v.get("waiting"),Json::Obj(_)|Json::Bool(true)) || v.get("outcome").u64()>0
         || !matches!(v.get("relay"),Json::Null) || v.get("reviews").arr().iter().any(|p|!p.get("notes").arr().is_empty())
         || v.get("claude").bool() && !value(v,"id").is_empty() || Path::new(value(v,"path")).is_file()

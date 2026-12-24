@@ -70,6 +70,10 @@ fn an_answer_nobody_saw_is_marked_and_seeing_the_cli_clears_it() {
         a.select_slot(n);
         a.draw(a.hwnd).unwrap();
         assert!(a.cli_visible() && !a.chat.unread && activity(a)==[0;3]);
+        // 聊天那边的进程早已收掉，CLI 开着就不写「已休眠」，关了才写。
+        assert!(a.chat.asleep() && a.chat.display(false)==Change::Session("当前"));
+        a.chat.terminal=None;
+        assert_eq!(a.chat.display(false),Change::Session("已休眠"));
     });
 }
 
