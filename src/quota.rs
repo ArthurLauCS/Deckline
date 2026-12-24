@@ -66,12 +66,14 @@ pub struct Creds {
 /// 账号目录里存 OAuth 凭证的文件
 pub const CREDS: &str = ".credentials.json";
 
-/// 读账号目录 `dir` 里的凭证；没有或读不出为空
+/// 读账号目录 `dir` 里的凭证；没有、读不出或令牌是空的为空。
+/// 登录被作废（如改了账号密码）后 Claude Code 把令牌改成空串、留着其他字段；拿空令牌查额度服务器回 429，会被当成限流一直重试
 pub fn creds(dir: &Path) -> Option<Creds> {
     let j = Json::parse(&std::fs::read_to_string(dir.join(CREDS)).ok()?)?;
     let o = j.get("claudeAiOauth");
+    let token = o.get("accessToken").str().filter(|t| !t.is_empty())?;
     let plan = plan_name(o.get("subscriptionType").str().unwrap_or(""), o.get("rateLimitTier").str().unwrap_or(""));
-    Some(Creds { token: o.get("accessToken").str()?.to_string(), expires: (o.get("expiresAt").num().unwrap_or(0.0) / 1000.0) as i64, plan })
+    Some(Creds { token: token.to_string(), expires: (o.get("expiresAt").num().unwrap_or(0.0) / 1000.0) as i64, plan })
 }
 
 /// 套餐名："max" + "default_claude_max_5x" → "Max 5x"
@@ -256,6 +258,19 @@ mod tests {
         assert!(parse(r#"{"limits":[{"kind":"session","percent":null}]}"#).is_none());
         assert_eq!(plan_name("max", "default_claude_max_5x"), "Max 5x");
         assert_eq!(plan_name("pro", "default"), "Pro");
+    }
+
+    #[test]
+    fn a_credentials_file_with_an_emptied_token_counts_as_not_signed_in() {
+        let dir = crate::config::temp_path();
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |token: &str| format!(r#"{{"claudeAiOauth":{{"accessToken":"{token}","refreshToken":"","expiresAt":0,"subscriptionType":"max","rateLimitTier":"default_claude_max_20x"}}}}"#);
+        std::fs::write(dir.join(CREDS), file("")).unwrap();
+        assert!(creds(&dir).is_none());
+        assert_eq!(fetch(&dir, None), Fetch::NoLogin);
+        std::fs::write(dir.join(CREDS), file("sk-ant-oat01-x")).unwrap();
+        assert_eq!(creds(&dir).map(|c| c.plan), Some("Max 20x".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
