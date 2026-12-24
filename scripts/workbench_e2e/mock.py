@@ -5,7 +5,7 @@ sys.stderr=open(root/('err%d'%os.getpid()),'a',encoding='utf8')
 agent=sys.argv[1]
 case=os.environ['LAB_CASE']
 # 这些场景要重开程序或切到 CLI，Codex 会话留一份本地记录。
-KEPT=('terminal','tour','tourcli','toursmall','split','teamchain','teampair','teamtalk','teamcli')
+KEPT=('terminal','tour','tourcli','toursmall','split','finder','teamchain','teampair','teamtalk','teamcli','teammates')
 adjust=case.startswith(('restrict','withdraw'))
 def send(**v):
     print(json.dumps(v),flush=True)
@@ -88,6 +88,43 @@ def raw_cli():
         with (root/'cli-input.txt').open('a',encoding='utf8',newline='') as f:f.write(got)
         sys.stdout.write(re.sub('\x1b\\[20[01]~','',got).replace('\r\n','\n').replace('\r','\n').replace('\n','\r\n'))
         sys.stdout.flush()
+def mate_cli(begin,finish):
+    """替主对话干活的 CLI：下面画着输入框，认整段粘贴。按了回车才开工，等到放行的文件再答。连按两次 Ctrl+C 退出。"""
+    import ctypes,shutil
+    k=ctypes.windll.kernel32
+    k.GetStdHandle.restype=ctypes.c_void_p
+    keys,out=ctypes.c_void_p(k.GetStdHandle(-10)),ctypes.c_void_p(k.GetStdHandle(-11))
+    assert k.SetConsoleMode(keys,0x200) and k.SetConsoleMode(out,7)
+    typed,said='',[agent.upper()+' session connected']
+    def draw():
+        body=typed if len(typed)<200 else f'[Pasted text #1 +{typed.count(chr(10))} lines]'
+        line='─'*(shutil.get_terminal_size().columns-1)
+        sys.stdout.write('\x1b[H\x1b[2J'+'\r\n'.join([*said,'',line,'> '+body,line,'  lab'])+'\x1b[2A\r');sys.stdout.flush()
+    sys.stdout.write('\x1b[?2004h');draw()
+    log('CLI-READY')
+    buf,n,rest,pasting,left=ctypes.create_unicode_buffer(4096),ctypes.c_ulong(),'',False,0
+    while k.ReadConsoleW(keys,buf,4095,ctypes.byref(n),None):
+        rest+=buf[:n.value]
+        while rest:
+            mark=next((m for m in ('\x1b[200~','\x1b[201~') if rest.startswith(m)),None)
+            if mark:pasting=mark.endswith('200~');rest=rest[6:];continue
+            if rest[0]=='\x1b' and len(rest)<6 and '\x1b[200~'.startswith(rest):break
+            ch,rest=rest[0],rest[1:]
+            if ch=='\x03' and not pasting:
+                left+=1
+                if left>1:sys.exit()
+                typed='';continue
+            left=0
+            if ch=='\r' and not pasting:
+                if not typed:continue
+                question,typed=typed,'';log('CLI-TASK '+question[:140].replace('\n',' ').replace('\r',' '))
+                said.append('● 开始查');draw();begin(question)
+                if agent=='agy' and (root/'asks').exists():pass
+                waitfile('mate-'+agent);text='RESULT-'+('gemini' if agent=='agy' else agent)
+                said.append('● '+text);finish(question,text);log('CLI-DONE')
+            elif ch=='\x15' and not pasting:typed=''
+            else:typed+=ch
+        draw()
 def tools(config):
     """照真 CLI 的做法启动工作台给的小工具，握手后返回一个「调用并等结果」的函数。"""
     server=json.loads(config)['mcpServers']['deckline']
@@ -187,6 +224,43 @@ if case=='terminalagy' and agent=='agy' and '--conversation' in sys.argv:
         (root/sid).write_text(question)
         tell('Stop',question)
     cli(save)
+def waitfile(s):
+    for i in range(1200):
+        if (root/s).exists() or (root/'exit').exists():return
+        time.sleep(.05)
+    raise TimeoutError(s)
+if case=='teammates' and agent=='codex' and '--no-alt-screen' in sys.argv:
+    # 真的 Codex 第一次提问才新建记录。
+    sid=str(uuid.uuid4());folder=root/'codex/sessions'/time.strftime('%Y/%m/%d');path=folder/f'rollout-{sid}.jsonl'
+    def put(kind,**body):
+        with path.open('a',encoding='utf8') as f:f.write(json.dumps(dict(type=kind,payload=body),separators=(',',':'),ensure_ascii=False)+'\n')
+    def begin(question):
+        if not path.exists():
+            folder.mkdir(parents=True,exist_ok=True)
+            put('session_meta',id=sid,cwd=str(pathlib.Path.cwd()),originator='deckline_workbench',source='cli')
+        put('event_msg',type='task_started')
+        put('response_item',type='message',role='user',content=[dict(type='input_text',text=question)])
+        put('event_msg',type='agent_message',message='先看一眼')
+    def finish(question,text):
+        put('event_msg',type='agent_message',message=text)
+        put('response_item',type='message',role='assistant',content=[dict(type='output_text',text=text)])
+        put('event_msg',type='task_complete',last_agent_message=text)
+    mate_cli(begin,finish)
+if case=='teammates' and agent=='agy' and sys.stdin.isatty() and '--add-dir' in sys.argv and 'acp' not in sys.argv:
+    sid=str(uuid.uuid4());record_at=pathlib.Path(os.environ['USERPROFILE'])/'.gemini/antigravity-cli/brain'/sid/'.system_generated/logs/transcript_full.jsonl'
+    base=next(f for f in (pathlib.Path(sys.argv[i+1])/'.agents' for i,v in enumerate(sys.argv) if v=='--add-dir') if (f/'hooks.json').exists())
+    hooks=next(iter(json.loads((base/'hooks.json').read_text(encoding='utf8')).values()))
+    step=iter(range(999))
+    def put(kind,**body):
+        record_at.parent.mkdir(parents=True,exist_ok=True)
+        with record_at.open('a',encoding='utf8') as f:f.write(json.dumps(dict(step_index=next(step),type=kind,status='DONE',**body),ensure_ascii=False)+'\n')
+    # 真的 AGY 报贴进去的提问时，字中间会夹空字符。
+    def tell(event,question):
+        body=json.dumps(dict(hookEventName=event,conversationId=sid,rootConversationId=sid,lastUserInput='\0'.join(question))).encode()
+        assert subprocess.check_output(hooks[event][0]['command'],input=body,cwd=base).strip()==b'{}'
+    def begin(question):put('USER_INPUT',content=question);tell('PreInvocation',question)
+    def finish(question,text):put('PLANNER_RESPONSE',content='先看一眼',tool_calls=[dict(name='view_file')]);put('VIEW_FILE',content='');put('PLANNER_RESPONSE',content=text);tell('Stop',question)
+    mate_cli(begin,finish)
 if case in KEPT and 'resume' in sys.argv:
     path=root/(sys.argv[-1]+'.jsonl')
     assert path.is_file()
@@ -221,11 +295,6 @@ if '--version' in sys.argv:
 if agent=='agy' and sys.argv[2:]==['usage','--json']:
     send(command=dict(data=dict(groups=[dict(buckets=[dict(id='gemini-5h',remaining_fraction=.78,reset_time='2027-01-12T05:00:00Z')])])))
     sys.exit()
-def waitfile(s):
-    for i in range(1200):
-        if (root/s).exists() or (root/'exit').exists():return
-        time.sleep(.05)
-    raise TimeoutError(s)
 TALK=dict(agy=['**主张：缓存写在硬盘上，每次改动立刻落盘。**\n\n依据：\n- `store.rs:41` 现在退出时才保存，断电就丢。没有实测过速度。\n\n最可能错的地方：滚动时读得太频繁，会卡。',
     '第 1 点不同意。`store.rs:41` 的保存只在正常退出时跑，我用任务管理器结束程序试过，最近 12 条改动没了。\n\n速度那一点说得对，我改进主张：**读走内存，写照样立刻落盘。**\n\n〔讨论〕改主意，有新证据',
     '看了 `cache.rs:88` 的数字，读走内存我同意。断电会丢几秒改动这一条我保留。\n\n〔讨论〕同意对方，没有新证据'],
@@ -244,7 +313,7 @@ def answer(text,sid):
     if (agent=='agy' or case.startswith('team') and agent=='claude') and 'LAB-ORDER' in text and 'DECKLINE_DISPATCH ' in text:
         token=re.search('DECKLINE_DISPATCH ([A-Za-z0-9-]+)',text)[1]
         log('OWNER '+sid)
-        mode={'partial':'parallel Claude,Codex','parallel':'parallel Claude,Codex','chain':'chain Claude,Codex','teamchain':'chain Gemini,Codex','teampair':'parallel Gemini,Codex','teamtalk':'debate Gemini,Codex','deny':'chain Codex,Claude','git':'one Codex','coldcodex':'one Codex','coldgemini':'one Gemini'}.get(case,'one Claude')
+        mode={'partial':'parallel Claude,Codex','parallel':'parallel Claude,Codex','chain':'chain Claude,Codex','teamchain':'chain Gemini,Codex','teammates':'chain Gemini,Codex','teampair':'parallel Gemini,Codex','teamtalk':'debate Gemini,Codex','deny':'chain Codex,Claude','git':'one Codex','coldcodex':'one Codex','coldgemini':'one Gemini'}.get(case,'one Claude')
         return f'DECKLINE_DISPATCH {token} {mode}\nLAB-ORDER'
     alone()
     log('WORK '+sid+' '+text[:140].replace('\n',' '))
