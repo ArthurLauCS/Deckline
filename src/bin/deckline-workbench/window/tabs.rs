@@ -4,19 +4,12 @@ use super::*;
 pub(super) type Area=[f32;4];
 pub(super) const TOP:f32=36.;
 
-fn status_dot(state:workspace::Change,animated:bool,pulse:u128)->u32 {
-    if state==workspace::Change::Running && animated { blend(PAL.track,PAL.link,0.72+0.28*(pulse as f32*0.26).sin()) }
-    else { state.label().1 }
-}
+/// 标签图标的动画定时器。
+pub(super) const BEAT:usize=89;
 
-#[test]
-fn only_running_tabs_pulse() {
-    use workspace::Change::*;
-    for state in [Request(1,""),Unread,Failed,Interrupted,Session("有草稿")] {
-        assert_eq!(status_dot(state,true,0),status_dot(state,true,6));
-    }
-    assert_ne!(status_dot(Running,true,0),status_dot(Running,true,6));
-}
+/// 标签上模型图标的中心。
+fn icon_at([x,..]:Area)->(f32,f32) { (x+15.,18.) }
+
 #[derive(Clone,Copy,PartialEq,Debug)]
 pub(super) enum Hit { Tab(usize),Close(usize),Add,Peer,Prev,Next,Back,View,Solo,Team,Swap,Fold,Search,Clear,More }
 
@@ -51,6 +44,24 @@ pub(super) struct Layout {
     pub tools:f32,
     pub compact:bool,
     pub search:bool,
+}
+
+#[cfg(test)]
+#[test]
+fn tabs_leave_the_agent_name_to_the_icon() {
+    let hwnd=create().unwrap();
+    let mut a=App::new(hwnd).unwrap();
+    a.switch(true);
+    a.chat.number=3;
+    assert_eq!((a.tab_text(&a.chat,false),a.tab_text(&a.chat,true)),("#3".into(),"Codex #3".into()));
+    a.chat.saved_title="查接力为什么停住".into();
+    let title=a.slot_title(&a.chat);
+    assert_eq!((a.tab_text(&a.chat,false),a.tab_text(&a.chat,true)),(format!("#3 · {title}"),format!("Codex #3 · {title}")));
+    a.chat.marks.pinned=true;
+    a.chat.marks.name="接力".into();
+    assert_eq!((a.tab_text(&a.chat,false),a.tab_text(&a.chat,true)),("★ 接力 · #3".into(),"★ 接力 · Codex #3".into()));
+    drop(a);
+    unsafe { DestroyWindow(hwnd).unwrap(); }
 }
 
 #[cfg(test)]
@@ -104,13 +115,14 @@ impl Layout {
 impl App {
     pub(super) fn header_height(&self)->f32 { if self.sessions.compact { TOP } else { HEADER } }
 
-    pub(super) fn tab_text(&self,c:&chat::Chat,width:f32)->String {
+    /// 标签上有模型图标，只写编号和标题。旁边没有图标的地方用 `named` 连模型名一起写。
+    pub(super) fn tab_text(&self,c:&chat::Chat,named:bool)->String {
         let title=self.slot_title(c);
         let part=c.relay.part(c.key).filter(|_|c.relay.background());
-        let id=format!("{}{} #{}",if c.relay.background() { "↳ " } else { "" },c.agent(),c.number);
-        if let Some(part)=part && c.marks.name.is_empty() { return if width>=136. { format!("{id} · {part}") } else { id } }
+        let id=format!("{}{}#{}",if c.relay.background() { "↳ " } else { "" },if named { format!("{} ",c.agent()) } else { String::new() },c.number);
+        if let Some(part)=part && c.marks.name.is_empty() { return format!("{id} · {part}") }
         let label=if !c.marks.name.is_empty() { format!("{} · {id}",c.marks.name) }
-            else if title!=crate::language::tr("新对话","New chat") && width>=136. { format!("{id} · {title}") } else { id };
+            else if title!=crate::language::tr("新对话","New chat") { format!("{id} · {title}") } else { id };
         if c.marks.pinned { format!("★ {label}") } else { label }
     }
 
@@ -128,14 +140,14 @@ impl App {
         let mut cache=std::mem::take(&mut self.sessions.measured);
         if cache.len()>128 { cache.clear(); }
         for &i in &l.slots {
-            let text=self.tab_text(self.slot(i),180.);
+            let text=self.tab_text(self.slot(i),false);
             let key=format!("{}:{text}",self.fonts.metrics.body);
             let measured=*cache.entry(key).or_insert_with(||unsafe {
                 let mut m=windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
                 if self.fonts.dw.CreateTextLayout(&text.encode_utf16().collect::<Vec<_>>(),&self.fonts.single,100000.,40.)
                     .and_then(|layout|layout.GetMetrics(&mut m)).is_ok() { m.width.ceil() } else { 180. }
             });
-            width=width.max((measured+48.).min(150.));
+            width=width.max((measured+56.).min(150.));
         }
         self.sessions.measured=cache;
         self.sessions.tab_width=width;
@@ -299,8 +311,43 @@ impl App {
         }).min_by_key(|(_,s)|s.priority()).filter(|(_,s)|s.priority()<5)
     }
 
+    /// 正文的接收节拍已经在带着整个标签行重画。
+    fn strip_follows_chat(&self)->bool { self.chat.active && self.chat.ticking() && workspace::shown(self.hwnd) }
+
+    /// 图标换到下一格。只重画在动的那几个图标，窗口在后台但看得见时也照常动。
+    pub(super) fn beat(&mut self) {
+        let Some(drawn)=self.sessions.beat.get() else { return };
+        if drawn==working::clock() || self.strip_follows_chat() || !workspace::in_sight(self.hwnd) { return }
+        let l=self.header_layout(self.size.0 as f32/self.scale);
+        let mut moving=false;
+        for i in l.visible() {
+            let c=self.slot(i);
+            if c.display(self.slot_draft(c))!=workspace::Change::Running { continue }
+            let (x,y)=icon_at(l.tab(i));
+            let half=agent_icon::SPAN*0.5;
+            let px=|n:f32|(n*self.scale) as i32;
+            let area=RECT { left:px(x-half)-1,top:px(y-half)-1,right:px(x+half)+2,bottom:px(y+half)+2 };
+            unsafe { let _=InvalidateRect(Some(self.hwnd),Some(&area),false); }
+            moving=true;
+        }
+        if moving { self.pulse.mark(); } else { self.keep_beat(None); }
+    }
+
+    /// 记下图标画到了哪一格，有图标在动才留着定时器。
+    fn keep_beat(&self,beat:Option<u64>) {
+        unsafe {
+            match (self.sessions.beat.replace(beat),beat) {
+                (None,Some(_))=>{ SetTimer(Some(self.hwnd),BEAT,33,None); }
+                (Some(_),None)=>{ let _=KillTimer(Some(self.hwnd),BEAT); }
+                _=>{}
+            }
+        }
+    }
+
     pub(super) fn draw_tabs(&self,p:&Paint,l:&Layout) {
         let f=p.fonts;
+        let beat=motion::enabled().then(working::clock);
+        let mut moving=false;
         for i in l.visible() {
             let c=self.slot(i);
             let active=i==self.sessions.active;
@@ -315,35 +362,31 @@ impl App {
             } else if hover { p.round(x,3.,width,30.,4.,PAL.hover); }
             else if self.tab_separator(l,i) { p.fill(x+width,10.,1.,16.,PAL.line); }
             let state=c.display(self.slot_draft(c));
-            let color=status_dot(state,motion::enabled(),c.pulse);
-            let mut radius=3.;
-            let mut tone=if state.priority()<5 { color } else { c.provider().tone() };
-            if motion::enabled() {
+            let mut look=agent_icon::Look::of(state,beat);
+            if beat.is_some() {
                 if let Some((since,ask))=self.sessions.pulses.get(&c.key) {
-                    let t=since.elapsed().as_secs_f32();
                     let (period,cycles)=if *ask { (0.8,3.) } else { (0.4,1.) };
-                    let wave=((t/period).min(cycles)*std::f32::consts::PI).sin().powi(2);
-                    radius+=1.4*wave;
-                    tone=blend(color,PAL.accent,wave);
+                    look=look.bounce(((since.elapsed().as_secs_f32()/period).min(cycles)*std::f32::consts::PI).sin().powi(2));
                 }
+                // 批量关闭时没关掉的标签闪一下红底。
                 if self.sessions.skipped.contains(&c.key) && let Some(at)=self.sessions.skipped_at {
-                    tone=blend(tone,PAL.neg,1.-at.elapsed().as_secs_f32()/0.16);
+                    p.veil(x,3.,width,30.,4.,PAL.neg,0.4*(1.-at.elapsed().as_secs_f32()/0.16));
                 }
             }
-            if !active && state==workspace::Change::Session("有草稿") {
-                p.round(x+7.,14.,8.,8.,4.,PAL.link);
-                p.round(x+9.,16.,4.,4.,2.,if hover { PAL.hover } else { PAL.panel });
-            } else { p.round(x+11.-radius,18.-radius,radius*2.,radius*2.,radius,tone); }
-            let label=self.tab_text(c,width);
+            moving|=look.moving();
+            let (cx,cy)=icon_at(l.tab(i));
+            agent_icon::draw(p,c.provider(),look,cx,cy,self.scale);
+            let label=self.tab_text(c,false);
             let confirm=l.confirm==Some(i);
             let show=active || hover || confirm;
             let [a,b,c,d]=l.close(i);
-            p.paragraph(rect(x+20.,2.,if show { a-x-22. } else { width-25. },32.),&label,&f.single,if active || hover { PAL.text } else { PAL.muted });
+            p.paragraph(rect(x+28.,2.,if show { a-x-30. } else { width-33. },32.),&label,&f.single,if active || hover { PAL.text } else { PAL.muted });
             if show {
                 if confirm { p.round(a,b,c,d,4.,PAL.minus); }
                 p.paragraph(rect(a,b,c,d),if confirm { crate::language::tr("关闭?","Close?") } else { "×" },&f.action,if confirm { PAL.neg } else { PAL.muted });
             }
         }
+        self.keep_beat(beat.filter(|_|moving));
         let icon=|hit,text:&str,enabled| {
             let [x,y,w,h]=l.area(hit);
             if enabled && self.motion.hovered()==Some([x,y,w,h]) { p.round(x,y,w,h,4.,PAL.hover); }
@@ -355,7 +398,7 @@ impl App {
             for (hit,hidden) in [(Hit::Prev,&l.slots[..l.first]),(Hit::Next,&l.slots[l.first+l.count..])] {
                 if let Some((_,state))=self.hidden_status(hidden) {
                     let [x,y,..]=l.area(hit);
-                    p.round(x+17.,y+3.,6.,6.,3.,status_dot(state,false,0));
+                    p.round(x+17.,y+3.,6.,6.,3.,state.label().1);
                 }
             }
         }
@@ -363,7 +406,7 @@ impl App {
         if l.peer && let Some((n,state))=self.sessions.peer {
             let [x,y,w,h]=l.area(Hit::Peer);
             if self.motion.hovered()==Some([x,y,w,h]) { p.round(x,y,w,h,4.,PAL.hover); }
-            if state.priority()<5 { p.round(x+4.,y+9.,6.,6.,3.,status_dot(state,false,0)); }
+            if state.priority()<5 { p.round(x+4.,y+9.,6.,6.,3.,state.label().1); }
             p.paragraph(rect(x+8.,y,w-8.,h),&self.peer_text(n),&f.caption,PAL.muted);
         }
     }

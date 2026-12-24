@@ -242,7 +242,8 @@ pub fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
 }
 
 impl Paint<'_> {
-    fn depression(&self,b:D2D_RECT_F)->f32 {
+    /// 正按在这块区域上时陷下去多少，没按时为 0。
+    pub fn depression(&self,b:D2D_RECT_F)->f32 {
         if let Some(([x,y,w,h],depth))=self.press && b.left>=x-1. && b.top>=y-1.
             && b.right<=x+w+1. && b.bottom<=y+h+1. { depth } else { 0. }
     }

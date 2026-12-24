@@ -153,7 +153,7 @@ pub(super) fn spinner(p:&crate::style::Paint,x:f32,y:f32,radius:f32,phase:Option
 /// 旋转相位只随动效计时推进，动效关闭时恒为 None。
 pub(super) fn phase(tick:u128,animated:bool)->Option<f32> { animated.then(||(tick%10) as f32/10.) }
 
-/// 全局动效时钟。各会话的旋转点环和标签圆点都按它取相位，
+/// 全局动效时钟。各会话的旋转点环和标签图标都按它取相位，
 /// 发起会话空闲、只等成员时接力环也会转动。
 pub(super) fn clock()->u64 {
     static START:std::sync::OnceLock<Instant>=std::sync::OnceLock::new();

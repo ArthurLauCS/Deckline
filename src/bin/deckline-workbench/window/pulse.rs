@@ -160,11 +160,11 @@ impl super::App {
     /// 只跨秒：只重画秒数所在的位置。
     pub(super) fn second_redraw(&mut self,hwnd:HWND) { self.pulse.invalidate_seconds(hwnd,self.scale); }
 
-    /// 是否需要保留上一帧：有会话在运行或协作进行中，下一次脉冲才可能局部重画。
+    /// 是否需要保留上一帧：有会话在运行、协作进行中或标签图标在动，下一次脉冲才可能局部重画。
     pub(super) fn keeps_frame(&self)->bool {
         #[cfg(test)]
         if self.pulse.keep { return true }
-        self.chat.relay.live() || std::iter::once(&self.chat).chain(&self.sessions.others).any(|c|c.busy && !c.awaiting())
+        self.sessions.beat.get().is_some() || self.chat.relay.live() || std::iter::once(&self.chat).chain(&self.sessions.others).any(|c|c.busy && !c.awaiting())
     }
 }
 
@@ -372,6 +372,58 @@ mod tests {
         assert!(a.pulse.frame.is_some(),"运行中保留上一帧");
         a.chat.busy=false;
         a.chat.started=None;
+        drop(a);
+        unsafe { DestroyWindow(hwnd).unwrap(); }
+    }
+
+    // 不经过聊天接收节拍的任务（CLI、子代理、等队友）也让标签图标动，只重画图标；做完或关掉动效就停。
+    #[test]
+    fn tab_icons_keep_moving_for_work_outside_the_chat_stream() {
+        use super::super::{motion,working::clock,workspace::FRONT};
+        let hwnd=create().unwrap();
+        let mut a=App::new(hwnd).unwrap();
+        a.size=(1100,760);
+        a.switch(true);
+        assert!(a.create_slot());
+        let enabled=motion::enabled();
+        motion::enable(true);
+        FRONT.set(Some(true));
+        a.draw(hwnd).unwrap();
+        assert!(a.sessions.beat.get().is_none() && a.pulse.frame.is_none(),"没有任务时不计时、不留上一帧");
+        a.sessions.others[0].agents=1;
+        a.draw(hwnd).unwrap();
+        assert!(a.sessions.beat.get().is_some() && a.pulse.frame.is_some());
+        // 已经画到这一格就不再重画。
+        a.pulse.pending=false;
+        loop {
+            let now=clock();
+            a.sessions.beat.set(Some(now));
+            a.beat();
+            if clock()==now { break }
+            a.pulse.pending=false;
+        }
+        assert!(!a.pulse.pending);
+        a.sessions.beat.set(Some(u64::MAX));
+        a.beat();
+        assert!(a.pulse.pending,"换到下一格");
+        // 看不见时停在原处。
+        a.pulse.pending=false;
+        FRONT.set(Some(false));
+        a.beat();
+        assert!(!a.pulse.pending && a.sessions.beat.get().is_some());
+        FRONT.set(Some(true));
+        motion::enable(false);
+        a.draw(hwnd).unwrap();
+        assert!(a.sessions.beat.get().is_none(),"动效关闭");
+        motion::enable(true);
+        a.draw(hwnd).unwrap();
+        a.sessions.others[0].agents=0;
+        a.sessions.beat.set(Some(u64::MAX));
+        a.pulse.pending=false;
+        a.beat();
+        assert!(a.sessions.beat.get().is_none() && !a.pulse.pending,"做完就停");
+        FRONT.set(None);
+        motion::enable(enabled);
         drop(a);
         unsafe { DestroyWindow(hwnd).unwrap(); }
     }

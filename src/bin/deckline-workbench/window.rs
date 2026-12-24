@@ -87,6 +87,7 @@ mod steer;
 mod links;
 mod toolbar;
 mod tabs;
+mod agent_icon;
 mod drawer;
 mod btw;
 const REPLAY: usize = 1;
@@ -847,6 +848,7 @@ impl App {
             return true
         }
         if msg==WM_TIMER && wp.0==btw::TIMER { return self.btw_poll() }
+        if msg==WM_TIMER && wp.0==tabs::BEAT { self.beat(); return false }
         if msg==WM_KEYDOWN && wp.0==27 && self.drawer.as_ref().is_some_and(|d|d.owner==self.chat.key && d.section!=drawer::Section::Talk) {
             self.close_drawer();
             unsafe { let _=InvalidateRect(Some(hwnd),None,false); }

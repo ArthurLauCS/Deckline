@@ -444,6 +444,9 @@ impl Chat {
     /// 正在等用户审批。
     pub(super) fn awaiting(&self)->bool { self.tasks.pending().is_some() || self.git_request().is_some() }
 
+    /// 正在回答，正文里会动的位置跟着动效时钟走。等用户审批时静止。
+    pub(super) fn ticking(&self)->bool { self.busy && self.started.is_some() && !self.awaiting() }
+
     pub fn polling(&self) -> bool {
         self.busy || self.loading || self.listing || self.meter.loading || self.woken
     }
@@ -1207,22 +1210,11 @@ impl App {
             self.chat.work_second=second;
             ticked|=!self.chat.awaiting() && workspace::shown(hwnd);
         }
-        // 后台只合并数据，只有待操作、结束等可见状态变化才触发重绘。
-        let layout=(animate && !self.sessions.others.is_empty()).then(||self.header_layout(self.size.0 as f32/self.scale));
+        // 后台只合并数据，只有待操作、结束等可见状态变化才触发重绘。标签图标有自己的节拍。
         for i in 0..self.sessions.others.len() {
             if !self.sessions.others[i].polling() { continue }
             std::mem::swap(&mut self.chat,&mut self.sessions.others[i]);
-            let slot=i+usize::from(i>=self.sessions.active);
-            let visible=layout.as_ref().is_some_and(|l|l.visible().any(|s|s==slot));
-            let last=self.chat.pulse;
-            changed|=self.poll_chat(24,visible,tick);
-            if last!=self.chat.pulse && let Some(ref l)=layout {
-                let [x,y,w,h]=l.tab(slot);
-                let px=|n:f32|(n*self.scale).round() as i32;
-                let rect=RECT {left:px(x),top:px(y),right:px(x+w),bottom:px(y+h)};
-                unsafe { let _=InvalidateRect(Some(hwnd),Some(&rect),false); }
-                self.pulse.mark();
-            }
+            changed|=self.poll_chat(24,false,tick);
             std::mem::swap(&mut self.chat,&mut self.sessions.others[i]);
         }
         // 动效相位变了才连标签行一起重画；只跨秒时只重画秒数所在的位置。
@@ -1241,11 +1233,8 @@ impl App {
         let pending=self.chat.tasks.pending();
         // 计时的整秒变化不在这里算作整窗格更新，由 poll 只重画会动的位置。
         let mut update=false;
-        // 等待审批是静止状态：点环和标签圆点都不动，不发脉冲。相位变化只记下，由 poll 只重画会动的位置。
-        if visible && self.chat.started.is_some() && self.chat.busy && !self.chat.awaiting()
-            && (self.chat.active || !self.chat.unread && !self.chat.relay.needs_decision(self.chat.key)) {
-            self.chat.pulse=tick as u128;
-        }
+        // 等待审批是静止状态：点环不动，不发脉冲。相位变化只记下，由 poll 只重画会动的位置。
+        if visible && self.chat.ticking() { self.chat.pulse=tick as u128; }
         let mut stopped = false;
         let mut completed=false;
         let running = self.chat.busy;

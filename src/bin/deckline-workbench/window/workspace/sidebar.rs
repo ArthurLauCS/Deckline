@@ -523,6 +523,7 @@ pub(super) fn shutdown() {
     monitor::close();
     if let Some(mut bar)=BAR.with_borrow_mut(Option::take) { bar.usage.close(); bar.flush(); }
     view::icons::release();
+    crate::window::agent_icon::release();
 }
 
 pub(super) fn revive(gfx:&Rc<Gfx>,fonts:&Rc<Fonts>)->Result<()> {
@@ -530,6 +531,7 @@ pub(super) fn revive(gfx:&Rc<Gfx>,fonts:&Rc<Fonts>)->Result<()> {
     monitor::close();
     open_with::close();
     view::icons::release();
+    crate::window::agent_icon::release();
     access(|b|{
         gfx.adopt(&mut b.gfx,&mut b.surface,b.hwnd)?;
         b.fonts=fonts.clone();

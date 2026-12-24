@@ -91,6 +91,13 @@ pub(super) fn shown(hwnd:HWND) -> bool {
     foreground(hwnd) && unsafe { IsWindowVisible(hwnd).as_bool() && GetForegroundWindow()==GetAncestor(hwnd,GA_ROOT) }
 }
 
+/// 窗口看得见就算，不要求在前台。标签图标据此决定动不动。
+pub(super) fn in_sight(hwnd:HWND)->bool {
+    #[cfg(test)]
+    if let Some(front)=FRONT.get() { return front }
+    unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(GetAncestor(hwnd,GA_ROOT)).as_bool() }
+}
+
 pub(super) fn reading(hwnd:HWND,chat:&chat::Chat)->bool {
     !screens::covered(hwnd) && chat.active && (!chat.cold || chat.shows_cli()) && !chat.loading && !chat.menu && !chat.meter.open() && !chat.tasks.open() && foreground(hwnd)
         && unsafe { !IsWindowVisible(hwnd).as_bool() || GetForegroundWindow()==GetAncestor(hwnd,GA_ROOT) }

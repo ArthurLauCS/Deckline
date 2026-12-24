@@ -137,6 +137,8 @@ pub(super) struct Sessions {
     pub unsaved:Option<String>,
     pub slide:Option<(f32,Instant)>,
     pub pulses:std::collections::HashMap<u64,(Instant,bool)>,
+    /// 标签图标画到了动效时钟的哪一格，没有图标在动时为空。
+    pub beat:std::cell::Cell<Option<u64>>,
     saved:Option<Vec<Project>>,
     loading:Option<Receiver<Saved>>,
 }
@@ -766,7 +768,7 @@ impl App {
     pub(super) fn folded_previews(&self)->Vec<(u64,String)> {
         (0..=self.sessions.others.len()).map(|i|self.slot(i))
             .filter(|c|c.relay.background() && !c.active && !self.sessions.previews.contains(&c.key))
-            .map(|c|(c.key,self.tab_text(c,200.))).collect()
+            .map(|c|(c.key,self.tab_text(c,true))).collect()
     }
 
     pub(super) fn close_group(&mut self,key:u64,which:Close) {
