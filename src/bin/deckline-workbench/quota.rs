@@ -1,7 +1,7 @@
 //! Claude 的 5 小时 / 每周额度：用 Claude Code 登录时存的 OAuth 凭证（账号目录里的 .credentials.json）调
 //! api.anthropic.com/api/oauth/usage。这是非公开接口，字段可能变；拿不到就显示原因，不影响其他功能。
 //!
-//! 凭证过期由 Claude Code 自己刷新（它改写凭证文件；过期时在后台跑一次 claude，见 `accounts::refresh`），这里每次请求前重读文件、不自己刷新：
+//! 凭证过期由 Claude Code 自己刷新（它改写凭证文件），这里每次请求前重读文件、不自己刷新：
 //! 刷新会换掉 refresh token，和正在运行的 Claude Code 抢着写凭证文件。
 //!
 //! 代理：先看环境变量，再看 ~/.claude/settings.json 的 env（Claude Code 走的就是它），都没有才用系统代理。
@@ -36,7 +36,7 @@ pub struct Window {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Fetch {
     Ok(Vec<Window>),
-    /// 登录过期：后台刷新一次登录（见 `accounts::refresh`、`agy::refresh`）
+    /// 登录过期：后台刷新一次登录（见 `agy::refresh`）
     Expired,
     /// 没登录（没有凭证），或用的是 API Key
     NoLogin,
@@ -56,11 +56,10 @@ impl Fetch {
     }
 }
 
-/// 凭证文件里要用的：访问令牌、到期时刻（Unix 秒），和登录时的套餐名
+/// 凭证文件里要用的：访问令牌和到期时刻（Unix 秒）
 pub struct Creds {
     token: String,
     expires: i64,
-    pub plan: String,
 }
 
 /// 账号目录里存 OAuth 凭证的文件
@@ -72,20 +71,7 @@ pub fn creds(dir: &Path) -> Option<Creds> {
     let j = Json::parse(&std::fs::read_to_string(dir.join(CREDS)).ok()?)?;
     let o = j.get("claudeAiOauth");
     let token = o.get("accessToken").str().filter(|t| !t.is_empty())?;
-    let plan = plan_name(o.get("subscriptionType").str().unwrap_or(""), o.get("rateLimitTier").str().unwrap_or(""));
-    Some(Creds { token: token.to_string(), expires: (o.get("expiresAt").num().unwrap_or(0.0) / 1000.0) as i64, plan })
-}
-
-/// 套餐名："max" + "default_claude_max_5x" → "Max 5x"
-fn plan_name(sub: &str, tier: &str) -> String {
-    let mut s = sub.to_string();
-    if let Some(c) = s.get_mut(..1) {
-        c.make_ascii_uppercase();
-    }
-    match tier.rsplit('_').next().filter(|x| x.len() > 1 && x.ends_with('x') && x[..x.len() - 1].chars().all(|c| c.is_ascii_digit())) {
-        Some(m) => format!("{s} {m}"),
-        None => s,
-    }
+    Some(Creds { token: token.to_string(), expires: (o.get("expiresAt").num().unwrap_or(0.0) / 1000.0) as i64 })
 }
 
 /// 读额度接口的返回；认不出为空
@@ -231,14 +217,6 @@ pub fn burn_rate(samples: &[(i64, f64)], now: i64) -> Option<f64> {
     (k.is_finite() && k >= 0.0).then_some(k)
 }
 
-/// 按最近用量走势估算 5 小时额度什么时候用完（Unix 秒）。
-pub fn eta(samples: &[(i64, f64)], now: i64) -> Option<i64> {
-    let k = burn_rate(samples, now).filter(|k| *k > 0.0)?;
-    // 从最新一个点按斜率外推
-    let last = samples.last()?;
-    Some(last.0 + ((100.0 - last.1).max(0.0) / k) as i64)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,8 +234,6 @@ mod tests {
         assert_eq!(old, vec![Window { kind: Kind::Session, pct: 5.0, resets: None }]);
         assert!(parse("{}").is_none());
         assert!(parse(r#"{"limits":[{"kind":"session","percent":null}]}"#).is_none());
-        assert_eq!(plan_name("max", "default_claude_max_5x"), "Max 5x");
-        assert_eq!(plan_name("pro", "default"), "Pro");
     }
 
     #[test]
@@ -269,17 +245,18 @@ mod tests {
         assert!(creds(&dir).is_none());
         assert_eq!(fetch(&dir, None), Fetch::NoLogin);
         std::fs::write(dir.join(CREDS), file("sk-ant-oat01-x")).unwrap();
-        assert_eq!(creds(&dir).map(|c| c.plan), Some("Max 20x".to_string()));
+        assert_eq!(creds(&dir).map(|c| c.token), Some("sk-ant-oat01-x".to_string()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn the_burn_rate_extrapolates_the_last_half_hour_and_skips_short_flat_or_old_samples() {
-        // 每 2 分钟涨 1%，现在 50%：还要 100 分钟
+    fn the_burn_rate_uses_the_last_half_hour_and_skips_short_or_old_samples() {
+        // 每 2 分钟涨 1%
         let s: Vec<(i64, f64)> = (0..10).map(|i| (i * 120, 41.0 + i as f64)).collect();
-        assert_eq!(eta(&s, 1080), Some(1080 + 6000));
-        assert_eq!(eta(&s[..2], 120), None);
-        assert_eq!(eta(&[(0, 10.0), (600, 10.0)], 600), None);
-        assert_eq!(eta(&s, 1080 + 3600), None);
+        let rate = burn_rate(&s, 1080).unwrap();
+        assert!((rate - 1.0 / 120.0).abs() < 1e-9);
+        assert_eq!(burn_rate(&s[..2], 120), None);
+        assert_eq!(burn_rate(&[(0, 10.0), (600, 10.0)], 600), Some(0.0));
+        assert_eq!(burn_rate(&s, 1080 + 3600), None);
     }
 }

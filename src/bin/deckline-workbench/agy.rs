@@ -1,4 +1,4 @@
-//! 反重力（Antigravity CLI）：本机账号的邮箱、套餐和 Gemini 的 5 小时 / 周额度，登录过期时静默刷新，
+//! 反重力（Antigravity CLI）：查询 Gemini 的 5 小时 / 周额度、登录过期时静默刷新，
 //! 以及每个对话归哪个工作目录（给 `tokens` 把对话记录归到项目）。
 //! - 只读 Windows 凭据管理器里的新版 unified 和旧版凭证，刷新交给官方 CLI。
 //! - 对话的工作目录在 ~/.gemini/antigravity-cli/conversation_summaries.db：用 Windows 自带的 winsqlite3.dll 只读打开，不引入依赖。
@@ -23,20 +23,6 @@ use crate::sys;
 /// 反重力的数据目录：~/.gemini/antigravity-cli
 pub fn dir(home: &Path) -> PathBuf {
     home.join(".gemini").join("antigravity-cli")
-}
-
-/// 本机反重力账号：邮箱、套餐、额度
-#[derive(Clone, Debug, PartialEq)]
-pub struct Account {
-    pub email: String,
-    pub plan: String,
-    pub quota: Fetch,
-}
-
-impl Default for Account {
-    fn default() -> Self {
-        Account { email: String::new(), plan: String::new(), quota: Fetch::NoLogin }
-    }
 }
 
 const SQLITE_OK: c_int = 0;
@@ -179,9 +165,8 @@ pub fn workspace_map(agy_dir: &Path) -> HashMap<String, String> {
     map
 }
 
-/// 凭据管理器里的反重力凭证：邮箱、访问令牌、到期时刻（Unix 秒）
+/// 凭据管理器里的反重力凭证：访问令牌、到期时刻（Unix 秒）
 struct Creds {
-    email: String,
     token: String,
     expires: i64,
 }
@@ -212,7 +197,6 @@ fn read_target(target: PCWSTR) -> Option<Creds> {
     let j = Json::parse(&raw)?;
     let tok = j.get("token");
     Some(Creds {
-        email: j.get("id_token_email").str().unwrap_or("").to_string(),
         token: tok.get("access_token").str().filter(|s| !s.trim().is_empty())?.to_string(),
         expires: tok.get("expiry").str().and_then(clock::parse_iso).unwrap_or(0),
     })
@@ -239,15 +223,7 @@ fn parse_summary(text: &str) -> Vec<Window> {
     [(five, Kind::Session), (week, Kind::Week)].into_iter().filter_map(|(u, kind)| u.map(|(pct, resets)| Window { kind, pct, resets })).collect()
 }
 
-/// 汇总接口不可用时的兜底：retrieveUserQuota 里 gemini-* 各池用得最多的那个当 5 小时额度
-fn parse_buckets(text: &str) -> Vec<Window> {
-    let j = Json::parse(text).unwrap_or(Json::Null);
-    let worst = j.get("buckets").arr().iter().filter(|b| b.get("modelId").str().is_some_and(|m| m.starts_with("gemini-"))).filter_map(bucket_usage).max_by(|a, b| a.0.total_cmp(&b.0));
-    worst.into_iter().map(|(pct, resets)| Window { kind: Kind::Session, pct, resets }).collect()
-}
-
-// 工作台只展示明确标注周期的额度，省去套餐查询和按模型猜测窗口的兜底。
-#[allow(dead_code)] // 仅工作台调用，主程序还要读取账号和套餐。
+/// 查询本机反重力账号的 Gemini 5 小时 / 周额度。阻塞，在后台线程里跑
 pub fn quota_summary(proxy: Option<&str>) -> Fetch {
     let Some(c) = read_creds() else { return Fetch::NoLogin };
     if c.expires > 0 && c.expires <= clock::now() + 30 { return Fetch::Expired }
@@ -269,59 +245,6 @@ fn summary(token: &str, proxy: Option<&str>) -> Fetch {
 
 fn headers(token: &str) -> String {
     format!("Authorization: Bearer {token}\r\nUser-Agent: antigravity/1.5.31 windows/amd64\r\n")
-}
-
-/// 读本机反重力账号（邮箱、套餐、Gemini 额度）。阻塞，在后台线程里跑
-pub fn fetch(proxy: Option<&str>) -> Account {
-    let Some(c) = read_creds() else { return Account::default() };
-    let mut acct = Account { email: c.email, plan: String::new(), quota: Fetch::Err(String::new()) };
-    if c.expires > 0 && c.expires <= clock::now() + 30 {
-        acct.quota = Fetch::Expired;
-        return acct;
-    }
-    let post = format!("{}Content-Type: application/json\r\n", headers(&c.token));
-    let ccpa = "daily-cloudcode-pa.googleapis.com";
-    let mut project = "aicode-consumers".to_string();
-    match quota::http("POST", ccpa, "/v1internal:loadCodeAssist", &post, Some(br#"{"metadata":{"ideType":"ANTIGRAVITY"}}"#), proxy) {
-        Ok((200, body)) => {
-            let j = Json::parse(&body).unwrap_or(Json::Null);
-            let tier = j.get("paidTier").get("name").str().or_else(|| j.get("currentTier").get("name").str()).unwrap_or("");
-            acct.plan = tier.strip_prefix("Google ").unwrap_or(tier).trim().to_string();
-            if let Some(p) = j.get("cloudaicompanionProject").str().filter(|s| !s.is_empty()) {
-                project = p.to_string();
-            }
-        }
-        Ok((401, _)) => {
-            acct.quota = Fetch::Expired;
-            return acct;
-        }
-        Ok((code, _)) => {
-            acct.quota = Fetch::Err(format!("HTTP {code}"));
-            return acct;
-        }
-        Err(e) => {
-            acct.quota = Fetch::Err(e.message());
-            return acct;
-        }
-    }
-    // 先查汇总（同时有 gemini-5h 和 gemini-weekly 及重置时间）。不用 fetchQuotaStatus：它对 gemini 池总是返回剩 1，界面会一直是 0%
-    match summary(&c.token, proxy) {
-        result @ (Fetch::Ok(_) | Fetch::Expired) => {
-            acct.quota = result;
-            return acct;
-        }
-        _ => {}
-    }
-    acct.quota = match quota::http("POST", ccpa, "/v1internal:retrieveUserQuota", &post, Some(format!(r#"{{"project":"{project}"}}"#).as_bytes()), proxy) {
-        Ok((200, body)) => match parse_buckets(&body) {
-            ws if ws.is_empty() => Fetch::Changed("empty quota".into()),
-            ws => Fetch::Ok(ws),
-        },
-        Ok((401, _)) => Fetch::Expired,
-        Ok((code, _)) => Fetch::Err(format!("HTTP {code}")),
-        Err(e) => Fetch::Err(e.message()),
-    };
-    acct
 }
 
 /// agy.exe 在哪：装在 %LOCALAPPDATA%\agy\bin 下的优先，否则交给 PATH
@@ -346,7 +269,7 @@ mod tests {
     #[test]
     fn prefer_usable_credentials_then_later_expiry_and_unified_on_ties() {
         let selected = |a,b| {
-            let creds = [a,b].into_iter().enumerate().map(|(i,expires)|Creds { email:String::new(),token:i.to_string(),expires });
+            let creds = [a,b].into_iter().enumerate().map(|(i,expires)|Creds { token:i.to_string(),expires });
             choose_creds(creds,100).unwrap().token
         };
         assert_eq!(selected(80,200),"1");
@@ -375,9 +298,6 @@ mod tests {
         let used = parse_summary(r#"{"summary":{"response":{"groups":[{"buckets":[{"bucketId":"gemini-5h","resetTime":"2026-11-26T12:02:40Z"}]}]}}}"#);
         assert_eq!(used[0].pct, 100.0);
         assert!(parse_summary(r#"{"summary":{"response":{"groups":[{"buckets":[{"bucketId":"gemini-5h"}]}]}}}"#).is_empty());
-        let b = r#"{"buckets":[{"modelId":"gemini-4-neon","remainingFraction":0.4,"resetTime":"2026-11-26T12:02:40Z"},
-            {"modelId":"gemini-4-argon","resetTime":"2026-11-26T12:02:40Z"},{"modelId":"claude-opus","resetTime":"2026-11-26T12:02:40Z"}]}"#;
-        assert_eq!(parse_buckets(b).iter().map(|w| w.pct).collect::<Vec<_>>(), [100.0]);
     }
 
     #[test]

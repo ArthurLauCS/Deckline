@@ -16,6 +16,16 @@ pub fn stamp()->String {
     format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond,t.wMilliseconds)
 }
 
+/// Unix 秒换成本机时间。
+pub fn local_time(seconds:u64)->Option<windows::Win32::Foundation::SYSTEMTIME> {
+    use windows::Win32::{Foundation::{FILETIME,SYSTEMTIME},System::Time::{FileTimeToSystemTime,SystemTimeToTzSpecificLocalTime}};
+    let ticks=seconds.saturating_add(11_644_473_600).saturating_mul(10_000_000);
+    let ft=FILETIME { dwLowDateTime:ticks as u32,dwHighDateTime:(ticks>>32) as u32 };
+    let (mut utc,mut local)=(SYSTEMTIME::default(),SYSTEMTIME::default());
+    unsafe { FileTimeToSystemTime(&ft,&mut utc).ok()?; SystemTimeToTzSpecificLocalTime(None,&utc,&mut local).ok()?; }
+    Some(local)
+}
+
 /// 打开本进程的记录文件，并在 panic 时写下位置和调用栈。超过 512 KB 时上一份改名保留。
 pub fn install(process:&str) {
     if let Some(dir)=folder() && fs::create_dir_all(&dir).is_ok() {
@@ -55,6 +65,14 @@ pub fn caught<T>(run:impl FnOnce()->T)->Option<T> { catch_unwind(AssertUnwindSaf
 /// 十秒内连续出错的次数。每次都能恢复但停不下来时，由调用方保存现场并重开。
 pub fn storm()->usize {
     RECENT.lock().unwrap_or_else(|e|e.into_inner()).iter().filter(|t|t.elapsed()<Duration::from_secs(10)).count()
+}
+
+#[test]
+fn unix_seconds_become_local_time() {
+    // 时区只差整刻钟，分秒和日期附近的那一天都能核对。
+    let t=local_time(1_796_094_245).unwrap();
+    assert!((t.wYear,t.wMonth)==(2026,11) && t.wDay==30 || (t.wYear,t.wMonth,t.wDay)==(2026,12,1),"{t:?}");
+    assert_eq!((t.wMinute%15,t.wSecond),(4,5));
 }
 
 #[test]

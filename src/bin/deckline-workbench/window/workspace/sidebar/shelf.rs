@@ -52,12 +52,6 @@ pub(in crate::window) fn extension(value:&str)->Option<String> {
 }
 
 impl Shelf {
-    // 空主题返回仓库的工作树父目录，供目录监听复用。
-    pub fn worktree_path(base:Option<&Path>,repo:&Path,topic:&str)->PathBuf {
-        let root=base.unwrap_or(Path::new(r"C:\WorkFile\CodeBase"));
-        let parent=root.join(projects::name(repo));
-        if topic.is_empty() { parent } else { parent.join(topic) }
-    }
 
     pub fn load() -> Self {
         Self::load_from(settings_path())
@@ -332,17 +326,15 @@ mod tests {
     }
 
     #[test]
-    fn optional_worktree_location_defaults_to_repo_and_topic() {
-        let repo=Path::new(r"D:\Group\Example");
+    fn a_separate_worktree_folder_is_kept_only_when_absolute() {
         let mut s=Shelf::default();
         s.read("roots|2\nroot|D:\\Group\nworktree-root|relative\n");
-        assert_eq!(Shelf::worktree_path(s.worktree_root.as_deref(),repo,"topic"),Path::new(r"C:\WorkFile\CodeBase\Example\topic"));
-        assert!(!s.text().contains("worktree-root|"));
+        assert!(s.worktree_root.is_none() && !s.text().contains("worktree-root|"));
         s.worktree_root=Some(r"D:\工作 树".into());
         let mut copy=Shelf::default();
         copy.read(&s.text());
         assert_eq!(copy.roots,s.roots);
-        assert_eq!(Shelf::worktree_path(copy.worktree_root.as_deref(),repo,"topic"),Path::new(r"D:\工作 树\Example\topic"));
+        assert_eq!(copy.worktree_root,s.worktree_root);
     }
 
     #[test]

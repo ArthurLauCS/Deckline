@@ -1,7 +1,5 @@
 #![windows_subsystem = "windows"]
 //! 独立工作台，项目和会话设置与主程序隔离。
-#[allow(dead_code)]
-#[path = "../../editors.rs"]
 mod editors;
 include!("backend.rs");
 #[cfg_attr(test,allow(dead_code))]
@@ -13,47 +11,23 @@ mod host_tests;
 #[cfg(test)]
 mod journal;
 mod fonts;
-// 复用正式版的分组、拖放和设置格式，工作台单独保存。
+/// 测试用的临时目录，用完自己删。
+#[cfg(test)]
 mod config {
-    pub use crate::language::{tr,is_en};
-    pub type WorkArea=(i32,i32,i32,i32);
-    #[cfg(test)]
     pub fn temp_path()->std::path::PathBuf {
         std::env::temp_dir().join(format!("deckline-shared-{:?}",unsafe { windows::Win32::System::Com::CoCreateGuid() }.unwrap()))
     }
-    #[cfg(test)]
     pub struct TempDir(pub std::path::PathBuf);
-    #[cfg(test)]
     impl Drop for TempDir {
         fn drop(&mut self) { let _=std::fs::remove_dir_all(&self.0); }
     }
 }
-// 和 Deckline 主程序共用本机账号的额度查询、重置时间和系统接口。
-mod dock { pub type Rect=crate::config::WorkArea; }
-#[allow(dead_code)]
-#[path = "../../sys.rs"]
 mod sys;
-#[allow(dead_code)]
-#[path = "../../tokens.rs"]
 mod tokens;
-#[allow(dead_code)]
-#[path = "../../clock.rs"]
-mod clock;
-#[allow(dead_code)]
-#[path = "../../quota.rs"]
 mod quota;
-#[allow(dead_code)]
-#[path = "../../agy.rs"]
 mod agy;
-#[allow(dead_code)]
-#[path = "../../deck.rs"]
 mod deck;
-#[allow(dead_code)]
-#[path = "../../gfx.rs"]
 mod gfx;
-#[allow(dead_code)]
-#[path = "../../theme.rs"]
-mod theme;
 mod relay_text;
 mod history;
 mod highlight;

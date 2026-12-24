@@ -16,8 +16,8 @@ impl Targets {
         let mut paths=BTreeSet::new();
         for root in roots { paths.insert((root.clone(),Kind::Root)); }
         for p in list {
-            let parent=Shelf::worktree_path(base,p.root(),"");
-            if p.trees.iter().any(|t|t.main) && parent.is_dir() { paths.insert((parent,Kind::Parent)); }
+            // 用户另外指定了放工作树的目录，也跟着看。
+            if let Some(parent)=base.map(|b|b.join(projects::name(p.root()))) && p.trees.iter().any(|t|t.main) && parent.is_dir() { paths.insert((parent,Kind::Parent)); }
             for t in &p.trees {
                 if !t.main && !t.general() && let Some(parent)=t.dir.parent() && !projects::under_roots(parent,roots) {
                     paths.insert((parent.to_owned(),Kind::Parent));

@@ -1,7 +1,7 @@
 """由 assets/icon.svg（40px 及以上）和 assets/icon-small.svg（16～32px）生成 assets/app.ico 和 assets/app.res。
 
 用无头 Chrome 按每个尺寸单独栅格化（小图标不是大图缩小，线条才清楚），Pillow 裁切，rc.exe 编资源。
-app.res 由 build.rs 链接进 deckline.exe 和 deckline-workbench.exe，编译时不需要 Windows SDK。
+app.res 由 build.rs 链接进 deckline-workbench.exe，编译时不需要 Windows SDK。
 改了 SVG 后运行：python scripts/icon.py
 """
 import glob

@@ -44,7 +44,7 @@ fn display_at(t:i64,key:&str)->(String,String) {
     let (day,short,name)=selected.and_then(|(_,zone)|convert(t,zone)).unwrap_or_else(||{
         let mut local=Zone::default();
         unsafe { GetDynamicTimeZoneInformation(&mut local); }
-        convert(t,&local).unwrap_or_else(||(clock::local_day(t),clock::moment(t,clock::Tz::Local),string(&local.StandardName)))
+        convert(t,&local).unwrap_or_else(||(clock::local_day(t),clock::moment(t),string(&local.StandardName)))
     });
     let (y,m,d)=clock::civil(day);
     let hint=format!("{name}  {y:04}-{m:02}-{d:02}  {short}");

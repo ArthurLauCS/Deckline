@@ -1,10 +1,11 @@
 // 两个入口共享协议和模型实现。这里不引入窗口、阅读器、图形设备或字体。
 #[allow(dead_code)]
-#[path = "../../json.rs"]
 mod json;
 mod language;
 #[allow(dead_code)]
 mod fault;
+#[allow(dead_code)]
+mod clock;
 #[allow(dead_code)]
 mod projects;
 // 各入口只消费共享模块中属于自己的一侧。模型启动、解析和守卫代码由 Host 使用，
@@ -36,7 +37,7 @@ mod ask;
 mod guard;
 #[allow(dead_code)]
 mod codex;
-#[path = "../../claude/executable.rs"]
+#[path = "claude/executable.rs"]
 mod claude_exe;
 #[allow(dead_code)]
 mod claude;

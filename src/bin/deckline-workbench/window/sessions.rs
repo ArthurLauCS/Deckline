@@ -2,7 +2,6 @@
 use super::*;
 use crate::claude::project::Project;
 use crate::gemini::Access;
-use windows::Win32::System::Time::{FileTimeToSystemTime,SystemTimeToTzSpecificLocalTime};
 
 const TOP: f32 = HEADER+48.;
 
@@ -25,16 +24,7 @@ pub(super) fn updated(seconds: u64) -> String {
     format!("{:04}-{:02}-{:02} {:02}:{:02}",local.wYear,local.wMonth,local.wDay,local.wHour,local.wMinute)
 }
 
-pub(super) fn local_time(seconds:u64) -> Option<SYSTEMTIME> {
-    let ticks = seconds.saturating_add(11_644_473_600).saturating_mul(10_000_000);
-    let ft = FILETIME { dwLowDateTime:ticks as u32, dwHighDateTime:(ticks>>32) as u32 };
-    let mut utc = SYSTEMTIME::default();
-    let mut local = SYSTEMTIME::default();
-    unsafe {
-        if FileTimeToSystemTime(&ft,&mut utc).is_err() || SystemTimeToTzSpecificLocalTime(None,&utc,&mut local).is_err() { return None }
-    }
-    Some(local)
-}
+pub(super) use crate::fault::local_time;
 
 enum Saved { List(Vec<Project>), Open(Project,Box<History>), Error }
 

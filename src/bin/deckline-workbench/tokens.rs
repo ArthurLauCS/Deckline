@@ -39,26 +39,6 @@ const READ_BUF: usize = 64 * 1024;
 /// 天号 → (项目, 模型) → 用量
 pub type Days = BTreeMap<i32, HashMap<(String, String), Tok>>;
 
-/// 看哪个代理的用量：两个都看（双色），或只看一个
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub enum Mix {
-    #[default]
-    Both,
-    Claude,
-    Agy,
-}
-
-impl Mix {
-    /// 按这个视角取 Claude 用量 `c`、反重力用量 `a` 里算数的
-    pub fn pick(self, c: u64, a: u64) -> u64 {
-        match self {
-            Mix::Both => c + a,
-            Mix::Claude => c,
-            Mix::Agy => a,
-        }
-    }
-}
-
 /// 增量扫描对话记录的状态：读到哪、见过哪些消息、工作目录归哪个项目，和扫出来的每天汇总
 #[derive(Default)]
 pub struct Scanner {
@@ -77,11 +57,6 @@ pub struct Scanner {
     projects: HashMap<String, String>,
     /// 数到的每天用量
     pub days: Days,
-}
-
-/// 一份用量的合计：缓存读取的量是其他几项的几十倍，`cache_read` 为假时不算
-fn total(t: &Tok, cache_read: bool) -> u64 {
-    t[0] + t[1] + t[2] + if cache_read { t[3] } else { 0 }
 }
 
 /// 把 `b` 加到 `a` 上
@@ -333,27 +308,6 @@ fn is_agy(model: &str) -> bool {
     model.starts_with("agy:") || model.starts_with("gemini") || model == "antigravity"
 }
 
-/// [from, to] 这几天的 (Claude 用量, 反重力用量)
-pub fn split(days: &Days, from: i32, to: i32, cache_read: bool) -> (u64, u64) {
-    let (mut c, mut a) = (0, 0);
-    for ((_, md), t) in days.range(from..=to).flat_map(|(_, m)| m) {
-        match agent(md) { Agent::Gemini=>a+=total(t,cache_read), Agent::Claude=>c+=total(t,cache_read), Agent::Codex=>{} }
-    }
-    (c, a)
-}
-
-/// [from, to] 这几天按项目的 (项目, Claude, 反重力)，按视角 `mix` 下的合计从大到小排，合计为 0 的不要
-pub fn projects(days: &Days, from: i32, to: i32, cache_read: bool, mix: Mix) -> Vec<(String, u64, u64)> {
-    let mut by: HashMap<&str, (u64, u64)> = HashMap::new();
-    for ((p, md), t) in days.range(from..=to).flat_map(|(_, m)| m) {
-        let e = by.entry(p).or_default();
-        match agent(md) { Agent::Gemini=>e.1+=total(t,cache_read), Agent::Claude=>e.0+=total(t,cache_read), Agent::Codex=>{} }
-    }
-    let mut v: Vec<(String, u64, u64)> = by.into_iter().filter(|(_, (c, a))| mix.pick(*c, *a) > 0).map(|(k, (c, a))| (k.to_string(), c, a)).collect();
-    v.sort_by(|x, y| mix.pick(y.1, y.2).cmp(&mix.pick(x.1, x.2)).then_with(|| x.0.cmp(&y.0)));
-    v
-}
-
 /// Token 数的写法：999、1.2K、12.3M、1.25B
 pub fn fmt(n: u64) -> String {
     let f = n as f64;
@@ -400,7 +354,6 @@ mod tests {
         assert!(scanner.scan());
         let day=*scanner.days.keys().next().unwrap();
         assert_eq!(scanner.days[&day][&("sample".into(),"codex:model".into())],[50,15,0,110]);
-        assert_eq!(split(&scanner.days,day,day,true),(0,0));
         assert_eq!(from_text(&to_text(&scanner.days)),scanner.days);
     }
 
@@ -440,7 +393,6 @@ mod tests {
         assert!(again.scan());
         merge_max(&mut merged, &again.days);
         assert_eq!(merged, s.days);
-        assert_eq!(split(&s.days, d, d, false), (343, 0));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -460,10 +412,9 @@ mod tests {
         let mut s = Scanner::new(claude, agy);
         assert!(s.scan());
         let d = clock::local_day(clock::parse_iso("2026-10-17T12:00:00Z").unwrap());
-        assert_eq!(split(&s.days, d, d, false), (115, 120));
-        assert_eq!(split(&s.days, d, d, true), (1115, 620));
-        assert_eq!(projects(&s.days, d, d, false, Mix::Both), [("Proj".to_string(), 115, 120)]);
-        assert!(projects(&s.days, d, d, false, Mix::Agy).iter().all(|p| p.2 > 0));
+        assert_eq!(s.days[&d].len(), 2);
+        assert_eq!(s.days[&d][&("Proj".to_string(), "claude-opus-5-5".to_string())], [10, 5, 100, 1000]);
+        assert_eq!(s.days[&d][&("Proj".to_string(), "agy:gemini-4-neon-high".to_string())], [100, 20, 0, 500]);
         assert!(!s.scan());
         std::fs::remove_dir_all(&dir).unwrap();
     }

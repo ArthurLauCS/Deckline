@@ -1,15 +1,15 @@
-//! Deckline 自己的项目编排：顶层项目和分组的先后，每个分组的名字、颜色、折叠和组内项目的先后，以及折叠着的项目卡片。
-//! 和 Orca 的项目分组各管各的：只记在本地设置里，从不写 Orca。项目按 Orca 的项目编号记；
-//! Orca 暂时没报的项目留在原位，只是不显示，回来时还在老地方；Orca 里新出现的项目排到顶层末尾。
+//! 管理工作台的项目排序、分组和折叠状态，读写本地设置。
 //! 设置文件里的写法（每行一个键和值，竖线隔开，按先后排）：`project|项目编号` 是顶层的一个项目；
 //! `group|分组编号|颜色|折叠|名字` 是顶层的一个分组（颜色 0–3，折叠 1 或 0，名字放最后，里面可以有竖线），
 //! 紧跟着的 `member|项目编号` 是它的组内项目；`fold|项目编号` 是折叠着的项目卡片。键名和值的写法发布后不再改。
 //! 这里只做数据和这几行的读写，不碰窗口。
 
-use crate::config::tr;
-use crate::theme::GROUP_COLORS;
+use crate::language::tr;
 
-/// 列表里一块的身份：一个项目（Orca 项目编号）或一个分组（分组编号）
+/// 分组能选几种颜色。新分组按它配色，读取设置时也用它检查颜色编号。
+const GROUP_COLORS: u8 = 4;
+
+/// 列表里一块的身份：一个项目（项目编号）或一个分组（分组编号）
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Key {
     Project(String),
@@ -95,7 +95,7 @@ impl Deck {
         })
     }
 
-    /// Orca 报来的项目（`present`，按 Orca 的顺序）里编排中还没有的，依次排到顶层末尾；有新加的返回真
+    /// 按 `present` 的顺序把编排中还没有的项目排到顶层末尾；有新加的返回真
     pub fn adopt(&mut self, present: &[&str]) -> bool {
         let mut added = false;
         for id in present {
@@ -391,7 +391,7 @@ mod tests {
         assert!(d.adopt(&["a", "c", "b", "d"]));
         assert_eq!(shape(&d), ["b", "g1[a]", "c", "d"]);
         assert!(!d.adopt(&["d", "c"]), "都已在编排里");
-        // 一开始什么都没有：照 Orca 的顺序平铺
+        // 一开始什么都没有：照传入的顺序平铺
         let mut empty = Deck::default();
         empty.adopt(&["x", "y"]);
         assert_eq!(shape(&empty), ["x", "y"]);
