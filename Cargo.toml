@@ -1,16 +1,22 @@
 [package]
 name = "deckline"
-version = "0.3.0"
+version = "0.5.0"
 edition = "2024"
+
+[[bin]]
+name = "deckline-host"
+path = "src/bin/deckline-host/main.rs"
+test = false
+bench = false
 
 [dependencies]
 windows-numerics = "0.3"
+alacritty_terminal = "0.26"
 
 [dependencies.windows]
 version = "0.62"
 features = [
     "Win32_Foundation",
-    "Win32_Globalization",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_Direct3D",
@@ -21,29 +27,51 @@ features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_Media_Audio",
     "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_Security_Credentials",
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
+    "Win32_Storage_Compression",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Kernel",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
     "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_System_Time",
-    "Win32_UI_Accessibility",
+    "Win32_UI_Controls_Dialogs",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_Ime",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+# 只留行号，够定位出错位置，编译占用的内存和时间都明显减少
+[profile.dev]
+debug = "line-tables-only"
 
 [profile.release]
 opt-level = 3
 lto = true
 codegen-units = 1
-panic = "abort"
-strip = true
+# 界面单条消息出错时要能接住并继续，不能整个进程退出
+panic = "unwind"
+# 符号写进单独的 pdb，不进安装包，用来把故障记录里的地址还原到行
+debug = "line-tables-only"
