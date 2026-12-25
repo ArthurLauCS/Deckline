@@ -12,7 +12,9 @@ fn main() {
     if let Some(root)=std::env::var_os("DECKLINE_DATA_DIR").map(std::path::PathBuf::from).filter(|p|p.is_absolute()) {
         unsafe { std::env::set_var("LOCALAPPDATA",root); }
     }
-    match std::env::args().nth(1).as_deref() {
+    let mode=std::env::args().nth(1);
+    if mode.is_some() { language::load(); }
+    match mode.as_deref() {
         Some("--dispatch")=>{
             if !dispatch::submit() { std::process::exit(2); }
             println!("{}",language::tr("工作台已收件。请结束本轮，结果由工作台送回。","Accepted. End this turn and wait for the result."));

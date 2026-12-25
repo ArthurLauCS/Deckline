@@ -11,7 +11,7 @@ pub(super) struct Gesture {
 
 pub(super) enum Command {
     Toggle(Key),FoldAll,Pin(String),Rename(Key),New(String),Split(String),Out(String),
-    Tuck(String),Icon(String,String),Color(String,Option<usize>),
+    Tuck(String),Remove(String),Icon(String,String),Color(String,Option<usize>),
     Place(Key,DropTo),Accept,Cancel,Undo,Jump(Target),Open(PathBuf,usize),
 }
 
@@ -169,6 +169,14 @@ impl Sidebar {
                 }
             }
             Command::Cancel=>{ self.naming=None; return }
+            Command::Remove(id)=>{
+                shelf.hidden.insert(id);
+                let list=std::mem::take(&mut self.list);
+                self.update(list);
+                self.set_notice(crate::language::tr("已移除，会话都还在。再打开这个文件夹就回来","Removed. Its chats are kept. Open the folder again to bring it back"),Tone::Good);
+                self.save_later();
+                return
+            }
             Command::Jump(_)|Command::Open(_,_)=>return,
         }
         if let Some(id)=rename && let Some(g)=shelf.deck.groups().find(|g|g.id==id) {
@@ -219,6 +227,7 @@ impl Sidebar {
 pub(super) fn apply(cmd:Command) {
     if let Command::Open(path,side)=cmd { run_action(Action::OpenIn(path,side)); return }
     if let Command::Jump(t)=cmd { run_action(Action::Visit(t)); return }
+    if let Command::Remove(id)=&cmd && let Err(reason)=leave(id) { return error(reason) }
     let editing=matches!(&cmd,Command::Accept|Command::Cancel|Command::Undo);
     let Some((hwnd,naming))=access(|b| { b.organize(cmd); (b.hwnd,b.naming.is_some()) }) else { return };
     redraw();
@@ -227,6 +236,33 @@ pub(super) fn apply(cmd:Command) {
         if naming { access(|b|b.rename.focus(true)); }
         else { unsafe { let _=SetFocus(Some(hwnd)); } }
     }
+}
+
+/// 还有事没完：在答、在等确认、在协作、排着队，或者「顺便问」没答完。
+fn unfinished(a:&App)->bool {
+    let [asks,_,running]=activity(a);
+    asks+running>0 || (0..=a.sessions.others.len()).map(|i|a.slot(i)).any(|c|c.working() || c.stopping || c.queued() || c.relay.live() || c.tasks.pending().is_some() || a.btw_running(c))
+}
+
+/// 从侧边栏移除项目之前：里面不能有还在忙的会话，正看着它的先回到另一个最近用过的项目。
+fn leave(id:&str)->std::result::Result<(),&'static str> {
+    use crate::language::tr;
+    let Some((busy,lost,here,next))=access(|b|{
+        let mine=|dir:&Path|b.tree_index.get(&key(dir)).is_some_and(|&(i,_)|b.shelf.ids[i]==id);
+        // 窗口正在处理别的消息、看不到里面的，按有处理。
+        let any=|check:fn(&App)->bool|DESKS.with_borrow(|ds|ds.iter().filter(|d|mine(&d.dir)).flat_map(|d|&d.apps).any(|a|a.try_borrow().map_or(true,|a|check(&a))));
+        let gone=b.shelf.by_id.get(id).is_some_and(|&i|!b.list[i].trees.iter().any(|t|projects::real(&t.dir).is_dir()));
+        let lost=gone && any(|a|(0..=a.sessions.others.len()).any(|i|a.has_unsent(a.slot(i))));
+        let next=dirs().into_iter().filter(|d|b.tree_index.contains_key(&key(d)) && !mine(d) && projects::real(d).is_dir()).max_by_key(|d|last_used(d));
+        (any(unfinished),lost,mine(&b.selected),next)
+    }) else { return Ok(()) };
+    if busy { return Err(tr("还有会话在忙或等你确认，处理完再移除","A chat there is still working or waiting for you. Finish it first")) }
+    // 文件夹不在了就没有地方能再打开它，移走等于丢了草稿。
+    if lost { return Err(tr("文件夹已经不在，里面还有没发的草稿。清空草稿后再移除","The folder is gone and still holds an unsent draft. Clear the draft first")) }
+    if !here { return Ok(()) }
+    let next=next.ok_or(tr("先打开别的项目，再移除这一个","Open another project first, then remove this one"))?;
+    open_in(next.clone(),None);
+    if access(|b|key(&b.selected)==key(&next))==Some(true) { Ok(()) } else { Err(tr("没能换到别的项目，没有移除","Could not switch to another project. Nothing was removed")) }
 }
 
 pub(super) fn key_down(msg:&MSG,ctrl:bool) -> bool {
@@ -284,6 +320,7 @@ pub(super) fn menu(id:Key,point:(f32,f32)) {
                 for g in s.deck.groups().filter(|g|Some(g.id.as_str())!=group) {
                     items.push((shelf::group_label(&g.name).to_owned(),Command::Place(id.clone(),DropTo::Into { group:g.id.clone(),anchor:None })));
                 }
+                items.push((crate::language::tr("从侧边栏移除","Remove from sidebar").into(),Command::Remove(path.clone())));
             }
             Key::Group(group)=>{
                 let label=if s.deck.is_folded(&id) { crate::language::tr("展开分组","Expand group") } else { crate::language::tr("收起分组","Collapse group") };

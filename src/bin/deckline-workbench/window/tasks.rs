@@ -1,5 +1,6 @@
 //! 问题停在底部，上方对话保留自己的搜索和滚动位置。长审批和计划使用整块阅读区。
 use super::*;
+use crate::language::tr;
 use crate::history::operation::State;
 use crate::{codex::{Plan,Reply,Request,RequestKind},history::Kind};
 use std::collections::VecDeque;
@@ -182,12 +183,12 @@ impl Tasks {
         else { self.read_only_order|=crate::dispatch::read_only(text); }
         let mut body=if append {
             let Some(mut original)=self.brief.take() else { return };
-            original.push_str("\n\n〔追加要求〕\n");
+            original.push_str(crate::language::tr("\n\n〔追加要求〕\n","\n\n〔Added later〕\n"));
             original
         } else { String::new() };
         self.brief=None;
         if body.len()+text.len()>chat::MAX_HANDOFF || text.trim().is_empty() || text.contains('\0') ||
-            text.contains(attachments::PREFIX) || text.contains("〔Deckline 本轮派单约定〕") || text.contains("DECKLINE_DISPATCH") { return }
+            attachments::pasted(text) || text.contains("〔Deckline 本轮派单约定〕") || text.contains("DECKLINE_DISPATCH") { return }
         body.push_str(text);
         self.brief=Some(body);
     }
@@ -198,14 +199,14 @@ impl Tasks {
     /// 没算完成的具体原因，随正文一起交给派单的人。
     pub(super) fn shortfall(&self)->String {
         match &self.refused {
-            Some(op)=>format!("有操作被拒绝：{op}"),
-            None if self.declined>0=>"有操作被拒绝".into(),
-            None=>"有操作没有确认结果".into(),
+            Some(op)=>format!("{}{op}",crate::language::tr("有操作被拒绝：","an action was declined: ")),
+            None if self.declined>0=>tr("有操作被拒绝","an action was declined").into(),
+            None=>tr("有操作没有确认结果","an action has no confirmed result").into(),
         }
     }
     pub(super) fn refuse(&mut self,what:&str) {
         self.record(State::Declined);
-        let line=what.lines().next().unwrap_or("").trim_start_matches("已拒绝 · ");
+        let line=what.lines().next().unwrap_or("").trim_start_matches("已拒绝 · ").trim_start_matches("Declined · ");
         if self.refused.is_none() && !line.is_empty() { self.refused=Some(line.chars().take(160).collect()); }
     }
     pub fn end_turn(&mut self,stopping:bool,reply:Option<&str>)->bool {
@@ -638,7 +639,7 @@ impl App {
         let now=Instant::now();
         if !p.cancel_until.is_some_and(|t|now<t) {
             p.cancel_until=Some(now+std::time::Duration::from_secs(3));
-            self.info="将取消接力并放弃回答".into();
+            self.info=tr("将取消接力并放弃回答","This cancels the relay and drops the answer").into();
             return
         }
         let key=p.key;
@@ -677,7 +678,7 @@ impl App {
         if !self.chat.tasks.inline() || self.chat.stopping { return }
         let Some(p)=self.chat.tasks.queue.front_mut().filter(|p|!p.sending) else { return };
         if key==13 {
-            if p.relay() && self.answer.text().trim().is_empty() { self.info="请先输入回答".into(); return }
+            if p.relay() && self.answer.text().trim().is_empty() { self.info=tr("请先输入回答","Type an answer first").into(); return }
             self.reply(false);
             return
         }

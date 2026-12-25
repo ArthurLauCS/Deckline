@@ -16,7 +16,7 @@ const TURNS:usize=3;
 const CARRY_LIMIT:usize=4*1024;
 pub(super) const TIMER:usize=183;
 /// 合包被截断时的说明，始终放在问题之前，便于辨认。
-pub(super) const PACK_CUT:&str="〔以上上下文已按 12 KB 总上限截断〕\n";
+pub(super) fn pack_cut()->&'static str { crate::language::tr("〔以上上下文已按 12 KB 总上限截断〕\n","〔The context above was cut to fit the 12 KB limit〕\n") }
 
 pub(super) fn unavailable(agent:&str)->Option<&'static str> {
     use crate::language::tr;
@@ -198,12 +198,10 @@ impl Log {
     /// 已有 BTW 问答的摘要，通道重开后补给新通道。
     fn carried(&self)->String {
         let mut out=String::new();
-        for e in self.exchanges.iter().filter(|e|e.state==State::Done) {
-            out.push_str(&format!("问：{}\n答：{}\n",e.question,e.answer));
-        }
+        for e in self.exchanges.iter().filter(|e|e.state==State::Done) { out.push_str(&pair(&e.question,&e.answer)); }
         let mut cut=false;
         let tail=clip_tail(&out,CARRY_LIMIT,&mut cut);
-        neutralize(&if cut { format!("（较早的问答已截断）\n{tail}") } else { tail })
+        neutralize(&if cut { format!("{}\n{tail}",crate::language::tr("（较早的问答已截断）","(Earlier questions and answers were cut)")) } else { tail })
     }
 
     /// 发出一问。首问带上只读说明与上下文快照，整段统一核算 12 KB 总上限。
@@ -217,7 +215,7 @@ impl Log {
         let text=if self.primed && self.channel.is_some() {
             pack(None,"",selection.as_deref(),"",&question)?
         } else {
-            pack(Some(PREAMBLE),&snapshot(),selection.as_deref(),&self.carried(),&question)?
+            pack(Some(preamble()),&snapshot(),selection.as_deref(),&self.carried(),&question)?
         };
         if self.channel.is_none() { self.channel=Some(Channel::open(self.agent,&self.dir,&self.settings)?); self.primed=false; self.verified=false; }
         if let Err(e)=self.channel.as_mut().unwrap().send(text,&self.settings) {
@@ -271,6 +269,13 @@ impl Drop for Log {
 }
 
 const PREAMBLE:&str="〔顺便问 BTW · 只读旁聊〕这是用户在主任务之外的临时提问。只根据下面的只读上下文和问题作答：不要调用任何工具，不要执行命令，不要读取或修改文件，不要派单或输出协作协议，也不要改变主任务的方向。先给结论，简洁作答。\n";
+const PREAMBLE_EN:&str="〔BTW · read-only side question〕The user is asking this on the side, outside the main task. Answer only from the read-only context and the question below: call no tools, run no commands, read or change no files, dispatch nothing, print no team protocol, and do not steer the main task. Start with the conclusion and keep it short.\n";
+fn preamble()->&'static str { crate::language::tr(PREAMBLE,PREAMBLE_EN) }
+
+fn pair(question:&str,answer:&str)->String {
+    use crate::language::tr;
+    format!("{}{question}\n{}{answer}\n",tr("问：","Q: "),tr("答：","A: "))
+}
 
 fn clip(s:&str,limit:usize,cut:&mut bool)->String {
     let s=s.trim();
@@ -287,9 +292,9 @@ fn clip_tail(s:&str,limit:usize,cut:&mut bool)->String {
 
 /// 只读上下文快照：任务主题、选中文字由 ask 另行附上，这里是主题与最近几轮问答摘要。超过上限时截断并注明。
 pub(super) fn snapshot(subject:&str,history:&mut History)->String {
-    use crate::history::Kind;
+    use crate::{history::Kind,language::tr};
     let mut cut=false;
-    let mut out=format!("当前任务：{}\n",clip(if subject.trim().is_empty() { "（未命名）" } else { subject },QUESTION_LIMIT,&mut cut));
+    let mut out=format!("{}{}\n",tr("当前任务：","Current task: "),clip(if subject.trim().is_empty() { tr("（未命名）","(untitled)") } else { subject },QUESTION_LIMIT,&mut cut));
     let questions=history.questions.iter().map(|q|q.0).collect::<Vec<_>>();
     let start=questions.len().saturating_sub(TURNS);
     if start>0 { cut=true; }
@@ -310,36 +315,37 @@ pub(super) fn snapshot(subject:&str,history:&mut History)->String {
                 answer.push_str(history.text(i));
             }
         }
-        turns.push(format!("问：{}\n答：{}\n",clip(&question,QUESTION_LIMIT,&mut cut),clip(&answer,ANSWER_LIMIT,&mut cut)));
+        turns.push(pair(&clip(&question,QUESTION_LIMIT,&mut cut),&clip(&answer,ANSWER_LIMIT,&mut cut)));
     }
-    if !turns.is_empty() { out.push_str("最近问答摘要：\n"); }
+    if !turns.is_empty() { out+=tr("最近问答摘要：\n","Latest questions and answers:\n"); }
     for t in turns { out.push_str(&t); }
     // 回答里的协作协议行只是文字，不能被读成派单。
     let out=neutralize(&out);
     if out.len()>LIMIT {
-        return format!("{}\n〔上下文已截断，只保留前 {} KB〕\n",&out[..out.floor_char_boundary(LIMIT-64)],LIMIT/1024)
+        return format!("{}\n{}\n",&out[..out.floor_char_boundary(LIMIT-64)],tr("〔上下文已截断，只保留前 12 KB〕","〔Context cut to the first 12 KB〕"))
     }
-    if cut { format!("{out}〔部分较早或较长的内容已截断〕\n") } else { out }
+    if cut { out+tr("〔部分较早或较长的内容已截断〕\n","〔Some earlier or longer content was cut〕\n") } else { out }
 }
 
 /// 把派单协议标记改写成普通文字：BTW 的上下文和回答都不会被当作派单。
-pub(super) fn neutralize(text:&str)->String { text.replace("DECKLINE_DISPATCH","DECKLINE·DISPATCH（顺便问不派单）") }
+pub(super) fn neutralize(text:&str)->String { text.replace("DECKLINE_DISPATCH",crate::language::tr("DECKLINE·DISPATCH（顺便问不派单）","DECKLINE·DISPATCH (BTW does not dispatch)")) }
 
 /// 选区上限，防止一次带入整篇长文。
 pub(super) fn selection(text:&str)->String {
     let mut cut=false;
     let s=clip(text,SELECTION_LIMIT,&mut cut);
-    if cut { format!("{s}\n〔选中文字已截断〕") } else { s }
+    if cut { s+crate::language::tr("\n〔选中文字已截断〕","\n〔Selected text was cut〕") } else { s }
 }
 
 /// 最终发给通道的整段文字统一核算总上限。问题本身完整保留；上下文按「选区 → 任务摘要 → 此前旁聊」的优先级
 /// 分配剩余额度，放不下的部分截断，并在问题前写明「已按 12 KB 总上限截断」。问题自身太长时不发出，交给用户精简。
 pub(super) fn pack(preamble:Option<&str>,snapshot:&str,selection:Option<&str>,carried:&str,question:&str)->std::result::Result<String,String> {
+    use crate::language::tr;
     let preamble=preamble.unwrap_or("");
-    let question_part=format!("\n问题：{question}");
-    let fixed=preamble.len()+question_part.len()+PACK_CUT.len()+1;
+    let question_part=format!("\n{}{question}",tr("问题：","Question: "));
+    let fixed=preamble.len()+question_part.len()+pack_cut().len()+1;
     if fixed>=LIMIT-256 {
-        return Err(crate::language::tr("问题太长，最多约 11 KB，请精简后再问","The question is too long. Keep it under about 11 KB.").into())
+        return Err(tr("问题太长，最多约 11 KB，请精简后再问","The question is too long. Keep it under about 11 KB.").into())
     }
     let mut budget=LIMIT-fixed;
     let mut cut=false;
@@ -356,15 +362,15 @@ pub(super) fn pack(preamble:Option<&str>,snapshot:&str,selection:Option<&str>,ca
         budget=budget.saturating_sub(out.len());
         out
     };
-    let selection=selection.map(|s|take("\n选中文字：\n",s,false)).unwrap_or_default();
+    let selection=selection.map(|s|take(tr("\n选中文字：\n","\nSelected text:\n"),s,false)).unwrap_or_default();
     let snapshot=take("",snapshot,false);
-    let carried=take("\n此前的顺便问：\n",carried,true);
+    let carried=take(tr("\n此前的顺便问：\n","\nEarlier side questions:\n"),carried,true);
     let mut text=String::with_capacity(LIMIT);
     text.push_str(preamble);
     text.push_str(&snapshot);
     text.push_str(&selection);
     text.push_str(&carried);
-    if cut { text.push('\n'); text.push_str(PACK_CUT); }
+    if cut { text.push('\n'); text.push_str(pack_cut()); }
     text.push_str(&question_part);
     debug_assert!(text.len()<=LIMIT);
     Ok(if preamble.is_empty() && selection.is_empty() { question.to_string() } else { text })
@@ -431,6 +437,12 @@ impl App {
             self.btw_edit.clear();
             draft
         } else { log.map(|mut l|std::mem::take(&mut l.draft)).unwrap_or_default() }
+    }
+
+    #[cfg(test)]
+    pub(super) fn side_question_for_test(&mut self,question:&str,answer:&str) {
+        let key=self.chat.key;
+        self.btw.entry(key).or_insert_with(Log::new).exchanges.push(Exchange { question:question.into(),answer:answer.into(),state:State::Done });
     }
 
     /// 关掉已不存在会话的 BTW 通道。

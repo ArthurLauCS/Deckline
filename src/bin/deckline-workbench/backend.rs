@@ -30,6 +30,8 @@ mod profile;
 #[allow(dead_code)]
 mod roles;
 #[allow(dead_code)]
+mod relay_text;
+#[allow(dead_code)]
 mod members;
 #[allow(dead_code)]
 mod kit;

@@ -204,7 +204,7 @@ fn pair_rejects_placeholder_and_oversize_before_sending_and_expands_pasted_text(
         a.sync_blocks();
         a.paste_text(body.into()).unwrap();
         s.draft=Rc::new(a.draft.text());
-        assert!(s.draft.contains(attachments::PREFIX));
+        assert!(attachments::pasted(&s.draft));
         s.expanded=menu::expanded_prompt(a,&s.draft);
     });
     let _job=menu::launch(s,Worker::Existing(target),false,None,true).unwrap();
@@ -541,7 +541,7 @@ fn followup_skips_owner_and_only_returns_the_selected_reply() {
         tick(right.hwnd);
         let response=origin().unwrap();
         // 送回发起人的汇总末尾附上工作台的排版引导。
-        let response=response.strip_suffix(REPORT_RULE).unwrap();
+        let response=response.strip_suffix(report_rule()).unwrap();
         assert!(response.starts_with("再确认这个数字") && response.ends_with("只有这一份") && !response.contains("第三方"));
         done(right,&first_events,"已核对");
         assert!(next.borrow().state==State::Ended);
@@ -768,7 +768,7 @@ fn parallel_oversize_results_wait_for_selection_and_respect_the_origin_limit() {
     unsafe { SendMessageW(menu,WM_LBUTTONDOWN,None,Some(LPARAM(((y<<16)|35) as isize))); }
     tick(right.hwnd);
     let report=origin().unwrap();
-    assert!(report.strip_suffix(REPORT_RULE).unwrap().ends_with(&b) && !report.contains('甲'));
+    assert!(report.strip_suffix(report_rule()).unwrap().ends_with(&b) && !report.contains('甲'));
     done(right,&first_events,"完成");
     assert!(job.borrow().state==State::Ended && peer().is_none() && last().is_none());
 }
@@ -1775,7 +1775,7 @@ fn manual_recipients_show_english_seats_availability_and_original_titles() {
 }
 
 #[test]
-fn pending_steps_translate_seats_without_changing_prompts_or_answers() {
+fn pending_steps_follow_the_language_and_keep_questions_and_answers() {
     let peers=(1..=3).map(|key|Address {number:key as u32,mode:"只读",side:usize::from(key==2),pane:HWND::default(),key,turn:0,agent:"Codex"}).collect();
     let mut j=Job::new("ABCD1234".into(),peers,"原题  keep".into());
     j.step=Step::Work;
@@ -1792,8 +1792,9 @@ fn pending_steps_translate_seats_without_changing_prompts_or_answers() {
     crate::language::set(false);
     assert_eq!(steps,["Analysis","Execution","Review","Recheck","Summary","Clarification"]);
     assert_eq!(pending,("Task ABCD1234 · 原题  keep\nCodex #1 asked. Codex #2 continues after your answer: Execution".into(),"问题  keep".into()));
-    assert_eq!(original,raw);
-    assert!(raw.contains("〔Deckline 接力 ABCD1234 · 答疑〕"));
+    // 工作台自己写的步骤说明跟着界面语言，用户的原题和两边的问答一字不动。
+    assert!(original.starts_with("〔Deckline relay ABCD1234 · Clarification〕") && raw.starts_with("〔Deckline 接力 ABCD1234 · 答疑〕"));
+    for text in [&raw,&original] { assert!(text.contains("\n原题  keep\n") && text.contains("〕\n问题  keep\n"),"{text}"); }
     assert!(j.pending_text().0.ends_with("Codex #1 提问，答复后由 Codex #2 继续执行"));
 }
 
@@ -2240,7 +2241,7 @@ fn restart_partial_only_allows_explicit_return_to_the_bound_session() {
         assert!(parallel::use_one(&job,0).is_err());
         parallel::use_one(&job,1).unwrap();
         tick(right.hwnd);
-        assert!(origin().unwrap().strip_suffix(REPORT_RULE).unwrap().ends_with("唯一有效的回复"));
+        assert!(origin().unwrap().strip_suffix(report_rule()).unwrap().ends_with("唯一有效的回复"));
         assert!(parallel::use_one(&job,1).is_err() && origin().is_none());
     }
 }
@@ -2367,21 +2368,78 @@ fn english_relay_routes_and_status_follow_the_current_language() {
     let people=(1..=3).map(|key|Address {number:key as u32,mode:"只读",side:usize::from(key!=1),pane:HWND::default(),key,turn:0,agent:"Codex"}).collect();
     let mut j=Job::new("ABCD1234".into(),people,"任务  发起 · 执行".into());
     j.step=Step::Review;
-    let original=j.message(false);
     crate::language::set(true);
-    assert_eq!(j.lines(),["Task ABCD1234 · Owner: Codex #1 · Worker: Codex #2","Independent review by Codex #3","ABCD1234 · Codex #3 · Review · Ready to send"]);
-    assert_eq!(j.message(false),original);
+    let shown=|j:&Job|j.lines().iter().map(|l|menu::display_log(l)).collect::<Vec<_>>();
+    assert_eq!(shown(&j),["Task ABCD1234 · Owner: Codex #1 · Worker: Codex #2","Independent review by Codex #3","ABCD1234 · Codex #3 · Review · Ready to send"]);
+    assert!(j.message(false).starts_with("〔Deckline relay ABCD1234 · Review〕") && j.message(false).contains("\n任务  发起 · 执行\n"));
     j.direct=true;
     j.ordered=true;
     j.step=Step::Work;
     j.state=State::Sent;
-    assert_eq!(j.lines(),["Team ABCD1234 · Owner: Codex #1","Codex #2 → Codex #3 → Original chat","ABCD1234 · Codex #2 · Step 1/2 · Awaiting receipt"]);
+    assert_eq!(shown(&j),["Team ABCD1234 · Owner: Codex #1","Codex #2 → Codex #3 → Original chat","ABCD1234 · Codex #2 · Step 1/2 · Awaiting receipt"]);
     j.parallel=Some([Branch::Ready,Branch::Done("保留  原文".into())]);
     j.state=State::Parallel;
-    assert_eq!(j.lines()[1],"Codex #2 + Codex #3 → Original chat");
+    assert_eq!(shown(&j)[1],"Codex #2 + Codex #3 → Original chat");
     assert_eq!(j.status(),"Codex #2 Ready to send · Codex #3 Replied");
     crate::language::set(false);
     assert_eq!(j.status(),"Codex #2 待发送 · Codex #3 已回复");
+}
+
+#[test]
+fn team_logs_and_tab_names_follow_the_language_even_after_a_restart() {
+    // 每一种工作台会写进过程记录的行，和它的英文。
+    let log=[
+        ("已派单 · 依次 · Codex → Gemini","Dispatched · In order · Codex → Gemini"),
+        ("第 1/2 步 Codex #2 · 已发出，等待接收","Step 1/2 Codex #2 · Awaiting receipt"),
+        ("执行 Codex #2 · 已回复","Execution Codex #2 · Replied"),
+        ("复核 · Claude #3 · 退回原执行者","Review · Claude #3 · sent back to the worker"),
+        ("执行 · Codex · 请发起人答疑","Execution · Codex · Asked owner for clarification"),
+        ("答疑 · Codex · 已答复，返回原步骤","Clarification · Codex · Answered. Resuming previous step"),
+        ("执行 · Codex #2 · 已写入并回读 · 第 2 次","Execution · Codex #2 · Written and read back · write 2"),
+        ("Codex #2 · 未交付原因：stream closed","Codex #2 · Not delivered: stream closed"),
+        ("Codex #2 · 本轮失败，调整未改发，已放回写下它的会话","Codex #2 · The turn failed. Adjustment not sent, returned to the chat that wrote it"),
+        ("Codex #2 → Gemini #4 · 已确认替换，仅补发失败项","Codex #2 → Gemini #4 · Replacement confirmed for failed task only"),
+        ("1 · Codex #2 · 回复超过 128 KB","1 · Codex #2 · Reply exceeds 128 KB"),
+        ("已确认只回传第 2 份，未重新请求","Returning reply 2 only. Not requested again"),
+        ("追问 ABCD1234 的第 1 份回复","Follow-up on reply 1 of ABCD1234"),
+        ("第 1 轮说完，开始第 2 轮","Round 1 done. Round 2 begins"),
+        ("模型原文：保留中文","模型原文：保留中文"),
+        ("稍后发送 · 后续执行人 · 检查 A → 原会话","Send later · Next · 检查 A → 原会话"),
+        ("已附上，待对方接收 · Codex #2 · 独立复核 · 已回复","Attached, awaiting receipt · Codex #2 · 独立复核 · 已回复"),
+        ("检查 A → 原会话","检查 A → 原会话"),
+        ("未核实本轮完整答复，已停发","Final reply unverified. Delivery stopped"),
+        ("成员或轮次已变，已停发","Session or turn changed. Delivery stopped"),
+    ];
+    let edge=[
+        ("协作 ABCD1234 Codex #1 发起","Team ABCD1234 · Owner: Codex #1"),
+        ("Codex #2 → Codex #3 → 原会话","Codex #2 → Codex #3 → Original chat"),
+        ("稍后发送 · 后续执行人 · 补充一句","Send later · Next · 补充一句"),
+        ("已附上，待对方接收 · 当前执行人 · 补充一句","Attached, awaiting receipt · Current · 补充一句"),
+        ("上次执行结果待核对，未自动重发","Check the last result. Nothing was resent"),
+    ];
+    let people=(1..=3).map(|key|Address {number:key as u32,mode:"只读",side:0,pane:HWND::default(),key,turn:0,agent:"Codex"}).collect();
+    let mut j=Job::new("ABCD1234".into(),people,"## 查 a.rs\n第二行".into());
+    (j.direct,j.ordered)=(true,true);
+    j.log=log.iter().map(|l|l.0.into()).collect();
+    let note=|to|Note { to,role:1,key:2,step:Step::Work,sends:0,from:1,text:"补充一句".into() };
+    j.notes=vec![note(Target::Next)];
+    j.attached=vec![note(Target::Current)];
+    let mut ticket=Ticket::default();
+    ticket.bind(&Rc::new(RefCell::new(j)),"派单");
+    for written in [false,true] {
+        crate::language::set(written);
+        let back=Ticket::load(&Json::parse(&ticket.snapshot()).unwrap());
+        for en in [!written,written] {
+            crate::language::set(en);
+            let pick=|l:&(&str,&str)|if en { l.1 } else { l.0 }.to_owned();
+            for t in [&ticket,&back] { assert_eq!(t.title(),Some(if en { "Task · 查 a.rs" } else { "派单 · 查 a.rs" })); }
+            let mut rows=back.lines().iter().map(|l|menu::display_log(l)).collect::<Vec<_>>();
+            // 倒数第二行是退出那一刻的状态，照当时的语言留着。
+            rows.remove(rows.len()-2);
+            assert_eq!(rows,edge[..2].iter().chain(&log).chain(&edge[2..]).map(pick).collect::<Vec<_>>(),"{written} {en}");
+        }
+    }
+    crate::language::set(false);
 }
 
 #[test]
@@ -2423,7 +2481,10 @@ fn english_recovery_shows_the_owner_question_worker_status_and_full_menu() {
     right.inspect(|a|{
         assert_eq!(a.chat.relay.stages(),Some((2,3)));
         assert_eq!(a.chat.relay.status().unwrap(),"Codex #1 · Clarification · Waiting for answer");
-        assert_eq!(a.chat.relay.job.as_ref().unwrap().borrow().message(false),prompt);
+        // 接回来以后的步骤说明用现在的语言，原题和之前的问答还是那些字。
+        let now=a.chat.relay.job.as_ref().unwrap().borrow().message(false);
+        assert!(now.starts_with(&format!("〔Deckline relay {id} · Clarification〕")) && prompt.starts_with(&format!("〔Deckline 接力 {id} · 答疑〕")));
+        for text in [&now,&prompt] { assert!(["Check  原题","保留  计划","Which build?"].iter().all(|s|text.contains(s)),"{text}"); }
     });
     menu::open(right.hwnd);
     let (caption,rows)=sidebar::menu::shown().unwrap();
@@ -2557,7 +2618,7 @@ fn three_completion_layers_keep_text_dot_and_notice_apart() {
 
 #[test]
 fn duties_set_on_the_team_page_travel_with_the_task_and_cap_its_access() {
-    use crate::roles::{Duty,MARK,Roles,save};
+    use crate::roles::{Duty,mark,Roles,save};
     for mode in ["one","parallel"] {
         let (_window,left,right)=setup();
         let mut roles=Roles::default();
@@ -2581,9 +2642,9 @@ fn duties_set_on_the_team_page_travel_with_the_task_and_cap_its_access() {
         if mode=="parallel" { assert_eq!(people[2].access(),people[0].access(),"没设的一家照旧"); }
         let sent=|agent:&str|job.borrow().compose(false,&crate::roles::brief(agent));
         let gemini=sent("Gemini");
-        assert!(gemini.starts_with("讨论这个方案") && gemini.contains(MARK) && gemini.contains("找实际问题") && !gemini.contains("只看接口"),"{gemini}");
-        assert!(sent("Claude").contains("只看接口") && !sent("Codex").contains(MARK));
-        assert!(!job.borrow().message(true).contains(MARK),"阅读区里只显示任务本身");
+        assert!(gemini.starts_with("讨论这个方案") && gemini.contains(mark()) && gemini.contains("找实际问题") && !gemini.contains("只看接口"),"{gemini}");
+        assert!(sent("Claude").contains("只看接口") && !sent("Codex").contains(mark()));
+        assert!(!job.borrow().message(true).contains(mark()),"阅读区里只显示任务本身");
         save(&Roles::default()).unwrap();
         let _=left;
     }
@@ -2670,7 +2731,7 @@ fn the_lead_inside_a_cli_sends_work_out_and_gets_the_answers_back() {
     drive(&job(),Instant::now());
     let typed=right.inspect(|_|cli.got());
     assert!(typed.len()==1 && typed[0].contains(&id) && typed[0].contains("wait"),"{typed:?}");
-    right.inspect(|a|{ cli.ask(a,&format!("{}{id}。",ask::CALL)); assert!(a.chat.subject.starts_with("只让 Gemini"),"替他叫的那一声不改会话的题目"); });
+    right.inspect(|a|{ cli.ask(a,&ask::call(&id)); assert!(a.chat.subject.starts_with("只让 Gemini"),"替他叫的那一声不改会话的题目"); });
     assert!(say(&format!("poll {id}")).contains("第二处也查了"));
     drive(&job(),Instant::now());
     // 派单次数按用户的一次提问算，替他叫的那一声不算新提问。
@@ -3126,7 +3187,7 @@ fn a_group_discussion_runs_in_rounds_takes_the_users_words_and_ends_with_a_verdi
     for (i,other,own) in [(0,"重启不丢","因为快"),(1,"因为快","重启不丢")] {
         let (sent,shown)=prompt(i);
         assert!(sent.starts_with("第 2 轮讨论 · 回应 ") && sent.contains(other) && !sent.contains(own) && !sent.contains("放内存还是") && sent.contains("重启一天只有一次"),"{sent}");
-        assert!(sent.ends_with(crate::relay_text::SINGLE_HOP) && !shown.contains(crate::roles::MARK) && shown.contains(other));
+        assert!(sent.ends_with(crate::relay_text::SINGLE_HOP) && !shown.contains(crate::roles::mark()) && shown.contains(other));
         let back=crate::relay_text::relay_prompt(&sent).unwrap();
         assert!(back.task.unwrap().starts_with("第 2 轮讨论") && back.replies.len()==1);
         assert!(left.inspect(|a|{ let n=people[i+1].locate(a); n.is_none() || a.slot(n.unwrap()).relay.order_tag(people[i+1].key).unwrap().ends_with("-d2") }));
@@ -3141,7 +3202,7 @@ fn a_group_discussion_runs_in_rounds_takes_the_users_words_and_ends_with_a_verdi
         assert!(j.debate.as_ref().unwrap().end==Some(debate::End::User) && j.step==Step::Report && !j.debating());
         let sent=j.compose(false,"");
         for want in ["实测快 40 倍","第 1 轮的方案","因为重启不丢","重启一天只有一次","由你裁决","只选一个"] { assert!(sent.contains(want),"{want}: {sent}"); }
-        assert!(sent.ends_with(REPORT_RULE) && !j.message(true).contains("由你裁决"));
+        assert!(sent.ends_with(report_rule()) && !j.message(true).contains("由你裁决"));
         assert_eq!(j.entry.as_ref().unwrap().borrow().rounds.len(),3);
         let back=archive::Record::load(&Json::parse(&j.entry.as_ref().unwrap().borrow().save()).unwrap()).unwrap();
         assert_eq!(back.borrow().rounds,j.entry.as_ref().unwrap().borrow().rounds);
@@ -3377,7 +3438,7 @@ fn switching_language_mid_relay_still_returns_the_summary() {
             });
             continue
         }
-        assert!(first().unwrap().contains("请汇总"),"汇总送回原会话 {start_en}->{later_en}");
+        assert!(first().unwrap().contains(if later_en { "Summarize the replies" } else { "请汇总" }),"汇总送回原会话 {start_en}->{later_en}");
         done(right,&events,"已经汇总");
         right.inspect(|a|{
             let rows=reader_texts(&mut a.reader);
@@ -3978,7 +4039,7 @@ fn complete_parallel_reports_include_the_task_and_both_large_answers() {
         let report=origin().expect("两份回复必须一并送回原会话");
         assert!(report.starts_with(&"问".repeat(1338)));
         assert!(report.find(&one).unwrap()<report.find(&two).unwrap());
-        assert!(report.ends_with(REPORT_RULE));
+        assert!(report.ends_with(report_rule()));
         assert!(!job.borrow().handed(1) && !job.borrow().handed(2));
         done(right,&events,"汇总完成");
         assert!(job.borrow().handed(1) && job.borrow().handed(2));
@@ -4033,8 +4094,8 @@ fn parallel_replies_over_the_combined_limit_are_received_not_handed_off_until_se
         parallel::use_one(&job,1).unwrap();
         tick(right.hwnd);
         let report=origin().unwrap();
-        assert!(report.contains(parallel::PARTIAL_NOTICE));
-        assert!(report.strip_suffix(REPORT_RULE).unwrap().ends_with(&b) && !report.contains('甲'));
+        assert!(report.contains(parallel::partial_notice()));
+        assert!(report.strip_suffix(report_rule()).unwrap().ends_with(&b) && !report.contains('甲'));
         assert_eq!(member_display(left,extra.key),Change::Session("已选择"),"只进了本地队列，还没收到接收凭据");
         running(right,&first_events);
         assert_eq!(member_display(left,extra.key),Change::Session("已交接"));

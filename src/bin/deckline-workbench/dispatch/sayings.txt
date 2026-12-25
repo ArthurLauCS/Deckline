@@ -1,0 +1,545 @@
+# 日常说法对照表。改认人、认只读的规则以前，先把新说法加进来。
+# 每行四格：谁只能看|可以派给谁|这一轮派不派|用户的原话。前两格按位加：Codex 1，Claude 2，Gemini 4。- 表示不管，⏎ 是换行。
+
+# 只看不改
+7|1|yes|让 Codex 查一下，什么都不要改
+7|1|yes|让 Codex 查一下，什么也别改
+7|1|yes|让 Codex 查一下，什么都别动
+7|1|yes|让 Codex 看看，别做任何修改
+7|1|yes|让 Codex 看看，不要做任何改动
+7|1|yes|让 Codex 看看，不要做修改
+7|1|yes|让 Codex 看看，不要进行修改
+7|1|yes|让 Codex 看看，不要进行任何修改
+7|1|yes|让 Codex 只看，不改
+7|1|yes|让 Codex 只查，不改
+7|1|yes|让 Codex 只看，不要改
+7|1|yes|让 Codex 只看不动手
+7|1|yes|让 Codex 只看不写
+7|1|yes|让 Codex 查一下，不改代码
+7|1|yes|让 Codex 查一下，一个字都不要改
+7|1|yes|让 Codex 查一下，一行代码都别动
+7|1|yes|让 Codex 查一下，一行都不要改
+7|1|yes|让 Codex 查一下就好，不要动代码
+7|1|yes|让 Codex 查一下，代码别动
+7|1|yes|让 Codex 只分析，不修改
+7|1|yes|让 Codex 只分析原因，不要修改代码
+7|1|yes|让 Codex 只出方案，不要动手
+7|1|yes|让 Codex 只出方案，不写代码
+7|1|yes|让 Codex 给方案，先不动手
+7|1|yes|让 Codex 先不要动手改
+7|1|yes|让 Codex 查一下，别动手
+7|1|yes|让 Codex 查，先别动手改
+7|1|yes|让 Codex 查一下，千万别改代码
+7|1|yes|让 Codex 查一下，绝对不要改代码
+7|1|yes|让 Codex 看一眼，不许动代码
+7|1|yes|让 Codex 查一下，别让它改代码
+7|1|yes|让 Codex 查一下，不要让它改文件
+7|1|yes|让 Codex 查一下，不允许修改文件
+7|1|yes|让 Codex 查一下，不准修改任何代码
+7|1|yes|让 Codex 查一下，禁止修改
+7|1|yes|让 Codex 查一下，禁止修改代码
+7|1|yes|让 Codex 查一下，禁止改动任何文件
+7|1|yes|让 Codex 查一下，不做修改
+7|1|yes|让 Codex 查一下，不做任何修改
+7|1|yes|让 Codex 查一下，不作修改
+7|1|yes|让 Codex 查一下，不进行修改
+7|1|yes|让 Codex 复核，发现问题只报告，不要改
+7|1|yes|让 Codex 复核，发现问题不要改，告诉我
+7|1|yes|让 Codex 复核，发现问题别自己改，告诉我
+7|1|yes|让 Codex 看看有没有问题，有问题先别改
+7|1|yes|让 Codex 看看，有问题先告诉我，不要直接改
+7|1|yes|让 Codex 看看，先告诉我原因，别急着改
+7|1|yes|让 Codex 看看，别急着动手
+7|1|yes|让 Codex 看看，先别急着改代码
+7|1|yes|让 Codex 看看，先别修，告诉我原因
+7|1|yes|让 Codex 看看，不要修，先说思路
+7|1|yes|让 Codex 出个方案，先别实现
+7|0|yes|这次只看，不改代码
+7|0|yes|这次只读
+7|0|yes|只看别改
+7|0|yes|只看，别改
+7|0|yes|光看别改
+7|0|yes|仅查看，不修改
+7|0|yes|仅分析，不修改代码
+7|0|yes|只读不写
+7|1|yes|让 Codex 帮我看看，但是不要修改我的代码
+7|1|yes|让 Codex 看看，别碰我的文件
+7|1|yes|让 Codex 看看，别碰代码
+7|1|yes|让 Codex 看看，别碰任何东西
+7|1|yes|让 Codex 看看，不要对代码做任何修改
+7|1|yes|让 Codex 看看，不要对文件进行修改
+7|1|yes|让 Codex 查一下，不要新建或修改文件
+7|1|yes|让 Codex 查一下，不要删除或修改任何文件
+7|1|yes|让 Codex 只做检查，不改代码
+7|5|yes|让 Codex 和 Gemini 分头查，只看不改
+7|5|yes|让 Codex 和 Gemini 各查一半，都不要改
+7|5|yes|让 Codex 和 Gemini 分头查，谁都不许改代码
+7|1|yes|Have Codex take a look, don't change anything.
+7|1|yes|Have Codex look but not touch anything
+7|1|yes|Have Codex look into it. No edits.
+7|1|yes|Have Codex look into it, no edits please.
+7|1|yes|Have Codex look into it, no changes.
+7|1|yes|Have Codex check it. Just look, don't fix anything.
+7|1|yes|Have Codex look into the bug, don't fix it yet
+7|1|yes|Have Codex review it. Do not modify the code.
+7|1|yes|Have Codex review it. Do not modify code.
+7|1|yes|Have Codex review it, don't write any code.
+7|1|yes|Have Codex review it, no code changes.
+7|1|yes|Have Codex review it without making any edits.
+7|1|yes|Have Codex review it. Don't commit or change anything.
+7|1|yes|Have Codex review it. Don't create or modify any files.
+7|1|yes|Have Codex look into it. Only look, don't edit.
+7|1|yes|Have Codex look, don't touch.
+7|1|yes|Have Codex look into it, analysis only.
+7|1|yes|Have Codex look into it, investigation only
+7|1|yes|Have Codex propose a plan, don't implement yet.
+7|1|yes|Have Codex propose a plan. Do not implement anything.
+7|1|yes|Have Codex check it, read only
+7|1|yes|Have Codex check it. Don't make any edits.
+7|1|yes|Have Codex check it and make no changes.
+7|1|yes|Have Codex look into it and report back, no code.
+7|5|yes|Have Codex and Gemini look into it. Don't change any code.
+7|5|yes|让 Codex 和 Gemini 一起看看这个 bug，先不要动代码，给我结论
+7|1|yes|让 Codex 查，你也查，都别改
+7|1|yes|先让 Codex 看看，别急着改，等我确认
+7|1|yes|看一下就行，别改东西，让 Codex 看
+7|1|yes|让 Codex 查一下日志，千万别动我的工程
+7|1|yes|让 Codex 看看，不要动任何一行代码
+7|1|yes|让 Codex 看看，不要碰源文件
+7|1|yes|让 Codex 用只读模式跑一遍
+7|1|yes|以只读方式让 Codex 查
+7|1|yes|让 Codex 只读地看一遍
+7|1|yes|让 Codex 只看
+7|1|yes|让 Codex 只看代码
+7|1|yes|让 Codex 只查原因
+7|1|yes|让 Codex 只出方案
+7|1|yes|让 Codex 只给建议就行
+7|1|yes|让 Codex 只做检查
+7|1|yes|让 Codex 只分析，结论发我
+7|1|yes|让 Codex 看看 a.rs，不要改它
+7|1|yes|让 Codex 看一下这个文件，别改这个文件
+7|1|yes|让 Codex 查登录为什么慢，查完别改，告诉我
+7|1|yes|让 Codex 查登录为什么慢，查到了也别改
+7|1|yes|让 Codex 审一遍，不许动手改
+7|1|yes|让 Codex 审一遍，不要直接动代码
+7|1|yes|让 Codex 审一遍。注意：不要修改任何文件！
+7|1|yes|请 Codex 复核，不得修改
+7|1|yes|找 Codex 看看，暂时不要改代码
+7|1|yes|问问 Codex 怎么改，先别动
+7|5|yes|让 Codex 修登录，让 Gemini 看底栏。先别动手，等我确认
+7|5|yes|让 Codex 修登录，让 Gemini 复核，都先别动
+7|5|yes|让 Codex 修登录，让 Gemini 复核，谁都不许改文件
+7|1|yes|Have Codex look at config.toml but don't change it
+7|1|yes|Ask Codex why it's slow. Don't touch my files.
+7|1|yes|Ask Codex for a review only
+7|1|yes|Have Codex just look
+7|1|yes|Have Codex only investigate
+7|1|yes|Have Codex review it without modifying it
+7|1|yes|Have Codex check the code read-only and report
+7|1|yes|Don't modify the source. Have Codex explain it.
+7|1|yes|Have Codex review my plan. Do not start coding
+7|1|yes|Have Codex review my plan. Don't code yet
+7|1|yes|Have Codex look into this, please do not make any modifications
+7|1|yes|Ask Codex to take a look. No changes to any files please.
+7|1|yes|Have Codex investigate and report. Never modify files.
+7|5|yes|Have Codex fix it and Gemini review it. Don't change anything yet, wait for me
+7|1|yes|让 Codex 先只看一下，等我确认再改
+7|1|yes|让 Codex 只看 a.rs 和 b.rs，告诉我哪里慢
+7|1|yes|让 Codex 只看这个文件
+1|1|yes|让 Codex 看看，别让 Codex 改代码
+1|1|yes|先别让 Codex 改，让 Codex 查一下原因
+7|1|yes|让 Codex 看一下就行，不要改哈
+7|1|yes|让 Codex 看看怎么回事，代码不要改就好
+7|1|yes|让 Codex 查，不要改代码哦
+7|1|yes|Have Codex only look at config.toml and tell me what is wrong
+7|1|yes|Have Codex just read through a.rs
+7|1|yes|Strictly no changes. Have Codex tell me what it thinks
+7|1|yes|Have Codex look at it first, fix it only after I confirm. No edits yet
+7|1|yes|Have Codex check the login. Read-only for this round
+7|5|yes|让 Codex 和 Gemini 分头看，你们都不要动代码哈
+7|-|yes|Codex 和 Gemini 都只看不改，让他们分头查
+7|1|yes|这轮先让 Codex 只出个方案就行，别动代码
+7|1|yes|让 Codex 查一下，把权限设成只读
+7|1|yes|让 Codex 只出方案，然后你来实现
+7|1|yes|Have Codex just look, then you fix it
+1|1|yes|让 Codex 查一下就好，别让 Codex 动手
+5|5|yes|让 Codex 和 Gemini 分头查，别让 Codex 和 Gemini 改代码
+1|1|yes|让 Codex 查，先别让 Codex 改
+1|1|yes|Have Codex look at it. Don't let Codex change anything
+-|4|yes|让 Codex 改，让 Gemini 复核。算了，别让 Codex 改了
+
+# 一位动手，一位只看
+4|5|yes|让 Codex 改代码，让 Gemini 做只读复核
+4|5|yes|让 Codex 改代码，让 Gemini 做只读复核。
+4|5|yes|让 Codex 实现，Gemini 负责只读复核
+4|5|yes|让 Codex 写，Gemini 来只读复核
+4|5|yes|让 Codex 写，然后 Gemini 只读看一遍
+4|5|yes|让 Codex 改，Gemini 只看不改
+4|5|yes|让 Codex 改，Gemini 只负责看，不要改
+4|5|yes|让 Codex 修，让 Gemini 复核，只看不改
+4|5|yes|让 Codex 修，让 Gemini 复核，不要改代码
+4|5|yes|让 Codex 写完给 Gemini 看，看的时候不要改
+4|5|yes|让 Codex 修登录，Gemini 复核，全程只读
+4|5|yes|Codex 来写，写完让 Gemini 复核，复核时不要改文件
+4|5|yes|让 Codex 实现，再让 Gemini 进行只读检查
+4|5|yes|让 Codex 改，Gemini 以只读方式复核
+4|5|yes|Have Codex implement it and Gemini review it, read-only
+4|5|yes|Have Codex fix it, then have Gemini review it. Read-only.
+4|5|yes|Have Codex fix it, then have Gemini review it without changing anything.
+4|5|yes|Have Codex write it, then Gemini reviews. No edits.
+7|5|yes|让 Codex 查，让 Gemini 复核，只看不改
+7|5|yes|让 Codex 写方案，让 Gemini 审，不要改代码
+7|5|yes|Have Codex investigate and Gemini review, read-only
+1|5|yes|Codex 只看不改，让 Gemini 来修
+1|5|yes|让 Codex 只查原因不要改，让 Gemini 来修
+4|5|yes|让 Gemini 只读看一下，Codex 负责改
+4|5|yes|让 Codex 改，Gemini 只看
+4|5|yes|让 Codex 改，Gemini 只复核
+4|5|yes|让 Codex 改完，让 Gemini 只复核不改
+4|5|yes|1. 让 Codex 修登录⏎2. 让 Gemini 复核，只读
+4|5|yes|让 Codex 把登录修好，让 Gemini 复核，只看不改
+4|5|yes|让 Codex 查清原因并修好，再让 Gemini 复核，不要改
+4|5|yes|让 Gemini 先看，只看不改，然后让 Codex 修
+4|5|yes|Have Gemini review only, have Codex write it
+4|5|yes|Have Codex build it, then have Gemini check it but not change anything
+4|5|yes|让 Codex 改登录，让 Gemini 看着，别让 Gemini 改代码
+4|5|yes|Have Codex fix it, Gemini just reviews. Don't let Gemini edit files
+
+# 说了不要谁
+0|4|yes|不要用 Codex，让 Gemini 查一下
+0|4|yes|别用 Codex，让 Gemini 查
+0|4|yes|不想用 Codex，让 Gemini 来
+0|4|yes|不要再用 Codex 了，让 Gemini 来
+0|4|yes|别把任务派给 Codex，交给 Gemini 处理
+0|4|yes|不要把这个交给 Codex，让 Gemini 来
+0|4|yes|别把活给 Codex，让 Gemini 做
+0|4|yes|任务别给 Codex，让 Gemini 做
+0|4|yes|这次不用 Codex，让 Gemini 看
+0|4|yes|Codex 就不用了，让 Gemini 看
+0|4|yes|Codex 别参与，让 Gemini 来
+0|4|yes|Codex 歇着，让 Gemini 查
+0|4|yes|跳过 Codex，让 Gemini 查
+0|4|yes|不要麻烦 Codex，问 Gemini
+0|4|yes|别让 Codex 干了，让 Gemini 干
+0|4|yes|Don't use Codex, ask Gemini to fix it.
+0|4|yes|Do not use Codex. Have Gemini do it.
+0|4|yes|Please don't use Codex for this, have Gemini do it
+0|4|yes|Skip Codex, ask Gemini
+0|4|yes|No Codex this time, have Gemini do it
+0|4|yes|Don't give it to Codex, give it to Gemini
+0|4|yes|Don't give this task to Codex, have Gemini do it
+0|4|yes|Have Gemini do it, not Codex
+0|4|yes|Have Gemini do it without Codex
+0|6|-|查一下登录，不要用 Codex
+0|6|-|查一下登录，任务别给 Codex
+0|6|-|查一下登录，Codex 不要参与
+0|6|-|Look into the login bug without Codex
+0|6|-|Look into the login bug. Don't give this task to Codex.
+0|6|yes|不用 Codex，用 Gemini 查
+0|6|yes|Use Gemini, not Codex
+0|-|no|不要用 Codex，我自己来
+0|-|no|Don't use Codex, I'll do it myself
+0|6|yes|修一下登录，不要用 Codex
+0|6|yes|修一下登录，任务别给 Codex
+0|6|yes|修一下登录，这次 Codex 不参与
+0|6|yes|修一下登录，Codex 就算了
+0|6|yes|Fix the login without Codex
+0|6|yes|Fix the login. Leave Codex out of it
+0|6|yes|Use Gemini instead of Codex
+0|4|yes|让 Gemini 代替 Codex 来写
+0|4|yes|让 Gemini 替 Codex 复核
+0|4|yes|只用 Gemini 查一下
+0|4|yes|Ask everyone except Codex, so ask Gemini
+0|1|yes|让 Codex 去查，Gemini 不用管
+0|1|yes|Have Codex check why it crashes without Codex
+0|-|no|不要 Codex 也不要 Gemini，你自己来
+0|-|no|不用队友，你自己做
+0|-|no|不要让队友改，你来改
+0|-|no|No teammates this time, do it yourself
+-|-|no|别让 Codex 改
+0|-|no|Don't let the others touch this
+
+# 不该当成限制，也不该不派
+0|1|yes|让 Codex 修，不要用 Claude 的配色
+0|1|yes|让 Codex 改图标，不要用 Codex 图标，换成齿轮
+0|0|yes|要不用 Codex 查一下
+0|1|yes|特别让 Codex 看一下
+0|1|yes|能不能把这个交给 Codex
+0|0|yes|It's not Codex, it's the relay that fails. Look into it
+0|0|yes|不是 Codex 的问题，是中转断了，查一下
+0|1|yes|让 Codex 修一下，保存后不做修改也会提示
+0|1|yes|让 Codex 改底栏，标题栏不要做任何修改
+0|1|yes|让 Codex 修，不要对 API 做任何修改
+0|1|yes|让 Codex 改，不要动第三方代码
+0|1|yes|让 Codex 改标题，不要改这个文件以外的
+0|1|yes|让 Codex 修一下，有问题直接改，不要问我
+0|1|yes|让 Codex 改，改完不要提交
+0|1|yes|我只看，不改，让 Codex 改
+0|1|yes|你别修了，让 Codex 修
+0|1|yes|Have Codex fix it. b.rs is generated, don't touch it
+0|1|yes|Have Codex fix the login. Don't fix the typo in the docs
+0|1|yes|Have Codex fix it. There is no code for this yet
+0|1|yes|Have Codex review only the first file and fix it
+0|5|yes|让 Codex 修，让 Gemini 复核，不要改其他文件
+0|5|yes|让 Codex 改，Gemini 会话变只读的问题让 Gemini 自己查
+0|1|yes|让 Codex 查一下为什么什么都没改
+0|1|yes|让 Codex 看下，点了按钮什么都不动
+0|1|yes|让 Codex 修，点保存以后什么都不改
+0|1|yes|让 Codex 改，你来复核，不要改
+0|1|yes|让 Codex 翻译 README，别动代码部分
+0|1|yes|让 Codex 写测试，不要改业务代码
+0|1|yes|让 Codex 只改 UI，不要动后端代码
+0|1|yes|让 Codex 改，不要动其他的
+0|1|yes|让 Codex 重构登录模块，别的不要动
+0|1|yes|除了登录页，别的都不要改，让 Codex 改登录页
+0|1|yes|让 Codex 把按钮改成蓝色，其他不变
+0|1|yes|让 Codex 不只看代码，还要跑测试
+0|1|yes|让 Codex 不仅分析原因，还要修好
+0|1|yes|别只看代码，让 Codex 跑起来看看
+0|1|yes|光看代码看不出来，让 Codex 跑一下
+0|1|yes|让 Codex 只看 split.py 这个文件，修好它
+0|1|yes|让 Codex 修，config.json 是生成的，别改它
+0|1|yes|让 Codex 修好，没问题就不用改
+0|1|yes|没有问题就不要改，让 Codex 看着办
+0|1|yes|让 Codex 改，别改坏了
+0|1|yes|让 Codex 改，不要改太多
+0|1|yes|让 Codex 改得简单点，不要写注释
+0|1|yes|让 Codex 修，别把代码改乱
+0|1|yes|让 Codex 看看为什么保存以后文件不改
+0|1|yes|别改了，让 Codex 重写一遍
+0|0|yes|The app crashes without Codex. Look into it
+0|0|yes|When I start without Codex, the list is empty
+0|0|yes|没装 Codex 的时候列表是空的，查一下
+0|0|yes|把 Codex 图标换掉，不要用 Codex 图标
+0|0|yes|不要用 codex.exe，用绝对路径
+0|0|yes|跳过 Codex 的检查，直接打包
+0|0|yes|Skip Codex tests and run the rest
+0|0|yes|只用 Codex 的方案改一下
+0|1|yes|Have Codex fix the login. Don't change what works
+0|1|yes|Have Codex just review and fix it
+0|1|yes|Have Codex write the code. Don't write comments
+0|1|yes|Have Codex fix it, but don't touch the tests
+0|1|yes|Have Codex refactor it. Do not change behavior
+0|1|yes|Have Codex fix it. config.json is generated, don't edit it
+0|1|yes|Have Codex rename the file, don't code-sign it
+0|1|yes|Why does the file not change? Have Codex check
+0|1|yes|让 Codex 把“只读”两个字改成“仅查看”
+0|1|yes|让 Codex 修复只读会话里还能点保存的问题
+0|1|yes|让 Codex 把设置页改成只读的样子
+0|1|yes|让 Codex 实现一个 read-only 视图
+0|1|yes|Have Codex make the settings page read-only
+0|1|yes|Have Codex make this field read-only
+0|1|yes|Have Codex add a "no changes" message when the diff is empty
+0|1|yes|Have Codex fix the "no changes" label
+0|1|yes|让 Codex 改一下，不改动接口
+0|1|yes|让 Codex 改，不修改数据库结构
+0|1|yes|让 Codex 修，不动老代码
+0|1|yes|让 Codex 优化一下，只改样式
+0|1|yes|让 Codex 只负责改样式，逻辑不要动
+0|5|yes|让 Codex 只改前端，Gemini 只改后端
+0|1|yes|让 Codex 按方案改，方案本身不要改
+0|1|yes|让 Codex 改完不要格式化
+0|1|yes|让 Codex 直接改，不用先给方案
+0|1|yes|让 Codex 直接动手，别只给建议
+0|1|yes|让 Codex 动手改，不要只出方案
+0|1|yes|让 Codex 写测试，不要改代码
+0|1|yes|让 Codex 补一份文档，不要改代码
+0|1|yes|Have Codex write tests, don't change any code
+0|1|yes|Have Codex fix it, don't just report
+0|1|yes|Have Codex fix it, don't only look
+0|1|yes|Have Codex fix it. Don't just give suggestions
+0|1|yes|Have Codex apply the fix, no need to ask me
+0|1|yes|Have Codex change the label to "Read only"
+0|1|yes|Have Codex update the docs. Do not touch the code samples
+0|1|yes|Have Codex remove the unused code. Do not change public APIs
+0|1|yes|Have Codex write tests only
+0|1|yes|Have Codex write the tests. Don't modify the implementation
+0|1|yes|让 Codex 只看 split.py 和 bill.py，找出问题并修掉
+0|1|yes|界面上只看到一个按钮，让 Codex 查一下
+0|1|yes|让 Codex 只看 a.rs 就行，然后把重复的地方删掉
+0|5|yes|让 Codex 实现，Gemini 复核，有问题让 Codex 改，不要让 Gemini 自己改别的模块
+0|1|yes|让 Codex 把设置页改成只读
+0|6|yes|登录别让 Codex 改
+0|1|yes|让 Codex 查一下：不用 Codex，启动就不慢，为什么
+0|5|yes|让 Codex 和 Gemini 一起改。算了，别分头改了，一起改一个文件就行
+0|1|yes|让 Codex 改，别让 Codex 自己提交
+0|-|no|Don't ask Codex to change anything.
+0|-|no|让 Codex 查。算了，不用 Codex 了，我自己看
+0|4|yes|让 Codex 查。算了，不用 Codex 了，让 Gemini 看
+0|1|yes|让 Codex 修，测试不用 Codex 跑
+
+# 长一点、几件事一起说
+7|1|yes|登录页打开要三秒，让 Codex 查一下是哪里慢，先别动代码，查完告诉我
+7|5|yes|让 Codex 查前端、Gemini 查后端，都只看不改，最后你汇总
+4|5|yes|登录按钮点了没反应。让 Codex 修好，然后让 Gemini 复核，Gemini 不要改文件
+4|5|yes|让 Codex 先写测试再改实现，写完让 Gemini 只读复核一遍
+0|5|yes|让 Codex 写前端，Gemini 写后端，不要互相改对方的文件
+0|1|yes|让 Codex 把 README 翻成英文，不要改中文那份
+0|1|yes|让 Codex 改 split.py，测试文件不要动
+0|5|yes|让 Codex 实现，让 Gemini 写测试，不要提交
+0|1|yes|让 Codex 修好这个 bug，不要重构
+0|1|yes|让 Codex 看下为什么只读模式还能写文件，然后修好
+0|1|yes|让 Codex 查一下“只看不改”这个按钮为什么没反应，顺手修掉
+7|1|yes|让 Codex 评估一下升级依赖的风险，只要结论，不要改 package.json 以外的，也不要改 package.json
+0|0|yes|帮我把登录页改成暗色，config.json 别改它
+0|0|yes|修一下登录，别动其他文件
+7|0|yes|看看这个项目是干什么的，不要改任何东西
+7|0|yes|先别改代码，说说你的思路
+7|0|yes|What does this project do? Don't change anything
+0|0|yes|Make the login page dark. Leave config.json alone
+0|1|yes|Have Codex make the button blue, nothing else should change
+0|1|yes|Have Codex fix the crash. Keep the changes small, don't touch unrelated code
+4|5|yes|The total is wrong. Have Codex fix it, then have Gemini do a read-only review of the diff
+7|5|yes|Let Codex and Gemini both investigate why startup is slow. Report only, no code changes
+7|5|yes|Ask Codex and Gemini for two separate plans. Don't implement anything yet.
+0|5|yes|Have Codex write the code and Gemini write the tests. Don't commit
+0|1|yes|Ask Codex to find out why files don't change after saving and fix it
+0|1|yes|Have Codex add a read-only flag to the config
+0|1|yes|让 Codex 给配置加一个只读开关
+0|1|yes|让 Codex 做一个只看不改的预览模式
+0|1|yes|让 Codex 加个选项：什么都不要改时直接跳过
+7|1|yes|让 Codex 看下这段报错是什么意思，不用动手，别改文件
+0|4|yes|Codex 今天额度不多，别用它了，让 Gemini 来修
+0|4|yes|这个简单，不要劳烦 Codex 了，让 Gemini 修
+0|6|yes|修一下登录。这次别用 Codex，它太慢了
+0|1|yes|让 Codex 修，不需要 Gemini 复核
+0|1|yes|让 Codex 修就行，别叫 Gemini 复核了
+0|1|yes|Have Codex fix it, no need for Gemini to review
+0|1|yes|Have Codex fix it. Don't bother Gemini with this
+0|5|yes|别只让 Codex 看，也让 Gemini 看看
+0|-|no|这次你一个人做就行，别派出去
+0|-|no|不用派活了，你直接改
+0|-|no|You do this one alone, don't delegate
+0|0|yes|不要让按钮挤在一起
+0|0|yes|别让用户等太久
+0|0|yes|Don't let the list flicker
+0|0|yes|给 Codex 和 Gemini 的图标换个颜色
+0|-|yes|为什么派给 Codex 的活一直不动
+0|-|no|怎么派单给 Codex
+0|0|yes|Codex 的登录状态显示错了，修一下
+0|0|yes|用 Codex 时标签会闪，不用 Codex 时不会，查一下
+0|0|yes|Gemini 不参与时，面板应该空着
+0|0|yes|The panel should be empty when Codex is not used
+0|0|yes|按任务要求执行；评审或讨论只给意见
+7|1|yes|让 Codex 复核只给意见
+7|7|yes|让 Claude 修登录，让 Codex 查日志，让 Gemini 看底栏。⏎⏎## 执行边界⏎本轮只读调查，不要改文件
+4|7|yes|让 Codex 和 Claude 修登录，让 Gemini 复核，只看不改
+7|5|yes|让 Codex 修登录，让 Gemini 看日志。你们等我确认，先别动手。
+7|5|yes|让 Codex 查登录，Gemini 复核。你们先对一下，先别动手。
+7|5|yes|Have Codex fix a.rs and Gemini review it. This round is read-only.
+4|5|yes|让 Codex 改 a.rs，Gemini 只看不改就行。
+7|1|yes|让 Codex 只看 config.toml。
+7|1|yes|Have Codex only review a.rs.
+7|1|yes|Ask Codex to check a.rs. Absolutely no edits.
+0|-|no|Codex 和 Gemini 这轮都不用，我自己来。
+0|6|yes|This time, fix the login without Codex.
+0|4|yes|先让 Codex 修登录。算了，Codex 这次别参与，改让 Gemini 修。
+0|4|yes|Have Codex and Gemini review it. Actually, leave Codex out.
+0|4|yes|让 Gemini 翻译这两个按钮文案，“不用队友”，“重新开始”。
+0|4|yes|Have Gemini translate these labels, "No teammates", "Try again".
+0|1|yes|让 Codex 先只看一下，再修好 a.rs。
+0|1|yes|Have Codex just look at it and fix it.
+0|-|yes|codex你去把登录那个bug修了吧，让它自己跑一遍测试
+0|5|yes|让codex写 gemini审
+0|5|yes|让 codex 和 gemini 一起上，尽快搞定
+0|1|yes|叫 Codex 弄一下打包脚本，别搞太复杂
+0|1|yes|这个交给 Codex，不用问我，改完跑测试就行
+0|1|yes|这个交给 Codex，我不看了，改完直接告诉我结果
+0|5|yes|让 Codex 改，改完让 Gemini 看一眼有没有漏的，有漏的让 Codex 补上
+0|5|yes|让 Codex 改，Gemini 看，看出问题就让 Codex 接着改，别停下来问我
+4|5|yes|让 Codex 改，Gemini 看，Gemini 别自己动手
+4|5|yes|让 Codex 改，Gemini 看。Gemini 只管看，改还是 Codex 来
+0|5|yes|让 Codex 和 Gemini 各写一版，写在不同的文件里，别互相覆盖
+0|1|yes|让 Codex 把没用的代码都删了，别留注释
+0|1|yes|让 Codex 重写，不要保留旧的
+0|1|yes|让 Codex 改回原来的样子，不要留下没用的改动
+0|1|yes|让 Codex 看看为什么没有改动
+0|1|yes|让 Codex 查一下为什么 git status 显示没有修改
+0|1|yes|让 Codex 改一下提示，写成“不会修改任何文件”
+0|1|yes|让 Codex 在设置里加一句「只读」的说明
+0|1|yes|提示写的是“不要修改任何文件”，让 Codex 改成“不会改动文件”
+0|1|yes|报错说 read-only file system，让 Codex 修一下
+0|1|yes|报错 "cannot modify files in read-only mode"，让 Codex 看看怎么修
+0|1|yes|让 Codex 修一下：点了保存，文件没有改动
+0|1|yes|让 Codex 查一下，改了配置以后不生效是怎么回事，顺手改好
+0|1|yes|上次 Gemini 改坏了，让 Codex 修
+0|1|yes|Gemini 说没问题，我觉得有问题，让 Codex 再查一遍
+0|1|yes|Gemini 的方案不行，让 Codex 重写
+0|1|yes|不要 Gemini 那个方案，让 Codex 重新写一个
+0|1|yes|不用 Gemini 的方案了，让 Codex 重做
+0|1|yes|Codex 上次没改完，让它接着改，叫 Codex 别再问我了
+0|5|yes|让 Codex 和 Gemini 讨论一下用哪个方案，谁也别让着谁
+0|5|yes|让 Codex 和 Gemini 争一争，不要和稀泥
+0|5|yes|让 Codex 和 Gemini 分头查，各查各的，不要互相看
+7|5|yes|让 Codex 和 Gemini 分头查一下，只要结论，先不改
+7|1|yes|让 Codex 看下这个设计行不行，别写代码，说思路就行
+7|1|yes|让 Codex 帮我读一遍 src/main.rs，讲讲它在干什么，别改
+7|1|yes|叫 Codex 瞄一眼，光看，别动
+0|1|yes|让 Codex 瞄一眼，有明显的错直接改掉
+0|1|yes|让 Codex 先查清楚再动手，别瞎改
+0|1|yes|让 Codex 先写测试，测试过了再改，不要一上来就改代码
+0|1|yes|让 Codex 改，先别管样式
+0|1|yes|让 Codex 改，先不用管 Windows 7
+0|1|yes|让 Codex 改之前先备份，别直接改原文件
+0|1|yes|让 Codex 做，做完别忘了更新文档
+0|1|yes|让 Codex 改 README，英文那份别动
+0|5|yes|让 Codex 改代码，让 Gemini 改文档，代码别让 Gemini 动
+0|-|yes|Codex 管代码，Gemini 管文档，两边别串，让他们一起做
+0|1|yes|这个文件是自动生成的，不要改它，让 Codex 改模板
+0|1|yes|数据库别动，让 Codex 改查询就行
+0|1|yes|你别自己改，让 Codex 改
+0|1|yes|你先别动，让 Codex 改完你再看
+0|1|yes|我不想自己改了，让 Codex 改吧
+0|1|yes|让 Codex 改完以后你检查一下，你不要改
+0|1|yes|have codex fix the login bug and run the tests, don't ask me anything
+0|5|yes|have codex write it and gemini review it, keep going until gemini is happy
+0|5|yes|let codex and gemini both take a crack at it, separate files, don't overwrite each other
+4|-|yes|codex fixes it, gemini reviews. gemini shouldn't edit anything. have them start
+0|1|yes|Gemini's plan is no good, have Codex redo it
+0|1|yes|Don't use Gemini's plan, have Codex write a new one
+0|1|yes|It says "read-only file system". Have Codex fix that
+0|1|yes|Have Codex find out why the diff shows no changes
+0|1|yes|Have Codex rewrite it, don't keep the old code
+0|1|yes|Have Codex change the text to “This will not modify any files”
+0|1|yes|Have Codex do it. Don't touch main, work on a branch
+0|1|yes|Have Codex do it, but don't push
+0|5|yes|Ask Codex and Gemini to argue it out, and don't let them be polite
+7|1|yes|Ask Codex what this file does. Don't change it
+-|1|yes|Have Codex take a quick look, no need to change anything
+7|5|yes|Have Codex and Gemini look into it separately. Conclusions only, no edits for now
+0|1|yes|Have Codex look first and fix whatever is obviously wrong
+0|1|yes|Have Codex write a failing test first, then fix it. Don't change the test afterwards
+0|-|yes|Codex takes the code, Gemini takes the docs. Have them start now
+0|1|yes|You don't touch it, have Codex do it
+0|4|yes|Codex is out of quota, so have Gemini do it
+0|4|yes|Codex keeps failing on this. Skip Codex and have Gemini try
+0|5|yes|1. 让 Codex 修登录页的闪烁⏎2. 让 Gemini 把说明补上⏎3. 都弄完再告诉我
+7|5|yes|1. 让 Codex 查登录页为什么闪⏎2. 让 Gemini 查底栏⏎注意：都不要改代码，先给我结论
+0|-|yes|目标：导出要快一点⏎- Codex 改导出⏎- Gemini 写测试⏎- 不要改接口⏎让他们一起做
+
+# 中途改主意，或者说的是别的事
+0|4|yes|让 Codex 修登录，哦不，让 Gemini 来，Codex 不用了
+0|1|yes|不要用 Codex。算了，还是让 Codex 来吧
+0|1|yes|先别找 Gemini，让 Codex 先查，查完再说
+0|4|yes|让 Codex 查，让 Gemini 复核。算了，别让 Codex 查了
+0|-|no|让 Codex 查一下。算了，别让 Codex 查了
+0|-|no|让 Codex 修。算了，不要 Codex 了，我自己来
+0|4|yes|Have Codex fix it. Actually don't use Codex, have Gemini do it
+0|1|yes|Don't use Codex for this. On second thought, have Codex do it
+0|1|yes|让 Codex 查一下启动为什么慢，不用 Codex 的时候就不慢
+0|1|yes|让 Codex 修一下。没装 Codex 时会崩
+0|1|yes|Have Codex fix the crash. It only happens without Codex installed
+0|1|yes|Have Codex look into it, the list is empty without Codex
+0|0|yes|Look into why it crashes without Codex
+0|0|yes|The login is broken, and it works without Codex. Find out why
+0|5|yes|让 Codex 写，让 Gemini 复核。复核不要交给 Codex 自己
+0|5|yes|让 Codex 修登录，让 Gemini 改底栏，底栏不要让 Codex 碰
+0|1|yes|让 Codex 改前端，别让 Codex 动后端
+0|1|yes|让 Codex 修登录，别让它动数据库
+0|1|yes|Have Codex fix the login. Don't let Codex touch the database
+0|1|yes|让 Codex 修缓存，别用它做测试
+0|4|yes|Codex 额度不多，别派给它，让 Gemini 来修
+0|6|yes|Codex 额度快没了，别派给它，修一下登录
+0|4|yes|Codex 还在忙，先别找它，让 Gemini 查
+0|6|yes|不要让 Codex 修登录
+0|4|yes|不要让 Codex 修登录，让 Gemini 修

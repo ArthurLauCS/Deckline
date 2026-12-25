@@ -43,7 +43,7 @@ impl Receipt {
         for (label,size) in self.parts.iter().rev() {
             let pos=text.len().checked_sub(*size)?;
             let (head,body)=text.split_at_checked(pos)?;
-            text=head.strip_suffix(&format!("\n\n〔来自 {label} 的回复〕\n"))?;
+            text=crate::relay_text::before_source(head,label)?;
             answers.push((label.clone(),body.to_owned()));
         }
         answers.reverse();

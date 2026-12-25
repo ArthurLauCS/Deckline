@@ -69,6 +69,9 @@ pub(super) fn single()->bool { mode()!=Mode::Chats && columns::split().map_or(SI
 /// 用户平时要一栏还是两栏。团队分栏时实际栏数以 `single` 为准。
 pub(super) fn prefers_single()->bool { SINGLE.get() }
 
+/// 用户自己开的会话都收在一栏里。选了两栏或分成两个窗口的，两边都归用户放。
+pub(super) fn gathered()->bool { prefers_single() && mode()!=Mode::Chats && !placement::parting() }
+
 /// 会话区放不放得下两栏。
 pub(super) fn roomy()->bool {
     let main=HOSTS.get().main;
@@ -249,6 +252,9 @@ pub(super) fn repaint() {
         chrome::resize(h);
         unsafe { let _=RedrawWindow(Some(h),None,None,RDW_INVALIDATE|RDW_FRAME|RDW_ALLCHILDREN); }
     }
+    // 两栏中间的拖动条是分层子窗口，上面的重画带不到它。
+    let bar=splitter::bar();
+    if !bar.is_invalid() { unsafe { let _=InvalidateRect(Some(bar),None,false); } }
 }
 
 /// 换绘图设备前收起临时弹窗，它们各自拿着旧设备；底色层直接重建。

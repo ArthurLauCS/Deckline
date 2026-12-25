@@ -1,6 +1,6 @@
 帮我调整几个 AI 一起干活的方式。相关文件都在 {TEAM}：
-- 分工约定.md：队长每次都要守的规矩
-- 流程\ 里的 auto.md、build.md、research.md、review.md、compare.md、debate.md：依次是自动、分工实现、并行调研、独立复核、双方案、拉群讨论的做法。没有的文件说明还在用自带的，在「设置 › 提示词」里点「编辑」就会生成
+- {RULES}：队长每次都要守的规矩
+- {FLOWS}\ 里的 auto.md、build.md、research.md、review.md、compare.md、debate.md：依次是自动、分工实现、并行调研、独立复核、双方案、拉群讨论的做法。没有的文件说明还在用自带的，在「设置 › 提示词」里点「编辑」就会生成
 - skills\：只有队长会读的技能
 三家各自的职责和暂停在「设置 › 团队」里改。
 

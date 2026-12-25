@@ -431,7 +431,7 @@ impl Page {
             },
         };
         y+=pen.text(x,y,w,&head,&f.small,PAL.muted)+4.;
-        if log.dirty>0 { y+=pen.text(x,y,w,&tr("{} 个文件没提交","{} files not committed").replace("{}",&log.dirty.to_string()),&f.small,PAL.gold)+4.; }
+        if log.dirty>0 { y+=pen.text(x,y,w,&crate::language::many(log.dirty,"{} 个文件没提交","{} file not committed","{} files not committed").replace("{}",&log.dirty.to_string()),&f.small,PAL.gold)+4.; }
         y+=6.;
         if told.is_empty() && log.repo.is_some() { y+=pen.text(x,y,w,tr("还没有写了原因的更新。","No update with a reason yet."),&f.small,PAL.muted)+6.; }
         let list=if self.quiet { log.items.iter().enumerate().filter(|(_,r)|!history::first(r)).collect() } else { told };
@@ -587,7 +587,7 @@ impl Page {
                 pen.p.fill(c.x,y,c.w,2.,a.tone());
                 pen.p.line(c.x,y+10.,100.,a.name(),&f.single_bold,PAL.text);
                 let usable=self.all.skills.iter().filter(|s|s.loads[i].usable()).count();
-                let text=tr("{} 个技能 ›","{} skills ›").replace("{}",&usable.to_string());
+                let text=crate::language::many(usable,"{} 个技能 ›","{} skill ›","{} skills ›").replace("{}",&usable.to_string());
                 let wide=pen.wide(&text,&f.single);
                 pen.link(c.x+c.w-wide,y+10.,&text,Act::Skills(i));
                 let trouble=troubles[i];

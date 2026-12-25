@@ -1,5 +1,6 @@
 //! 会话与本地预览分开保管。切换时交换阅读器、草稿、查找内容，绝不把预览文件拼到请求里。
 use super::*;
+use crate::language::tr;
 use crate::{codex::{Entry,Event},profile::{Flow,Profile}};
 #[cfg(not(test))]
 mod remote;
@@ -357,7 +358,7 @@ impl Chat {
 
     pub fn display_status(&self)->&str {
         if crate::language::is_en() && (matches!(self.status.as_str(),"等待发送"|"Claude 临时会话，关闭后不保留"|"写文件和运行命令前逐次确认"|"可读取项目，记录保存在本机") ||
-            self.gemini.as_ref().is_some_and(|g|self.status==g.access().hint())) {
+            self.gemini.as_ref().is_some_and(|g|{ let (zh,en)=g.access().hints(); self.status==zh || self.status==en })) {
             return if self.temporary { "Not saved to history" } else { self.access.hint(self.agent()) }
         }
         &self.status
@@ -407,7 +408,7 @@ impl Chat {
         use crate::language::tr;
         let (text,files)=&self.queued.as_ref()?.draft;
         let first=text.trim_start().chars().take(90).take_while(|c|!matches!(c,'\n'|'\r'|'。'|'！'|'？')).collect::<String>();
-        Some(format!("{} · {} {} · {first}",tr("排队","Queued"),files.count(),tr("附件","files")))
+        Some(format!("{} · {} {} · {first}",tr("排队","Queued"),files.count(),crate::language::many(files.count(),"附件","file","files")))
     }
 
     pub fn queued(&self) -> bool { self.queued.is_some() }
@@ -464,7 +465,7 @@ impl Chat {
 
     /// 「最近动态」这一行，用户的话和 AI 的答复都会写在这里。
     pub(super) fn note_subject(&mut self,text:&str) {
-        self.subject=if self.claude.is_some() && self.temporary { "Claude 临时会话".into() }
+        self.subject=if self.claude.is_some() && self.temporary { tr("Claude 临时会话","Temporary Claude chat").into() }
             else { text.lines().next().unwrap_or("").trim().chars().take(80).collect::<String>().replace("**","").replace('`',"") };
     }
 
@@ -869,13 +870,13 @@ impl App {
     }
 
     fn prepare_message(&self,draft:&str,files:&attachments::Attachments) -> std::result::Result<(crate::codex::Prompt,String),String> {
-        if !self.directory.is_dir() { return Err("工作目录已移走，消息未发送，请刷新项目列表".into()) }
+        if !self.directory.is_dir() { return Err(tr("工作目录已移走，消息未发送，请刷新项目列表","The working folder is gone. Message not sent. Refresh the project list").into()) }
         let (prompt,summary)=files.prepare(draft)?;
         if self.chat.claude.is_some() && !prompt.images.is_empty() {
-            return Err("Claude 只接收文字，请移除图片再发送".into())
+            return Err(tr("Claude 只接收文字，请移除图片再发送","Claude takes text only here. Remove the pictures and send again").into())
         }
         if !prompt.images.is_empty() && self.chat.meter.text_only() {
-            return Err("所选模型只支持文字，请换模型或移除图片".into())
+            return Err(tr("所选模型只支持文字，请换模型或移除图片","This model takes text only. Switch models or remove the pictures").into())
         }
         Ok((prompt,summary))
     }
@@ -892,7 +893,7 @@ impl App {
             self.info=crate::language::tr("已发送排队消息","Queued message sent").into();
             return
         }
-        self.return_queued(q.draft,"排队消息未发送");
+        self.return_queued(q.draft,tr("排队消息未发送","The queued message was not sent"));
     }
 }
 
@@ -916,10 +917,10 @@ impl App {
         if self.chat.busy {
             if self.chat.relay.live() {
                 let said=workspace::relay::written(&mut self.chat,false);
-                self.chat.relay.keep_partial(self.chat.key,self.chat.turn,"用户停止了这一轮",said);
+                self.chat.relay.keep_partial(self.chat.key,self.chat.turn,tr("用户停止了这一轮","The user stopped this turn"),said);
             }
             self.chat.relay.cancel();
-            if let Some(q)=self.chat.queued.take() { self.return_queued(q.draft,"排队已取消"); }
+            if let Some(q)=self.chat.queued.take() { self.return_queued(q.draft,tr("排队已取消","Queue canceled")); }
             if let Some(client)=&self.chat.client {
                 client.stop();
                 self.chat.tasks.save_answer(&self.answer);
@@ -987,7 +988,7 @@ impl App {
     // 后续步骤直接发给绑定的会话，不读取输入框，也不切换用户正在看的页面。
     /// 发不出时返回具体原因，不再换成笼统的「未能启动」。
     pub(super) fn send_relay(&mut self,text:String,summary:&str,original:Option<String>)->std::result::Result<(),String> {
-        if unsafe { SetTimer(Some(self.hwnd),POLL,16,None) }==0 { return Err("接收回复失败，未发送".into()) }
+        if unsafe { SetTimer(Some(self.hwnd),POLL,16,None) }==0 { return Err(tr("接收回复失败，未发送","Could not start receiving replies. Not sent").into()) }
         if old_host().is_none() { self.connect(); }
         let info=std::mem::take(&mut self.info);
         let sent=self.start_turn(crate::codex::Prompt {text,images:Vec::new()},summary);
@@ -1016,7 +1017,7 @@ impl App {
             self.show_header_info();
             return false
         }
-        let targets=crate::dispatch::named(&prompt.text);
+        let targets=crate::dispatch::allowed(&prompt.text);
         #[cfg(test)]
         let channel=self.dispatch_prompt(&mut prompt.text);
         #[cfg(not(test))]
@@ -1197,7 +1198,7 @@ impl App {
         if self.chat.relay.live() {
             let _=workspace::relay::finish(self,false);
             self.chat.outcome=Some(Change::Closed);
-            record(self.hwnd,&self.chat,Change::Closed,"服务断开，接力已中断");
+            record(self.hwnd,&self.chat,Change::Closed,tr("服务断开，接力已中断","Disconnected. The relay was interrupted"));
         }
         self.chat.pause_queue();
         self.chat.busy=false;
@@ -1277,7 +1278,7 @@ impl App {
                     self.chat.legacy_drained(crate::bridge::legacy().is_some());
                     break
                 }
-                Err(TryRecvError::Disconnected) => Event::Closed("服务已断开".into()),
+                Err(TryRecvError::Disconnected) => Event::Closed(tr("服务已断开","Disconnected").into()),
             };
             let now=Instant::now();
             let resumed=matches!(&event,Event::ToolOutput{..}) && !self.chat.replaying && self.chat.work.quiet(now).is_some();
@@ -1339,7 +1340,7 @@ impl App {
                             !self.sessions.others.iter().any(|c|c.id==e.id && !c.disconnected));
                     }
                     chat.listing=false;
-                    if !chat.busy { chat.status=if crate::language::is_en() { format!("{} saved chats in this workspace",entries.len()) } else { format!("本工作区共 {} 条已保存会话",entries.len()) }; }
+                    if !chat.busy { chat.status=if crate::language::is_en() { format!("{} saved {} in this workspace",entries.len(),if entries.len()==1 { "chat" } else { "chats" }) } else { format!("本工作区共 {} 条已保存会话",entries.len()) }; }
                     if chat.active && chat.menu { chat.entries=entries; }
                 }
                 Event::NotLoaded(e) => {
@@ -1357,7 +1358,7 @@ impl App {
                     let notes=workspace::restore::turn_notes("Codex",&entry.id);
                     chat.rollout=Some((entry,rx));
                     std::thread::spawn(move ||{
-                        let result=History::from_rollout_noted(&path,notes).and_then(|history|tx.send(history).map_err(|_|"会话已关闭".to_owned()));
+                        let result=History::from_rollout_noted(&path,notes).and_then(|history|tx.send(history).map_err(|_|tr("会话已关闭","The chat was closed").to_owned()));
                         receipt(result);
                     });
                 }
@@ -1395,7 +1396,7 @@ impl App {
                     chat.status=s;
                 }
                 Event::Activity(s) => {
-                    if s.starts_with("停止失败") { chat.stopping=false; }
+                    if s.starts_with("停止失败") || s.starts_with("Could not stop") { chat.stopping=false; }
                     if !chat.stopping { chat.status=s; }
                     if chat.gemini.is_some() { workspace::progress(); }
                 }
@@ -1511,7 +1512,7 @@ impl App {
                     chat.outcome=Some(Change::Failed);
                     record(self.hwnd,chat,Change::Failed,&error);
                     chat.busy=false;
-                    chat.status=if chat.native_gemini() || chat.claude.is_some() && error.contains("用量受限") { error.clone() }
+                    chat.status=if chat.native_gemini() || chat.claude.is_some() && (error.contains("用量受限") || error.contains("usage limit")) { error.clone() }
                         else { crate::language::tr("本轮失败","Turn failed").into() };
                     chat.subject=format!("{} · {}",crate::language::tr("本轮失败","Turn failed"),error.chars().take(64).collect::<String>());
                     text.push_str(&format!("\n{} · {error}",crate::language::tr("请求失败","Request failed")));
@@ -1669,13 +1670,13 @@ impl App {
                     self.chat.subject=reason.into();
                     Change::Failed
                 } else if let Err(reason)=result {
-                    self.chat.status=reason.into();
-                    self.chat.subject=reason.into();
+                    self.chat.status=workspace::relay::shown(reason).into();
+                    self.chat.subject=self.chat.status.clone();
                     Change::Partial
                 } else if dispatched { Change::Session("已派单") }
                 else if held { Change::Session("已收到") }
                 else if advance { Change::Session("已交接") }
-                else if undelivered { self.chat.subject=reason.into(); Change::Partial }
+                else if undelivered { self.chat.subject=workspace::relay::shown(reason).into(); Change::Partial }
                 else if late { Change::Session("迟到回复") }
                 else if self.chat.tasks.can_continue() { Change::Done } else { Change::Partial };
                 self.chat.outcome=Some(change);

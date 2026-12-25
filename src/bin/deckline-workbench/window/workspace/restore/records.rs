@@ -130,6 +130,8 @@ pub(super) fn isolate(j:&mut Json)->bool {
                     continue
                 }
                 if let Json::Obj(m)=v {
+                    // 早期记录没写编号，按打开时的顺序补上。
+                    if m.get("number").and_then(Json::num).is_none() { m.insert("number".into(),Json::Num(num as f64)); }
                     for name in ["draft","unsent"] {
                         if let Some(d)=m.get_mut(name) { damaged|=clean(d); }
                     }

@@ -43,6 +43,26 @@ fn appearance_preserves_selection_reading_position_and_busy_panes() {
     }
 }
 
+/// 拖动条是分层子窗口，主窗口连子窗口一起重画也带不到它。换主题不单独通知，两栏中间就留着一条旧颜色。
+#[test]
+fn a_new_theme_repaints_the_seam_between_the_columns() {
+    let (frame,_)=build().unwrap();
+    let _window=super::super::tests::TestWindow(frame);
+    install(frame).unwrap();
+    let seam=splitter::bar();
+    unsafe {
+        SetWindowPos(frame,None,-24000,0,1500,800,SWP_NOACTIVATE|SWP_NOZORDER|SWP_SHOWWINDOW).unwrap();
+        screens::resize().unwrap();
+        assert!(IsWindowVisible(seam).as_bool());
+        let _=UpdateWindow(seam);
+        assert!(!GetUpdateRect(seam,None,false).as_bool(),"换主题前没有等着重画的");
+        appearance(Theme::Paper,false,false).unwrap();
+        let waiting=GetUpdateRect(seam,None,false).as_bool();
+        appearance(Theme::Warm,false,false).unwrap();
+        assert!(waiting,"拖动条跟着换颜色");
+    }
+}
+
 #[test]
 fn root_notifications_refresh_the_live_sidebar_and_drop_old_roots() {
     let (frame,[pane,_])=build().unwrap();
@@ -89,7 +109,7 @@ fn live_scan_preserves_draft_and_removes_only_empty_missing_trees() {
     install(frame).unwrap();
     let base=crate::config::TempDir(crate::config::temp_path());
     let work=base.0.join("feature");
-    std::fs::create_dir_all(&work).unwrap();
+    linked(&base.0,&work);
     activate(&work).unwrap();
     selected(work.clone());
     let [left,right]=current().unwrap().panes;
@@ -108,7 +128,7 @@ fn live_scan_preserves_draft_and_removes_only_empty_missing_trees() {
         }).unwrap();
         left.inspect(|a|{ assert_eq!(a.draft.text(),"还没发"); assert_eq!(a.draft.selection(),(0,2)); });
     }
-    std::fs::remove_dir(&work).unwrap();
+    std::fs::remove_dir_all(&work).unwrap();
     let check=|keep:bool|access(|b|{
         b.merge_scan(list(""));
         assert_eq!(b.missing.contains(&key(&work)),keep);
@@ -146,6 +166,175 @@ fn live_scan_preserves_draft_and_removes_only_empty_missing_trees() {
     right.inspect(|a|a.chat.tasks.push(req,h));
     access(|b|b.merge_scan(list("recovered")));
     check(true);
+}
+
+/// 在 `main` 仓库下登记一棵工作树，文件和 `git worktree add` 写的一样。
+fn linked(main:&Path,tree:&Path) {
+    let meta=main.join(".git/worktrees").join(tree.file_name().unwrap());
+    std::fs::create_dir_all(&meta).unwrap();
+    std::fs::create_dir_all(tree).unwrap();
+    std::fs::write(meta.join("commondir"),"../..\n").unwrap();
+    std::fs::write(tree.join(".git"),format!("gitdir: {}\n",meta.display())).unwrap();
+}
+
+#[test]
+fn a_deleted_worktree_stays_with_its_project_even_after_a_restart() {
+    let tmp=crate::config::TempDir(crate::config::temp_path());
+    let main=tmp.0.join("Repo");
+    // 一棵建在仓库旁边，一棵建在仓库里面。
+    let trees=[tmp.0.join("wt_topic"),main.join("inside")];
+    for t in &trees { linked(&main,t); }
+    let scan=||projects::scan(&[],dirs());
+    let home=|dir:&Path|access(|b|{ b.merge_scan(scan()); b.project(dir).map(|(p,_)|p.root().to_owned()) }).unwrap();
+    let saved={
+        let (frame,_)=build().unwrap();
+        let _window=super::super::tests::TestWindow(frame);
+        install(frame).unwrap();
+        for t in &trees {
+            activate(t).unwrap();
+            selected(t.clone());
+            current().unwrap().panes[0].inspect(|a|a.draft.replace("还没发"));
+            assert_eq!(home(t),Some(main.clone()));
+        }
+        // 删到一半：文件夹还在，里面的 .git 先没了。
+        for t in &trees { std::fs::remove_file(t.join(".git")).unwrap(); }
+        for t in &trees { assert_eq!(home(t),Some(main.clone()),"删到一半 {}",t.display()); }
+        for t in &trees { std::fs::remove_dir_all(t).unwrap(); }
+        for t in &trees { assert_eq!(home(t),Some(main.clone()),"删掉以后 {}",t.display()); }
+        restore::snapshot().unwrap()
+    };
+    // 以前的存档没记属于哪个仓库，建在仓库里面的那棵照样认得出来。
+    let old=saved.split(r#""home":"#).map(|s|s.split_once(r#","side""#).map_or(s.into(),|(_,rest)|format!(r#""side"{rest}"#))).collect::<String>();
+    assert!(!old.contains(r#""home""#));
+    for (text,known) in [(&saved,[true,true]),(&old,[false,true])] {
+        let (frame,_)=build().unwrap();
+        let _window=super::super::tests::TestWindow(frame);
+        install(frame).unwrap();
+        restore::restore(&crate::json::Json::parse(text).unwrap()).unwrap();
+        for (t,known) in trees.iter().zip(known) {
+            assert_eq!(home(t),Some(if known { &main } else { t }.clone()),"重启以后 {}",t.display());
+            assert!(access(|b|b.missing.contains(&key(t))).unwrap());
+        }
+    }
+}
+
+#[test]
+fn a_removed_project_stays_out_until_it_is_opened_again() {
+    let (frame,_)=build().unwrap();
+    let _window=super::super::tests::TestWindow(frame);
+    install(frame).unwrap();
+    let tmp=crate::config::TempDir(crate::config::temp_path());
+    let [a,b]=["Alpha","Beta"].map(|n|tmp.0.join(n));
+    for d in [&a,&b] { std::fs::create_dir_all(d).unwrap(); }
+    let rescan=||access(|s|s.merge_scan(projects::scan(&[],dirs()))).unwrap();
+    let listed=|d:&Path|access(|s|s.project(d).is_some()).unwrap();
+    let remove=|d:&Path|if let Some(id)=access(|s|s.project(d).map(|(p,_)|key(p.root()))).flatten() { organize::apply(Command::Remove(id)) };
+    let draft=|d:&Path|DESKS.with_borrow(|ds|ds.iter().find(|x|key(&x.dir)==key(d)).unwrap().panes[0]).inspect(|a|a.draft.text());
+    for d in [&a,&b] {
+        open_in(d.clone(),None);
+        current().unwrap().panes[0].inspect(|x|x.draft.replace("留着"));
+    }
+    rescan();
+    // 菜单里有这一项。
+    organize::menu(Key::Project(key(&a)),(20.,TOP+4.));
+    let (_,rows)=menu::shown().unwrap();
+    menu::dismiss();
+    assert!(rows.iter().any(|r|r.0=="从侧边栏移除"),"{rows:?}");
+    // 还有会话在忙，不让移走。
+    let busy=|on:bool|DESKS.with_borrow(|ds|ds.iter().find(|x|key(&x.dir)==key(&a)).unwrap().panes[1]).inspect(|x|x.chat.busy=on);
+    busy(true);
+    remove(&a);
+    assert!(listed(&a) && access(|s|s.notice.contains("处理完再移除")).unwrap());
+    // 有一步被拒绝、但还在接着答的，和「顺便问」没答完的，都算在忙。
+    let pane=|d:&Path,n:usize|DESKS.with_borrow(|ds|ds.iter().find(|x|key(&x.dir)==key(d)).unwrap().panes[n]);
+    pane(&a,1).inspect(|x|x.chat.tasks.record(crate::operation::State::Declined));
+    remove(&a);
+    assert!(listed(&a),"被拒绝过一步，还在答");
+    busy(false);
+    pane(&a,1).inspect(|x|{ x.side_question_for_test("顺便问",""); let key=x.chat.key; x.btw.get_mut(&key).unwrap().exchanges[0].state=crate::window::btw::State::Answering; });
+    remove(&a);
+    assert!(listed(&a),"顺便问还没答完");
+    pane(&a,1).inspect(|x|x.btw.clear());
+    remove(&a);
+    assert!(!listed(&a) && listed(&b) && key(&current().unwrap().dir)==key(&b));
+    // 再扫描、再启动都不冒出来，草稿还在。
+    rescan();
+    assert!(!listed(&a) && draft(&a)=="留着");
+    let text=access(|s|s.shelf.text_for_test()).unwrap();
+    let mut again=shelf::Shelf::default();
+    again.read_for_test(&text);
+    assert!(again.hidden.contains(&key(&a)));
+    // 再打开就回来，以后也在。
+    open_in(a.clone(),None);
+    assert!(listed(&a) && draft(&a)=="留着");
+    open_in(b.clone(),None);
+    rescan();
+    assert!(listed(&a));
+    // 从会话列表这样的地方打开也一样，当场回来，换走以后还在。
+    remove(&a);
+    assert!(!listed(&a));
+    let target=pane(&a,0).inspect(|x|Target::at(x.hwnd,&x.chat,None));
+    feed::visit(target,None).unwrap();
+    assert!(listed(&a) && !access(|s|s.shelf.hidden.contains(&key(&a))).unwrap());
+    open_in(b.clone(),None);
+    rescan();
+    assert!(listed(&a));
+    // 移走的是正看着的，就回到另一个项目。
+    remove(&b);
+    assert!(!listed(&b) && key(&current().unwrap().dir)==key(&a));
+    // 最后一个不让移，免得没有项目可看。
+    for d in dirs() { if key(&d)!=key(&a) { remove(&d); } }
+    remove(&a);
+    assert!(listed(&a) && access(|s|s.notice.contains("先打开别的项目")).unwrap());
+}
+
+// 正看着的文件夹在外面被删了，这时移除别的项目，列表缩短，留着的行号不能指到外面去。
+#[test]
+fn removing_a_project_while_the_folder_in_view_is_gone_leaves_no_stale_rows() {
+    let (frame,_)=build().unwrap();
+    let _window=super::super::tests::TestWindow(frame);
+    install(frame).unwrap();
+    let tmp=crate::config::TempDir(crate::config::temp_path());
+    let [a,b,c]=["Alpha","Beta","Gone"].map(|n|tmp.0.join(n));
+    for d in [&a,&b,&c] { std::fs::create_dir_all(d).unwrap(); open_in(d.clone(),None); }
+    let rescan=||access(|s|s.merge_scan(projects::scan(&[],dirs()))).unwrap();
+    let id=|d:&Path|access(|s|s.project(d).map(|(p,_)|key(p.root()))).flatten();
+    rescan();
+    std::fs::remove_dir_all(&c).unwrap();
+    rescan();
+    assert!(id(&c).is_none(),"没有草稿的，文件夹没了就不列");
+    for d in [&b,&a] {
+        organize::apply(Command::Remove(id(d).unwrap()));
+        assert!(id(d).is_none());
+        access(|s|{
+            let n=s.list.len();
+            assert!(s.shelf.rows.iter().all(|r|!matches!(r,Row::Project(i) if *i>=n)) && s.found.0.iter().all(|&i|i<n) && s.found.1.iter().all(|&(i,_)|i<n),"{n} {:?} {:?}",s.shelf.rows,s.found);
+        }).unwrap();
+        redraw();
+    }
+}
+
+// 文件夹已经不在、里面还有没发的草稿：移走以后没有地方能再打开它，先不让移。
+#[test]
+fn a_missing_folder_with_an_unsent_draft_is_not_removed() {
+    let (frame,_)=build().unwrap();
+    let _window=super::super::tests::TestWindow(frame);
+    install(frame).unwrap();
+    let tmp=crate::config::TempDir(crate::config::temp_path());
+    let [a,b]=["Alpha","Beta"].map(|n|tmp.0.join(n));
+    for d in [&a,&b] { std::fs::create_dir_all(d).unwrap(); open_in(d.clone(),None); }
+    let pane=DESKS.with_borrow(|ds|ds.iter().find(|x|key(&x.dir)==key(&a)).unwrap().panes[0]);
+    pane.inspect(|x|x.draft.replace("还没发"));
+    let rescan=||access(|s|s.merge_scan(projects::scan(&[],dirs()))).unwrap();
+    std::fs::remove_dir_all(&a).unwrap();
+    rescan();
+    let id=access(|s|s.project(&a).map(|(p,_)|key(p.root()))).flatten().unwrap();
+    organize::apply(Command::Remove(id));
+    assert!(access(|s|s.project(&a).is_some() && s.notice.contains("没发的草稿")).unwrap());
+    // 清空草稿以后它自己消失。
+    pane.inspect(|x|x.draft.clear());
+    rescan();
+    assert!(access(|s|s.project(&a).is_none()).unwrap());
 }
 
 #[test]
@@ -593,6 +782,22 @@ fn general_slot_sits_on_top_opens_its_own_desk_and_survives_live_scans() {
     m_left.inspect(|a|{ assert_eq!(activity(a)[2],1); a.chat.busy=false; });
     run_action(Action::Open(general.clone()));
     g_left.inspect(|a|assert_eq!(a.draft.text(),"通用草稿"));
+    // 存下的现场记着每个项目上次停在哪棵工作树，别的工作树后来才答完也不变。
+    m_left.inspect(|a|a.chat.activity.set(u64::MAX>>12));
+    let saved=crate::json::Json::parse(&restore::snapshot().unwrap()).unwrap();
+    access(|b|b.recent.clear()).unwrap();
+    recall(saved.get("recent"));
+    access(|b|{ let i=b.list.iter().position(|p|p.title=="甲仓库").unwrap(); assert_eq!(b.chosen_tree(i).unwrap().dir,general); }).unwrap();
+    // 0.6 存下的没有这一项，回到会话最近用过的那棵，不去空着的那棵另开新会话。
+    for (g,m,want) in [(9,5,&general),(5,9,&main)] {
+        g_left.inspect(|a|a.chat.activity.set(g));
+        m_left.inspect(|a|a.chat.activity.set(m));
+        access(|b|{
+            b.recent.clear();
+            let i=b.list.iter().position(|p|p.title=="甲仓库").unwrap();
+            assert_eq!(&b.chosen_tree(i).unwrap().dir,want);
+        }).unwrap();
+    }
     // 实时扫描刷新后仍排在最前、不算失效、标题与标签带通用对话。
     for branch in ["next","again"] {
         access(|b|{

@@ -161,6 +161,7 @@ impl Page {
         let now=saved();
         s.group(tr("新会话","New chats"));
         let (open,access)=(sidebar::open_as(),sidebar::new_permission());
+        s.row(tr("新项目先开","New projects"),start::starters());
         s.row(tr("打开方式","Open as"),vec![choice(tr("聊天","Chat"),open==Some(false),Setting::OpenAs(Some(false))),choice("CLI",open==Some(true),Setting::OpenAs(Some(true))),
             choice(tr("跟上次一样","Same as last time"),open.is_none(),Setting::OpenAs(None))]);
         s.row(tr("工作方式","Mode"),start::flows(sidebar::flow()));

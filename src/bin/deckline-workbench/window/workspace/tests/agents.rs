@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn preset_and_tab_menu_use_existing_slots_without_connecting() {
     let (_window,[left,right])=pair();
-    for pane in [left,right] { pane.inspect(|a|a.preset()); pane.draw(); }
+    for (pane,list) in [(left,&["Claude","Codex"][..]),(right,&["Gemini"][..])] { pane.inspect(|a|a.preset(list,false)); pane.draw(); }
     left.inspect(|a|{
         assert_eq!(a.sessions.active,0);
         assert_eq!(a.chat.agent(),"Claude");

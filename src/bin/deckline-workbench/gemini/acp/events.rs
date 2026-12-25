@@ -1,5 +1,6 @@
 use super::*;
 use crate::protocol::{Preview,Line as Kind};
+use crate::language::tr;
 use crate::operation::{Operation,State};
 
 struct Pending {
@@ -29,21 +30,21 @@ fn readable(value:&str)->bool {
 fn argument(h:&mut Preview,k:&str,v:&Json)->Option<()> {
     if !readable(k) { return None }
     let (label,kind)=match k {
-        "Path"|"AbsolutePath"|"TargetFile"|"path"=>("文件位置",Kind::Code),
-        "CommandLine"|"command"=>("执行命令",Kind::Code),
-        "Target"|"TargetContent"=>("替换前",Kind::Remove),
-        "Replacement"|"ReplacementContent"=>("替换后",Kind::Add),
-        "Content"=>("写入内容",Kind::Add),
-        "Cwd"=>("工作目录",Kind::Code),
-        "toolSummary"|"Description"=>("操作说明",Kind::Text),
-        "WaitMsBeforeAsync"=>("转入后台前等待的毫秒数",Kind::Text),
+        "Path"|"AbsolutePath"|"TargetFile"|"path"=>(tr("文件位置","File"),Kind::Code),
+        "CommandLine"|"command"=>(tr("执行命令","Command"),Kind::Code),
+        "Target"|"TargetContent"=>(tr("替换前","Before"),Kind::Remove),
+        "Replacement"|"ReplacementContent"=>(tr("替换后","After"),Kind::Add),
+        "Content"=>(tr("写入内容","New content"),Kind::Add),
+        "Cwd"=>(tr("工作目录","Folder"),Kind::Code),
+        "toolSummary"|"Description"=>(tr("操作说明","What it does"),Kind::Text),
+        "WaitMsBeforeAsync"=>(tr("转入后台前等待的毫秒数","Milliseconds before it moves to the background"),Kind::Text),
         _=>(k,Kind::Code),
     };
     h.line(Kind::Label,label);
     match v {
         Json::Str(s)=>{
             if !readable(s) { return None }
-            if s.is_empty() { h.line(kind,"〔空〕"); }
+            if s.is_empty() { h.line(kind,tr("〔空〕","(empty)")); }
             else { for line in s.split('\n') { h.line(kind,line.trim_end_matches('\r')); } }
         }
         Json::Obj(fields)=>{
@@ -54,11 +55,11 @@ fn argument(h:&mut Preview,k:&str,v:&Json)->Option<()> {
         }
         Json::Arr(items)=>{
             if items.is_empty() { h.line(kind,"[]"); }
-            for (i,item) in items.iter().enumerate() { argument(h,&format!("第 {} 项",i+1),item)?; }
+            for (i,item) in items.iter().enumerate() { argument(h,&if crate::language::is_en() { format!("Item {}",i+1) } else { format!("第 {} 项",i+1) },item)?; }
         }
-        Json::Bool(b)=>h.line(kind,if *b { "是" } else { "否" }),
+        Json::Bool(b)=>h.line(kind,if *b { tr("是","Yes") } else { tr("否","No") }),
         Json::Num(n)=>h.line(kind,&n.to_string()),
-        Json::Null=>h.line(kind,"未设置"),
+        Json::Null=>h.line(kind,tr("未设置","Not set")),
     }
     Some(())
 }
@@ -75,7 +76,7 @@ fn approval(tag:&str,p:&Json)->Option<(Pending,Preview)> {
     if args.is_empty() || !readable(title) { return None }
     let mut h=Preview::default();
     let tool=Tool::read(field(call,"name"),"pending");
-    h.line(Kind::Heading,&format!("Gemini / {}",tool.label()));
+    h.line(Kind::Heading,&format!("Gemini / {}",crate::operation::shown(tool.label())));
     if !args.values().any(|v|v.str()==Some(title)) { h.line(Kind::Text,title); }
     let mut fields=args.iter().collect::<Vec<_>>();
     fields.sort_by_key(|(k,_)|(match k.as_str() {
@@ -118,7 +119,7 @@ impl Turn {
             return Ok(())
         }
         pipe.send(&outcome(&tag,""))?;
-        self.emit(Event::Denied("未执行。无法核对 Gemini 的单次授权或会话身份".into()))
+        self.emit(Event::Denied(tr("未执行。无法核对 Gemini 的单次授权或会话身份","Not run. Gemini's one-time approval or chat identity could not be verified").into()))
     }
     pub(super) fn decide(&mut self,mut send:impl FnMut(&str)->Checked<()>)->Checked<()> {
         while let Ok((r,choice))=self.clicks.try_recv() {
@@ -129,8 +130,8 @@ impl Turn {
             if !ok {
                 if let Some(i)=self.state.calls.iter().position(|(id,..)|*id==q.item) {
                     self.state.calls[i].1.state="denied".into();
-                    self.show_operation(i,"用户拒绝，本次操作未执行","")?;
-                } else { self.emit(Event::Denied("已拒绝 Gemini 本次操作".into()))?; }
+                    self.show_operation(i,tr("用户拒绝，本次操作未执行","Declined by the user. Not run"),"")?;
+                } else { self.emit(Event::Denied(tr("已拒绝 Gemini 本次操作","Declined this Gemini action").into()))?; }
             }
             self.emit(Event::Resolved(r))?;
         }
@@ -148,7 +149,7 @@ impl Turn {
         let detail=if summary.target.is_empty() { path.lines().next().unwrap_or("") } else { &summary.target };
         if !detail.is_empty() { title+=&format!(" {detail}"); }
         if tool.state=="readonly" { title=format!("只读已拦截 · {title}"); }
-        else if tool.state()==State::Declined && output.starts_with("未执行。") { title=output.to_string(); }
+        else if tool.state()==State::Declined && (output.starts_with("未执行。") || output.starts_with("Not run. ")) { title=output.to_string(); }
         else if tool.state()==State::Declined { title=format!("已拒绝 · {title}"); }
         if tool.state()!=State::Running {
             let data=format!("[{},{},{}]",quote(path),quote(output),quote(diff));
@@ -170,7 +171,7 @@ impl Turn {
                     "image" if matches!(field(content,"mimeType"),"image/png"|"image/jpeg")=>{
                         self.emit(Event::Image(format!("data:{};base64,{}",field(content,"mimeType"),field(content,"data"))))?;
                     }
-                    "image"=>self.emit(Event::Activity("收到暂不能预览的图片格式".into()))?,
+                    "image"=>self.emit(Event::Activity(tr("收到暂不能预览的图片格式","Received an image format that can't be previewed").into()))?,
                     _=>{}
                 }
             }
@@ -210,7 +211,7 @@ impl Turn {
                 };
                 if self.state.access==Some(Access::Read) && calls[i].1.state()==State::Failed && gate::mutating(&calls[i].1.name) {
                     calls[i].1.state="readonly".into();
-                    self.show_operation(i,"当前会话只读。等待本轮结束后，可点底栏权限切换到「改动前询问」。","")?;
+                    self.show_operation(i,tr("当前会话只读。等待本轮结束后，可点底栏权限切换到「改动前询问」。","This chat is read-only. When the turn ends, switch to Ask first in the bottom bar."),"")?;
                 } else {
                     let (_,tool,path)=&self.state.calls[i];
                     let mut diff=String::new();
@@ -247,17 +248,17 @@ impl Turn {
         match field(result,"stopReason") {
             "cancelled"|"canceled"=>return Ok(false),
             "end_turn"=>{},
-            "max_tokens"|"max_turn_requests"=>return Err("Gemini 已达到本轮上限，未继续接力"),
-            _=>return Err("Gemini 未正常结束，未继续接力"),
+            "max_tokens"|"max_turn_requests"=>return Err(tr("Gemini 已达到本轮上限，未继续接力","Gemini reached its limit for this turn. Nothing was handed on")),
+            _=>return Err(tr("Gemini 未正常结束，未继续接力","Gemini did not end normally. Nothing was handed on")),
         }
-        if !self.state.pending.is_empty() { return Err("Gemini 仍有未确认的授权，未继续接力") }
+        if !self.state.pending.is_empty() { return Err(tr("Gemini 仍有未确认的授权，未继续接力","Gemini still has unanswered approvals. Nothing was handed on")) }
         let usage=result.get("usage");
         let n=|k|usage.get(k).num().map(|v|v as u64);
         let tokens=Usage { input:n("inputTokens"),output:n("outputTokens"),cached:n("cachedReadTokens"),
             reasoning:n("thoughtTokens"),total:n("totalTokens"),..self.state.usage.clone() };
         self.emit(Event::Usage(tokens))?;
         if self.state.calls.iter().any(|(_,t,_)|matches!(t.state(),State::Unknown|State::Running)) {
-            self.emit(Event::Denied("工具结果未确认，已暂停接力".into()))?;
+            self.emit(Event::Denied(tr("工具结果未确认，已暂停接力","A tool result is unconfirmed. The relay is paused").into()))?;
         }
         self.tx.send(Update::Completed).map_err(|_|LOST)?;
         Ok(true)
@@ -282,6 +283,16 @@ fn edit_preview_and_patch_use_different_sources() {
     assert_eq!(local_name(r"c:\repo",Path::new(r"C:\Repo2\file.rs")),"C:/Repo2/file.rs");
     assert!(result.contains("+++ b/sample.txt\n@@ -2,1 +2,1 @@\n-before\n+after\n"));
     assert!(patch(r"c:\repo",r"C:\Repo\other.txt",&body).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn approval_pages_read_in_english_too() {
+    let raw=r#"{"toolCall":{"toolCallId":"a","name":"run_command","kind":"execute","title":"Run pwd","rawInput":{"CommandLine":"pwd","Cwd":"C:/","WaitMsBeforeAsync":5,"Description":"Check","SafeToAutoRun":false,"Path":"a","Target":"","Replacement":"b","Content":"c","Rest":[null]}},"options":[{"kind":"allow_once","optionId":"yes"}]}"#;
+    crate::language::set(true);
+    let (_,h)=approval("3",&Json::parse(raw).unwrap()).unwrap();
+    for row in crate::history::History::from(h).rows { assert!(!row.text.chars().any(|c|c>'\u{2fff}'),"{}",row.text); }
+    crate::language::set(false);
 }
 
 #[cfg(test)]

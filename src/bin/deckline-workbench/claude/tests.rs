@@ -522,21 +522,21 @@ fn temporary_channel_confirms_no_tools_and_no_mcp_before_the_first_question() {
         assert!(sent.is_none() && ok.is_ok(),"核对未完成，等到关闭也不能发");
     }
     let (sent,ok)=run(&[free_mcp,tool_ctx,init_free,result]);
-    assert!(sent.is_none() && ok==Err(GATE_REFUSED),"有系统工具：不发出并断开");
+    assert!(sent.is_none() && ok==Err(gate_refused()),"有系统工具：不发出并断开");
     let (sent,ok)=run(&[busy_mcp,free_ctx,init_free,result]);
-    assert!(sent.is_none() && ok==Err(GATE_REFUSED),"有 MCP：不发出并断开");
+    assert!(sent.is_none() && ok==Err(gate_refused()),"有 MCP：不发出并断开");
     // 启动回执的两项必须是明确存在的空数组：缺失、null、类型不对、非空都不放行。
     for init in [r#"{"type":"system","subtype":"init","mcp_servers":[]}"#,r#"{"type":"system","subtype":"init","tools":[]}"#,
         r#"{"type":"system","subtype":"init","tools":null,"mcp_servers":[]}"#,r#"{"type":"system","subtype":"init","tools":"","mcp_servers":[]}"#,
         r#"{"type":"system","subtype":"init","tools":[],"mcp_servers":{}}"#,r#"{"type":"system","subtype":"init","tools":["Read"],"mcp_servers":[]}"#] {
         let (sent,ok)=run(&[free_mcp,free_ctx,init,result]);
-        assert!(sent.is_none() && ok==Err(GATE_REFUSED),"{init}");
+        assert!(sent.is_none() && ok==Err(gate_refused()),"{init}");
     }
     let (sent,ok)=run(&[free_mcp,free_ctx,result]);
-    assert!(sent.is_none() && ok==Err(GATE_REFUSED),"探针结束仍没有启动回执");
+    assert!(sent.is_none() && ok==Err(gate_refused()),"探针结束仍没有启动回执");
     let real=r#"{"type":"assistant","message":{"model":"claude-opus","content":[]}}"#;
     let (sent,ok)=run(&[free_mcp,free_ctx,init_free,real]);
-    assert!(sent.is_none() && ok==Err(GATE_REFUSED),"探针被送进模型：不发");
+    assert!(sent.is_none() && ok==Err(gate_refused()),"探针被送进模型：不发");
     // 字段缺失也不能当作没有工具：工具分类缺计数、缺子代理列表、分类没有编号都不放行。
     let missing=Json::parse(r#"{"categories":[]}"#).unwrap();
     assert!(!tool_free_context(&missing) && !tool_free_mcp(&Json::Null));

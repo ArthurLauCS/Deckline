@@ -230,6 +230,29 @@ pub(in crate::window) fn prefers_cli()->bool {
     open_as().unwrap_or_else(||access(|b|b.shelf.reserved.get("face").is_some_and(|s|s=="cli")).unwrap_or(false))
 }
 
+/// 每个项目上次停在哪棵工作树，跟着工作现场存。
+pub(super) fn recent()->String {
+    let list=access(|b|b.recent.iter().map(|(k,dir)|format!("[{},{}]",crate::json::quote(k),crate::json::quote(&dir.to_string_lossy()))).collect::<Vec<_>>()).unwrap_or_default();
+    format!("[{}]",list.join(","))
+}
+pub(super) fn recall(saved:&crate::json::Json) {
+    access(|b|for item in saved.arr() {
+        if let [k,dir]=item.arr() && let (Some(k),Some(dir))=(k.str(),dir.str()) { b.recent.insert(k.into(),dir.into()); }
+    });
+}
+
+/// 没选过时，新项目三家都开。
+pub(in crate::window) const STARTERS:[&str;3]=["Claude","Codex","Gemini"];
+
+/// 新项目先开哪几家，第一家在最前面。
+pub(in crate::window) fn starters()->Vec<&'static str> {
+    let mut list=Vec::new();
+    access(|b|for name in b.shelf.reserved.get("new_project").map_or("",|s|s).split(',') {
+        if let Some(a)=STARTERS.into_iter().find(|a|*a==name && !list.contains(a)) { list.push(a); }
+    });
+    if list.is_empty() { STARTERS.into() } else { list }
+}
+
 /// 队友在哪一面干活。主对话在聊天里派的和在 CLI 里派的分开选，没选过都是聊天。
 pub(in crate::window) fn mates_in_cli(lead_in_cli:bool)->bool { access(|b|b.shelf.reserved.get(mates_key(lead_in_cli)).is_some_and(|s|s=="cli")).unwrap_or(false) }
 fn mates_key(lead_in_cli:bool)->&'static str { if lead_in_cli { "mates_of_cli" } else { "mates_of_chat" } }
@@ -406,7 +429,9 @@ pub(super) fn page()->u8 { access(|b|match b.tab() { Tab::Trees=>0,Tab::Inbox=>1
 pub(super) fn reopen(page:u64) {
     access(|b| {
         b.selected=current().unwrap().dir.clone();
-        b.list=opened();
+        let mut list=opened();
+        b.drop_removed(&mut list);
+        b.list=list;
         b.shelf.sync(&b.list,false);
         b.label_projects();
         b.reveal();
@@ -821,11 +846,22 @@ impl Sidebar {
         let mut missing=std::collections::HashSet::new();
         DESKS.with_borrow(|ds|for desk in ds {
             let id=key(&desk.dir);
-            if list.iter().any(|p|p.trees.iter().any(|t|key(&t.dir)==id)) || !recoverable(desk) { continue }
-            let primary=self.tree_index.get(&id).map(|&(i,_)|self.list[i].root().to_owned()).filter(|p|key(p)!=id);
+            let home=desk.home.borrow().clone();
+            if let Some(i)=list.iter().position(|p|p.trees.iter().any(|t|key(&t.dir)==id)) {
+                // 工作树删到一半：文件夹还在，.git 先没了，看着像另一个项目，仍归原来的仓库。
+                if home.is_some() && key(list[i].root())==id && !desk.dir.join(".git").exists() {
+                    list.remove(i);
+                    projects::insert(&mut list,Tree { dir:desk.dir.clone(),branch:String::new(),main:false,primary:home });
+                }
+                continue
+            }
+            if !recoverable(desk) { continue }
+            // 旧存档没记是哪个仓库的，建在仓库文件夹里面的归那个仓库。
+            let primary=home.or_else(||desk.dir.ancestors().skip(1).find(|d|d.join(".git").is_dir()).map(Path::to_owned));
             missing.insert(id);
             projects::insert(&mut list,Tree { dir:desk.dir.clone(),branch:crate::language::tr("目录失效 · 找回","Missing · Recover").into(),main:primary.is_none(),primary });
         });
+        self.drop_removed(&mut list);
         if list==self.list && missing==self.missing { return }
         let same_trees=self.list.len()==list.len() && self.list.iter().zip(&list).all(|(a,b)|{
             a.title==b.title && a.trees.len()==b.trees.len() && a.trees.iter().zip(&b.trees).all(|(l,r)|l.dir==r.dir && l.primary==r.primary && l.main==r.main)
@@ -865,15 +901,32 @@ impl Sidebar {
         monitor::invalidate();
     }
 
+    /// 用户移除的项目不列。又打开了，就放回来。
+    fn drop_removed(&mut self,list:&mut Vec<Project>) {
+        let here=key(&self.selected);
+        if let Some(p)=list.iter().find(|p|p.trees.iter().any(|t|key(&t.dir)==here)) && self.shelf.hidden.remove(&key(p.root())) { self.save_later(); }
+        list.retain(|p|!self.shelf.hidden.contains(&key(p.root())));
+    }
+
     fn update(&mut self,mut list:Vec<Project>) {
         // 刷新期间新打开的目录、磁盘上被移走的工作树仍要能返回查看未发草稿。
         for path in dirs() { projects::add_open(&mut list,path); }
+        self.drop_removed(&mut list);
         self.list=list;
         self.shift.clear();
         self.undo=None;
         self.shelf.sync(&self.list,true);
         self.label_projects();
         self.reveal();
+        self.top=self.top.min(self.shelf.rows.len().saturating_sub(self.capacity()));
+        self.tree_top=self.tree_top.min(self.found.1.len().saturating_sub(self.tree_capacity()));
+    }
+
+    /// 正看着的目录一定列在侧边栏里。移除过的、刚打开还没列出来的，当场补上，再扫一遍。
+    fn show_current(&mut self) {
+        if !self.labels.contains_key(&self.selected) { let list=std::mem::take(&mut self.list); self.update(list); self.scan(); }
+        else if self.query.is_empty() { self.reveal(); }
+        else { self.title(); }
     }
 
     fn label_projects(&mut self) {
@@ -897,9 +950,9 @@ impl Sidebar {
     }
 
     fn reveal(&mut self) {
-        if !self.title() { return }
+        // 列表可能刚换过。正看着的目录不在里面也要重排，不能留着旧行号。
         self.refilter();
-        self.keep_visible();
+        if self.title() { self.keep_visible(); }
     }
 
     fn title(&mut self)->bool {
@@ -1012,8 +1065,10 @@ impl Sidebar {
             return p.trees.get(j)
         }
         let recent=self.recent.get(&self.shelf.ids[index]);
-        // 点项目头默认回到主工作树，通用对话只在点它自己或最近用过时打开。
-        p.trees.iter().find(|t|Some(&t.dir)==recent).or_else(||p.trees.iter().find(|t|!t.general())).or_else(||p.trees.first())
+        let used=||p.trees.iter().filter_map(|t|Some((last_used(&t.dir)?,t))).max_by_key(|v|v.0).map(|v|v.1);
+        // 点项目头回到上次待的那棵工作树。旧版存下的现场没记这个，就看哪棵的会话最近用过，不去空着的那棵另开新会话。
+        // 都没有才是主工作树，通用对话只在点它自己或最近用过时打开。
+        p.trees.iter().find(|t|Some(&t.dir)==recent).or_else(used).or_else(||p.trees.iter().find(|t|!t.general())).or_else(||p.trees.first())
     }
 
     fn header(&self)->impl Iterator<Item=(f32,f32,&'static str,Action)> {
@@ -1312,9 +1367,7 @@ pub(super) fn selected(dir:PathBuf) {
         b.feed.last=None;
         b.overlay=false;
         b.notice.clear();
-        if b.labels.contains_key(&b.selected) {
-            if b.query.is_empty() { b.reveal(); } else { b.title(); }
-        } else { let list=std::mem::take(&mut b.list); b.update(list); b.scan(); }
+        b.show_current();
         b.pulse=b.hit_selected();
         if b.pulse.is_some() { b.motion.start(b.hwnd); }
     });

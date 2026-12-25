@@ -72,10 +72,14 @@ pub(super) fn wake(pane:Pane,read:bool) {
     unsafe { let _=InvalidateRect(Some(pane.hwnd),None,false); }
 }
 
-/// 进入工作树时先看哪一栏：上次看的那一栏；第一次来时，左栏空着而右栏有会话就看右栏。
-fn first_side(d:&Desk)->usize {
-    let used=|i:usize|d.apps[i].try_borrow().is_ok_and(|a|a.used()>0);
-    d.side.get().unwrap_or_else(||(!used(0) && used(1)) as usize)
+/// 进入工作树时先看哪一栏：分了团队的先看主对话，没分的看上次用的那一栏。
+/// 那一栏空着、另一栏有用户自己聊着的会话，就看聊着的那条。
+fn first_side(d:&Desk,last:Option<usize>)->usize {
+    let app=|i:usize|d.apps[i].try_borrow().ok();
+    let side=d.lead.get().or(last).unwrap_or(0);
+    let blank=app(side).is_some_and(|a|!a.filled(&a.chat));
+    let own=app(1-side).is_some_and(|a|!a.chat.relay.background() && a.filled(&a.chat));
+    if blank && own { 1-side } else { side }
 }
 
 /// 只放一栏时另一栏里的会话数和最要紧的状态，没有会话就不提。
@@ -102,13 +106,13 @@ pub(in crate::window) fn redraw_peer(hwnd:HWND) {
 }
 
 pub(super) fn remember(d:&Desk,side:usize,focus:HWND) {
-    if screens::hidden(d.panes[side].hwnd) { return }
+    let hwnd=d.panes[side].hwnd;
+    // 收起来的栏和不在眼前的项目，光标到过不算用户在用。
+    if screens::hidden(hwnd) || visible().is_none_or(|pair|pair[side].hwnd!=hwnd) { return }
     d.last[side].set(focus);
     d.side.set(Some(side));
-    if visible().is_some_and(|pair|pair[side].hwnd==d.panes[side].hwnd) {
-        turn_to(side);
-        chrome::refresh();
-    }
+    turn_to(side);
+    chrome::refresh();
 }
 
 pub(super) fn focus() -> Option<(Pane,HWND)> {
@@ -176,7 +180,7 @@ pub(super) fn open(dir:&Path,focus:Option<usize>) -> Result<()> {
     let next=open_desk(dir,gfx)?;
     if next==count {
         let desk=DESKS.with_borrow(|ds|ds[next].clone());
-        for app in &desk.apps { app.borrow_mut().preset(); }
+        stock(&desk);
     }
     let old=view();
     let side=focus.unwrap_or_else(||landing(next,LAST.get()));
@@ -191,9 +195,15 @@ pub(super) fn open(dir:&Path,focus:Option<usize>) -> Result<()> {
     Ok(())
 }
 
-/// 换到这棵工作树时先看哪一栏。只放一栏的回到它上次用的那栏，选了两栏的留在同一栏。
+/// 启动时落到上次那棵工作树、上次用的那一栏。先定好栏再分，聊着的会话不会被来回搬到空白标签后面。
+pub(super) fn enter(next:usize,side:usize)->Result<()> {
+    let side=DESKS.with_borrow(|ds|first_side(&ds[next],Some(side)));
+    arrive(next,side,[false;2])
+}
+
+/// 换到这棵工作树时先看哪一栏：回到它上次用的那一栏，分成两个窗口的留在正用的那个窗口。
 fn landing(next:usize,same:usize)->usize {
-    if screens::prefers_single() && screens::mode()!=screens::Mode::Chats { DESKS.with_borrow(|ds|first_side(&ds[next])) } else { same }
+    if screens::mode()==screens::Mode::Chats { same } else { DESKS.with_borrow(|ds|first_side(&ds[next],ds[next].side.get())) }
 }
 
 /// 分栏要按落脚的那一栏来定，先记下再换。
@@ -206,7 +216,7 @@ fn back(side:usize) {
     if sidebar::return_from_visit() { return }
     let Some(index)=PREVIOUS.with_borrow(|s|s.last().copied()) else { return };
     let side=landing(index,side);
-    if arrive(index,side,[true;2]).is_err() { return sidebar::error("无法返回，当前会话已保留") }
+    if arrive(index,side,[true;2]).is_err() { return sidebar::error(crate::language::tr("无法返回，当前会话已保留","Can't go back. This chat is kept")) }
     PREVIOUS.with_borrow_mut(|s| { s.pop(); });
     sidebar::selected(current().unwrap().dir.clone());
     locate(side);
@@ -290,7 +300,7 @@ pub(in crate::window) fn click(hwnd:HWND,lp:LPARAM) -> bool {
                 None=>locate(1-side),
             }
         }
-        Add=>if sidebar::menu::tab_menu(hwnd,x).is_err() { feedback(hwnd,"无法打开对话菜单"); },
+        Add=>if sidebar::menu::tab_menu(hwnd,x).is_err() { feedback(hwnd,crate::language::tr("无法打开对话菜单","Could not open the chat menu")); },
         _=>return false,
     }
     unsafe { let _=InvalidateRect(Some(hwnd),None,false); }

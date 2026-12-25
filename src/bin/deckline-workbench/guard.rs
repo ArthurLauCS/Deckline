@@ -1,8 +1,9 @@
 mod command;
 use std::{env,path::{Path,PathBuf},process::Command};
+use crate::language::tr;
 
 #[allow(unused_imports)]
-pub use command::{Decision,Scope,prompt::{Session,CHANGED}};
+pub use command::{Decision,Scope,UNKNOWN,prompt::{Session,CHANGED}};
 
 const BIN:&[u8]=include_bytes!(concat!(std::env!("OUT_DIR"),"/deckline-git.exe"));
 
@@ -50,7 +51,7 @@ pub fn clear_session(cmd:&mut Command) {
 
 pub fn plain(cmd:&mut Command)->Result<(),String> {
     clear_session(cmd);
-    let path=env::var_os("PATH").ok_or("无法读取命令路径")?;
+    let path=env::var_os("PATH").ok_or(tr("无法读取命令路径","Could not read the command path"))?;
     let base=env::var_os("LOCALAPPDATA").map(PathBuf::from).filter(|p|p.is_absolute()).map(|p|p.join("Deckline/Workbench/Commands"));
     for tool in ["GIT","GH","GLAB"] { cmd.env_remove(format!("DECKLINE_REAL_{tool}")); }
     cmd.env("PATH",unguarded(&path,base.as_deref())?).env_remove("DECKLINE_GIT_AGENT");
@@ -59,14 +60,14 @@ pub fn plain(cmd:&mut Command)->Result<(),String> {
 
 fn unguarded(path:&std::ffi::OsStr,base:Option<&Path>)->Result<std::ffi::OsString,String> {
     let dirs=env::split_paths(path).filter(|d|d.is_absolute() && base.is_none_or(|b|!wrapper(d,b)));
-    env::join_paths(dirs).map_err(|_|"命令路径无效".into())
+    env::join_paths(dirs).map_err(|_|tr("命令路径无效","The command path is invalid").into())
 }
 
 pub fn codex(cmd:&mut Command)->Result<Commands,String> {
     clear_session(cmd);
-    let path=env::var_os("PATH").ok_or("无法读取命令路径")?;
+    let path=env::var_os("PATH").ok_or(tr("无法读取命令路径","Could not read the command path"))?;
     let dirs=env::split_paths(&path).filter(|d|d.is_absolute()).collect::<Vec<_>>();
-    let error="无法建立工作台命令守卫";
+    let error=tr("无法建立工作台命令守卫","Could not set up Deckline's command guard");
     let base=env::var_os("LOCALAPPDATA").map(PathBuf::from).filter(|p|p.is_absolute()).ok_or(error)?.join("Deckline/Workbench/Commands");
     std::fs::create_dir_all(&base).map_err(|_|error)?;
     let dir=base.join(format!("{:?}",unsafe {windows::Win32::System::Com::CoCreateGuid()}.map_err(|_|error)?));
@@ -81,7 +82,7 @@ pub fn codex(cmd:&mut Command)->Result<Commands,String> {
             cmd.env(key,exe);
         }
     }
-    let path=env::join_paths(std::iter::once(&guard.0).chain(&dirs)).map_err(|_|"命令路径无效")?;
+    let path=env::join_paths(std::iter::once(&guard.0).chain(&dirs)).map_err(|_|tr("命令路径无效","The command path is invalid"))?;
     cmd.env("PATH",path).env("DECKLINE_GIT_AGENT","Codex");
     Ok(guard)
 }

@@ -1,6 +1,7 @@
 //! 后台共享一条 stdio 连接。请求编号在整个服务上递增，通知按 threadId 分发，
 //! 每个会话再检查 turnId 和审批对象。后台读取历史文件不占用协议循环。
 use super::*;
+use crate::language::tr;
 use std::{collections::VecDeque,sync::atomic::{AtomicUsize,Ordering},time::Instant};
 
 fn server_command(launcher:PathBuf)->Result<Command,String> {
@@ -267,13 +268,13 @@ impl Hub {
     }
 
     fn run(&mut self,pipe:Sender<Message>,inbox:&Receiver<Message>,directory:Option<PathBuf>,pid:&std::sync::atomic::AtomicU32) -> Result<(),String> {
-        let launcher=super::executable().ok_or("未找到 Codex，请安装命令行工具并加入 PATH")?;
+        let launcher=super::executable().ok_or(tr("未找到 Codex，请安装命令行工具并加入 PATH","Codex not found. Install the CLI and add it to PATH"))?;
         let cwd = match directory { Some(path)=>path, None=>workspace()? };
         // 共享进程只占用自管目录。首个会话及后续会话的项目路径分别交给协议层。
         let mut cmd=server_command(launcher)?;
         // 完整权限进程不装守卫入口，命令直接找到真实的 git/gh/glab。受守卫进程的入口随进程存亡。
         let _commands=if self.full { crate::guard::plain(&mut cmd)?; None } else { Some(crate::guard::codex(&mut cmd)?) };
-        let (mut child,mut job) = crate::process::launch(&mut cmd,"Codex").map_err(|e| format!("无法启动 Codex · {e}"))?;
+        let (mut child,mut job) = crate::process::launch(&mut cmd,"Codex").map_err(|e| format!("{} · {e}",tr("无法启动 Codex","Could not start Codex")))?;
         pid.store(child.id(),Ordering::Release);
         let stream=pipe;
         let stdout = child.stdout.take().unwrap();
@@ -305,10 +306,10 @@ impl Hub {
         let mut queue=VecDeque::new();
         loop {
             let now=Instant::now();
-            if !ready && now>=init { return Err("Codex 初始化超时，请检查登录和网络".into()) }
+            if !ready && now>=init { return Err(tr("Codex 初始化超时，请检查登录和网络","Codex took too long to start. Check your sign-in and network").into()) }
             let expired=self.lanes.iter().filter(|(_,l)|l.state.deadline.is_some_and(|d|now>=d)).map(|(&k,_)|k).collect::<Vec<_>>();
             for k in expired {
-                self.lanes[&k].emit(Event::Closed("Codex 无响应，已断开当前会话，请核对执行结果".into()));
+                self.lanes[&k].emit(Event::Closed(tr("Codex 无响应，已断开当前会话，请核对执行结果","Codex stopped responding and this chat was disconnected. Check what already ran").into()));
                 self.detach(k,out)?;
             }
             let next=self.lanes.values().flat_map(|l|[l.state.inspect.deadline,l.state.deadline]).flatten().chain((!ready).then_some(init)).min();
@@ -334,7 +335,7 @@ impl Hub {
                 }
                 Message::Shutdown=>break,
                 Message::Detach(key)=>{ self.detach(key,out)?; continue }
-                Message::Eof=>return Err("Codex 服务已退出，请重新连接".into()),
+                Message::Eof=>return Err(tr("Codex 服务已退出，请重新连接","Codex exited. Reconnect to continue").into()),
                 Message::Input(key,Input::Stop) if !ready=>{
                     queue.retain(|m|!matches!(m,Message::Input(k,Input::Prompt(..)) if *k==key));
                     if let Some(l)=self.lanes.get(&key) { l.emit(Event::Stopped); }
@@ -348,7 +349,7 @@ impl Hub {
                     let method=field(&j,"method");
                     if !ready && method.is_empty() && j.get("id").num()==Some(1.) {
                         if !matches!(j.get("error"),Json::Null) {
-                            return Err(format!("Codex 初始化失败 · {}",field(j.get("error"),"message")))
+                            return Err(format!("{} · {}",tr("Codex 初始化失败","Codex failed to start up"),field(j.get("error"),"message")))
                         }
                         write(out,r#"{"method":"initialized"}"#)?;
                         ready=true;
@@ -370,13 +371,13 @@ impl Hub {
                         continue
                     };
                     if self.taken(key,field(j.get("result").get("thread"),"id")) {
-                        return Err("服务返回了其他会话的编号，已停止连接".into())
+                        return Err(tr("服务返回了其他会话的编号，已停止连接","Codex returned another chat's ID. Disconnected").into())
                     }
                     (key,Input::Line(line,j))
                 }
             };
             if let Input::Reopen(id)=&input && self.taken(key,id) {
-                if let Some(lane)=self.lanes.remove(&key) { lane.emit(Event::Closed("会话已在其他位置打开，消息未发送".into())); }
+                if let Some(lane)=self.lanes.remove(&key) { lane.emit(Event::Closed(tr("会话已在其他位置打开，消息未发送","This chat is open somewhere else. Message not sent").into())); }
                 continue
             }
             // 进程层级与本轮权限不符时拒收，绝不在受守卫进程里跑完整权限，也不在免守卫进程里跑审批或只读。
@@ -386,7 +387,7 @@ impl Hub {
                 continue
             }
             if let Input::Resume(entry)=&input && self.taken(key,&entry.id) {
-                if let Some(lane)=self.lanes.get(&key) { lane.emit(Event::NotLoaded("会话已在其他位置打开".into())); }
+                if let Some(lane)=self.lanes.get(&key) { lane.emit(Event::NotLoaded(tr("会话已在其他位置打开","This chat is open somewhere else").into())); }
                 continue
             }
             let Some(lane)=self.lanes.get_mut(&key) else { continue };

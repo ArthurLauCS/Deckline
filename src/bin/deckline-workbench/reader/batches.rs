@@ -50,7 +50,7 @@ impl Batch {
         let paths=&counts.paths;
         let known=!counts.incomplete;
         let running=counts.running.len();
-        let last=counts.running.last().and_then(|&i|history.rows[i].text.lines().next()).unwrap_or("").trim_start_matches("运行中").trim();
+        let last=counts.running.last().and_then(|&i|history.rows[i].text.lines().next()).unwrap_or("").trim_start_matches("运行中").trim_start_matches([' ','·']);
         let count=end-start;
         let warning=failed+denied>0;
         let state=if running>0 { State::Running } else if failed>0 { State::Failed } else if denied>0 { State::Declined }
@@ -61,7 +61,11 @@ impl Batch {
         for (n,s) in [(failed,tr("失败","failed")),(denied,tr("被拒","denied")),(stopped,tr("停止","stopped")),(unknown,tr("结果未知","unknown"))] {
             if n>0 { text+=&format!(" · {n} {}{s}",tr("次","")); }
         }
-        if running>0 { text+=&format!(" · {}{last}",tr("正在","Running ")); }
+        if running>0 {
+            // 跑测试的那一步标题就是命令本身，补上动词才像一句话。
+            let verb=if last.starts_with(|c:char|c.is_ascii()) { tr("运行 ","Run ") } else { "" };
+            text+=&format!(" · {}{verb}{}",tr("正在","Now: "),crate::history::operation::shown(last));
+        }
         else if !paths.is_empty() {
             text+=&format!(" · {}{} {}",tr("改 ",""),paths.len(),tr("个文件",if paths.len()==1 { "file changed" } else { "files changed" }));
             if known { text+=&format!(" (+{add} -{del})"); }
@@ -238,6 +242,26 @@ mod tests {
         while restored.searching() { restored.search_slice(); }
         assert_eq!(restored.selected(),"唯一输出");
         assert!(restored.batches[&28].open && restored.is_expanded(28));
+    }
+
+    #[test]
+    fn the_running_step_reads_as_one_sentence_in_both_languages() {
+        let label=|raw:&str|{
+            let mut r=Reader::new(History::default());
+            r.operation(Operation::new(crate::json::Json::parse(raw).unwrap(),false).unwrap(),true);
+            let line=r.row(0).text.clone();
+            r.start_search("python".into());
+            while r.searching() { r.search_slice(); }
+            assert_eq!(r.selected(),"python");
+            (line,r.text(1).into_owned())
+        };
+        let raw=r#"{"type":"commandExecution","id":"a","command":"python -c 1","status":"inProgress"}"#;
+        assert_eq!(label(raw),("已完成 0 步 · 正在执行 python -c 1".into(),"运行中 · 执行 python -c 1".into()));
+        let test=raw.replace("-c 1","-m unittest");
+        assert_eq!(label(&test).0,"已完成 0 步 · 正在运行 python -m unittest");
+        crate::language::set(true);
+        assert_eq!(label(raw),("0 steps completed · Now: Run python -c 1".into(),"Running · Run python -c 1".into()));
+        assert_eq!(label(&test).0,"0 steps completed · Now: Run python -m unittest");
     }
 
     #[test]

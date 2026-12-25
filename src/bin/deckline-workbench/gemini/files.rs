@@ -15,11 +15,18 @@ const BIG:u64=4*1024*1024;
 const SLOW:Duration=Duration::from_secs(20);
 
 /// Gemini 开场看不到小工具的清单和参数，得直接告诉它。
-pub(super) const HOW:&str="〔工作台 · 只读会话〕\n这条会话不能运行命令，也不能改文件，试了会被拦下。找代码和文件用下面两个工具，已经接好，直接用 call_mcp_tool 叫，ServerName 写 deckline-files：\n\
+const HOW:&str="〔工作台 · 只读会话〕\n这条会话不能运行命令，也不能改文件，试了会被拦下。找代码和文件用下面两个工具，已经接好，直接用 call_mcp_tool 叫，ServerName 写 deckline-files：\n\
 - ToolName 写 search，在项目里搜一段文字，返回「文件:行号: 内容」。Arguments 里写 query（按原文匹配，不是正则），可以再加 path（只搜这个目录或文件）、glob（例如 *.rs）、ignore_case（true 不分大小写）、skip（跳过前多少处，取后面的）。\n\
 - ToolName 写 list，看一个目录里有什么。Arguments 里写 path，加上 glob 就连下层一起按名字找，也可以加 skip。\n\
 参数就这些，不用去翻别的说明文件。先搜到行号，再用读文件工具的起止行号只读那一段，不要整份读大文件。";
 
+const HOW_EN:&str="〔Workbench · read-only chat〕\nThis chat can't run commands or change files. Attempts are blocked. To find code and files, use the two tools below. They are ready: call them with call_mcp_tool, with ServerName set to deckline-files:\n\
+- ToolName search finds a piece of text in the project and returns file:line: content. Arguments takes query (matched literally, not as a regular expression), and optionally path (only this folder or file), glob (for example *.rs), ignore_case (true to ignore upper and lower case) and skip (how many matches to skip, to get the later ones).\n\
+- ToolName list shows what is in a folder. Arguments takes path. With glob it also searches the folders below by name. skip works here too.\n\
+These are all the parameters, so there is no need to look for other documentation. Search for the line number first, then read only that part with the start and end lines of your file viewing tool. Don't read a large file in full.";
+pub(super) fn how()->&'static str { tr(HOW,HOW_EN) }
+
+const TOOLS_EN:&str=r#"[{"name":"search","description":"Search the current project for a piece of text. Returns file:line: content. Read-only.","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"The text to find, matched literally, not as a regular expression"},"path":{"type":"string","description":"Search only this folder or file. Leave it out for the whole project"},"glob":{"type":"string","description":"Search only files whose name matches, for example *.rs"},"ignore_case":{"type":"boolean","description":"Ignore upper and lower case"},"skip":{"type":"integer","description":"How many matches to skip"}},"required":["query"]}},{"name":"list","description":"Show what is in a folder of the current project. With glob it also searches the folders below by name. Read-only.","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"The folder. Leave it out for the project root"},"glob":{"type":"string","description":"Find by name, for example *Service.lua"},"skip":{"type":"integer","description":"How many entries to skip"}}}}]"#;
 const TOOLS:&str=r#"[{"name":"search","description":"在当前项目里搜一段文字，返回「文件:行号: 内容」。只读。","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"要找的文字，按原文匹配，不是正则"},"path":{"type":"string","description":"只搜这个目录或文件，不写就搜整个项目"},"glob":{"type":"string","description":"只搜名字对得上的文件，例如 *.rs"},"ignore_case":{"type":"boolean","description":"不分大小写"},"skip":{"type":"integer","description":"跳过前多少处"}},"required":["query"]}},{"name":"list","description":"看当前项目的一个目录里有什么。写了 glob 就连下层一起按名字找。只读。","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"目录，不写就是项目根目录"},"glob":{"type":"string","description":"按名字找，例如 *Service.lua"},"skip":{"type":"integer","description":"跳过前多少个"}}}}]"#;
 
 /// 接给客户端的启动方式。
@@ -30,7 +37,7 @@ pub(super) fn server(exe:&Path,dir:&Path)->Option<String> {
 /// 终端里只读的那位用的：写进附加目录的工具配置，和放进会话里的说明。
 pub(crate) fn watched(dir:&Path)->Option<(String,String)> {
     let exe=env::current_exe().ok()?.with_file_name("deckline-host.exe");
-    Some((format!(r#"{{"mcpServers":{{"{SERVER}":{{"command":{},"args":["--files",{}]}}}}}}"#,quote(exe.to_str()?),quote(dir.to_str()?)),HOW.into()))
+    Some((format!(r#"{{"mcpServers":{{"{SERVER}":{{"command":{},"args":["--files",{}]}}}}}}"#,quote(exe.to_str()?),quote(dir.to_str()?)),how().into()))
 }
 
 /// 界面上照普通的搜索和查看目录显示。
@@ -43,12 +50,12 @@ pub(crate) fn serve(dir:&Path) {
     for line in std::io::stdin().lock().lines() {
         let Ok(line)=line else { return };
         let Some(m)=Json::parse(&line) else { continue };
-        if m.get("method").str()!=Some("tools/call") { crate::ask::answer(&m,TOOLS,||"在当前项目里搜索和列目录，只读。".into()); continue }
+        if m.get("method").str()!=Some("tools/call") { crate::ask::answer(&m,tr(TOOLS,TOOLS_EN),||tr("在当前项目里搜索和列目录，只读。","Searches and lists folders in the current project. Read-only.").into()); continue }
         let p=m.get("params");
         let done=match field(p,"name") {
             "search"=>search(dir,p.get("arguments"),SLOW),
             "list"=>list(dir,p.get("arguments"),SLOW),
-            _=>Err("没有这个工具".into()),
+            _=>Err(tr("没有这个工具","No such tool").into()),
         };
         crate::ask::text(&m.get("id").to_string(),done.as_ref().unwrap_or_else(|e|e),done.is_err());
     }
@@ -59,7 +66,7 @@ fn scope(dir:&Path,args:&Json)->Result<(PathBuf,PathBuf),String> {
     let path=args.get("path").str().map(str::trim).filter(|s|!s.is_empty()).unwrap_or(".");
     match (dir.canonicalize(),dir.join(path).canonicalize()) {
         (Ok(root),Ok(start)) if start.starts_with(&root)=>Ok((root,start)),
-        _=>Err(format!("没有这个位置，或者它不在当前项目里：{path}")),
+        _=>Err(format!("{}{path}",tr("没有这个位置，或者它不在当前项目里：","No such place, or it is not in the current project: "))),
     }
 }
 
@@ -130,7 +137,8 @@ impl Page {
     }
     fn rest(&self)->Option<String> {
         let next=self.skip+self.shown;
-        (self.full && next<self.total).then(||format!("还有 {} 没列出。接着看就把 skip 写成 {next}，或者用 path、glob 缩小范围。",self.total-next))
+        (self.full && next<self.total).then(||if crate::language::is_en() { format!("{} more not listed. Set skip to {next} to go on, or narrow it down with path or glob.",self.total-next) }
+            else { format!("还有 {} 没列出。接着看就把 skip 写成 {next}，或者用 path、glob 缩小范围。",self.total-next) })
     }
 }
 
@@ -145,7 +153,7 @@ fn excerpt(line:&str,at:usize)->String {
 fn search(dir:&Path,args:&Json,limit:Duration)->Result<String,String> {
     // 它看不到参数表，偶尔会凭印象写成别的名字。
     let query=["query","Query","pattern","Pattern","text"].iter().find_map(|k|args.get(k).str()).unwrap_or_default();
-    if query.trim().is_empty() || query.contains(['\n','\r']) { return Err("query 写要找的一段文字，不能空，也不能跨行".into()) }
+    if query.trim().is_empty() || query.contains(['\n','\r']) { return Err(tr("query 写要找的一段文字，不能空，也不能跨行","query is the text to find. It can't be empty or span lines").into()) }
     let (root,start)=scope(dir,args)?;
     let fold=args.get("ignore_case").bool();
     let wanted=if fold { query.to_lowercase() } else { query.into() };
@@ -169,25 +177,33 @@ fn search(dir:&Path,args:&Json,limit:Duration)->Result<String,String> {
         files+=usize::from(page.total>before);
     };
     let (left,slow)=if start.is_file() {
-        let meta=start.metadata().map_err(|_|"打不开这个文件".to_owned())?;
+        let meta=start.metadata().map_err(|_|tr("打不开这个文件","Can't open this file").to_owned())?;
         look(&start,&meta);
         (Vec::new(),false)
     } else { walk(&root,&start,Instant::now()+limit,&mut look) };
-    let mut text=if page.total==0 { format!("没有找到「{query}」。按原文匹配，不是正则{}。\n",if fold { "" } else { "，分大小写" }) }
+    let mut text=if crate::language::is_en() {
+        if page.total==0 { format!("\"{query}\" was not found. It is matched literally, not as a regular expression{}.\n",if fold { "" } else { ", and upper and lower case matter" }) }
+        else { format!("{} matches in {files} files.\n{}",page.total,page.text) }
+    } else if page.total==0 { format!("没有找到「{query}」。按原文匹配，不是正则{}。\n",if fold { "" } else { "，分大小写" }) }
         else { format!("共 {} 处，在 {files} 个文件里。\n{}",page.total,page.text) };
     if let Some(s)=page.rest() { text+=&format!("\n{s}"); }
     if slow { text+=&late(limit); }
-    if !big.is_empty() { text+=&format!("\n有 {} 个文件超过 4 MB，没有搜：{}",big.len(),big[..big.len().min(3)].join("、")); }
-    if !left.is_empty() { text+=&format!("\n没有进这些缓存或依赖目录：{}",left[..left.len().min(6)].join("、")); }
+    if !big.is_empty() { text+=&format!("{}{}",tr("\n有 {} 个文件超过 4 MB，没有搜：","\n{} files are over 4 MB and were not searched: ").replace("{}",&big.len().to_string()),big[..big.len().min(3)].join(tr("、",", "))); }
+    text+=&skipped(&left);
     Ok(text)
 }
 
-fn late(limit:Duration)->String { format!("\n找了 {} 秒还没找完，剩下的没有看，上面的数也不全。请用 path 或 glob 缩小范围。",limit.as_secs()) }
+fn late(limit:Duration)->String { tr("\n找了 {} 秒还没找完，剩下的没有看，上面的数也不全。请用 path 或 glob 缩小范围。","\nNot finished after {} seconds. The rest was not looked at, so the count above is incomplete. Narrow it down with path or glob.").replace("{}",&limit.as_secs().to_string()) }
+
+fn skipped(left:&[String])->String {
+    if left.is_empty() { return String::new() }
+    format!("{}{}",tr("\n没有进这些缓存或依赖目录：","\nThese cache or dependency folders were skipped: "),left[..left.len().min(6)].join(tr("、",", ")))
+}
 
 fn list(dir:&Path,args:&Json,limit:Duration)->Result<String,String> {
     let (root,start)=scope(dir,args)?;
-    if !start.is_dir() { return Err("path 要写目录，读文件用读文件工具".into()) }
-    let size=|n:u64|if n<1024 { format!("{n} 字节") } else { format!("{} KB",n.div_ceil(1024)) };
+    if !start.is_dir() { return Err(tr("path 要写目录，读文件用读文件工具","path must be a folder. Use your file viewing tool to read a file").into()) }
+    let size=|n:u64|if n<1024 { format!("{n} {}",tr("字节","bytes")) } else { format!("{} KB",n.div_ceil(1024)) };
     let mut page=Page::new(args,NAMES);
     let (mut left,mut slow)=(Vec::new(),false);
     if let Some(glob)=args.get("glob").str().filter(|s|!s.trim().is_empty()) {
@@ -198,13 +214,13 @@ fn list(dir:&Path,args:&Json,limit:Duration)->Result<String,String> {
     } else {
         for (path,meta) in entries(&start) {
             let name=local(&root,&path);
-            page.add(||if link(&meta) { format!("{name}  链接，进不去") } else if meta.is_dir() { format!("{name}/") } else { format!("{name}  {}",size(meta.len())) });
+            page.add(||if link(&meta) { format!("{name}  {}",tr("链接，进不去","link, not followed")) } else if meta.is_dir() { format!("{name}/") } else { format!("{name}  {}",size(meta.len())) });
         }
     }
-    let mut text=format!("共 {} 个。\n{}",page.total,page.text);
+    let mut text=format!("{}\n{}",tr("共 {} 个。","{} entries.").replace("{}",&page.total.to_string()),page.text);
     if let Some(s)=page.rest() { text+=&format!("\n{s}"); }
     if slow { text+=&late(limit); }
-    if !left.is_empty() { text+=&format!("\n没有进这些缓存或依赖目录：{}",left[..left.len().min(6)].join("、")); }
+    text+=&skipped(&left);
     Ok(text)
 }
 

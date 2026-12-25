@@ -1,4 +1,5 @@
 use super::*;
+use crate::language::tr;
 
 #[derive(Clone,Copy)]
 pub(super) enum Worker { New(&'static str), Existing(Address), Chain(Address,Address), Parallel(Address,Address), Invite(Invite) }
@@ -7,20 +8,6 @@ pub(super) enum Worker { New(&'static str), Existing(Address), Chain(Address,Add
 pub(super) enum Invite { One(&'static str), Chain, Parallel }
 
 impl Job {
-    fn menu_stage(&self)->String {
-        if !crate::language::is_en() { return self.stage().into() }
-        if self.direct { return self.display_action().into() }
-        match self.step {
-            Step::Clarify=>"Owner clarification".into(),
-            Step::Revise if self.development.is_some()=>"Revision".into(),
-            Step::Revise=>self.step.display_title().into(),
-            _=>match self.stages() {
-                Some((n,total))=>format!("{n}/{total} {}",self.step.display_title()),
-                None=>self.step.display_title().into(),
-            }
-        }
-    }
-
     pub(super) fn display_action(&self)->&'static str {
         if !crate::language::is_en() { return self.action_name() }
         if self.state==State::Partial { return "Needs review" }
@@ -34,95 +21,148 @@ impl Job {
         }
     }
 
-    // 只在菜单里翻译能和本次参与者、步骤及状态完整对上的记录。保留存档和未识别的原文。
-    fn menu_event(&self,line:&str)->Option<String> {
-        let (source,state)=line.rsplit_once(" · ")?;
-        let state=match state {
-            "已发出，等待接收"=>"Awaiting receipt","已接收，处理中"=>"Working","已回复"=>"Replied","未交付"=>"Not delivered",
-            "请发起人答疑"=>"Asked owner for clarification","等你回答"=>"Waiting for answer","用户已回答"=>"Answered by user",
-            "未保存，等你回答"=>"Not saved. Waiting for answer","已答复，返回原步骤"=>"Answered. Resuming previous step",
-            _=>return None,
-        };
-        let steps=[Step::Plan,Step::Work,Step::Review,Step::Revise,Step::Report,Step::Clarify];
-        if let Some((title,agent))=source.split_once(" · ") {
-            let step=steps.into_iter().find(|s|s.title()==title)?;
-            if self.people.get(step.role())?.agent!=agent { return None }
-            return Some(format!("{} · {agent} · {state}",step.display_title()))
-        }
-        for addr in &self.people {
-            let seat=addr.seat();
-            if source==seat { return Some(format!("{} · {state}",addr.seat())) }
-            if let Some(title)=source.strip_suffix(&seat).and_then(|s|s.strip_suffix(' ')) {
-                let step=steps.into_iter().find(|s|s.title()==title)?;
-                if self.people.get(step.role())!=Some(addr) { return None }
-                return Some(format!("{} {} · {state}",step.display_title(),addr.seat()))
-            }
-        }
-        None
-    }
 }
 
-impl Job {
-    /// 详情抽屉里的过程记录：英文界面翻译工作台自己写的记录，认不出的保持原样。
-    pub(super) fn display_log(&self,line:&str)->String {
-        if !crate::language::is_en() { return line.into() }
-        if let Some(text)=self.menu_event(line).or_else(||self.direct_event(line)) { return text }
-        if let Some(route)=line.strip_prefix("已派单 · ") { return format!("Dispatched · {}",english_route(route)) }
-        if let Some(rest)=line.strip_prefix("追问 ") && let Some((id,n))=rest.split_once(" 的第 ") && let Some(n)=n.strip_suffix(" 份回复") {
-            return format!("Follow-up on reply {n} of {id}")
-        }
-        if let Some(n)=line.strip_prefix("已确认只回传第 ").and_then(|s|s.strip_suffix(" 份，未重新请求")) { return format!("Returning reply {n} only. Not requested again") }
-        if let Some((seat,cause))=line.split_once(" · 未交付原因：") && let Some(addr)=self.people.iter().find(|p|p.seat()==seat) {
-            return format!("{} · Not delivered: {cause}",addr.seat())
-        }
-        if let Some(scope)=line.strip_prefix("修改范围 ") { return format!("Edit scope {scope}") }
-        // 并行分支：「序号 · 座位 · 状态」。
-        if let [index,seat,state]=line.splitn(3," · ").collect::<Vec<_>>()[..] && let Some(addr)=self.people.iter().find(|p|p.seat()==seat) {
-            return format!("{index} · {} · {}",addr.seat(),english_reason(state).unwrap_or(state))
-        }
-        english_reason(line).map_or_else(||line.into(),Into::into)
-    }
+/// 协作的过程记录一律按中文写下和保存，英文界面显示时才译，重启前写下的也一样。认不出的保持原样。
+pub(super) fn display_log(line:&str)->String {
+    if crate::language::is_en() && let Some(text)=english_log(line) { text } else { line.into() }
+}
 
-    // 直连协作的步骤名：「第 2 步 Codex #3 · 已发出，等待接收」。
-    fn direct_event(&self,line:&str)->Option<String> {
-        let (source,state)=line.rsplit_once(" · ")?;
-        let state=english_reason(state)?;
-        for addr in &self.people {
-            let Some(title)=source.strip_suffix(&addr.seat()).map(str::trim_end) else { continue };
-            let title=match title {
-                ""=>"","发起中"=>"Starting","回传中"=>"Returning reply","追问中"=>"Following up","并行中"=>"In parallel","待核对"=>"Needs review",
-                "第 1/2 步"=>"Step 1/2","第 2/2 步"=>"Step 2/2","第 2 步"=>"Step 2","第 3 步"=>"Step 3","协作中"=>"In a relay",
-                t if t.is_ascii()=>t,
-                _=>return None,
-            };
-            return Some(if title.is_empty() { format!("{} · {state}",addr.seat()) } else { format!("{title} {} · {state}",addr.seat()) })
+fn english_log(line:&str)->Option<String> {
+    // 用户留的补充：给谁的，开头写了什么。里面是用户自己的话，先认出来，后面的固定写法不碰它。
+    for (zh,en) in [("稍后发送 · ","Send later"),("已附上，待对方接收 · ","Attached, awaiting receipt")] {
+        if let Some((to,text))=line.strip_prefix(zh).and_then(|s|s.split_once(" · ")) {
+            let to=Target::ALL.into_iter().map(Target::names).find(|n|n[0]==to).map_or(to,|n|n[1]);
+            return Some(format!("{en} · {to} · {text}"))
         }
-        None
     }
+    if let Some(text)=english_reason(line) { return Some(text.into()) }
+    if let Some(text)=debate::english_log(line) { return Some(text) }
+    // 开头几行：谁发起、交给谁、改哪个文件。
+    if let Some((id,owner))=line.strip_prefix("协作 ").and_then(|s|s.strip_suffix(" 发起")).and_then(|s|s.split_once(' ')) { return Some(format!("Team {id} · Owner: {owner}")) }
+    if let Some((id,rest))=line.strip_prefix("任务 ").and_then(|s|s.split_once(' ')) && let Some((owner,rest))=rest.split_once(" 发起 · ") {
+        let (worker,review)=rest.strip_suffix(" · Claude 复核").map_or((rest,""),|w|(w," · Claude reviews"));
+        return Some(format!("Task {id} · Owner: {owner} · Worker: {}{review}",worker.strip_suffix(" 执行")?))
+    }
+    if let Some(who)=line.strip_prefix("独立复核 ") { return Some(format!("Independent review by {who}")) }
+    if let Some(scope)=line.strip_prefix("修改范围 ") { return Some(format!("Edit scope {scope}")) }
+    if let Some(order)=line.strip_suffix(" → 原会话").filter(|s|s.split(" → ").flat_map(|s|s.split(" + ")).all(is_seat)) { return Some(format!("{order} → Original chat")) }
+    if let Some(route)=line.strip_prefix("已派单 · ") { return Some(format!("Dispatched · {}",english_route(route))) }
+    if let Some((id,n))=line.strip_prefix("追问 ").and_then(|s|s.strip_suffix(" 份回复")).and_then(|s|s.split_once(" 的第 ")) { return Some(format!("Follow-up on reply {n} of {id}")) }
+    if let Some(n)=line.strip_prefix("已确认只回传第 ").and_then(|s|s.strip_suffix(" 份，未重新请求")) { return Some(format!("Returning reply {n} only. Not requested again")) }
+    if let Some(change)=line.strip_suffix(" · 已确认替换，仅补发失败项") { return Some(format!("{change} · Replacement confirmed for failed task only")) }
+    if let Some((seat,cause))=line.split_once(" · 未交付原因：") && is_seat(seat) { return Some(format!("{seat} · Not delivered: {cause}")) }
+    if let Some((seat,why))=line.strip_suffix("，调整未改发，已放回写下它的会话").and_then(|s|s.split_once(" · ")) {
+        return Some(format!("{seat} · {}. Adjustment not sent, returned to the chat that wrote it",state_text(why)))
+    }
+    // 写入文件的那一步：「步骤 · 座位 · 已写入并回读 · 第 N 次」。
+    if let Some((head,n))=line.strip_suffix(" 次").and_then(|s|s.split_once(" · 已写入并回读 · 第 ")) && let Some((step,seat))=head.split_once(" · ") {
+        return Some(format!("{} · {seat} · Written and read back · write {n}",english_step(step)?))
+    }
+    let (source,state)=line.rsplit_once(" · ")?;
+    let state=english_state(state)?;
+    if is_seat(source) { return Some(format!("{source} · {state}")) }
+    // 「步骤 · 座位」，并行的是「序号 · 座位」。
+    if let Some((head,seat))=source.rsplit_once(" · ") && is_seat(seat) {
+        let head=if head.bytes().all(|b|b.is_ascii_digit()) { head } else { english_step(head)? };
+        return Some(format!("{head} · {seat} · {state}"))
+    }
+    // 退出时停在哪一步：「编号 · 座位 · 步骤」。
+    if let [id,seat,step]=source.split(" · ").collect::<Vec<_>>()[..] && is_seat(seat) { return Some(format!("{id} · {seat} · {} · {state}",english_step(step)?)) }
+    // 「第 2 步 Codex #3」。
+    let (step,seat)=source.split_at(source.rmatch_indices(' ').nth(1)?.0);
+    is_seat(&seat[1..]).then_some(())?;
+    Some(format!("{}{seat} · {state}",english_step(step)?))
+}
+
+/// 「Codex #3」这样的会话名，老一点的记录只写了哪一家。
+fn is_seat(s:&str)->bool {
+    let (agent,n)=s.split_once(" #").unwrap_or((s,"1"));
+    crate::roles::AGENTS.contains(&agent) && !n.is_empty() && n.bytes().all(|b|b.is_ascii_digit())
+}
+
+fn english_step(name:&str)->Option<&str> {
+    Some(match name {
+        "发起中"=>"Starting","回传中"=>"Returning reply","追问中"=>"Following up","并行中"=>"In parallel","待核对"=>"Needs review","协作中"=>"In a relay",
+        "第 1/2 步"=>"Step 1/2","第 2/2 步"=>"Step 2/2","第 2 步"=>"Step 2","第 3 步"=>"Step 3",
+        _ if name.is_ascii()=>name,
+        _=>[Step::Plan,Step::Work,Step::Review,Step::Revise,Step::Report,Step::Clarify].into_iter().find(|s|s.title()==name)?.display_title(),
+    })
+}
+
+/// 某一步走到哪了。
+fn english_state(state:&str)->Option<&str> {
+    if let Some(text)=english_reason(state) { return Some(text) }
+    Some(match state {
+        "请发起人答疑"=>"Asked owner for clarification","等你回答"=>"Waiting for answer","用户已回答"=>"Answered by user",
+        "未保存，等你回答"=>"Not saved. Waiting for answer","已答复，返回原步骤"=>"Answered. Resuming previous step",
+        "等你审批"=>"Waiting for your approval","已确认，正在写入"=>"Confirmed. Writing","正在写入"=>"Writing",
+        "后续已暂停"=>"Next steps paused","正在保存回答"=>"Saving answer","已接收"=>"Received",
+        _=>{ let text=state_text(state); return (text!=state).then_some(text) }
+    })
 }
 
 fn english_route(route:&str)->String {
     if let Some(name)=route.strip_prefix("单独提问 · ") { return format!("Solo · {name}") }
     if let Some(names)=route.strip_prefix("并行 · ") { return format!("Parallel · {names}") }
     if let Some(names)=route.strip_prefix("依次 · ") { return format!("In order · {names}") }
+    if let Some(names)=route.strip_prefix("拉群讨论 · ") { return format!("Debate · {names}") }
     route.into()
 }
 
-/// 重启后只剩文字的过程记录：英文界面下只翻译能逐字认定为工作台自产的固定原因，
-/// 其余原样显示。
-pub(super) fn restored_log(line:&str)->String {
-    if !crate::language::is_en() { return line.into() }
-    english_reason(line).map_or_else(||line.into(),Into::into)
+/// 复核结论和改发结果的写法，按界面语言。
+pub(super) fn state_text(state:&str)->&str {
+    if !crate::language::is_en() { return state }
+    match state {
+        "退回原执行者"=>"sent back to the worker","通过"=>"passed","仍未通过，请人工核对"=>"still not passed, please check it yourself",
+        "守卫结果未通过"=>"Git action not approved","本轮已自然完成"=>"The turn had already finished","工作目录已移走"=>"Project folder moved",
+        "成员或权限已变化"=>"Member or access changed","本轮失败"=>"The turn failed","连接中断，未确认停止"=>"Connection lost, stop not confirmed",
+        other=>other,
+    }
 }
 
 /// 工作台写进过程记录的固定状态和结束原因。
 pub(super) fn english_reason(text:&str)->Option<&'static str> {
     Some(match text {
+        "仓库、分支或远端配置已变化，后续步骤未发送，请核对实际结果"=>"Repository, branch or remote changed. Next steps not sent. Check the actual result",
+        RELAY_REFUSED=>"The chat could not start. Not sent again. Its status and the team history show the reason",
+        "两份回复均未交付，已停止回传"=>"Neither reply was delivered. Nothing returned",
+        "会话仍在加载，未发送"=>"Chat still loading. Not sent",
+        "无法启动接力计时器"=>"Could not start the relay timer",
+        "回复未交接"=>"Reply not handed off",
+        "未收到完整回复"=>"No complete reply received",
+        "回复已交给 CLI 里的会话"=>"Reply handed to the chat in the CLI",
+        "已确认停止，改发调整"=>"Stop confirmed. Sending your adjustment",
+        "已恢复收到的回复，等待你选择回传内容，未重新派发"=>"Replies restored. Choose what to return. Nothing sent again",
+        "本步已经问过用户，仍有疑问，请人工核对"=>"This step already asked you once and still has questions. Please check it yourself",
+        "提问编号或内容不完整，未转发，请核对本轮"=>"The question's number or text is incomplete. Not forwarded. Check this turn",
+        "接力提问或答疑过长，未截断转发，请人工核对"=>"The question or answer is too long. Not cut or forwarded. Please check it yourself",
+        "这一步不能继续自动追问，已停止接力，请核对"=>"This step can't ask again. Relay stopped. Please check it",
+        "文件已改，复核缺少明确结论或依据"=>"File changed, but the review gave no clear verdict or basis",
+        "文件已改，返工后复核仍未通过"=>"File changed, but the review still did not pass after the rework",
+        "汇总期间文件已变化，原复核结论已过期，请重新核对"=>"The file changed during the summary. The review is out of date. Check it again",
+        "接力已暂停，请先继续接力，再确认修改"=>"Relay paused. Resume it before confirming the edit",
+        "修改已失效"=>"The edit is no longer valid","修改已处理"=>"The edit was already handled",
+        "修改回执过长，复核会话无法接收，本次未写入"=>"The edit record is too long for the reviewer. Nothing written",
+        "无法开始写入，文件未修改"=>"Could not start writing. File unchanged",
+        "未找到修改记录"=>"No record of the edit","未找到写入记录"=>"No record of the write",
+        "写入中断，请核对目标文件"=>"Writing was interrupted. Check the target file",
+        "目标文件已变化，已停止接力，请重新核对"=>"The target file changed. Relay stopped. Check it again",
+        "请选择工作树内已有的普通 UTF-8 文件，最大 1 MB"=>"Choose an existing plain UTF-8 file in the worktree, up to 1 MB",
+        "修改格式或编号不符，未写入，请核对执行结果"=>"The edit's format or number does not match. Nothing written. Check the result",
+        "文件为只读，请选择可写文件"=>"The file is read-only. Choose a writable one",
+        "文件换行格式不一致，已停止接力"=>"The file mixes line endings. Relay stopped",
+        "没有匹配的完整原文，未写入"=>"The original text was not found. Nothing written",
+        "原文有多处匹配，未写入"=>"The original text matches more than once. Nothing written",
+        "修改后超过 1 MB，本次未写入"=>"The result would exceed 1 MB. Nothing written",
+        "未能替换文件，请核对原文件及占用情况"=>"Could not replace the file. Check the original and whether it is in use",
+        "已替换文件，但回读未通过，请核对磁盘内容"=>"File replaced, but reading it back failed. Check what is on disk",
         "Git 目标已变化，已暂停交给下一步"=>"Git target changed · Handoff paused",
         "第 1 步 Git 操作被拒绝，已暂停交给下一步"=>"Step 1 Git denied · Handoff paused",
         "第 1 步 Git 确认超时，已暂停交给下一步"=>"Step 1 Git timed out · Handoff paused",
         "第 1 步 Git 弹窗创建失败，已暂停交给下一步"=>"Step 1 Git dialog failed · Handoff paused",
         "Git 操作未通过，已暂停"=>"Git action blocked. Paused.",
+        "上次执行结果待核对，未自动重发"=>"Check the last result. Nothing was resent",
         "已发出，等待接收"=>"Awaiting receipt","已接收，处理中"=>"Working","已回复"=>"Replied","未交付"=>"Not delivered",
         "待发送"=>"Ready to send","等待响应"=>"Waiting for response","处理中"=>"Working","待接收"=>"Awaiting receipt",
         "回复超过 128 KB"=>"Reply exceeds 128 KB","回复为空"=>"Empty reply","本轮未完成"=>"Turn not finished","上次未交付"=>"Not delivered",
@@ -148,6 +188,8 @@ pub(super) fn english_reason(text:&str)->Option<&'static str> {
         "交接内容过长，请在原会话核对，未截断发送"=>"Handoff too long. Not truncated or sent",
         "系统已休眠，派单已停止，已收到的回复可查看"=>"System slept. Dispatch stopped. Received replies are kept",
         "已拒绝本次修改，后续已取消，之前已写入的内容保留"=>"Edit rejected. Next steps cancelled. Earlier writes kept",
+        "未核实本轮完整答复，已停发"=>"Final reply unverified. Delivery stopped",
+        "成员或轮次已变，已停发"=>"Session or turn changed. Delivery stopped",
         _=>return None,
     })
 }
@@ -287,29 +329,29 @@ fn can_follow(a:&App,c:&chat::Chat,prior:&Shared)->bool {
 
 pub(super) fn follow(start:Start,prior:&Shared,peer:Address)->Check<Shared> {
     let from=start.source;
-    let Some((d,side))=owner(from.pane) else { return Err("原会话已关闭") };
-    if start.scope!=crate::guard::Scope::stamp(crate::projects::real(&d.dir)) { return Err("仓库、分支或远端配置已变化，未追问") }
+    let Some((d,side))=owner(from.pane) else { return Err(tr("原会话已关闭","The original chat is closed")) };
+    if start.scope!=crate::guard::Scope::stamp(crate::projects::real(&d.dir)) { return Err(tr("仓库、分支或远端配置已变化，未追问","Repository, branch or remote changed. Not sent.")) }
     if start.epoch!=POWER_EPOCH.get() || panes::visible().is_none_or(|p|p[side].hwnd!=from.pane || p[1-side].hwnd!=start.target)
-        || d.panes[peer.side].hwnd!=peer.pane { return Err("项目或窗口已切换，请重新选择") }
+        || d.panes[peer.side].hwnd!=peer.pane { return Err(tr("项目或窗口已切换，请重新选择","The project or window switched. Choose again.")) }
     let index={
         let old=prior.borrow();
-        let Some(i)=old.people[1..].iter().position(|a|*a==peer) else { return Err("找不到原答复者") };
+        let Some(i)=old.people[1..].iter().position(|a|*a==peer) else { return Err(tr("找不到原答复者","The original answerer was not found")) };
         if old.scope!=start.scope || !old.delivered || old.state!=State::Ended || old.people[0]!=from ||
-            old.parallel.as_ref().is_some_and(|p|!matches!(p[i],Branch::Done(_))) { return Err("原协作已变化，请重新选择") }
+            old.parallel.as_ref().is_some_and(|p|!matches!(p[i],Branch::Done(_))) { return Err(tr("原协作已变化，请重新选择","The original team task changed. Choose again.")) }
         i
     };
     let same=|c:&chat::Chat|c.relay.job.as_ref().is_some_and(|p|Rc::ptr_eq(p,prior));
     {
-        let a=d.apps[side].try_borrow().map_err(|_|"请稍后重试")?;
+        let a=d.apps[side].try_borrow().map_err(|_|tr("请稍后重试","Try again in a moment"))?;
         if from!=Address::at(&a,&a.chat) || !same(&a.chat) || !source_available(&a.chat) || !handoff::conversation(&a) ||
             start.draft.trim().is_empty() || a.draft.text()!=*start.draft || expanded_prompt(&a,&start.draft)!=start.expanded ||
-            start.expanded.is_none() && (!a.files.empty() || start.draft.contains(attachments::PREFIX)) { return Err("追问或原会话已变化，请重新选择") }
+            start.expanded.is_none() && (!a.files.empty() || attachments::pasted(&start.draft)) { return Err(tr("追问或原会话已变化，请重新选择","The question or the chat changed. Choose again.")) }
     }
     let mut combined=start.expanded.as_ref().map_or(&*start.draft,|v|&v.0).clone();
-    if too_long(peer,&combined) { return Err("追问内容过长，请缩短后再发") }
+    if too_long(peer,&combined) { return Err(tr("追问内容过长，请缩短后再发","The follow-up is too long. Shorten it first.")) }
     append_reply(&mut combined,&peer.seat(),"x");
-    if too_long(from,&combined) { return Err("内容过长，无法附上回复") }
-    let id=format!("{:?}",unsafe { CoCreateGuid() }.map_err(|_|"无法创建追问编号")?);
+    if too_long(from,&combined) { return Err(tr("内容过长，无法附上回复","Too long to attach the reply")) }
+    let id=format!("{:?}",unsafe { CoCreateGuid() }.map_err(|_|tr("无法创建追问编号","Could not create a follow-up number"))?);
     let mut j=Job::new(id[..8].into(),vec![from,peer],(*start.draft).clone());
     j.direct=true;
     j.followup=true;
@@ -318,10 +360,10 @@ pub(super) fn follow(start:Start,prior:&Shared,peer:Address)->Check<Shared> {
     j.expanded=start.expanded;
     j.log.push(format!("追问 {} 的第 {} 份回复",prior.borrow().id,index+1));
     let (peer,dedicated,old_archive,old_count,fresh)={
-        let mut a=d.apps[peer.side].try_borrow_mut().map_err(|_|"请稍后重试")?;
+        let mut a=d.apps[peer.side].try_borrow_mut().map_err(|_|tr("请稍后重试","Try again in a moment"))?;
         let n=peer.locate(&a).ok_or(crate::language::tr("对方已开始新一轮，未发送","The other chat started a new turn. Not sent."))?;
         let c=a.slot(n);
-        if !can_follow(&a,c,prior) { return Err("原答复者正在工作或有草稿，未发送") }
+        if !can_follow(&a,c,prior) { return Err(tr("原答复者正在工作或有草稿，未发送","The original answerer is busy or has a draft. Not sent.")) }
         let clean=crate::dispatch::independent(j.expanded.as_ref().map_or(&j.question,|p|&p.0));
         let reason=archive::rollover(c.meter.context(),c.relay.followups,combined.len());
         arm(from.pane)?;
@@ -367,13 +409,13 @@ pub(super) fn follow(start:Start,prior:&Shared,peer:Address)->Check<Shared> {
                 else {
                     let c=a.slot_mut(n);
                     c.marks.archived=old_archive;
-                    c.relay.bind(prior,crate::language::tr("协作","Team"));
+                    c.relay.bind(prior,"协作");
                     c.relay.dedicated=dedicated;
                     c.relay.followups=old_count;
                     if dedicated { c.relay.latest=prior.borrow().id.clone(); }
                 }
             }
-            return Err(other.err().unwrap_or("对方仍在加载，未发送"))
+            return Err(other.err().unwrap_or(tr("对方仍在加载，未发送","The other chat is still loading. Not sent.")))
         }
     };
     job.borrow_mut().sent(turn);
@@ -386,7 +428,7 @@ pub(super) fn follow(start:Start,prior:&Shared,peer:Address)->Check<Shared> {
     a.chat.meter.step=None;
     a.chat.patch_seen=0;
     let question=job.borrow().message(true);
-    a.reader.begin_with_images(&question,&format!("追问 · {}",peer.seat()),vec![]);
+    a.reader.begin_with_images(&question,&format!("{} · {}",crate::language::tr("追问","Follow-up"),peer.seat()),vec![]);
     if dedicated {
         let a=&mut *a;
         a.chat.relay.track(&job);
@@ -496,10 +538,13 @@ pub(super) fn takeover(a:&mut App,from:Address,agent:&str)->Check<()> {
     }
     if !a.directory.is_dir() { return Err(tr("原目录已移动，未创建草稿","Project moved. No draft created.")) }
     let text=a.chat.tasks.brief.as_deref().ok_or(tr("没有可用的任务原文，请手动选择内容","No task text available. Select the text manually."))?;
-    let mut draft=format!("请接手 {} #{} 中断的任务。先核对已有改动和执行结果，避免重复操作。仅附本轮要求，附件需另补。不得沿用之前的提交、推送或发布授权。\r\n\r\n〔原任务〕\r\n{text}",from.agent,from.number);
-    if let Some(reply)=a.chat.last_reply.as_deref().filter(|r|!r.trim().is_empty() && r.len()<=8192 && !r.contains(attachments::PREFIX)
+    let seat=format!("{} #{}",from.agent,from.number);
+    let mut draft=if crate::language::is_en() {
+        format!("Take over the task that {seat} left unfinished. Check the changes and results so far first, so that nothing is done twice. Only this turn's request is attached. Attachments have to be added again. Earlier permission to commit, push or release does not carry over.\r\n\r\n〔Original task〕\r\n{text}")
+    } else { format!("请接手 {seat} 中断的任务。先核对已有改动和执行结果，避免重复操作。仅附本轮要求，附件需另补。不得沿用之前的提交、推送或发布授权。\r\n\r\n〔原任务〕\r\n{text}") };
+    if let Some(reply)=a.chat.last_reply.as_deref().filter(|r|!r.trim().is_empty() && r.len()<=8192 && !attachments::pasted(r)
         && !r.contains('\0') && !r.contains("DECKLINE_DISPATCH") && !r.contains("〔Deckline 本轮派单约定〕")) {
-        let note=format!("\r\n\r\n〔未核实的回复片段，仅供参考〕\r\n{reply}");
+        let note=format!("\r\n\r\n{}\r\n{reply}",tr("〔未核实的回复片段，仅供参考〕","〔Part of an unverified reply, for reference only〕"));
         if draft.len()+note.len()<=chat::MAX_HANDOFF { draft.push_str(&note); }
     }
     if draft.len()>chat::MAX_HANDOFF { return Err(tr("接手草稿超过 64 KB，请手动选取原文","Draft exceeds 64 KB. Select the text manually.")) }
@@ -523,7 +568,7 @@ pub(in crate::window) fn open(from:HWND) {
         let c=&a.chat;
         let draft=a.draft.text();
         let expanded=expanded_prompt(a,&draft);
-        let blocked=draft.len()>chat::MAX_HANDOFF || (expanded.is_none() && (!a.files.empty() || draft.contains(attachments::PREFIX)));
+        let blocked=draft.len()>chat::MAX_HANDOFF || (expanded.is_none() && (!a.files.empty() || attachments::pasted(&draft)));
         let can=handoff::conversation(a) && source_available(c) && !blocked && !draft.trim().is_empty();
         let job=c.relay.job.clone();
         (Address::at(a,c),job,c.relay.lines(),draft,expanded,can,c.unread,blocked,interrupted(a).then_some(c.tasks.brief.is_some()))
@@ -533,7 +578,7 @@ pub(in crate::window) fn open(from:HWND) {
     let mut caption=format!("{} · {}",source.agent,crate::language::tr("协作","Team"));
     if active {
         let job=job.as_ref().unwrap();
-        caption=format!("{} · {}",crate::language::tr("协作","Team"),job.borrow().menu_stage());
+        caption=format!("{} · {}",crate::language::tr("协作","Team"),job.borrow().stage());
         let pause=job.borrow().awake();
         let state=job.borrow().state;
         {
@@ -675,11 +720,7 @@ pub(in crate::window) fn open(from:HWND) {
     });
     if !lines.is_empty() {
         if !active && !can { caption=crate::language::tr("协作记录","Team history").into(); }
-        let english=job.as_ref().filter(|_|crate::language::is_en()).map(|job|job.borrow());
-        for line in lines {
-            let text=english.as_ref().map_or_else(||restored_log(&line),|j|j.display_log(&line));
-            rows.push(Row::label(text));
-        }
+        rows.extend(lines.iter().map(|line|Row::label(display_log(line))));
     }
     let mut draft=Row::label(crate::language::tr("复制到草稿","Copy to draft"));
     draft.children.push(Row::action(crate::language::tr("复制到另一栏","Copy to other pane"),from,Command::Draft(source,false)));
@@ -697,17 +738,17 @@ pub(in crate::window) fn open(from:HWND) {
         let after=rows.iter().rposition(|r|matches!(r.command,Some(Action(_,Command::Inspect(..))))).map_or(1,|i|i+1);
         rows.insert(after,item);
     }
-    if sidebar::menu::relay_menu(from,caption,rows).is_err() { feedback(from,"无法打开接力菜单"); }
+    if sidebar::menu::relay_menu(from,caption,rows).is_err() { feedback(from,tr("无法打开接力菜单","Could not open the relay menu")); }
 }
 
 pub(super) fn control(job:&Shared,state:State,pause:Option<bool>)->Check<()> {
     let j=job.borrow();
-    if j.state==State::Ended { return Err("任务已结束") }
-    if state!=j.state { return Err("进度已变化，请重新核对") }
+    if j.state==State::Ended { return Err(tr("任务已结束","The task has ended")) }
+    if state!=j.state { return Err(tr("进度已变化，请重新核对","Progress changed. Check it again.")) }
     let Some(pause)=pause else { drop(j); return questions::cancel(job) };
-    if j.state==State::Partial { return Err("请核对已收到的回复") }
-    if j.ordered && j.epoch!=POWER_EPOCH.get() { return Err("系统已休眠，未继续派单") }
-    if pause!=j.awake() { return Err("进度已变化，请重新核对") }
+    if j.state==State::Partial { return Err(tr("请核对已收到的回复","Check the replies received so far")) }
+    if j.ordered && j.epoch!=POWER_EPOCH.get() { return Err(tr("系统已休眠，未继续派单","The system slept. Nothing more was sent.")) }
+    if pause!=j.awake() { return Err(tr("进度已变化，请重新核对","Progress changed. Check it again.")) }
     if !pause { arm(j.people[0].pane)?; }
     drop(j);
     let mut j=job.borrow_mut();
@@ -724,7 +765,7 @@ impl Action {
         let result=match self.1 {
             Command::Takeover(addr,agent)=>with_app(self.0,|a|takeover(a,addr,agent)).unwrap_or(Err(crate::language::tr("窗口正在切换，请重试","Switching windows. Try again."))),
             Command::Draft(addr,choose)=>{
-                if with_app(self.0,|a|Address::at(a,&a.chat))!=Some(addr) { return feedback(self.0,"来源会话已变化") }
+                if with_app(self.0,|a|Address::at(a,&a.chat))!=Some(addr) { return feedback(self.0,tr("来源会话已变化","The source chat changed")) }
                 if choose { handoff::choose(self.0,addr.side); } else { handoff::transfer(self.0,addr.side); }
                 Ok(())
             }
@@ -745,7 +786,7 @@ impl Action {
                     c.relay.job.as_ref().is_some_and(|other|Rc::ptr_eq(&job,other)) &&
                         job.borrow().people.iter().enumerate().any(|(n,p)|*p==addr && job.borrow().request_at(n).is_some_and(|v|v.0==key))
                 }));
-                if valid!=Some(true) { Err("待办已变化，请重新查看") }
+                if valid!=Some(true) { Err(tr("待办已变化，请重新查看","The request changed. Look again.")) }
                 else { sidebar::visit_request(addr.pane,addr.key,addr.turn,key) }
             }
             Command::Inspect(job,addr)=>{
@@ -754,7 +795,7 @@ impl Action {
                 else { sidebar::visit_step(addr.pane,addr.key,addr.turn) }
             }
             Command::Visit(job,addr)=>{
-                if job.borrow().current()!=addr || job.borrow().state==State::Ended { Err("接力已推进，请重新查看") }
+                if job.borrow().current()!=addr || job.borrow().state==State::Ended { Err(tr("接力已推进，请重新查看","The relay moved on. Look again.")) }
                 else { sidebar::visit_step(addr.pane,addr.key,addr.turn) }
             }
             Command::Begin(start,worker,review)=>begin(start,worker,review).map(|_|()),
@@ -771,8 +812,8 @@ impl Action {
             Command::Replace(job,source,old,agent,epoch)=>parallel::replace(&job,source,old,agent,epoch),
             Command::Presets(start)=>{
                 let entries=with_app(start.target,|a|presets(a,&start)).unwrap_or_default();
-                if entries.is_empty() { return feedback(self.0,"会话已变化，请重新选择") }
-                sidebar::menu::relay_menu(self.0,"选择分工方式".into(),entries).map_err(|_|"无法打开预设流程")
+                if entries.is_empty() { return feedback(self.0,tr("会话已变化，请重新选择","The chat changed. Choose again.")) }
+                sidebar::menu::relay_menu(self.0,tr("选择分工方式","Choose how to split the work").into(),entries).map_err(|_|tr("无法打开预设流程","Could not open the presets"))
             }
             Command::Develop(start,agent)=>{
                 let Some((desk,_))=owner(self.0) else { return };
@@ -782,7 +823,7 @@ impl Action {
             Command::Cancel(job,state)=>control(&job,state,None),
             Command::Pause(job,state,pause)=>control(&job,state,Some(pause)),
         };
-        if let Err(e)=result { feedback(self.0,e); }
+        if let Err(e)=result { feedback(self.0,shown(e)); }
     }
 }
 
@@ -833,7 +874,7 @@ pub(super) fn prepare(a:&mut App,agent:&str,access:Permission)->Check<chat::Chat
         c.meter.gemini=Some(session.usage());
         c.parked=Reader::new(History::gemini(&session,&a.directory));
         c.gemini=Some(session);
-    } else if agent!="Codex" { return Err("无法识别协作对象") }
+    } else if agent!="Codex" { return Err(tr("无法识别协作对象","Unknown teammate")) }
     else if access==Permission::Review { c.parked=Reader::new(History::review()); }
     else if access==Permission::Full { c.parked=Reader::new(History::full()); }
     Ok(c)
@@ -850,7 +891,7 @@ fn pick_file(from:HWND,dir:&Path)->Option<PathBuf> {
     let mut dialog=OPENFILENAMEW {
         lStructSize:std::mem::size_of::<OPENFILENAMEW>() as u32,hwndOwner:unsafe { GetAncestor(from,GA_ROOT) },
         lpstrFile:PWSTR(file.as_mut_ptr()),nMaxFile:file.len() as u32,lpstrInitialDir:windows::core::PCWSTR(folder.as_ptr()),
-        lpstrTitle:w!("选择唯一可修改的文件并开始接力 · 写入前需要确认"),
+        lpstrTitle:if crate::language::is_en() { w!("Choose the only file that may be edited, then start the relay · You confirm before anything is written") } else { w!("选择唯一可修改的文件并开始接力 · 写入前需要确认") },
         Flags:OFN_FILEMUSTEXIST|OFN_NOCHANGEDIR|OFN_DONTADDTORECENT|OFN_EXPLORER|OFN_NODEREFERENCELINKS,
         ..Default::default()
     };
@@ -924,28 +965,28 @@ pub(super) fn unarchive_for_test(job:&Shared,source:Address) { unarchive_source(
 // 核对发起人和草稿。独立评审只沿用选中的模型。
 pub(super) fn reserve(start:Start,worker:Worker,review:bool,file:Option<PathBuf>,direct:bool)->Check<Shared> {
     let from=start.source.pane;
-    let Some((desk,side))=owner(from) else { return Err("发起会话已关闭") };
-    let Some(pair)=panes::visible() else { return Err("窗口已关闭") };
-    if start.scope!=crate::guard::Scope::stamp(crate::projects::real(&desk.dir)) { return Err("仓库、分支或远端配置已变化，未派单") }
+    let Some((desk,side))=owner(from) else { return Err(tr("发起会话已关闭","The starting chat is closed")) };
+    let Some(pair)=panes::visible() else { return Err(tr("窗口已关闭","The window is closed")) };
+    if start.scope!=crate::guard::Scope::stamp(crate::projects::real(&desk.dir)) { return Err(tr("仓库、分支或远端配置已变化，未派单","Repository, branch or remote changed. Not dispatched.")) }
     if start.epoch!=POWER_EPOCH.get() || pair[side].hwnd!=from || pair[1-side].hwnd!=start.target || desk.panes[1-side].hwnd!=start.target {
-        return Err("工作树或系统状态已变，请重新选择")
+        return Err(tr("工作树或系统状态已变，请重新选择","The worktree or the system state changed. Choose again."))
     }
-    let mut src=desk.apps[side].try_borrow_mut().map_err(|_|"发起栏正在切换")?;
-    let mut dst=desk.apps[1-side].try_borrow_mut().map_err(|_|"执行栏正在切换")?;
+    let mut src=desk.apps[side].try_borrow_mut().map_err(|_|tr("发起栏正在切换","The starting pane is switching"))?;
+    let mut dst=desk.apps[1-side].try_borrow_mut().map_err(|_|tr("执行栏正在切换","The other pane is switching"))?;
     if Address::at(&src,&src.chat)!=start.source || !source_available(&src.chat) || src.chat.relay.live() ||
         !handoff::conversation(&src) || src.draft.text()!=*start.draft || start.draft.trim().is_empty() ||
         !src.files.empty() && (!direct || start.expanded.is_none()) || expanded_prompt(&src,&start.draft)!=start.expanded {
-        return Err("发起会话或草稿已变化，请重新确认")
+        return Err(tr("发起会话或草稿已变化，请重新确认","The starting chat or the draft changed. Confirm again."))
     }
-    if direct && (review || matches!(worker,Worker::New(_))) { return Err("请选择已经打开的会话") }
-    if !direct && matches!(worker,Worker::Invite(_)) { return Err("请重新选择协作方式") }
+    if direct && (review || matches!(worker,Worker::New(_))) { return Err(tr("请选择已经打开的会话","Choose a chat that is already open")) }
+    if !direct && matches!(worker,Worker::Invite(_)) { return Err(tr("请重新选择协作方式","Choose again how to work together")) }
     let parallel=matches!(worker,Worker::Parallel(..)|Worker::Invite(Invite::Parallel));
     let mut fresh=Vec::new();
     let single=file.is_some();
     let access=|agent:&str|if single { Permission::Read } else { start.limit(agent) };
     let (addr,third)=match worker {
         Worker::Chain(second,third)|Worker::Parallel(second,third)=>{
-            if !direct || third.key==second.key || third.key==start.source.key { return Err("请选择三个不同的会话") }
+            if !direct || third.key==second.key || third.key==start.source.key { return Err(tr("请选择三个不同的会话","Choose three different chats")) }
             (second,Some(third))
         }
         Worker::Existing(addr)=>(addr,None),
@@ -965,8 +1006,8 @@ pub(super) fn reserve(start:Start,worker:Worker,review:bool,file:Option<PathBuf>
     let check=|a:&App,addr:Address|->Check<()> {
         let n=addr.locate(a).ok_or(crate::language::tr("指定会话已切换或关闭，未发送","The selected chat changed or closed. Not sent."))?;
         let c=a.slot(n);
-        if direct && !a.listed(c) { return Err("请先打开指定会话") }
-        if occupied(a,c).is_some() { return Err("指定会话已被占用，未发送") }
+        if direct && !a.listed(c) { return Err(tr("请先打开指定会话","Open the chosen chat first")) }
+        if occupied(a,c).is_some() { return Err(tr("指定会话已被占用，未发送","The chosen chat is in use. Not sent.")) }
         Ok(())
     };
     let (addr,third)=if fresh.is_empty() {
@@ -989,19 +1030,19 @@ pub(super) fn reserve(start:Start,worker:Worker,review:bool,file:Option<PathBuf>
         let prompt=start.expanded.as_ref().map_or(start.draft.as_str(),|p|p.0.as_str());
         let mut text=prompt.to_owned();
         append_reply(&mut text,&start.source.seat(),"x");
-        if too_long(addr,&text) { return Err("内容过长，请缩短提示词或移除技能") }
+        if too_long(addr,&text) { return Err(tr("内容过长，请缩短提示词或移除技能","Too long. Shorten the prompt or remove skills.")) }
         if let Some(last)=third {
             if !parallel { append_reply(&mut text,&addr.seat(),"x"); }
-            if too_long(last,&text) { return Err("内容过长，请缩短提示词或移除技能") }
+            if too_long(last,&text) { return Err(tr("内容过长，请缩短提示词或移除技能","Too long. Shorten the prompt or remove skills.")) }
         }
         text.truncate(prompt.len());
         let source=|peer:Address,i|if parallel { parallel::source_label(peer,i) } else { peer.seat() };
         append_reply(&mut text,&source(addr,0),"x");
         if let Some(last)=third { append_reply(&mut text,&source(last,1),"x"); }
-        if too_long(start.source,&text) { return Err("内容过长，无法附上回复，请缩短提示词或移除技能") }
+        if too_long(start.source,&text) { return Err(tr("内容过长，无法附上回复，请缩短提示词或移除技能","Too long to attach the replies. Shorten the prompt or remove skills.")) }
     }
     let dev=if let Some(path)=file {
-        if !review || !matches!(worker,Worker::New("Claude"|"Codex")) { return Err("开发接力需要独立执行和复核会话") }
+        if !review || !matches!(worker,Worker::New("Claude"|"Codex")) { return Err(tr("开发接力需要独立执行和复核会话","A development relay needs separate chats for the work and the review")) }
         Some(development::Development::select(crate::projects::real(&desk.dir),path)?)
     } else { None };
     let mut people=vec![start.source,addr];
@@ -1013,7 +1054,7 @@ pub(super) fn reserve(start:Start,worker:Worker,review:bool,file:Option<PathBuf>
         fresh.push(c);
     }
     let new_source=if dev.is_some() && src.chat.access!=Permission::Read {
-        if src.details.is_some() { return Err("请等待发起栏加载完成") }
+        if src.details.is_some() { return Err(tr("请等待发起栏加载完成","Wait for the starting pane to finish loading")) }
         let mut c=prepare(&mut src,start.source.agent,Permission::Read)?;
         // 真正发出第一条消息的是这张新的只读发起页。把原页底栏显示、已确认的模型与档位原样带过去，
         // 再按这张新页重新核对；仍确认不了就不发起，绝不以待选值或空配置提交。
@@ -1025,14 +1066,14 @@ pub(super) fn reserve(start:Start,worker:Worker,review:bool,file:Option<PathBuf>
         if let Some(reason)=reason { return Err(reason) }
         Some(c)
     } else { None };
-    let id=format!("{:?}",unsafe { CoCreateGuid() }.map_err(|_|"无法创建接力编号")?);
+    let id=format!("{:?}",unsafe { CoCreateGuid() }.map_err(|_|tr("无法创建接力编号","Could not create a relay number"))?);
     arm(from)?;
     if let Some(c)=new_source {
         people[0]=Address::at(&src,&c);
         src.sessions.others.push(c);
         let slot=src.sessions.others.len();
         src.select_slot(slot);
-        if Address::at(&src,&src.chat)!=people[0] || src.chat.access!=Permission::Read { return Err("无法切换到只读发起会话") }
+        if Address::at(&src,&src.chat)!=people[0] || src.chat.access!=Permission::Read { return Err(tr("无法切换到只读发起会话","Could not switch to a read-only starting chat")) }
     }
     let dedicated=fresh.iter().map(|c|c.key).collect::<Vec<_>>();
     dst.sessions.others.extend(fresh);
@@ -1041,7 +1082,7 @@ pub(super) fn reserve(start:Start,worker:Worker,review:bool,file:Option<PathBuf>
     job.borrow_mut().direct=direct;
     if parallel { job.borrow_mut().parallel=Some([Branch::Ready,Branch::Ready]); job.borrow_mut().handed=Some(Vec::new()); }
     job.borrow_mut().expanded=start.expanded;
-    src.chat.relay.bind(&job,if direct { crate::language::tr("协作","Team") } else { "发起" });
+    src.chat.relay.bind(&job,if direct { "协作" } else { "发起" });
     src.chat.task=job.borrow().task.clone();
     src.chat.meter.report=src.chat.task.report.clone();
     src.chat.meter.step=None;
@@ -1055,7 +1096,7 @@ pub(super) fn reserve(start:Start,worker:Worker,review:bool,file:Option<PathBuf>
         let a=if addr.pane==from { &mut src } else { &mut dst };
         let n=addr.locate(a).unwrap();
         let c=a.slot_mut(n);
-        c.relay.bind(&job,if direct { crate::language::tr("协作","Team") } else { role });
+        c.relay.bind(&job,if direct { "协作" } else { role });
         c.relay.dedicated=dedicated.contains(&c.key);
         if c.relay.dedicated { c.relay.latest=job.borrow().id.clone(); }
     }

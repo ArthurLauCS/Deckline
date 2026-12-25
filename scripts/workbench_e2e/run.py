@@ -23,7 +23,7 @@ CASES = (
     ("quit", "crash"), ("reboot",), ("during",), ("nowindow",), ("parallel", "partial"),
     ("chain", "deny"), ("cold", "coldcodex", "coldgemini", "incomplete", "tamper", "changed"),
     ("mixed",), ("ask", "ask-ink", "ask-paper"), ("git",), ("queue",), ("taskbar",),
-    ("layout", "layout-paper", "layout-ink"), ("stress",), ("scroll",), ("tour", "tour-ink", "tour-paper", "tourcli", "tourcli-ink", "tourcli-paper", "toursmall", "toursmall-paper", "toursmall-ink"), ("split", "split-ink", "split-paper"), ("skills", "skills-ink", "skills-paper", "welcome", "welcome-ink"), ("teamchain", "teamchain-ink", "teampair", "teampair-paper", "teamtalk", "teamtalk-ink", "teamtalk-paper", "teamcli", "teamcli-ink", "teamcli-paper"), ("finder", "finder-ink", "finder-paper", "teammates", "teammates-ink", "teammates-paper"), ("restrict", "withdraw", "restrictlate", "withdrawlate"),
+    ("layout", "layout-paper", "layout-ink"), ("stress",), ("scroll",), ("tour", "tour-ink", "tour-paper", "tourcli", "tourcli-ink", "tourcli-paper", "toursmall", "toursmall-paper", "toursmall-ink"), ("split", "split-ink", "split-paper"), ("skills", "skills-ink", "skills-paper", "welcome", "welcome-ink"), ("teamchain", "teamchain-ink", "teampair", "teampair-paper", "teamtalk", "teamtalk-ink", "teamtalk-paper", "teamcli", "teamcli-ink", "teamcli-paper"), ("projects", "projects-ink"), ("finder", "finder-ink", "finder-paper", "teammates", "teammates-ink", "teammates-paper"), ("restrict", "withdraw", "restrictlate", "withdrawlate"),
 )
 
 

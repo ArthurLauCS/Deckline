@@ -91,12 +91,12 @@ impl Account {
 
     fn period(&self,i:usize)->String {
         use crate::language::tr;
-        match self.periods[i] {
-            0 if i==0=>tr("5 小时","5h").into(),
-            0|10080=>tr("每周","Week").into(),
-            m if m%1440==0=>format!("{}d",m/1440),
-            m if m%60==0=>format!("{}h",m/60),
-            m=>format!("{m}m")
+        // 三家的写法一致：没给时长的按各家惯例，前一个是 5 小时，后一个是每周。
+        match if self.periods[i]==0 { [300,10080][i] } else { self.periods[i] } {
+            10080=>tr("每周","Week").into(),
+            m if m%1440==0=>format!("{}{}",m/1440,tr(" 天","d")),
+            m if m%60==0=>format!("{}{}",m/60,tr(" 小时","h")),
+            m=>format!("{m}{}",tr(" 分钟","m"))
         }
     }
     fn pace(&self,now:i64)->String {
@@ -111,9 +111,7 @@ impl Account {
         let Some(w)=self.five.as_ref().or(self.week.as_ref()) else { return crate::language::tr("速率未知","Rate unknown").into() };
         if now-self.stamp>INTERVAL*2 || w.resets.is_some_and(|t|t<=now) { return crate::language::tr("等待刷新","Refresh pending").into() }
         let Some(rate)=quota::burn_rate(&self.samples,now) else { return crate::language::tr("速率采样中","Sampling").into() };
-        let i=usize::from(w.kind!=Kind::Session);
-        let period=if self.periods[i]!=0 { self.period(i) } else if i==0 { "5h".into() } else { crate::language::tr("周","Week").into() };
-        format!("{period} {:.1}%/{}",rate*3600.,crate::language::tr("小时","h"))
+        format!("{} {:.1}%/{}",self.period(usize::from(w.kind!=Kind::Session)),rate*3600.,crate::language::tr("小时","h"))
     }
 }
 
@@ -172,6 +170,8 @@ pub(super) struct Usage {
     last:Option<Instant>,
     remaining:usize,
     service:Option<Client>,
+    /// 刚打开时等过后台连上。
+    waited:bool,
 }
 
 impl Usage {
@@ -227,6 +227,8 @@ impl Usage {
 
     pub(super) fn refresh(&mut self,hwnd:HWND) {
         if self.pending.is_some() || self.last.is_some_and(|t|t.elapsed()<Duration::from_secs(15)) { return }
+        // 后台还没连上时问不到 Codex。先等一次，连上会再叫，一直连不上就由定时刷新查另外两家。
+        if !cfg!(test) && !crate::bridge::online() && !std::mem::replace(&mut self.waited,true) { return }
         let home=std::env::var_os("USERPROFILE").map(PathBuf::from);
         let dir=std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).filter(|p|p.is_absolute())
             .or_else(||home.map(|p|p.join(".claude")));
@@ -329,10 +331,9 @@ impl Usage {
                 top+=if compact { 37. } else { 30. };
                 continue
             }
-            for (j,(name,data)) in [(tr("5 小时","5h"),&a.five),(tr("每周","Week"),&a.week)].into_iter().enumerate() {
+            for (j,data) in [&a.five,&a.week].into_iter().enumerate() {
                 if weekly && j==0 { continue }
-                let period=a.period(j);
-                let name=if i==0 { &period } else { name };
+                let name=&a.period(j);
                 let valid=data.as_ref().filter(|v|v.resets.is_none_or(|t|t>now) && now-a.stamp<=INTERVAL*2);
                 let value=data.as_ref().map(|v|(100.-v.pct).clamp(0.,100.));
                 let remaining=value.map_or_else(||tr("未知","—").into(),|v|if v>0. && v<1. { "<1%".into() } else { format!("{v:.0}%") });
@@ -397,7 +398,7 @@ fn samples_do_not_cross_resets_or_make_up_missing_periods() {
     a.receive(reading(20.,8000),1200);
     assert!(a.week.is_none() && a.pace(1200).contains("采样"));
     a.receive(reading(22.,8000),1560);
-    assert_eq!(a.pace(1560),"5h 20.0%/小时");
+    assert_eq!(a.pace(1560),"5 小时 20.0%/小时");
     a.receive(reading(0.,26000),8001);
     assert_eq!(a.samples.len(),1);
     a.receive(Fetch::Expired,8060);
@@ -406,7 +407,18 @@ fn samples_do_not_cross_resets_or_make_up_missing_periods() {
     for (at,pct) in [(8100,10.),(8460,11.)] {
         a.receive(Fetch::Ok(vec![Window {kind:Kind::Week,pct,resets:Some(9900)}]),at);
     }
-    assert_eq!(a.pace(8460),"周 10.0%/小时");
+    assert_eq!(a.pace(8460),"每周 10.0%/小时");
+    // Codex 自己报时长，另两家不报，写出来是一样的。
+    let mut told=Account { periods:[300,10080],..Default::default() };
+    for (en,want) in [(false,["5 小时","每周"]),(true,["5h","Week"])] {
+        crate::language::set(en);
+        assert_eq!([0,1].map(|i|a.period(i)),want);
+        assert_eq!([0,1].map(|i|told.period(i)),want);
+    }
+    told.periods=[1440,90];
+    assert_eq!([0,1].map(|i|told.period(i)),["1d","90m"]);
+    crate::language::set(false);
+    assert_eq!([0,1].map(|i|told.period(i)),["1 天","90 分钟"]);
     assert!(a.five.is_none());
 }
 

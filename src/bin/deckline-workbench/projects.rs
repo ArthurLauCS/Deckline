@@ -64,7 +64,7 @@ impl Project {
 }
 
 // 只读取当前工作树指向的公共目录，不枚举它的兄弟工作树。
-fn linked_primary(dir:&Path)->Option<PathBuf> {
+pub fn linked_primary(dir:&Path)->Option<PathBuf> {
     let pointer=dir.join(".git");
     if !pointer.is_file() { return None }
     let link=std::fs::read_to_string(pointer).ok()?;

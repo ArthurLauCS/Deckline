@@ -47,17 +47,18 @@ impl Job {
 impl Ticket {
     pub(in crate::window) fn problem(&self,owner:u64)->Option<&'static str> {
         let job=self.job.as_ref()?.borrow();
-        if job.people[0].key!=owner || self.title.is_empty() { return None }
-        job.git_pause.map(shown).or(job.failure)
+        if job.people[0].key!=owner || self.title().is_none() { return None }
+        job.git_pause.or(job.failure).map(shown)
     }
 
     pub(in crate::window) fn interruption(&self,owner:u64)->Option<(u64,String)> {
         let j=self.job.as_ref()?.borrow();
-        if self.title.is_empty() || j.failure.is_none() || j.people[0].key!=owner || j.current().key==owner || j.both_failed() { return None }
+        if self.title().is_none() || j.failure.is_none() || j.people[0].key!=owner || j.current().key==owner || j.both_failed() { return None }
+        use crate::language::tr;
         let label=match j.failure {
-            Some(LONG_REPLY)=>"回复超过 64 KB，查看原文",
-            Some(EMPTY_REPLY)=>"最终回复为空",
-            _=>"未交付",
+            Some(LONG_REPLY)=>tr("回复超过 128 KB，查看原文","Reply over 128 KB. View it"),
+            Some(EMPTY_REPLY)=>tr("最终回复为空","Final reply was empty"),
+            _=>tr("未交付","Not delivered"),
         };
         Some((j.current().key,format!("{} · {label}",j.current().seat())))
     }

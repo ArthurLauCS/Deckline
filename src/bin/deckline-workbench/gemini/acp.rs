@@ -1,13 +1,16 @@
 //! 每轮一个本机客户端。只按已保存的项目与会话编号恢复，不查“最近会话”。
 use super::*;
+use crate::language::tr;
 use crate::codex::{Reply as Decision,Request,usage::Usage,rpc_tag};
 use std::{io::Write,process::Child};
 mod events;
 #[cfg(test)]
 mod tests;
 /// 只回读指定会话。没有 session/prompt，也不为历史工具请求授予权限。
-pub(crate) fn replay(dir:&Path,id:&str)->Checked<Vec<(String,String)>> {
-    let error="Gemini 无法回读原会话，已保留聊天记录";
+pub(crate) fn replay(dir:&Path,id:&str)->Checked<Vec<(String,String)>> { read_back(dir,id).map_err(said) }
+
+fn read_back(dir:&Path,id:&str)->Checked<Vec<(String,String)>> {
+    let error=UNREAD;
     if !valid(id) { return Err(error) }
     let mut pipe=Pipe::open(dir,Access::Read,&gate::scope()?,&Default::default(),None,false,Vec::new())?;
     let start=Instant::now();
@@ -62,6 +65,24 @@ const LOGIN:&str="请先在本机登录 Antigravity，再回到 Gemini 继续";
 const LIMIT_REACHED:&str="Gemini 请求受限，请检查可用额度，稍后再试或切换模型";
 const OFFLINE:&str="Gemini 网络连接异常，请检查网络后再试";
 const UNAVAILABLE:&str="Gemini 服务暂时不可用，请稍后再试";
+const UNREAD:&str="Gemini 无法回读原会话，已保留聊天记录";
+const NO_MODELS:&str="未能读取模型，请确认 agy 已登录后重试";
+pub(super) const WORDS:&[(&str,&str)]=&[
+    (LOST,"The connection to Gemini was lost. Check what this turn did. Nothing is resent automatically"),
+    (QUIET,"No progress from Gemini for over an hour, so it was disconnected. Check what this turn did. Nothing is resent automatically"),
+    (MISSING,"Antigravity was not found on this PC. Install it, sign in to agy and try again"),
+    (MODE,"Gemini did not confirm the default permission mode. Not sent. Check the Antigravity settings on this PC"),
+    (MODEL_ERROR,"Gemini did not confirm the chosen model. Not sent. Refresh the model list and choose again"),
+    (EFFORT,"Gemini did not confirm the effort level. Not sent. Choose it again"),
+    (MISMATCH,"This Gemini chat belongs to another project. Not sent. Open the original project or start a new chat"),
+    (STOP,"Gemini did not confirm the stop. Nothing more was sent. Check the original task"),
+    (LOGIN,"Not signed in. Sign in to Antigravity on this PC first, then come back to Gemini"),
+    (LIMIT_REACHED,"Gemini hit a rate limit. Check your quota, try again later or switch models"),
+    (OFFLINE,"Gemini could not reach the network. Check your connection and try again"),
+    (UNAVAILABLE,"The Gemini service is temporarily unavailable. Try again later"),
+    (UNREAD,"Gemini could not read back the original chat. Your chat history is kept"),
+    (NO_MODELS,"Could not read the models. Make sure agy is signed in and try again"),
+];
 
 // 服务原文可能带命令、路径或登录信息。只返回能识别的固定提示，其他错误保留当前步骤的说明。
 fn failure(error:&Json,fallback:&'static str)->&'static str {
@@ -123,10 +144,10 @@ impl Session {
         if !settings.effort.is_empty() && !valid_level(&settings.effort) { return Err(EFFORT) }
         let native=&mut self.native;
         if let Some(previous)=native.thread.take() {
-            if self.rx.is_some() { native.thread=Some(previous); return Err("上一轮 Gemini 尚未结束") }
+            if self.rx.is_some() { native.thread=Some(previous); return Err(tr("上一轮 Gemini 尚未结束","The previous Gemini turn has not finished")) }
             let _=previous.join();
         }
-        if !native.inflight.is_empty() { return Err("上一轮 Gemini 尚未结束") }
+        if !native.inflight.is_empty() { return Err(tr("上一轮 Gemini 尚未结束","The previous Gemini turn has not finished")) }
         if matches!(native.access,Access::Read|Access::Review) && native.scope.is_empty() { native.scope=gate::scope()?; }
         let (access,scope)=(native.access,native.scope.clone());
         let btw=native.btw;
@@ -145,11 +166,11 @@ impl Session {
             let end=match result {
                 Ok(true)=>Event::Done,Ok(false)=>Event::Stopped,
                 Err(_) if !turn.submitted && turn.cancelled()=>Event::Stopped,
-                Err(_) if turn.submitted && turn.cancelled()=>Event::Failed(STOP.into()),
-                Err(e)=>Event::Failed(e.into()),
+                Err(_) if turn.submitted && turn.cancelled()=>Event::Failed(said(STOP).into()),
+                Err(e)=>Event::Failed(said(e).into()),
             };
             let _=turn.emit(end);
-        }).map_err(|_|"无法启动 Gemini 通信线程")?);
+        }).map_err(|_|tr("无法启动 Gemini 通信线程","Could not start the Gemini connection"))?);
         native.decisions=Some(decisions);
         self.rx=Some(rx);
         Ok(())
@@ -196,15 +217,14 @@ pub(crate) fn models(refresh:bool)->Checked<Vec<Model>> {
     static CACHE:std::sync::Mutex<Option<(Instant,Vec<Model>)>>=std::sync::Mutex::new(None);
     let mut cache=CACHE.lock().unwrap_or_else(|e|e.into_inner());
     if !refresh && let Some((at,items))=&*cache && at.elapsed()<Duration::from_secs(300) { return Ok(items.clone()) }
-    let items=query_models()?;
+    let items=query_models().map_err(said)?;
     *cache=Some((Instant::now(),items.clone()));
     Ok(items)
 }
 
 fn query_models()->Checked<Vec<Model>> {
-    const ERROR:&str="未能读取模型，请确认 agy 已登录后重试";
     let (mut child,mut job)=crate::process::launch(command()?.arg("models"),"Gemini").map_err(|_|MISSING)?;
-    let mut out=child.stdout.take().ok_or(ERROR)?;
+    let mut out=child.stdout.take().ok_or(NO_MODELS)?;
     let reader=thread::spawn(move ||{
         let mut s=String::new();
         out.by_ref().take(1024*1024).read_to_string(&mut s).ok()?;
@@ -213,9 +233,9 @@ fn query_models()->Checked<Vec<Model>> {
     let start=Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(status)) if status.success()=>{ job.finish(false); return reader.join().ok().flatten().filter(|v|!v.is_empty()).ok_or(ERROR) }
+            Ok(Some(status)) if status.success()=>{ job.finish(false); return reader.join().ok().flatten().filter(|v|!v.is_empty()).ok_or(NO_MODELS) }
             Ok(None) if start.elapsed()<Duration::from_secs(25)=>thread::sleep(Duration::from_millis(80)),
-            _=>{ let _=child.kill(); let _=child.wait(); job.finish(true); return Err(ERROR) }
+            _=>{ let _=child.kill(); let _=child.wait(); job.finish(true); return Err(NO_MODELS) }
         }
     }
 }
@@ -227,7 +247,7 @@ impl Drop for Pipe {
 impl Pipe {
     fn open(dir:&Path,access:Access,scope:&str,profile:&crate::profile::Profile,dispatch:Option<&crate::dispatch::Endpoint>,btw:bool,files:Vec<String>)->Checked<Self> {
         let mut cmd=command()?;
-        crate::guard::plain(&mut cmd).map_err(|_|"无法隔离 Gemini 命令入口，未发送")?;
+        crate::guard::plain(&mut cmd).map_err(|_|tr("无法隔离 Gemini 命令入口，未发送","Could not isolate Gemini's command path. Not sent"))?;
         cmd.env("DECKLINE_GEMINI_DIR",dir);
         crate::dispatch::Endpoint::configure(&mut cmd,dispatch);
         cmd.args(["acp","--stdio","--disable-telemetry"]);
@@ -271,7 +291,7 @@ impl Turn {
         loop {
             if pipe.gate.as_ref().is_some_and(|g|g.blocked()) {
                 self.emit(Event::Denied("BTW".into()))?;
-                return Err("顺便问已拦截工具调用")
+                return Err(tr("顺便问已拦截工具调用","BTW questions can't use tools. Call blocked"))
             }
             if self.cancelled() && stopping.is_none() {
                 if !self.submitted { return Err(STOP) }
@@ -280,7 +300,7 @@ impl Turn {
                 deadline=Instant::now()+Duration::from_secs(7);
             }
             if self.submitted && stopping.is_none() && self.state.awaiting() { deadline=Instant::now()+Duration::from_secs(3600); }
-            if Instant::now()>deadline { return Err(if stopping.is_some() { LOST } else if self.submitted { QUIET } else { "Gemini 启动超时，请检查登录和网络后重试" }) }
+            if Instant::now()>deadline { return Err(if stopping.is_some() { LOST } else if self.submitted { QUIET } else { tr("Gemini 启动超时，请检查登录和网络后重试","Gemini took too long to start. Check your sign-in and network, then retry") }) }
             // 极早停止时客户端可能还在注册取消处理器，仅补发一次停止通知。
             if !repeated && stopping.is_some_and(|start|start.elapsed()>Duration::from_millis(350)) {
                 pipe.send(&format!(r#""method":"session/cancel","params":{{"sessionId":{}}}"#,quote(&self.link.id)))?;
@@ -299,7 +319,7 @@ impl Turn {
                         pipe.send(&format!(r#""id":{tag},"result":{{"outcome":{{"outcome":"cancelled"}}}}"#))?;
                     }
                     self.emit(Event::Denied("BTW".into()))?;
-                    return Err("顺便问已拦截工具调用")
+                    return Err(tr("顺便问已拦截工具调用","BTW questions can't use tools. Call blocked"))
                 }
                 if ours && let Some(gate)=&mut pipe.gate && (m=="session/request_permission" ||
                     matches!(field(p.get("update"),"sessionUpdate"),"tool_call"|"tool_call_update"|"agent_message_chunk")) {
@@ -324,7 +344,7 @@ impl Turn {
     }
 
     fn run(&mut self,dir:&Path,choice:&Settings,text:String,images:Vec<Arc<str>>,access:Access,scope:&str,profile:&crate::profile::Profile,dispatch:Option<&crate::dispatch::Endpoint>,btw:bool,files:Vec<String>)->Checked<bool> {
-        self.emit(Event::Activity("正在连接本机 Gemini…".into()))?;
+        self.emit(Event::Activity(tr("正在连接本机 Gemini…","Connecting to Gemini…").into()))?;
         self.exchange(Pipe::open(dir,access,scope,profile,dispatch,btw,files)?,dir,choice,text,images)
     }
 
@@ -337,9 +357,9 @@ impl Turn {
 
     fn configure(&mut self,pipe:&mut Pipe,dir:&Path,choice:&Settings,with_images:bool)->Checked<String> {
         self.state.access=pipe.gate.as_ref().map(|g|g.policy);
-        let init=self.call(pipe,1,"initialize",r#""protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"deckline","version":"0.3.0"}"#,"Gemini 初始化失败，请检查 agy 版本和登录状态")?;
+        let init=self.call(pipe,1,"initialize",r#""protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"deckline","version":"0.3.0"}"#,tr("Gemini 初始化失败，请检查 agy 版本和登录状态","Gemini failed to start. Check the agy version and your sign-in"))?;
         let caps=init.get("result").get("agentCapabilities");
-        if with_images && !caps.get("promptCapabilities").get("image").bool() { return Err("当前 Gemini 不支持图片，草稿已保留") }
+        if with_images && !caps.get("promptCapabilities").get("image").bool() { return Err(tr("当前 Gemini 不支持图片，草稿已保留","This Gemini version can't take images. Your draft is kept")) }
         let mut params=format!(r#""cwd":{},"mcpServers":[{}]"#,quote(dir.to_str().ok_or(MISMATCH)?),pipe.gate.as_ref().map_or("",|g|&g.tools));
         let fresh=self.link.id.is_empty();
         if !fresh {
@@ -347,7 +367,7 @@ impl Turn {
             params+=&format!(r#","sessionId":{}"#,quote(&self.link.id));
         }
         let mut config=self.call(pipe,2,if fresh { "session/new" } else { "session/resume" },&params,
-            if fresh { "Gemini 新建会话失败，请检查 agy 登录和项目权限" } else { "Gemini 无法恢复原会话，未发送。可另开会话" })?;
+            if fresh { tr("Gemini 新建会话失败，请检查 agy 登录和项目权限","Gemini could not start a chat. Check the agy sign-in and project access") } else { tr("Gemini 无法恢复原会话，未发送。可另开会话","Gemini could not restore the original chat. Not sent. You can start a new one") })?;
         let sid=field(config.get("result"),"sessionId");
         if !valid(sid) || !fresh && sid!=self.link.id { return Err(MISMATCH) }
         self.link=Link { id:sid.into(),tree:key(dir) };
@@ -373,9 +393,9 @@ impl Turn {
             prompt+=&format!(r#"{{"type":"text","text":{}}}"#,quote(header));
         } else if !text.is_empty() { prompt+=&format!(r#"{{"type":"text","text":{}}}"#,quote(&text)); }
         for url in images {
-            let Some((mime,data))=url.strip_prefix("data:").and_then(|s|s.split_once(";base64,")) else { return Err("图片数据无效") };
+            let Some((mime,data))=url.strip_prefix("data:").and_then(|s|s.split_once(";base64,")) else { return Err(tr("图片数据无效","Invalid image data")) };
             if !matches!(mime,"image/png"|"image/jpeg"|"image/webp"|"image/gif") || data.is_empty() ||
-                !data.bytes().all(|b|b.is_ascii_alphanumeric() || matches!(b,b'+'|b'/'|b'=')) { return Err("请选择支持的图片格式") }
+                !data.bytes().all(|b|b.is_ascii_alphanumeric() || matches!(b,b'+'|b'/'|b'=')) { return Err(tr("请选择支持的图片格式","Unsupported image format")) }
             if !prompt.ends_with('[') { prompt.push(','); }
             prompt+=&format!(r#"{{"type":"image","mimeType":"{mime}","data":""#);
             prompt+=data;
@@ -383,7 +403,7 @@ impl Turn {
         }
         prompt.push(']');
         if self.cancelled() { return Ok(false) }
-        let result=self.call(pipe,6,"session/prompt",&prompt,"Gemini 未完成本轮，请检查模型和额度，未自动重发")?;
+        let result=self.call(pipe,6,"session/prompt",&prompt,tr("Gemini 未完成本轮，请检查模型和额度，未自动重发","Gemini did not finish this turn. Check the model and quota. Nothing was resent"))?;
         let _=pipe.send(&format!(r#""id":7,"method":"session/close","params":{{{session}}}"#));
         let outcome=result.get("result");
         if field(outcome,"stopReason")=="end_turn" && let Some(gate)=&mut pipe.gate { gate.verify()?; }

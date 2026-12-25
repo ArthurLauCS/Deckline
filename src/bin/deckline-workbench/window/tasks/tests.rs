@@ -381,6 +381,18 @@ fn pending_answers_do_not_move_to_a_different_slot() {
 }
 
 #[test]
+fn approval_pages_read_in_english_too() {
+    crate::language::set(true);
+    let cases=[("item/commandExecution/requestApproval",r#"{"turnId":"t","itemId":"c","command":"pwd","cwd":"C:/","reason":"Check","networkApprovalContext":{"host":"example.com"}}"#),
+        ("item/fileChange/requestApproval",r#"{"turnId":"t","itemId":"c","grantRoot":"C:/"}"#),
+        ("item/permissions/requestApproval",r#"{"turnId":"t","itemId":"c","cwd":"C:/","permissions":{"network":{"enabled":true},"fileSystem":{"read":["C:/a"],"write":["C:/b"]}}}"#)];
+    for (method,data) in cases {
+        for row in sample_request(method,data).1.rows { assert!(!row.text.chars().any(|c|c>'\u{2fff}'),"{}",row.text); }
+    }
+    crate::language::set(false);
+}
+
+#[test]
 fn approval_choices_stay_outside_long_diffs_and_respect_deny_only() {
     let mut tasks=Tasks::default();
     let mut history=History::default();

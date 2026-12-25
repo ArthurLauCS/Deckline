@@ -110,7 +110,8 @@ pub fn display_note(note:&str)->String {
     match note {
         "已导入历史问答，后续消息将新建本机会话。"=>"Imported earlier Q&A. The next message starts a new local session.".into(),
         "上次退出时尚未收到最终结果，未自动重发。"=>"No final result arrived before the last exit. Nothing was resent.".into(),
-        _=>note.into(),
+        "本轮已停止"=>"This turn was stopped".into(),
+        _=>note.strip_prefix("本轮未完成 · ").map_or_else(||note.into(),|why|format!("This turn did not finish · {}",english(why).unwrap_or(why))),
     }
 }
 
@@ -155,7 +156,7 @@ impl Session {
         for (n,tool) in tools.iter().enumerate() {
             let mut tool=tool.clone();
             if let Some(data)=self.archive.details.get(&(i,n)) {
-                tool.detail=crate::protected::read(data).unwrap_or_else(||r#"["","本轮操作详情无法解密",""]"#.into());
+                tool.detail=crate::protected::read(data).unwrap_or_else(||format!(r#"["",{},""]"#,quote(tr("本轮操作详情无法解密","The details of this turn can't be decrypted"))));
             }
             if let Some(end)=tool.at && let Some(chunk)=a.get(pos..end) {
                 if !chunk.is_empty() { emit(Record::Text(chunk.into())); }

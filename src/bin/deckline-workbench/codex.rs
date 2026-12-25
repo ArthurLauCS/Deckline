@@ -1,5 +1,6 @@
 //! 后台为各工作区共享一份官方 app-server。标准输入只写 JSON 行，模型增量不走终端转义序列。
 use crate::json::{Json,quote};
+use crate::language::tr;
 #[cfg(test)]
 use crate::history::History;
 use crate::{operation::Operation,protocol::TurnId};
@@ -159,14 +160,14 @@ pub fn workspace() -> Result<PathBuf,String> {
             if dir.join("src/bin/deckline-workbench/main.rs").is_file() && dir.join("Cargo.toml").is_file() { return Ok(dir.to_owned()) }
         }
     }
-    env::current_dir().map_err(|e| format!("无法确定工作目录 · {e}"))
+    env::current_dir().map_err(|e| format!("{} · {e}",tr("无法确定工作目录","Could not find the working folder")))
 }
 
 
 use crate::process::Input as ChildStdin;
 
 fn write(out: &mut ChildStdin, line: &str) -> Result<(),String> {
-    writeln!(out,"{line}").and_then(|_|out.flush()).map_err(|e| format!("无法写入 Codex · {e}"))
+    writeln!(out,"{line}").and_then(|_|out.flush()).map_err(|e| format!("{} · {e}",tr("无法写入 Codex","Could not write to Codex")))
 }
 
 fn request(out: &mut ChildStdin, id: usize, method: &str, params: &str) -> Result<(),String> {
@@ -189,7 +190,7 @@ fn entry(t: &Json, cwd: &str) -> Option<Entry> {
     if !ours(t,cwd) { return None }
     let name = field(t,"name").trim();
     let name = if name.is_empty() { field(t,"preview").trim() } else { name };
-    let title = if name.is_empty() { "未命名会话".into() } else { name.lines().next()?.chars().take(100).collect() };
+    let title = if name.is_empty() { tr("未命名会话","Untitled chat").into() } else { name.lines().next()?.chars().take(100).collect() };
     Some(Entry { id:field(t,"id").into(), title, updated:t.get("updatedAt").u64(),
         path:PathBuf::from(field(t,"path")),model:field(t,"model").into(),effort:field(t,"reasoningEffort").into() })
 }
@@ -205,7 +206,8 @@ struct Turn {
     requests: HashMap<String,Request>,
     submitted: HashMap<String,RequestKey>,
     patches: HashMap<String,Json>,
-    tools: std::collections::HashSet<String>,
+    /// 正在跑的操作，和它最后一截输出。
+    tools: HashMap<String,String>,
     id: String,
     item: String,
     shown: String,
@@ -219,7 +221,7 @@ struct Turn {
 pub(super) fn final_chunk(shown:&str,full:&str)->String {
     if let Some(rest)=full.strip_prefix(shown) { return rest.into() }
     if full.trim().is_empty() || full.split_whitespace().eq(shown.split_whitespace()) { return String::new() }
-    format!("\n\n〔最终回复〕\n{full}")
+    format!("\n\n{}\n{full}",tr("〔最终回复〕","〔Final reply〕"))
 }
 
 impl Turn {
@@ -265,12 +267,16 @@ impl Turn {
             }
             "item/started" if field(item,"type")=="agentMessage" => {
                 self.final_message.clear();
-                Some(Event::Activity("正在回复".into()))
+                Some(Event::Activity(tr("正在回复","Replying").into()))
             }
             "item/commandExecution/outputDelta" => {
                 let item=field(p,"itemId");
                 let delta=field(p,"delta");
-                (self.tools.contains(item) && !delta.is_empty()).then(||Event::ToolOutput { item:item.into(),delta:delta.into() })
+                let tail=self.tools.get_mut(item)?;
+                tail.push_str(delta);
+                // 守卫的话写在末尾，前面的不用留。
+                if tail.len()>8192 { let cut=(tail.len()-4096..).find(|&i|tail.is_char_boundary(i)).unwrap(); tail.drain(..cut); }
+                (!delta.is_empty()).then(||Event::ToolOutput { item:item.into(),delta:delta.into() })
             }
             "item/fileChange/patchUpdated" => {
                 let id = field(p,"itemId");
@@ -284,16 +290,16 @@ impl Turn {
             "item/started" | "item/completed" => {
                 let done = name=="item/completed";
                 let id = field(item,"id");
-                if done { self.tools.remove(id); }
-                let op = Operation::new(item.clone(),done)?;
+                let tail=if done { self.tools.remove(id) } else { None }.unwrap_or_default();
+                let op = Operation::streamed(item.clone(),done,&tail)?;
                 if !done {
                     self.any=false;
                     self.final_message.clear();
-                    self.tools.insert(id.into());
+                    self.tools.insert(id.into(),String::new());
                 }
                 Some(Event::Tool(op))
             }
-            "error" if p.get("willRetry").bool() => Some(Event::Activity("连接中断，Codex 正在重试".into())),
+            "error" if p.get("willRetry").bool() => Some(Event::Activity(tr("连接中断，Codex 正在重试","Connection lost. Codex is retrying").into())),
             "turn/completed" => {
                 self.requests.clear();
                 self.submitted.clear();
@@ -408,13 +414,13 @@ impl Session {
             }
             Input::Reopen(id)=>{
                 if id.is_empty() || !self.thread_id.is_empty() || !self.resume.is_empty() || self.prompt.is_some() {
-                    return Err("无法恢复原会话，消息未发送".into())
+                    return Err(tr("无法恢复原会话，消息未发送","Could not restore the original chat. Message not sent").into())
                 }
                 self.resume=id;
             }
             Input::Resume(selected) => {
                 if !self.turn.id.is_empty() || self.starting.is_some() || self.opening.is_some() || !self.reading.is_empty() || self.prompt.is_some() {
-                    emit(Event::NotLoaded("请先等待当前操作完成".into()));
+                    emit(Event::NotLoaded(tr("请先等待当前操作完成","Wait for the current action to finish").into()));
                     return Ok(())
                 }
                 // 浏览只打开选中的本地记录，直到实际发送才让服务重新加载上下文。
@@ -443,8 +449,8 @@ impl Session {
             }
             Input::Prompt(text,temp,access,settings) => {
                 if self.prompt.is_some() || self.starting.is_some() || !self.turn.id.is_empty() || !self.reading.is_empty() { return Ok(()) }
-                if temp && access==Access::Full { return Err("临时会话不支持完整权限".into()) }
-                if !self.thread_id.is_empty() && self.access!=access { return Err("会话权限已改变，请重新连接".into()) }
+                if temp && access==Access::Full { return Err(tr("临时会话不支持完整权限","Temporary chats can't use full access").into()) }
+                if !self.thread_id.is_empty() && self.access!=access { return Err(tr("会话权限已改变，请重新连接","The chat's access changed. Reconnect").into()) }
                 self.access=access;
                 self.temporary = temp;
                 self.chosen=settings;
@@ -479,7 +485,7 @@ impl Session {
                             emit(event);
                         } else {
                             write(out,&format!(r#"{{"id":{tag},"error":{{"code":-32601,"message":"Unsupported or inactive request"}}}}"#))?;
-                            if ours && !self.stopping { emit(Event::Denied("不支持该请求或涉及敏感信息，未授权".into())); }
+                            if ours && !self.stopping { emit(Event::Denied(tr("不支持该请求或涉及敏感信息，未授权","Unsupported or sensitive request. Not approved").into())); }
                         }
                     } else if !self.thread_id.is_empty() && field(p,"threadId")==self.thread_id {
                         if method=="thread/settings/updated" {
@@ -502,7 +508,7 @@ impl Session {
                                 for old in self.turn.replace_patch(id,value) {
                                     write(out,&Turn::cancel_request(&old))?;
                                     emit(Event::Resolved(old.key()));
-                                    emit(Event::Denied("补丁已经改变，原申请已拒绝".into()));
+                                    emit(Event::Denied(tr("补丁已经改变，原申请已拒绝","The patch changed, so the old request was declined").into()));
                                 }
                             }
                         }
@@ -557,7 +563,7 @@ impl Session {
                         if self.list_id==Some(n) {
                             self.list_id = None;
                             self.listing = false;
-                            emit(Event::NotLoaded(format!("读取会话列表失败 · {err}")));
+                            emit(Event::NotLoaded(format!("{} · {err}",tr("读取会话列表失败","Could not read the chat list"))));
                         } else if self.opening==Some(n) {
                             self.opening = None;
                             if self.prompt.take().is_some() { emit(Event::Failed(err.into())); }
@@ -571,7 +577,7 @@ impl Session {
                         } else if Some(n)==self.interrupt {
                             self.interrupt = None;
                             self.stopping = false;
-                            return Err(format!("停止失败，已断开当前会话 · {err}"))
+                            return Err(format!("{} · {err}",tr("停止失败，已断开当前会话","Could not stop. The chat was disconnected")))
                         }
                     } else if self.list_id==Some(n) {
                         self.list_id = None;
@@ -590,19 +596,19 @@ impl Session {
                         let id = field(t,"id").to_owned();
                         let model = field(result,"model").to_owned();
                         if !same_directory(t,cwd) {
-                            return Err("Codex 返回的工作目录与所选工作树不符，消息未发送".into())
+                            return Err(tr("Codex 返回的工作目录与所选工作树不符，消息未发送","Codex returned a different working folder. Message not sent").into())
                         }
                         if !self.access.confirmed(result) {
-                            return Err(format!("Codex 未确认「{}」，消息未发送",self.access.label()))
+                            return Err(if crate::language::is_en() { format!("Codex did not confirm \"{}\". Message not sent",self.access.label()) } else { format!("Codex 未确认「{}」，消息未发送",self.access.label()) })
                         }
                         if t.get("ephemeral")!=&Json::Bool(self.temporary) || id.is_empty() {
-                            return Err("服务没有确认会话或保存方式，已断开".into())
+                            return Err(tr("服务没有确认会话或保存方式，已断开","Codex did not confirm the chat or how it is saved. Disconnected").into())
                         }
                         if !self.resume.is_empty() && (id!=self.resume || !ours(t,cwd)) {
-                            return Err("返回的会话与选择不符，已断开".into())
+                            return Err(tr("返回的会话与选择不符，已断开","Codex returned a different chat. Disconnected").into())
                         }
                         if field(t.get("status"),"type")=="active" {
-                            return Err("会话仍在运行，未发送新消息".into())
+                            return Err(tr("会话仍在运行，未发送新消息","The chat is still running. New message not sent").into())
                         }
                         if self.prompt.is_none() {
                             release(out,seq,&id)?;
@@ -616,7 +622,7 @@ impl Session {
                         if self.turn.native=="thread/compact/start" { return Ok(()) }
                         self.starting = None;
                         self.turn.id = field(result.get("turn"),"id").into();
-                        if self.turn.id.is_empty() { return Err("服务未返回本轮编号".into()) }
+                        if self.turn.id.is_empty() { return Err(tr("服务未返回本轮编号","Codex returned no turn ID").into()) }
                         emit(Event::Running);
 
                     }
@@ -646,7 +652,7 @@ impl Session {
                 return Ok(())
             }
             let options=self.chosen.as_ref().map(Settings::overrides).unwrap_or_default();
-            text.write_turn(out,*seq,&self.thread_id,&options).map_err(|e|format!("无法写入 Codex · {e}"))?;
+            text.write_turn(out,*seq,&self.thread_id,&options).map_err(|e|format!("{} · {e}",tr("无法写入 Codex","Could not write to Codex")))?;
         }
         if self.stopping && !self.turn.id.is_empty() && self.interrupt.is_none() {
             *seq += 1;
@@ -989,6 +995,21 @@ mod tests {
         assert!(h.outputs[&1].load().unwrap().last().unwrap().text.contains(":78"));
         h.finish(true);
         assert_eq!(h.rows[0].state,State::Stopped);
+    }
+
+    // 结束事件没带输出时，Git 有没有执行只写在分段送来的输出里，照样要认出来。
+    #[test]
+    fn a_git_result_that_only_came_in_pieces_is_still_read() {
+        use crate::operation::State;
+        for (message,exit,want) in [(crate::guard::UNKNOWN[0],125,State::Unknown),(crate::guard::UNKNOWN[1],125,State::Unknown),("Deckline 已拦截未授权的 Git 操作",126,State::Declined),("error: failed to push",1,State::Failed)] {
+            let mut turn=Turn { id:"t".into(),..Default::default() };
+            let mut notify=|method:&str,body:String|turn.notification(method,&Json::parse(&format!(r#"{{"turnId":"t",{body}}}"#)).unwrap());
+            notify("item/started",r#""item":{"id":"a","type":"commandExecution","command":"run","status":"inProgress"}"#.into());
+            let cut=message.char_indices().nth(5).unwrap().0;
+            for part in ["编译输出\n".repeat(2000).as_str(),"  ",&message[..cut],&message[cut..],"\r\n"] { notify("item/commandExecution/outputDelta",format!(r#""itemId":"a","delta":{}"#,quote(part))); }
+            let Some(Event::Tool(op))=notify("item/completed",format!(r#""item":{{"id":"a","type":"commandExecution","command":"run","exitCode":{exit},"status":"failed"}}"#)) else { panic!() };
+            assert_eq!(op.state,want,"{message}");
+        }
     }
 
     #[test]

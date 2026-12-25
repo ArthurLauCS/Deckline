@@ -18,6 +18,9 @@ pub(in crate::window::workspace) fn capture()->String {
 
 pub(in crate::window::workspace) fn remember(j:&Json) { SAVED.set(Some(j.clone())); }
 
+/// 正在重开，等一下会话还要分到两个窗口。
+pub(in crate::window::workspace) fn parting()->bool { SAVED.with_borrow(|s|s.as_ref().is_some_and(|j|j.get("mode").u64()==Mode::Chats as u64)) && sidebar::columns().is_some() }
+
 fn apply_to(hwnd:HWND,j:&Json) {
     let [l,t,r,b,zoom]=j.arr() else { return };
     let coord=|n:&Json|n.num().unwrap_or_default().clamp(-100000.,100000.) as i32;

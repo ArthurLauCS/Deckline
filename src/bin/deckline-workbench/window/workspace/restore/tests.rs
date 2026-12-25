@@ -36,6 +36,16 @@ fn legacy_encrypted_desk_replays_receipts_and_interrupted_gemini_without_resendi
     assert_eq!(data.get("inflight").str(),Some(""));
 }
 
+// 接回来的旧存档里，同一条会话的轮次标记可能有两份：轮次不同的都留着，同一轮以后来的为准。
+#[test]
+fn marks_saved_twice_for_one_chat_are_kept_together() {
+    let (_window,_)=setup();
+    let saved=snapshot().unwrap().replacen(r#""notes":[]"#,r#""notes":[["Codex|t",[[1,0,"第一轮",""],[2,1,"第二轮",""]]],["Codex|t",[[7,1,"第二轮，改过",""],[8,2,"第三轮",""]]]]"#,1);
+    assert!(saved.contains("第三轮"));
+    restore(&Json::parse(&saved).unwrap()).unwrap();
+    assert_eq!(turn_notes("Codex","t").into_iter().collect::<Vec<_>>(),[(0,"第一轮".into()),(1,"第二轮，改过".into()),(2,"第三轮".into())]);
+}
+
 #[test]
 fn unlinked_history_preserves_drafts_without_resuming_external_ids() {
     let (window,[left,right])=setup();
@@ -59,7 +69,7 @@ fn unlinked_history_preserves_drafts_without_resuming_external_ids() {
 #[test]
 fn reboot_preserves_customized_tabs_without_adding_defaults() {
     let (window,[left,right])=setup();
-    for pane in [left,right] { pane.inspect(|a|a.preset()); }
+    for (pane,list) in [(left,&["Claude","Codex"][..]),(right,&["Gemini"][..])] { pane.inspect(|a|a.preset(list,false)); }
     left.inspect(|a|{
         a.draft.replace("第一条草稿");
         a.select_slot(1);
@@ -137,7 +147,8 @@ fn encrypted_restore_preserves_each_providers_explicit_choice_and_attachments() 
         assert!(a.create_slot());
         assert_eq!(a.chat.mode(),"只读");
     });
-    right.inspect(|a|assert_eq!(a.chat.mode(),"只读"));
+    // 没存过会话的那一栏垫的是选好的第一家，权限和新会话一样。
+    right.inspect(|a|assert_eq!((a.chat.agent(),a.chat.access,a.chat.explicit),("Claude",workspace::new_permission(),false)));
 }
 
 #[test]
@@ -217,6 +228,19 @@ fn visible_numbers_survive_a_gap_and_restart() {
         assert!(a.create_slot());
         assert_eq!(a.chat.number,6);
     });
+}
+
+// 另一栏只垫着一张没用过的空白页，不存档。重启后它的编号要让开装回来的那几条。
+#[test]
+fn an_unused_pane_never_repeats_a_restored_number() {
+    let (_window,[left,right])=setup();
+    let dir=path(&current().unwrap().dir);
+    let row=|n:u32,text:&str|format!(r#"{{"number":{n},"current":{},"draft":{{"text":"{text}","files":[]}}}}"#,n==2);
+    restore(&Json::parse(&format!(r#"{{"format":2,"selected":{dir},"desks":[{{"dir":{dir},"side":0,"panes":[[{},{}],[]]}}]}}"#,row(1,"甲"),row(2,"乙"))).unwrap()).unwrap();
+    let mut numbers=left.inspect(|a|(0..=a.sessions.others.len()).map(|i|a.slot(i).number).collect::<Vec<_>>());
+    numbers.sort_unstable();
+    assert_eq!(numbers,[1,2]);
+    assert!(!numbers.contains(&right.inspect(|a|a.chat.number)));
 }
 
 #[test]
@@ -746,7 +770,7 @@ fn general_slot_restores_its_own_tabs_and_drafts_apart_from_the_main_tree() {
     let (window,[left,_])=setup();
     let root=current().unwrap().dir.clone();
     let general=crate::projects::general(&root);
-    left.inspect(|a|{ a.preset(); a.draft.replace("主草稿"); a.chat.marks.name="主会话".into(); });
+    left.inspect(|a|{ a.preset(&["Claude","Codex"],false); a.draft.replace("主草稿"); a.chat.marks.name="主会话".into(); });
     panes::open(&general,Some(0)).unwrap();
     let [g_left,g_right]=panes::visible().unwrap();
     assert_ne!(g_left.hwnd,left.hwnd);

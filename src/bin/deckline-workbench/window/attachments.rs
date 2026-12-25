@@ -1,6 +1,6 @@
 //! 每份草稿独立保存附件快照。只有发送时才把粘贴摘要换回原文。
 use super::*;
-use crate::codex::Prompt;
+use crate::{codex::Prompt,language::tr};
 use std::{io::Read,sync::atomic::{AtomicUsize,Ordering}};
 pub(crate) mod picture;
 pub(super) mod clipboard;
@@ -14,7 +14,18 @@ const MAX_BYTES:usize=48*1024*1024;
 const MAX_TEXT:usize=1<<20;
 const MAX_ITEMS:usize=32;
 static NEXT:AtomicUsize=AtomicUsize::new(1);
-pub(super) const PREFIX:&str="⟦粘贴 #";
+/// 长粘贴在输入框里的占位。换过语言后，草稿里可能还留着另一种。
+const PREFIXES:[&str;2]=["⟦粘贴 #","⟦Pasted #"];
+pub(super) fn pasted(text:&str)->bool { PREFIXES.iter().any(|p|text.contains(p)) }
+/// 占位在正文里的位置，从前往后。
+fn marks(text:&str)->Vec<usize> {
+    let mut all=PREFIXES.iter().flat_map(|p|text.match_indices(p)).map(|m|m.0).collect::<Vec<_>>();
+    all.sort_unstable();
+    all
+}
+/// 发给 AI 的正文里，附件前面的那一行。
+#[cfg_attr(test,allow(dead_code))]
+pub(super) fn attached(text:&str)->bool { ["〔请按技能 ","〔文件 · ","〔Use the skill ","〔File · "].iter().any(|p|text.contains(p)) }
 fn limit()->&'static str { crate::language::tr("一条消息最多 32 项，附件合计最多 48 MB","Up to 32 items and 48 MB per message") }
 
 enum Item {
@@ -151,7 +162,7 @@ impl Attachments {
             let (name,value)=(k.str()?,t.str()?);
             let item=match kind.u64() {
                 0=>{
-                    let n=name.strip_prefix(PREFIX)?.split_whitespace().next()?.parse::<usize>().ok()?;
+                    let n=PREFIXES.iter().find_map(|p|name.strip_prefix(p))?.split_whitespace().next()?.parse::<usize>().ok()?;
                     NEXT.fetch_max(n.checked_add(1)?,Ordering::Relaxed);
                     Item::Paste(name.into(),value.into())
                 }
@@ -204,7 +215,7 @@ impl Attachments {
         let mut rest=draft;
         let mut used=vec![false;self.items.len()];
         // 只扫描输入框里的标记，不再次解释粘贴内容里的标记。
-        while let Some(at)=rest.find(PREFIX) {
+        while let Some(&at)=marks(rest).first() {
             prompt.text.push_str(&rest[..at]);
             rest=&rest[at..];
             let Some((index,Item::Paste(marker,text)))=self.items.iter().enumerate().find(|(_,item)|
@@ -222,11 +233,11 @@ impl Attachments {
                 Item::Paste(_,_) if !used[i]=>return Err(crate::language::tr("摘要已被改动，请撤销或移除对应粘贴项","Marker changed. Undo or remove the pasted item.").into()),
                 Item::Paste(..)=>continue,
                 Item::Skill(name,text)=>{
-                    prompt.text.push_str(&format!("\n\n〔请按技能 {name} 处理本次请求〕\n"));
+                    prompt.text.push_str(&format!("\n\n{}{name}{}\n",tr("〔请按技能 ","〔Use the skill "),tr(" 处理本次请求〕"," for this request〕")));
                     prompt.text.push_str(text);
                 }
                 Item::File(name,text)=>{
-                    prompt.text.push_str(&format!("\n\n〔文件 · {name}〕\n"));
+                    prompt.text.push_str(&format!("\n\n{}{name}〕\n",tr("〔文件 · ","〔File · ")));
                     prompt.text.push_str(text);
                 }
                 Item::Image(_,p)=>prompt.images.push(p.url.clone()),
@@ -328,7 +339,7 @@ impl App {
         if chars<=1000 && lines<=5 {
             self.draft.insert(&text.replace("\r\n","\n").replace('\n',"\r\n"));
         } else {
-            let marker=format!("{PREFIX}{} · {lines} 行 · {chars} 字⟧",NEXT.fetch_add(1,Ordering::Relaxed));
+            let marker=format!("{}{} · {lines} {} · {chars} {}⟧",tr(PREFIXES[0],PREFIXES[1]),NEXT.fetch_add(1,Ordering::Relaxed),crate::language::many(lines,"行","line","lines"),tr("字","chars"));
             self.files.add(vec![Item::Paste(marker.clone(),text)])?;
             self.draft.insert(&marker);
         }
@@ -343,7 +354,7 @@ impl App {
         let (mut left,mut right)=(a,b);
         let (mut last,mut units)=(0,0);
         let mut matched=false;
-        for (at,_) in draft.match_indices(PREFIX) {
+        for at in marks(&draft) {
             units+=draft[last..at].encode_utf16().count() as u32;
             last=at;
             if units>b { break }

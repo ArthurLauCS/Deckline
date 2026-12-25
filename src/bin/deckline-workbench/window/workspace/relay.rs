@@ -40,8 +40,8 @@ const MAX_REPLY:usize=128*1024;
 const MAX_REPORT:usize=256*1024;
 const LONG_REPLY:&str="回复超过 128 KB，未自动回传。请查看原文，选中部分内容再复制到草稿";
 const EMPTY_REPLY:&str="最终回复为空，未发送给下一位";
-const BLIND:&str="只读的 Claude 读不到项目外的文件。把要用的内容写进 task，或者不派给它";
-use crate::relay_text::REPORT_RULE;
+fn blind()->&'static str { crate::language::tr("只读的 Claude 读不到项目外的文件。把要用的内容写进 task，或者不派给它","A read-only Claude can't read files outside the project. Put what it needs into task, or don't dispatch to it") }
+use crate::relay_text::report_rule;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 struct Address {
@@ -164,10 +164,12 @@ struct Job {
 pub(in crate::window) enum Target { Owner, Current, Next }
 
 impl Target {
-    pub(in crate::window) fn label(self)->&'static str {
-        use crate::language::tr;
-        match self { Self::Owner=>tr("发起人","Owner"),Self::Current=>tr("当前执行人","Current"),Self::Next=>tr("后续执行人","Next") }
+    const ALL:[Self;3]=[Self::Owner,Self::Current,Self::Next];
+    /// 中文和英文的叫法。
+    fn names(self)->[&'static str;2] {
+        match self { Self::Owner=>["发起人","Owner"],Self::Current=>["当前执行人","Current"],Self::Next=>["后续执行人","Next"] }
     }
+    pub(in crate::window) fn label(self)->&'static str { self.names()[usize::from(crate::language::is_en())] }
     /// 极窄状态条上的简写。
     pub(in crate::window) fn short(self)->&'static str {
         use crate::language::tr;
@@ -188,7 +190,7 @@ impl Note {
         }
     }
 
-    fn section(&self)->String { format!("\n\n〔用户补充 · 协作中追加〕\n{}",self.text) }
+    fn section(&self)->String { debate::note_section(&self.text) }
 }
 
 /// 协作期接收对象对应的会话。step 是这位对象将要接收的任务步骤：当前执行人是本步，后续执行人是下一步，发起人是汇总。
@@ -219,18 +221,19 @@ impl Job {
     }
 
     fn stage(&self)->&'static str {
-        if self.direct { return self.action_name() }
+        use crate::language::tr;
+        if self.direct { return self.display_action() }
         match self.step {
-            Step::Clarify=>"发起人答疑",
-            Step::Revise if self.development.is_some()=>"退回修改",
-            Step::Revise=>"退回补查",
-            Step::Review=>"3/4 复核",
-            Step::Plan if self.people.len()==3=>"1/4 分析",
-            Step::Work if self.people.len()==3=>"2/4 执行",
-            Step::Report if self.people.len()==3=>"4/4 汇总",
-            Step::Plan=>"1/3 分析",
-            Step::Work=>"2/3 执行",
-            Step::Report=>"3/3 汇总",
+            Step::Clarify=>tr("发起人答疑","Owner clarification"),
+            Step::Revise if self.development.is_some()=>tr("退回修改","Revision"),
+            Step::Revise=>tr("退回补查","Recheck"),
+            Step::Review=>tr("3/4 复核","3/4 Review"),
+            Step::Plan if self.people.len()==3=>tr("1/4 分析","1/4 Analysis"),
+            Step::Work if self.people.len()==3=>tr("2/4 执行","2/4 Execution"),
+            Step::Report if self.people.len()==3=>tr("4/4 汇总","4/4 Summary"),
+            Step::Plan=>tr("1/3 分析","1/3 Analysis"),
+            Step::Work=>tr("2/3 执行","2/3 Execution"),
+            Step::Report=>tr("3/3 汇总","3/3 Summary"),
         }
     }
 
@@ -241,8 +244,8 @@ impl Job {
         if self.followup && self.step==Step::Work { return "追问中" }
         match self.step {
             Step::Plan=>"发起中",Step::Report=>"回传中",
-            Step::Work if self.chain()=>crate::language::tr("第 1/2 步","Step 1/2"),
-            Step::Review if self.chain()=>crate::language::tr("第 2/2 步","Step 2/2"),
+            Step::Work if self.chain()=>"第 1/2 步",
+            Step::Review if self.chain()=>"第 2/2 步",
             Step::Work if self.people.len()==3=>"第 2 步",Step::Review=>"第 3 步",_=>"协作中",
         }
     }
@@ -348,7 +351,7 @@ impl Job {
             let skip=usize::from(self.step==Step::Report && !self.followup && !self.ordered);
             let halves=self.step==Step::Report && self.partial.iter().flatten().any(|p|!p.1.is_empty());
             if self.step==Step::Report && self.parallel.is_some() && self.answers.len()==skip+1 && !halves {
-                text.push_str(parallel::PARTIAL_NOTICE);
+                text.push_str(parallel::partial_notice());
             }
             for (seat,reply) in turn.as_ref().map_or(&self.answers,|t|&t.1).iter().skip(skip) { append_reply(&mut text,seat,reply); }
             if halves { text.push_str(&self.gaps()); }
@@ -363,11 +366,11 @@ impl Job {
                     let next=self.people[2];
                     text+=&crate::relay_text::chain_first(next.agent,next.number);
                 } else if self.chain() && self.step==Step::Review {
-                    text+=crate::relay_text::CHAIN_LAST;
-                } else { text.push_str(if self.step==Step::Report { REPORT_RULE } else { crate::relay_text::SINGLE_HOP }); }
+                    text+=crate::relay_text::chain_last();
+                } else { text.push_str(if self.step==Step::Report { report_rule() } else { crate::relay_text::single_hop() }); }
             } else if !display && self.step==Step::Report {
                 // 菜单发起的协作送回汇总时同样附上简洁排版引导。
-                text.push_str(REPORT_RULE);
+                text.push_str(report_rule());
             } else if !display && self.step!=Step::Plan {
                 // 手动协作的成员任务带上协作编号，原始记录重开时按同一任务轮次对齐，不被当作普通提问展开。
                 text.push_str(&crate::relay_text::member_task(&self.id));
@@ -545,40 +548,38 @@ impl Job {
             Step::Report=>{ self.end("已回到发起会话，汇总已交付"); return false }
             Step::Clarify=>unreachable!("答疑由 handle_question 处理"),
         };
-        self.answers.push((format!("{} · {}",addr.agent,self.step.title()),reply.into()));
+        self.answers.push((format!("{} · {}",addr.agent,self.step.display_title()),reply.into()));
         self.step=next;
         self.state=State::Ready;
         self.warned=false;
         true
     }
 
+    /// 过程记录，按中文写下，显示时由 `menu::display_log` 按界面语言译。没结束的，末尾那行是此刻的状态。
     fn lines(&self)->Vec<String> {
         let owner=self.people[0].seat();
         let mut rows=if self.direct {
             let order=self.people[1..].iter().map(|a|a.seat()).collect::<Vec<_>>().join(if self.parallel.is_some() { " + " } else { " → " });
-            let start=if crate::language::is_en() { format!("Team {} · Owner: {owner}",self.id) } else { format!("协作 {} {owner} 发起",self.id) };
-            vec![start,format!("{order} → {}",crate::language::tr("原会话","Original chat"))]
+            vec![format!("协作 {} {owner} 发起",self.id),format!("{order} → 原会话")]
         } else {
-            let worker=self.people[1].seat();
-            let mut route=vec![if crate::language::is_en() { format!("Task {} · Owner: {owner} · Worker: {worker}",self.id) }
-                else { format!("任务 {} {owner} 发起 · {worker} 执行",self.id) }];
-            if let Some(third)=self.people.get(2) { route.push(format!("{} {}",crate::language::tr("独立复核","Independent review by"),third.seat())); }
+            let mut route=vec![route(&self.id,&owner,&self.people[1].seat(),false)];
+            if let Some(third)=self.people.get(2) { route.push(format!("独立复核 {}",third.seat())); }
             route
         };
-        if let Some(dev)=&self.development { rows.push(format!("{} {}",crate::language::tr("修改范围","Edit scope"),dev.target.name())); }
+        if let Some(dev)=&self.development { rows.push(format!("修改范围 {}",dev.target.name())); }
         rows.extend(self.log.iter().cloned());
         for n in &self.notes {
             let first=n.text.lines().next().unwrap_or("").chars().take(40).collect::<String>();
-            rows.push(format!("{} · {} · {first}",crate::language::tr("稍后发送","Send later"),n.to.label()));
+            rows.push(format!("稍后发送 · {} · {first}",n.to.names()[0]));
         }
         for n in self.attached.iter().filter(|_|!self.attached_received) {
             let first=n.text.lines().next().unwrap_or("").chars().take(40).collect::<String>();
-            rows.push(format!("{} · {} · {first}",crate::language::tr("已附上，待对方接收","Attached, awaiting receipt"),n.to.label()));
+            rows.push(format!("已附上，待对方接收 · {} · {first}",n.to.names()[0]));
         }
         for (i,notes) in self.branch_notes.iter().enumerate().filter(|(i,_)|!self.branch_received[*i]) {
             for n in notes {
                 let first=n.text.lines().next().unwrap_or("").chars().take(40).collect::<String>();
-                rows.push(format!("{} · {} · {first}",crate::language::tr("已附上，待对方接收","Attached, awaiting receipt"),self.people[i+1].seat()));
+                rows.push(format!("已附上，待对方接收 · {} · {first}",self.people[i+1].seat()));
             }
         }
         if self.state!=State::Ended { rows.push(self.summary()); }
@@ -589,7 +590,7 @@ impl Job {
 }
 
 /// 工作台自产的原因与状态按当前语言显示；没有对应译文的保持原样。
-fn shown(reason:&'static str)->&'static str {
+pub(in crate::window) fn shown(reason:&'static str)->&'static str {
     if crate::language::is_en() { menu::english_reason(reason).unwrap_or(reason) } else { reason }
 }
 
@@ -635,7 +636,16 @@ pub(in crate::window) struct Ticket {
     followups:u8,
     history:Vec<archive::Entry>,
     past:Vec<String>,
-    title:String,
+    /// 标签上的名字：这条会话在协作里做什么、任务的第一行。中文和英文各一份，存档只记中文那份。
+    title:[String;2],
+}
+
+/// 会话在协作里做什么。
+const DUTIES:[[&str;2];6]=[["协作","Team"],["发起","Owner"],["执行","Worker"],["复核","Reviewer"],["追问","Follow-up"],["派单","Task"]];
+
+fn titles(title:&str)->[String;2] {
+    title.split_once(" · ").and_then(|(duty,task)|DUTIES.iter().find(|d|d.contains(&duty)).map(|d|d.map(|d|format!("{d} · {task}"))))
+        .unwrap_or_else(||[title.into(),title.into()])
 }
 
 impl Ticket {
@@ -643,19 +653,19 @@ impl Ticket {
         self.dedicated=false;
         // 任务书常用 Markdown 起头，标题里不带那些记号，单子里好认。
         let first=job.borrow().question.trim().lines().next().unwrap_or("").trim_start_matches(['#',' ']).replace("**","").replace('`',"");
-        self.title=format!("{role} · {}",first.chars().take(50).collect::<String>());
+        self.title=titles(&format!("{role} · {}",first.chars().take(50).collect::<String>()));
         self.job=Some(job.clone());
         self.past.clear();
     }
 
     pub(in crate::window) fn title(&self)->Option<&str> {
-        (!self.title.is_empty()).then_some(self.title.as_str())
+        Some(self.title[usize::from(crate::language::is_en())].as_str()).filter(|t|!t.is_empty())
     }
     pub(in crate::window) fn keep(&mut self) { self.dedicated=false; self.latest.clear(); self.followups=0; }
     pub(in crate::window) fn worker(&self,key:u64)->bool {
         self.job.as_ref().is_some_and(|job|job.try_borrow().is_ok_and(|j|j.people[0].key!=key && (j.state!=State::Ended || self.dedicated)))
     }
-    pub(in crate::window) fn manual(&mut self) { self.keep(); self.title.clear(); }
+    pub(in crate::window) fn manual(&mut self) { self.keep(); self.title=Default::default(); }
     /// 测试用：把会话标成已完成的后台协作会话。
     #[cfg(test)]
     pub(in crate::window) fn finished_background(&mut self) { self.dedicated=true; self.latest="T0000001".into(); }
@@ -666,24 +676,27 @@ impl Ticket {
     pub(in crate::window) fn phase(&self,key:u64)->Option<&'static str> {
         let job=self.job.as_ref()?.borrow();
         if job.state==State::Ended { return None }
-        if let Some(branch)=job.branch(key) { return Some(branch.label()) }
-        Some(if !job.awake() { "接力暂停" } else if job.warned { "等待响应" } else {
-            match job.state { State::Sent=>"待接收",State::Received=>"已接收",State::Waiting(_)=>job.wait_label(),State::Writing=>"正在写入",_=>"待发送" }
+        if let Some(branch)=job.branch(key) { return Some(branch.display_label()) }
+        use crate::language::tr;
+        Some(if !job.awake() { tr("接力暂停","Relay paused") } else if job.warned { tr("等待响应","Waiting for response") } else {
+            match job.state { State::Sent=>tr("待接收","Awaiting receipt"),State::Received=>tr("已接收","Received"),State::Waiting(_)=>job.wait_label(),State::Writing=>tr("正在写入","Writing"),_=>tr("待发送","Ready to send") }
         })
     }
 
     pub(super) fn progress(&self,key:u64)->&'static str {
-        let Some(shared)=self.job.as_ref() else { return "等待接力" };
+        use crate::language::tr;
+        let waiting=tr("等待接力","Waiting its turn");
+        let Some(shared)=self.job.as_ref() else { return waiting };
         let job=shared.borrow();
-        if let Some(branch)=job.branch(key) { return branch.label() }
-        if !job.awake() { return "接力暂停" }
-        if job.state==State::Writing { return "正在写入" }
+        if let Some(branch)=job.branch(key) { return branch.display_label() }
+        if !job.awake() { return tr("接力暂停","Relay paused") }
+        if job.state==State::Writing { return tr("正在写入","Writing") }
         if job.direct && key!=job.current().key {
-            if job.people[0].key==key { return "等回复" }
-            if job.step==Step::Report || job.step==Step::Review && job.people[1].key==key { return "已回复" }
-            return "等待接力"
+            if job.people[0].key==key { return tr("等回复","Awaiting reply") }
+            if job.step==Step::Report || job.step==Step::Review && job.people[1].key==key { return tr("已回复","Replied") }
+            return waiting
         }
-        if job.warned { return "等待响应" }
+        if job.warned { return tr("等待响应","Waiting for response") }
         job.stage()
     }
 
@@ -751,6 +764,14 @@ impl Ticket {
 
     pub(in crate::window) fn live(&self)->bool {
         self.job.as_ref().is_some_and(|j|j.borrow().state!=State::Ended)
+    }
+
+    /// 这条会话派出去的活还在做。暂停的和等用户决定的不算。
+    pub(in crate::window) fn underway(&self,owner:u64)->bool {
+        self.job.as_ref().is_some_and(|job|{
+            let j=job.borrow();
+            j.people[0].key==owner && j.awake() && !matches!(j.state,State::Partial|State::Ended)
+        })
     }
 
     /// 协作期某个接收对象对应的会话。Err 为不可选的原因，界面据此隐藏或提示。
@@ -904,10 +925,11 @@ impl Ticket {
     pub(in crate::window) fn status(&self)->Option<String> {
         let job=self.job.as_ref()?.borrow();
         if job.state!=State::Ended { return Some(job.status()) }
-        if self.title.is_empty() { return None }
-        job.failure.map(|reason|if matches!(reason,LONG_REPLY|EMPTY_REPLY) { reason.into() }
-            else if job.both_failed() { "两份回复均未交付".into() }
-            else { format!("{} 未交付",job.current().seat()) })
+        self.title()?;
+        use crate::language::tr;
+        job.failure.map(|reason|if matches!(reason,LONG_REPLY|EMPTY_REPLY) { shown(reason).into() }
+            else if job.both_failed() { tr("两份回复均未交付","Neither reply was delivered").into() }
+            else { format!("{} {}",job.current().seat(),tr("未交付","not delivered")) })
     }
 
     fn lines(&self)->Vec<String> { self.job.as_ref().map_or_else(||self.past.clone(),|j|j.borrow().lines()) }
@@ -918,7 +940,7 @@ impl Ticket {
         if lines.is_empty() && self.history.is_empty() && !self.dedicated { return "null".into() }
         let history=self.history.iter().map(|r|r.borrow().save()).collect::<Vec<_>>().join(",");
         format!(r#"{{"inFlight":{},"title":{},"log":[{}],"history":[{history}],"dedicated":{},"latest":{},"followups":{},"ended":{}}}"#,
-            self.live(),quote(&self.title),lines.iter().map(|s|quote(s)).collect::<Vec<_>>().join(","),self.dedicated,quote(&self.latest),self.followups,self.ended_at())
+            self.live(),quote(&self.title[0]),lines.iter().map(|s|quote(s)).collect::<Vec<_>>().join(","),self.dedicated,quote(&self.latest),self.followups,self.ended_at())
     }
 
     pub(super) fn load(v:&Json)->Self {
@@ -933,10 +955,10 @@ impl Ticket {
             }
         }
         if v.get("inFlight").bool() {
-            past.push(crate::language::tr("上次执行结果待核对，未自动重发","Check the last result. Nothing was resent.").into());
+            past.push("上次执行结果待核对，未自动重发".into());
         }
-        let title=v.get("title").str().unwrap_or_default();
-        Self { job:None,ended:v.get("ended").u64(),title:title.into(),past,dedicated:v.get("dedicated").bool(),dispatch:Default::default(),
+        let title=titles(v.get("title").str().unwrap_or_default());
+        Self { job:None,ended:v.get("ended").u64(),title,past,dedicated:v.get("dedicated").bool(),dispatch:Default::default(),
             latest:v.get("latest").str().unwrap_or_default().into(),followups:v.get("followups").u64().min(3) as u8,
             history:v.get("history").arr().iter().filter_map(archive::Record::load).collect() }
     }
@@ -977,7 +999,7 @@ impl Ticket {
 pub(in crate::window) fn written(chat:&mut chat::Chat,done:bool)->String {
     let earlier=std::mem::take(&mut chat.earlier);
     let (before,last)=(earlier.trim(),chat.last_reply.as_deref().unwrap_or_default().trim());
-    if done && !before.is_empty() && !last.is_empty() { return format!("{last}\n\n〔答复之前它还说过〕\n{before}") }
+    if done && !before.is_empty() && !last.is_empty() { return format!("{last}\n\n{}\n{before}",crate::language::tr("〔答复之前它还说过〕","〔What it said before the answer〕")) }
     format!("{earlier}{last}").trim().into()
 }
 
@@ -1060,12 +1082,13 @@ pub(in crate::window) fn finish(app:&mut App,done:bool)->Check<bool> {
     let current=job.borrow().current();
     let text=written(chat,done);
     if !ok {
+        use crate::language::tr;
         let why=detail.clone().unwrap_or_else(||match blocked.filter(|&d|d!=crate::guard::Decision::Approved) {
             Some(d)=>d.reason().into(),
-            None if done && !chat.tasks.denied() && chat.last_reply.as_deref().unwrap_or_default().trim().is_empty()=>"结束了，但没有写出最后的答复".into(),
+            None if done && !chat.tasks.denied() && chat.last_reply.as_deref().unwrap_or_default().trim().is_empty()=>tr("结束了，但没有写出最后的答复","it ended without writing a final answer").into(),
             None if done=>chat.tasks.shortfall(),
-            None if chat.outcome==Some(Change::Stopped)=>"这一轮被停止了".into(),
-            None=>"连接中断，没有收到结束确认".into(),
+            None if chat.outcome==Some(Change::Stopped)=>tr("这一轮被停止了","this turn was stopped").into(),
+            None=>tr("连接中断，没有收到结束确认","the connection dropped before the turn was confirmed finished").into(),
         });
         job.borrow_mut().keep_partial(chat.key,chat.turn,why,text);
     }
@@ -1115,6 +1138,7 @@ pub(in crate::window) fn finish(app:&mut App,done:bool)->Check<bool> {
         if origin.key!=j.current().key {
             let report=|a:&mut App|if let Some(i)=origin.locate(a) {
                 let c=a.slot_mut(i);
+                let reason=shown(reason);
                 c.status=match &detail { Some(d)=>format!("{} · {reason} · {d}",j.current().seat()),None=>format!("{} · {reason}",j.current().seat()) };
                 c.outcome=Some(Change::Failed);
                 record(origin.pane,c,Change::Failed,&c.status);
@@ -1133,8 +1157,7 @@ pub(in crate::window) fn reason_label(reason:&'static str)->&'static str {
     match reason {
         LONG_REPLY=>"Reply exceeds 128 KB, not returned",
         EMPTY_REPLY=>"Empty reply, not sent on",
-        "回复未交接"=>"Reply not handed off",
-        _=>"Not delivered",
+        _=>menu::english_reason(reason).map_or("Not delivered",|s|s.split_once(". ").map_or(s,|v|v.0)),
     }
 }
 
@@ -1194,7 +1217,7 @@ fn blocker(c:&chat::Chat,archive_blocks:bool)->Option<&'static str> {
 }
 
 fn append_reply(text:&mut String,seat:&str,reply:&str) {
-    text.push_str(&format!("\n\n〔来自 {seat} 的回复〕\n"));
+    text.push_str(&crate::relay_text::source(seat));
     text.push_str(reply);
 }
 
@@ -1205,6 +1228,9 @@ fn owner_later(j:&Job)->bool {
 
 /// 中断后改发给同一位执行人的正文。
 fn resend_text(adjust:&str)->String {
+    if crate::language::is_en() {
+        return format!("〔User's change of direction〕\n{adjust}\n\nThe last turn was interrupted at the user's request. Changes already made stay in place. Go on with this step following the change above, and give its final reply the way the original task asks.")
+    }
     format!("〔用户调整方向〕\n{adjust}\n\n上一轮已按用户要求中断，已产生的改动保留。请按以上调整继续完成本步任务，并按原任务约定给出本步最终回复。")
 }
 
@@ -1382,7 +1408,7 @@ fn send_step(job:&Shared,addr:Address)->Check<Option<u64>> {
         (j.compose(false,&crate::roles::brief(addr.agent)),j.message(true),j.log.is_empty())
     };
     if let Some((_,context))=job.borrow().carry.iter().find(|(k,_)|*k==addr.key) {
-        append_reply(&mut text,"上次任务，仅供参考",context);
+        append_reply(&mut text,crate::relay_text::last_task(),context);
     }
     // 中断后改发的是用户的调整，不重发整份任务；原任务仍在该会话上下文里。
     let resend=job.borrow().resend.clone();
@@ -1430,6 +1456,7 @@ fn failed(job:&Shared,reason:&'static str) {
         j.failure=Some(reason);
         j.end(reason);
     }
+    let reason=shown(reason);
     with_app(source.pane,|a|{
         if let Some(n)=source.locate(a) {
             let c=a.slot_mut(n);
@@ -1475,7 +1502,7 @@ fn drive(job:&Shared,now:Instant) {
             let c=a.slot(n);
             if c.git_request().is_some() || c.tasks.pending().is_some() || c.terminal.as_ref().is_some_and(|t|t.waiting()) { return false }
             job.borrow_mut().warned=true;
-            record(addr.pane,c,Change::Delayed,if state==State::Sent { "还未确认接收，未重复发送" } else { "已接收，仍在等回复" });
+            record(addr.pane,c,Change::Delayed,parallel::late(state!=State::Sent));
             true
         });
         if alerted==Some(true) { repaint(job); }

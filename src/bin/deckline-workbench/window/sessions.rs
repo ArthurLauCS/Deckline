@@ -8,7 +8,6 @@ const TOP: f32 = HEADER+48.;
 #[derive(Default,Clone,Copy,PartialEq)]
 pub(super) enum Mode { Saved, Confirm, Temporary, #[default] Full }
 
-const SCOPE:&str="可执行命令、联网、改项目内外文件";
 
 impl Mode {
     pub(super) fn supports(self,agent:&str)->bool {
@@ -78,7 +77,7 @@ impl Pending {
     pub(super) fn text(&self)->String {
         let kinds=self.kinds.iter().map(|(r,n)|format!("{} {n}",r.label())).collect::<Vec<_>>().join(crate::language::tr("、",", "));
         let mut text=if self.again { crate::language::tr("风险已变化，请重新确认。","Risks changed. Confirm again. ").to_owned() } else { String::new() };
-        if crate::language::is_en() { text+=&format!("{} tabs can't be fully restored after closing: {kinds}",self.keys.len()) }
+        if crate::language::is_en() { text+=&format!("{} {} can't be fully restored after closing: {kinds}",self.keys.len(),if self.keys.len()==1 { "tab" } else { "tabs" }) }
         else { text+=&format!("{} 个页签关闭后无法完整恢复：{kinds}",self.keys.len()) }
         // 没有可恢复记录的会话如实说明撤销范围，不暗示能从会话列表找回。
         if self.kinds.iter().any(|(r,_)|*r==Risk::Incomplete) {
@@ -141,6 +140,17 @@ pub(super) struct Sessions {
     pub beat:std::cell::Cell<Option<u64>>,
     saved:Option<Vec<Project>>,
     loading:Option<Receiver<Saved>>,
+}
+
+/// 新项目先开的几家，第一家排在最前。
+pub(super) fn starters()->Vec<&'static str> {
+    ready(workspace::starters(),|agent|cfg!(test) || match agent { "Claude"=>crate::claude_exe::find().is_some(),"Gemini"=>crate::gemini::acp::executable().is_some(),_=>crate::codex::executable().is_some() })
+}
+
+/// 没装的先跳过。选的几家都没装就照原样开，页面上会写怎么装，不换成没选的。
+fn ready(picks:Vec<&'static str>,has:impl Fn(&str)->bool)->Vec<&'static str> {
+    let found=picks.iter().copied().filter(|a|has(a)).collect::<Vec<_>>();
+    if found.is_empty() { picks } else { found }
 }
 
 impl App {
@@ -324,34 +334,33 @@ impl App {
         true
     }
 
-    pub(super) fn preset(&mut self) {
-        if !cfg!(test) {
-            let agents=[("Claude",crate::claude_exe::find().is_some()),("Codex",crate::codex::executable().is_some()),("Gemini",crate::gemini::acp::executable().is_some())];
-            let available=agents.into_iter().filter_map(|(agent,installed)|installed.then_some(agent)).collect::<Vec<_>>();
-            if !available.is_empty() && available.len()<3 {
-                match available[self.side.min(available.len()-1)] {
-                    "Claude"=>if let Some(mut p)=Project::new(&self.directory) {
-                        p.access=Permission::Full;
-                        self.init_claude(Some(p),History::claude_project(&self.directory,Permission::Full));
-                    }
-                    "Gemini"=>self.init_gemini(crate::gemini::Session::with_access(Access::Full)),
-                    _=>self.full_thread(),
-                }
-                self.chat.explicit=true;
-                return
+    /// 新项目一打开就有的几条会话，每家一条，第一家在前面。`cli` 是直接开在 CLI 那一面，轮到它露出来才真的打开。
+    pub(super) fn preset(&mut self,agents:&[&str],cli:bool) {
+        for (n,agent) in agents.iter().enumerate() {
+            if n>0 {
+                let c=self.new_slot();
+                self.sessions.others.push(c);
+                self.select_slot_quietly(self.sessions.others.len());
             }
+            self.start_as(agent);
+            self.chat.explicit=true;
         }
-        if self.side==0 {
-            let Some(mut project)=Project::new(&self.directory) else { self.info=crate::language::tr("无法创建 Claude 会话","Cannot create Claude chat").into(); return };
-            project.access=Permission::Full;
-            self.init_claude(Some(project),History::claude_project(&self.directory,Permission::Full));
-            let mut other=self.new_slot();
-            other.access=Permission::Full;
-            other.parked=Reader::new(History::full());
-            other.explicit=true;
-            self.sessions.others.push(other);
-        } else { self.init_gemini(crate::gemini::Session::with_access(Access::Full)); }
-        self.chat.explicit=true;
+        self.select_slot_quietly(0);
+        if cli { for i in 0..=self.sessions.others.len() { self.slot_mut(i).cli_wait=true; } }
+    }
+
+    /// 眼前这条还没用过的会话换成这一家，权限按新会话的默认。
+    pub(super) fn start_as(&mut self,agent:&str) {
+        let access=workspace::new_permission();
+        match agent {
+            "Claude"=>{
+                let Some(mut project)=Project::new(&self.directory) else { self.info=crate::language::tr("无法创建 Claude 会话","Cannot create Claude chat").into(); return };
+                project.access=access;
+                self.init_claude(Some(project),History::claude_project(&self.directory,access));
+            }
+            "Gemini"=>self.init_gemini(crate::gemini::Session::with_access(match access { Permission::Read=>Access::Read,Permission::Review=>Access::Review,Permission::Full=>Access::Full })),
+            _=>match access { Permission::Read=>self.fresh(false),Permission::Review=>self.review_thread(),Permission::Full=>self.full_thread() },
+        }
     }
 
     /// 开成了返回真。
@@ -360,10 +369,11 @@ impl App {
             self.info=crate::language::tr("Gemini 暂不支持临时会话，请切换模式","Gemini has no temporary chats. Pick another mode.").into();
             return false
         }
-        let placeholder=self.sessions.others.is_empty() && !self.listed(&self.chat) && !self.occupied() && !self.chat.has_notes();
-        if !self.open_agent(agent,mode,placeholder) { return false }
+        let placeholder=self.sessions.others.is_empty() && self.spare(&self.chat);
+        let reuse=placeholder && agent=="Codex" && self.chat.agent()=="Codex";
+        if !self.open_agent(agent,mode,reuse) { return false }
         if matches!(mode,Mode::Saved|Mode::Confirm|Mode::Full) { workspace::remember_permission(self.chat.access); }
-        if placeholder && agent!="Codex" {
+        if placeholder && !reuse {
             self.chat.number=self.sessions.others.remove(0).number;
             self.sessions.highest.update(|n|n-1);
             self.sessions.active=0;
@@ -375,6 +385,17 @@ impl App {
         self.focus_input();
         workspace::notify();
         true
+    }
+
+    /// 垫着的空白会话：不是用户点名开的，也没用过，顺便问也没问过。
+    pub(super) fn spare(&self,c:&chat::Chat)->bool {
+        !c.explicit && !c.temporary && !c.loading && !self.filled(c) && !self.has_unsent(c) && !c.has_spare() && !c.reviews.pending() && self.btw.get(&c.key).is_none_or(|l|l.exchanges.is_empty())
+            && !c.marks.pinned && !c.marks.archived && c.marks.name.is_empty() && c.terminal.is_none() && c.cli_left.is_none() && !c.cli_wait && c.meter.next.is_none()
+    }
+
+    /// 旧会话重新打开了，垫着的那条让出位置，旁边不多出一条用户没开过的。
+    fn drop_spare(&mut self) {
+        if let [c]=&self.sessions.others[..] && self.spare(c) { self.sessions.others.clear(); self.sessions.active=0; }
     }
 
     // 任务接手也使用正常新建入口，但不能改写用户下次新建的默认权限。
@@ -451,7 +472,7 @@ impl App {
             None=>crate::language::tr("Claude 临时会话，关闭后不保留","Temporary Claude chat, not kept after closing"),
             Some(p) if p.resume=>crate::language::tr("已休眠，发送时恢复","Resumes on send"),
             Some(p) if p.access==Permission::Review=>crate::language::tr("写文件和运行命令前逐次确认","Confirms each write and command"),
-            Some(p) if p.access==Permission::Full=>SCOPE,
+            Some(p) if p.access==Permission::Full=>crate::language::tr("可执行命令、联网、改项目内外文件","Runs commands, uses the network, edits files anywhere"),
             Some(_)=>crate::language::tr("可读取项目，记录保存在本机","Reads the project, history kept locally"),
         }.into();
         if let Some(p)=&project { self.chat.marks=workspace::restore::marks(&self.space,"Claude",&p.id); }
@@ -978,6 +999,7 @@ impl App {
                 let offline=c.disconnected;
                 self.sessions.others.push(c);
                 self.select_slot(self.sessions.others.len());
+                self.drop_spare();
                 // 撤销取回的页已断开：如实说明无法直接续聊，不引导去会话列表找。
                 if offline {
                     let note=crate::language::tr("已取回页签 · 没有可恢复的记录，无法直接续聊，请新建会话","Tab restored · no recoverable record. Start a new chat.");
@@ -1014,6 +1036,7 @@ impl App {
         // 关闭期间在列表里改过的名称、置顶与归档以列表为准。
         self.chat.marks=entry.marks.clone();
         self.chat.activity.set(entry.activity);
+        self.drop_spare();
         self.note_archived(entry.marks.archived);
         workspace::notify();
         Ok(())
@@ -1084,7 +1107,7 @@ impl App {
             let neighbor=self.ordinary().filter(|&i|i!=n && !self.slot(i).marks.archived).min_by_key(|&i|(self.slot(i).loading,i.abs_diff(n)));
             if let Some(i)=neighbor { self.select_slot(i); }
             else if !self.create_slot() { undo(); return false }
-            else { self.full_thread(); workspace::columns::emptied(self.side); }
+            else { self.start_as(starters()[0]); workspace::columns::emptied(self.hwnd); }
         }
         if self.sessions.active==n { undo(); return false }
         self.sessions.previews.remove(&key);
@@ -1267,6 +1290,14 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clients_that_are_not_installed_are_skipped_but_never_swapped_for_others() {
+        let opens=|picks:&[&'static str],installed:&[&str]|ready(picks.to_vec(),|a|installed.contains(&a));
+        assert_eq!(opens(&["Gemini","Claude"],&["Claude","Codex"]),["Claude"]);
+        assert_eq!(opens(&["Gemini"],&["Claude","Codex"]),["Gemini"],"只选了没装的，不替用户换成别家");
+        assert_eq!(opens(&["Claude","Codex","Gemini"],&[]),["Claude","Codex","Gemini"]);
+    }
 
     #[test]
     fn three_provider_buttons_open_without_submitting_or_leaving_a_placeholder() {

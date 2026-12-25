@@ -133,7 +133,7 @@ fn output(item: &Json) -> &str {
 fn guard_denial(line:&str)->bool {
     use crate::guard::Decision;
     let message=line.trim_end_matches(" 本次 Git 操作未执行。").trim_end_matches(" Git was not started.");
-    if [Decision::Denied,Decision::TimedOut,Decision::Changed,Decision::WindowFailed].iter().any(|d|d.reason()==message) { return true }
+    if [Decision::Denied,Decision::TimedOut,Decision::Changed,Decision::WindowFailed].iter().any(|d|d.reasons().contains(&message)) { return true }
     matches!(line,"Deckline 已拦截未授权的 Git 操作"|"Deckline: this Git operation was not approved"|"Deckline blocked this operation")
 }
 
@@ -425,7 +425,10 @@ impl Operation {
         }
     }
 
-    pub fn new(item: Json, complete: bool) -> Option<Self> {
+    pub fn new(item: Json, complete: bool) -> Option<Self> { Self::streamed(item,complete,"") }
+
+    /// `tail` 是结束前分段送来的最后一截输出。结束事件里常常不带输出，Git 有没有执行只写在这一截里。
+    pub fn streamed(item: Json, complete: bool, tail: &str) -> Option<Self> {
         let j = &item;
         let id = field(j,"id").to_owned();
         let exit = j.get("exitCode").num().or_else(||j.get("exit_code").num()).map(|n|n as i64);
@@ -461,11 +464,10 @@ impl Operation {
         let status=field(j,"status");
         let nonzero=exit.is_some_and(|n|n!=0);
         let test_failed=complete && test && !tool_error && matches!(status,"completed"|"failed") && nonzero;
+        let lines=||field(j,"stderr").lines().chain(output(j).lines()).chain(tail.lines()).map(str::trim);
         let state = match status {
-
-            _ if cmd && (nonzero || status=="failed") &&
-                field(j,"stderr").lines().chain(output(j).lines()).map(str::trim).any(guard_denial) => State::Declined,
-            _ if cmd && exit==Some(125) && field(j,"stderr").lines().chain(output(j).lines()).any(|s|s.starts_with("Deckline Git 已启动，结果未知"))=>State::Unknown,
+            _ if cmd && (nonzero || status=="failed") && lines().any(guard_denial) => State::Declined,
+            _ if cmd && exit==Some(125) && lines().any(|s|crate::guard::UNKNOWN.iter().any(|text|s.starts_with(text)))=>State::Unknown,
             "declined" => State::Declined,
             "interrupted" | "cancelled" => State::Stopped,
             "failed" => State::Failed,
@@ -486,8 +488,7 @@ impl Operation {
             State::Unknown => "结果未知",
         };
         let mut title = if state==State::Declined && cmd {
-            field(j,"stderr").lines().chain(output(j).lines()).map(str::trim).find(|s|guard_denial(s))
-                .unwrap_or("本次操作已拒绝，未执行").to_string()
+            lines().find(|s|guard_denial(s)).unwrap_or(crate::language::tr("本次操作已拒绝，未执行","This action was declined. Not run")).to_string()
         } else { format!("{status} · {label}") };
         title+=&metrics(j);
         let summary=(complete && (test || state==State::Failed)).then(||Summary {
@@ -523,6 +524,28 @@ fn tool_summaries_skip_absent_fields_and_preserve_content_spacing() {
 
 #[cfg(test)]
 #[test]
+fn english_step_titles_leave_commands_and_paths_alone() {
+    let titles=[
+        ("完成 · 执行 echo  完成 · 1.23 秒 · 退出码 0","Done · Run echo  完成 · 1.23 s · exit 0"),
+        ("运行中 · 读取 1 个文件 · split.py","Running · Read 1 file · split.py"),
+        ("完成 · 读取 3 个文件 · split.py 等 · 640 毫秒 · 退出码 0","Done · Read 3 files · split.py and more · 640 ms · exit 0"),
+        ("完成 · 文件改动 2 个 +5 −1 split.py","Done · Edit 2 files +5 −1 split.py"),
+        ("测试通过 · python -m unittest · 1.00 秒 · 退出码 0 · 通过 3 失败 0","Tests passed · python -m unittest · 1.00 s · exit 0 · 3 passed, 0 failed"),
+        ("失败 · 搜索 round( src · 退出码 2\nsrc/a.rs:3","Failed · Search round( src · exit 2\nsrc/a.rs:3"),
+        ("运行命令 · echo 失败 · 3 秒","Run · echo 失败 · 3 秒"),
+        ("读取文件 split.py · 已完成","Read split.py · Done"),
+        ("子代理 · 启动 检查 · 已取消","Subagent · start 检查 · Canceled"),
+        ("已拒绝 · 未执行","Declined · Not run"),
+        ("Codex #4 · 第 1 份 · Returned","Codex #4 · Reply 1 · Returned"),
+        ("第1次检查","第1次检查"),
+    ];
+    for (zh,_) in titles { assert_eq!(shown(zh),zh); }
+    crate::language::set(true);
+    for (zh,en) in titles { assert_eq!(shown(zh),en); }
+}
+
+#[cfg(test)]
+#[test]
 fn missing_status_does_not_hide_pending_or_failed_operations() {
     let check=|kind:&str,fields:&str,complete:bool|{
         let raw=format!(r#"{{"id":"t","type":"{kind}"{fields}}}"#);
@@ -547,6 +570,8 @@ fn git_guard_requires_an_explicit_denial_not_exit_126_alone() {
     assert_eq!(command(r#""status":"completed","exitCode":0,"aggregatedOutput":"eprintln!(\"Deckline 已拦截未授权的 Git 操作\");""#),State::Passed);
     assert_eq!(command(r#""status":"failed","exitCode":126"#),State::Failed);
     assert_eq!(command(r#""status":"failed","exitCode":126,"stderr":"Deckline 用户拒绝了本次 Git 操作，请勿重试""#),State::Declined);
+    // 已经启动、不知道成没成，两种语言都要停下来等人核对。
+    for message in crate::guard::UNKNOWN { assert_eq!(command(&format!(r#""status":"failed","exitCode":125,"stderr":"{message}""#)),State::Unknown); }
     for message in ["Deckline 已拦截未授权的 Git 操作","Deckline: this Git operation was not approved","Deckline blocked this operation"] {
         assert_eq!(command(&format!(r#""status":"failed","stderr":"log\n  {message}  \r\n""#)),State::Declined);
         assert_eq!(command(&format!(r#""status":"completed","exitCode":1,"aggregatedOutput":"{message}""#)),State::Declined);
@@ -580,6 +605,46 @@ fn test_exit_requires_a_finished_test_and_no_tool_error() {
     }
     assert!(!check("cargo test","failed",exit,false));
     assert!(!Operation::local("t","Bash","测试失败".into(),State::Failed,"cargo test","exit code 1").test_failed);
+}
+
+/// 英文界面里的步骤标题。存下的记录一直是中文，只在显示时换，命令、路径和查询原样。
+pub(crate) fn shown(title:&str)->std::borrow::Cow<'_,str> {
+    const STATES:&[(&str,&str)]=&[("运行中","Running"),("完成","Done"),("已完成","Done"),("测试通过","Tests passed"),("测试失败","Tests failed"),("失败","Failed"),("拒绝","Declined"),("已拒绝","Declined"),
+        ("已停止","Stopped"),("已取消","Canceled"),("结果未知","Unknown result"),("结果未知，请先核对","Unknown result. Check it first"),("待核对","Check the result"),("结果待核对","Check the result"),("只读已拦截","Blocked, read-only"),
+        ("未见返回","No result yet"),("未见对应操作","No matching action")];
+    const VERBS:&[(&str,&str)]=&[("读取文件","Read"),("修改文件","Edit"),("写入文件","Write"),("查找文件","Find files"),("列出文件","List files"),("查看目录","List folder"),("查看图片","View image"),
+        ("搜索内容","Search"),("搜索","Search"),("搜索网页","Web search"),("网页搜索","Web search"),("访问网页","Open page"),("运行命令","Run"),("执行","Run"),("未执行","Not run"),
+        ("使用技能","Use skill"),("查找工具","Find tools"),("工具","Tool"),("工具调用","Tool call"),("子代理","Subagent"),("提问","Question"),("先做计划","Plan first"),("提交计划","Submit plan"),
+        ("执行命令","Run command"),("网页查询","Web lookup"),("执行工具","Run tool"),("等待运行结果","Wait for the result"),("工具输出","Tool output")];
+    const WORKERS:&[(&str,&str)]=&[("启动","start"),("发消息","message"),("管理","manage"),("工作流","workflow"),("通用","general"),("助手","helper")];
+    if !crate::language::is_en() { return title.into() }
+    // 只认整个词，或者词后面空一格再接内容。
+    let word=|list:&[(&str,&str)],s:&str|{ let (w,rest)=s.split_at(s.find(' ').unwrap_or(s.len())); list.iter().find(|v|v.0==w).map(|v|format!("{}{rest}",v.1)) };
+    let files=|s:&str,zh:&str,en:&str|{ let (n,rest)=s.strip_prefix(zh)?.split_once(" 个")?; Some(format!("{en} {n} {}{}",if n=="1" { "file" } else { "files" },rest.trim_start_matches("文件"))) };
+    let metric=|s:&str|{
+        let number=|n:&&str|n.parse::<f64>().is_ok();
+        if let Some(n)=s.strip_suffix(" 毫秒").filter(number) { return Some(format!("{n} ms")) }
+        if let Some(n)=s.strip_suffix(" 秒").filter(number) { return Some(format!("{n} s")) }
+        if let Some(n)=s.strip_prefix("退出码 ").filter(number) { return Some(format!("exit {n}")) }
+        let (a,b)=s.strip_prefix("通过 ")?.split_once(" 失败 ").filter(|(a,b)|number(a) && number(b))?;
+        Some(format!("{a} passed, {b} failed"))
+    };
+    let (line,rest)=title.split_at(title.find('\n').unwrap_or(title.len()));
+    let parts=line.split(" · ").collect::<Vec<_>>();
+    // Codex 把状态写在最前，后面跟耗时和退出码。Gemini 写在最后。
+    let verb=usize::from(word(STATES,parts[0]).is_some());
+    let text=parts.iter().enumerate().map(|(i,&s)|(match i {
+        _ if i<verb=>word(STATES,s),
+        _ if i==verb=>files(s,"读取 ","Read").or_else(||files(s,"文件改动 ","Edit")).or_else(||word(VERBS,s)),
+        _ if i==verb+1 && parts[verb]=="子代理"=>word(WORKERS,s),
+        _ if i==verb+1 && s.ends_with(" 等")=>Some(s.replace(" 等"," and more")),
+        _ if s.starts_with("第 ") && s.ends_with(" 份")=>Some(s.replace("第 ","Reply ").replace(" 份","")),
+        _ if s=="已返回"=>Some("Returned".into()),
+        _ if verb==1 || parts[0]=="执行命令"=>metric(s).or_else(||word(STATES,s)),
+        _ if i+1==parts.len()=>word(STATES,s),
+        _=>None,
+    }).unwrap_or_else(||s.into())).collect::<Vec<_>>().join(" · ");
+    (text+rest).into()
 }
 
 pub(crate) fn metrics(j: &Json) -> String {

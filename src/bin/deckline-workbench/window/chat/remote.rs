@@ -165,7 +165,7 @@ impl App {
                 let agent=c.agent();
                 let reader=if c.active { &mut self.reader } else { &mut c.parked };
                 // 重放的是实际发送的追加，可能含展开后的附件正文。无法还原用户可见原文时不跨会话复制。
-                if text.contains("〔请按技能 ") || text.contains("〔文件 · ") { c.tasks.brief=None; }
+                if attachments::attached(&text) { c.tasks.brief=None; }
                 // 即使不能交接附件原文，也要保留用户写在附件前面的权限限制和撤回要求。
                 c.tasks.remember_input(&text,true);
                 reader.steered_with_images(&text,agent,images);
@@ -212,7 +212,7 @@ impl App {
                         if reader.history.questions.is_empty() && c.access==Permission::Full { *reader=Reader::new(History::full()); }
                     }
                     let said=workspace::relay::written(c,false);
-                    c.relay.keep_partial(c.key,c.turn,"后台断开，没有收到结束确认",said);
+                    c.relay.keep_partial(c.key,c.turn,tr("后台断开，没有收到结束确认","The background process disconnected before the turn was confirmed as finished"),said);
                     c.relay.interrupted();
                     self.missing_turn();
                     workspace::restore::changed();

@@ -1,6 +1,6 @@
 //! 服务端请求独立于客户端的序号。只能回答当前这一次请求，不能把上轮的点击用在新请求上。
 use super::{Event,Turn,field};
-use crate::{protocol::{Preview,Line as Kind,RequestId,next_key},json::{Json,quote}};
+use crate::{protocol::{Preview,Line as Kind,RequestId,next_key},json::{Json,quote},language::tr};
 use std::collections::HashSet;
 
 // tag 只能在原服务内解释，同一 tag 可在撤回、换轮或换会话后重用。
@@ -129,12 +129,12 @@ fn questions(p: &Json) -> Option<RequestKind> {
 fn command_review(p: &Json,h: &mut Preview) -> bool {
     let cmd=field(p,"command");
     let cwd=field(p,"cwd");
-    h.line(Kind::Heading,"执行命令 / 仅本次");
-    h.line(Kind::Text,"允许后，命令可能在只读沙箱外运行，能够修改文件或访问网络。请核对完整命令。");
+    h.line(Kind::Heading,tr("执行命令 / 仅本次","Run command / this time only"));
+    h.line(Kind::Text,tr("允许后，命令可能在只读沙箱外运行，能够修改文件或访问网络。请核对完整命令。","Once allowed, it may run outside the read-only sandbox, change files or use the network. Check the full command."));
     h.line(Kind::Label,cwd);
     for line in cmd.lines() { h.line(Kind::Code,line); }
     let host=field(p.get("networkApprovalContext"),"host");
-    if !host.is_empty() { h.line(Kind::Text,&format!("网络访问 · {host}")); }
+    if !host.is_empty() { h.line(Kind::Text,&format!("{} · {host}",tr("网络访问","Network"))); }
     let choices=p.get("availableDecisions");
     let local=matches!(p.get("environmentId"),Json::Null) || p.get("environmentId").str()==Some("local");
     let command=matches!(p.get("kind"),Json::Null) || p.get("kind").str()==Some("command");
@@ -144,10 +144,10 @@ fn command_review(p: &Json,h: &mut Preview) -> bool {
 }
 
 fn file_review(p: &Json,patch: Option<&Json>,h: &mut Preview) -> bool {
-    h.line(Kind::Heading,"修改文件 / 仅本次");
-    h.line(Kind::Text,"请核对下方所有路径和改动。本次允许后，Codex 会尝试应用整份补丁。");
+    h.line(Kind::Heading,tr("修改文件 / 仅本次","Edit files / this time only"));
+    h.line(Kind::Text,tr("请核对下方所有路径和改动。本次允许后，Codex 会尝试应用整份补丁。","Check every path and change below. Once allowed, Codex applies the whole patch."));
     let root=field(p,"grantRoot");
-    if !root.is_empty() { h.line(Kind::Label,&format!("请求持续写入目录 · {root}")); }
+    if !root.is_empty() { h.line(Kind::Label,&format!("{} · {root}",tr("请求持续写入目录","Asks to keep writing to"))); }
     let Some(patch)=patch else { return false };
     let changes=patch.get("changes").arr();
     h.patch_preview(patch);
@@ -167,17 +167,17 @@ impl Turn {
             "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
                 let file=method=="item/fileChange/requestApproval";
                 let supported=if file { file_review(p,self.patches.get(item),&mut h) } else { command_review(p,&mut h) };
-                if !review { h.line(Kind::Remove,"当前会话为只读，不能授权。"); }
-                else if !supported { h.line(Kind::Remove,"操作信息不完整或涉及额外权限，本次只能拒绝。"); }
+                if !review { h.line(Kind::Remove,tr("当前会话为只读，不能授权。","This chat is read-only. Nothing can be allowed here.")); }
+                else if !supported { h.line(Kind::Remove,tr("操作信息不完整或涉及额外权限，本次只能拒绝。","Details are missing or extra permissions are involved. It can only be denied.")); }
                 RequestKind::Approval { once:review && supported,file }
             }
             "item/permissions/requestApproval" => {
-                h.line(Kind::Heading,"额外权限");
-                h.line(Kind::Text,"当前工作台不授予整轮或整个会话的额外权限。可以拒绝并让 Codex 继续。");
+                h.line(Kind::Heading,tr("额外权限","Extra permissions"));
+                h.line(Kind::Text,tr("当前工作台不授予整轮或整个会话的额外权限。可以拒绝并让 Codex 继续。","The workbench never grants extra permissions for a whole turn or chat. Deny it and Codex carries on."));
                 h.line(Kind::Label,field(p,"cwd"));
                 let permissions=p.get("permissions");
-                if permissions.get("network").get("enabled").bool() { h.line(Kind::Text,"申请访问网络"); }
-                for (key,label) in [("read","读取"),("write","写入")] {
+                if permissions.get("network").get("enabled").bool() { h.line(Kind::Text,tr("申请访问网络","Wants to use the network")); }
+                for (key,label) in [("read",tr("读取","Read")),("write",tr("写入","Write"))] {
                     for path in permissions.get("fileSystem").get(key).arr().iter().filter_map(Json::str) {
                         h.line(Kind::Code,&format!("{label}    {path}"));
                     }
@@ -186,7 +186,7 @@ impl Turn {
             }
             _ => return None,
         };
-        if let Some(reason)=p.get("reason").str() { h.line(Kind::Text,&format!("申请理由    {reason}")); }
+        if let Some(reason)=p.get("reason").str() { h.line(Kind::Text,&format!("{}    {reason}",tr("申请理由","Reason"))); }
         let request=Request { id:next_key(),tag:tag.clone(),item:item.into(),kind };
         self.requests.insert(tag,request.clone());
         Some(Event::Request(request,h))

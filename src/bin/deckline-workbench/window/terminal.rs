@@ -25,6 +25,8 @@ const SIDE:f32=16.;
 const STUCK:u64=60;
 /// 切回聊天后，闲着的 CLI 再留这么多秒；停在后台标签里的留得久一些。
 const KEEP:[u64;2]=[180,900];
+/// 后台任务来了结果时写的话，先中文后英文。它不是用户问的，认的时候两种都看。
+const NOTICE:[&str;2]=["后台任务有了结果","A background task finished"];
 
 pub(super) struct Terminal {
     agent:&'static str,
@@ -106,7 +108,7 @@ pub(super) struct Errand {
 impl Errand {
     /// CLI 里刚开始的这一问是不是这份活。用户动过输入框的，要看问的就是这份任务书。
     fn is(&self,question:&str,touched:bool)->bool {
-        self.tries>0 && (same_question(question,&self.text) || self.pressed && !touched && question!=tr("后台任务有了结果","A background task finished"))
+        self.tries>0 && (same_question(question,&self.text) || self.pressed && !touched && !NOTICE.contains(&question))
     }
 }
 
@@ -324,7 +326,7 @@ impl chat::Chat {
         if errand.is_some() { self.relay.accept(self.key,self.turn); }
         let question=errand.as_deref().unwrap_or(question);
         // 工作台替用户叫它取结果、后台任务来的通知，都不是新的提问，原来的限制和派单次数照旧。
-        let own=!question.starts_with(crate::ask::CALL) && question!=tr("后台任务有了结果","A background task finished");
+        let own=!crate::ask::called(question) && !NOTICE.contains(&question);
         if let Some(t)=&mut self.terminal {
             t.asked=true;
             if own { (t.question,t.orders)=(question.into(),0); }
@@ -714,9 +716,9 @@ impl App {
     pub(super) fn cli_pending(&mut self)->bool {
         if self.renew_cli() { return true }
         self.chat.send_later=self.chat.send_later.filter(|&host|host==crate::bridge::host_pid());
-        // 单屏时收在后面的那一栏先不开，露出来再开。
+        // 别的项目里的、单屏时收在后面的那一栏先不开，露出来再开。
         // 队友栏的说明盖着的那条也不开，免得它在看不见的地方问要不要信任目录。
-        let open=self.chat.cli_wait && !workspace::covered(self.hwnd) && !self.board();
+        let open=self.chat.cli_wait && workspace::displayed(self.hwnd) && !workspace::covered(self.hwnd) && !self.board();
         if !(open || self.chat.send_later.is_some()) || workspace::leaving() || !self.can_switch_permission() || updates::replacing(self.chat.agent()).is_some() { return false }
         if !open && self.first_problem().is_some() && self.chat.meter.waiting_models() { return false }
         if open {
@@ -854,11 +856,11 @@ impl App {
     /// CLI 里的队长派单。派不成的原因也交回 CLI，由它告诉用户。
     fn cli_order(&mut self,key:u64,order:crate::ask::Order) {
         let id=order.id.clone();
-        let Some((question,orders))=self.find_key(key).and_then(|n|self.slot(n).terminal.as_ref()).map(|t|(t.question.clone(),t.orders)) else { crate::ask::fail(&id,"CLI 正在关闭，没有派出去"); return };
-        let result=if orders>=crate::ask::LIMIT { Err("这次提问已经派了 4 次，没有再派。先把现有结果告诉用户，要不要继续由用户决定") } else { self.lead_order(key,order,&question) };
+        let Some((question,orders))=self.find_key(key).and_then(|n|self.slot(n).terminal.as_ref()).map(|t|(t.question.clone(),t.orders)) else { crate::ask::fail(&id,tr("CLI 正在关闭，没有派出去","Not sent. The CLI is closing")); return };
+        let result=if orders>=crate::ask::LIMIT { Err(tr("这次提问已经派了 4 次，没有再派。先把现有结果告诉用户，要不要继续由用户决定","this question has already used its 4 dispatches. Give the user what you have and let them decide whether to go on")) } else { self.lead_order(key,order,&question) };
         match result {
             Ok(())=>if let Some(t)=self.find_key(key).and_then(|n|self.slot_mut(n).terminal.as_mut()) { t.orders+=1; },
-            Err(reason)=>crate::ask::fail(&id,&format!("没有派出去：{reason}")),
+            Err(reason)=>crate::ask::fail(&id,&format!("{}{reason}",tr("没有派出去：","Not sent: "))),
         }
     }
 
@@ -870,7 +872,7 @@ impl App {
         let Some(t)=c.terminal.as_mut().filter(|t|!t.closing) else { return c.cli_wait };
         if due && t.called!=id && t.state==State::Idle && t.idle() && !t.held() && t.typed.is_none() && t.sent.is_none() && t.refill.is_none() && t.seen==Composed::default() {
             t.called=id.into();
-            t.typed=Some(format!("{}{id}。请用 deckline 的 wait 工具取回答复，核对后给我完整的结果。",crate::ask::CALL));
+            t.typed=Some(crate::ask::call(id));
             if active { self.type_command(); }
         }
         true
@@ -1103,7 +1105,7 @@ impl App {
             let held=matches!(result,Ok(true)) && c.relay.held(c.key).is_some();
             if !c.relay.live() { c.task.finish(); }
             let change=match result {
-                Err(reason)=>{ c.status=reason.into(); c.subject=reason.into(); Change::Partial }
+                Err(reason)=>{ c.status=workspace::relay::shown(reason).into(); c.subject=c.status.clone(); Change::Partial }
                 Ok(true)=>Change::Session(if held { "已收到" } else { "已交接" }),
                 Ok(false) if late=>Change::Session("迟到回复"),
                 Ok(false)=>if done { Change::Done } else { Change::Stopped },

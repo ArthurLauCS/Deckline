@@ -114,6 +114,8 @@ pub(in crate::window) fn fake_cli(a:&mut App)->Fake {
     Fake { tx,sent,key:a.chat.key }
 }
 impl Fake {
+    /// 开着它的那条会话。
+    pub(in crate::window) fn key(&self)->u64 { self.key }
     fn tell(&self,a:&mut App,items:Vec<Output>) {
         for o in items { self.tx.send(o).unwrap(); }
         let key=a.slot(a.find_key(self.key).unwrap()).key;

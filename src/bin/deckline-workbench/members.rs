@@ -92,7 +92,7 @@ pub fn failed(agent:&str,why:&str) {
         // 可能只是一时发得太密，过一刻钟就能再试。真用满了的，查额度时另外会记到恢复那一刻。
         let reset=l.reading.filter(|r|r.0>=99.).and_then(|r|r.1).filter(|t|*t>now);
         l.hit=(reset.map_or(now+RETRY,|t|t.min(now+RETRY)),reset);
-    } else if has(&["请先在本机登录","not logged in","login required","please log in","please sign in","sign in again","log in again","authentication required","invalid_grant"]) || code("401") { l.login=now+RETRY; }
+    } else if has(&["请先在本机登录","not logged in","not signed in","login required","please log in","please sign in","sign in again","log in again","authentication required","invalid_grant"]) || code("401") { l.login=now+RETRY; }
 }
 
 /// 一轮做成了，之前记的问题都不算了。
@@ -126,7 +126,8 @@ pub fn roster(lead:&str)->String { roster_of(lead,&troubles()) }
 fn roster_of(lead:&str,troubles:&[Option<Trouble>;3])->String {
     let ready=ready(lead,troubles);
     if ready.len()==2 { return String::new() }
-    let out=(0..3).filter(|&i|AGENTS[i]!=lead).filter_map(|i|Some(format!("{}（{}）",AGENTS[i],troubles[i]?.label()))).collect::<Vec<_>>().join("、");
+    let out=(0..3).filter(|&i|AGENTS[i]!=lead).filter_map(|i|Some(format!("{}{}{}{}",AGENTS[i],tr("（"," ("),troubles[i]?.label(),tr("）",")")))).collect::<Vec<_>>().join(tr("、"," and "));
+    if crate::language::is_en() { return english_roster(lead,&out,&ready,index(lead).is_some_and(|i|troubles[i].is_some())) }
     let spare=format!("工作台会另开一条 {lead} 会话来做，它看不到这条会话的内容，任务书照样写全");
     // 队长自己这一家也停了，就不能再另开一条，派给它会被退回。
     if index(lead).is_some_and(|i|troubles[i].is_some()) {
@@ -139,6 +140,17 @@ fn roster_of(lead:&str,troubles:&[Option<Trouble>;3])->String {
         [one]=>format!("\n现在的人手以这里为准：{out}用不了，不要派给它。能派的是 {one}，还有 {lead} 自己：流程里要两位队友时，第二位写 {lead}，{spare}。"),
         _=>format!("\n现在的人手以这里为准：{out}都用不了，不要派给它们。需要帮手时用 one 派给 {lead}，{spare}。流程里要两位队友的步骤，由这一位和你自己分着做。"),
     }
+}
+
+fn english_roster(lead:&str,out:&str,ready:&[&str],alone:bool)->String {
+    let spare=format!("the workbench opens another {lead} chat for it. That chat can't see this one, so write the brief in full all the same");
+    let rest=match (alone,ready) {
+        (true,[one])=>format!("Another {lead} chat can't be opened either. Only {one} can take work: use one for it, and do the other teammate's part of the flow yourself."),
+        (true,_)=>format!("Another {lead} chat can't be opened either. Don't dispatch this time. Do all of it yourself."),
+        (false,[one])=>format!("Don't dispatch to it. {one} can take work, and so can {lead} itself: when the flow needs two teammates, name {lead} as the second, and {spare}."),
+        _=>format!("Don't dispatch to them. When you need help, use one with {lead}, and {spare}. Split any step for two teammates between that chat and yourself."),
+    };
+    format!("\nWho can take work right now: {out} can't be used. {rest}")
 }
 
 /// 给用户看的一句话：现在谁能用，人手不齐时怎么协作。
@@ -156,17 +168,21 @@ pub fn lineup()->String {
 /// 派给了用不了的人时，说明原因和还能派谁。没问题就是空的。
 pub fn refuse(p:&Proposal)->Option<String> {
     let troubles=troubles();
-    let out=[Some(p.first),p.second].into_iter().flatten().filter_map(|a|Some(format!("{a} 现在用不了：{}",troubles[index(a)?]?.label()))).collect::<Vec<_>>();
+    let out=[Some(p.first),p.second].into_iter().flatten().filter_map(|a|Some(format!("{a} {}{}",tr("现在用不了：","can't be used right now: "),troubles[index(a)?]?.label()))).collect::<Vec<_>>();
     if out.is_empty() { return None }
     let rest=(0..3).filter(|&i|troubles[i].is_none()).map(|i|AGENTS[i]).collect::<Vec<_>>();
-    Some(format!("{}。{}",out.join("；"),if rest.is_empty() { "三家都用不了，先自己做".to_owned() } else { format!("能派的有 {}，和你同一家的会另开一条会话。换人再派，或者自己做完；用户点名要它做的，先告诉用户",rest.join("、")) }))
+    Some(format!("{}{}{}",out.join(tr("；","; ")),tr("。",". "),if rest.is_empty() { tr("三家都用不了，先自己做","None of the three can be used. Do it yourself for now").to_owned() }
+        else { tr("能派的有 {}，和你同一家的会另开一条会话。换人再派，或者自己做完；用户点名要它做的，先告诉用户","You can dispatch to {}. Your own client opens another chat. Pick someone else or finish it yourself. If the user asked for this one by name, tell them first").replace("{}",&rest.join(tr("、",", "))) }))
 }
 
 /// 队友中途因为额度或登录停下时，告诉队长怎么接着做。
 pub fn advice(agent:&str)->Option<String> {
     let why=index(agent).and_then(trouble)?;
     let troubles=troubles();
-    let rest=(0..3).filter(|&i|troubles[i].is_none()).map(|i|AGENTS[i]).collect::<Vec<_>>().join("、");
+    let rest=(0..3).filter(|&i|troubles[i].is_none()).map(|i|AGENTS[i]).collect::<Vec<_>>().join(tr("、"," or "));
+    if crate::language::is_en() {
+        return Some(format!("{agent} is marked as unavailable for now ({}). For the unfinished part, first check what it already changed, then {}.",why.label(),if rest.is_empty() { "finish it yourself".to_owned() } else { format!("hand it to {rest}, or finish it yourself") }))
+    }
     Some(format!("{agent} 已标成暂时用不了（{}）。没做完的部分先核对它已经改了什么，再{}。",why.label(),if rest.is_empty() { "由你自己做完".to_owned() } else { format!("改派 {rest}，或自己做完") }))
 }
 

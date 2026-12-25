@@ -2,6 +2,9 @@ pub(super) mod prompt;
 use std::{env,path::{Path,PathBuf}};
 use crate::language::tr;
 
+/// Git 已经启动、却不知道成没成时写的话，先中文后英文。工作台靠它认出来，停下来等人核对。
+pub const UNKNOWN:[&str;2]=["Deckline Git 已启动，结果未知。请先核对实际状态，不要直接重试。","Deckline Git started, but the result is unknown. Check the actual state before retrying."];
+
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 #[repr(u8)]
 pub enum Decision { Approved=1, Denied, TimedOut, WindowFailed, Changed }
@@ -10,13 +13,15 @@ impl Decision {
     fn tag(self)->&'static str {
         match self { Self::Approved=>"allow",Self::Denied=>"deny",Self::TimedOut=>"timeout",Self::WindowFailed=>"error",Self::Changed=>"changed" }
     }
-    pub fn reason(self)->&'static str {
+    pub fn reason(self)->&'static str { self.reasons()[usize::from(crate::language::is_en())] }
+    /// 先中文后英文。以前的记录可能是另一种语言写的，认的时候两种都看。
+    pub fn reasons(self)->[&'static str;2] {
         match self {
-            Self::Approved=>tr("Deckline 已批准本次 Git 操作","Deckline approved this Git operation."),
-            Self::Changed=>tr("Deckline 未执行此 Git 操作。仓库、分支或远端配置已变化，请重新核对目标","Deckline did not run Git. Repository, branch or remote configuration changed."),
-            Self::Denied=>tr("Deckline 用户拒绝了本次 Git 操作，请勿重试","Deckline user denied this Git operation. Do not retry."),
-            Self::TimedOut=>tr("Deckline Git 确认弹窗超时未点击，请告知用户，不要自动重试","Deckline Git confirmation timed out without a click. Tell the user. Do not retry automatically."),
-            Self::WindowFailed=>tr("Deckline Git 确认弹窗创建失败，请告知用户手动执行","Deckline could not open the Git confirmation window. Ask the user to run the command manually."),
+            Self::Approved=>["Deckline 已批准本次 Git 操作","Deckline approved this Git operation."],
+            Self::Changed=>["Deckline 未执行此 Git 操作。仓库、分支或远端配置已变化，请重新核对目标","Deckline did not run Git. Repository, branch or remote configuration changed."],
+            Self::Denied=>["Deckline 用户拒绝了本次 Git 操作，请勿重试","Deckline user denied this Git operation. Do not retry."],
+            Self::TimedOut=>["Deckline Git 确认弹窗超时未点击，请告知用户，不要自动重试","Deckline Git confirmation timed out without a click. Tell the user. Do not retry automatically."],
+            Self::WindowFailed=>["Deckline Git 确认弹窗创建失败，请告知用户手动执行","Deckline could not open the Git confirmation window. Ask the user to run the command manually."],
         }
     }
 }

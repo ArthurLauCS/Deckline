@@ -1037,6 +1037,71 @@ fn enter_on_a_closed_search_hit_reopens_it() {
     left.inspect(|a|assert_eq!(a.chat.id,"thread-enter"));
 }
 
+/// 从列表重开旧会话，项目这次还没打开过的，标签行上就只有它；用户写了字的空白标签不动。
+#[test]
+fn reopening_a_closed_chat_leaves_no_blank_tab_beside_it() {
+    let (_window,[left,_])=setup();
+    screens::set_single(true);
+    let root=current().unwrap().dir.clone();
+    for (folder,question,draft) in [("src","上周问过的",""),("docs","上月问过的","没发的话")] {
+        activate(&root).unwrap();
+        left.inspect(|a|{ assert!(a.create_slot()); talk_gemini(a,question); close_current(a); });
+        let entry=catalog::take(catalog::entries()[0].key).unwrap();
+        let row=catalog::row(&entry).unwrap();
+        let space=root.join(folder);
+        if !draft.is_empty() { activate(&space).unwrap(); current().unwrap().panes[0].inspect(|a|{ a.preset(&["Codex"],false); a.draft.replace(draft); }); }
+        let key=catalog::insert_for_test(&space,0,"Gemini",&entry.id,question,catalog::now(),&row);
+        feed::reopen(key).unwrap();
+        let pane=current().unwrap().panes[0];
+        assert_eq!(current().unwrap().dir,space);
+        finish_reopen(&pane);
+        pane.inspect(|a|{
+            assert!(a.reader.history.questions.iter().any(|(_,q)|q==question));
+            let rest=a.sessions.others.iter().map(|c|c.draft.as_str()).collect::<Vec<_>>();
+            assert!(if draft.is_empty() { rest.is_empty() } else { rest.contains(&draft) },"{rest:?}");
+        });
+        catalog::reset();
+    }
+}
+
+/// 以前聊过、标签都关了的项目，点项目名只有一条空白的。接着重开旧会话或新开一条，空白的那条让开，选的是哪家、什么权限都一样。
+#[test]
+fn the_blank_tab_of_a_known_project_gives_way() {
+    use crate::window::sessions::Mode;
+    let (_window,[left,_])=setup();
+    screens::set_single(true);
+    left.inspect(|a|{ assert!(a.create_slot()); talk_gemini(a,"上周问过的"); close_current(a); });
+    let row=catalog::row(&catalog::entries()[0]).unwrap();
+    let root=crate::config::TempDir(crate::config::temp_path());
+    let mut n=0;
+    for agent in STARTERS { for access in [Permission::Read,Permission::Review,Permission::Full] { for fresh in [false,true] {
+        n+=1;
+        access_first(agent);
+        remember_permission(access);
+        let space=root.0.join(n.to_string());
+        std::fs::create_dir_all(&space).unwrap();
+        let key=catalog::insert_for_test(&space,0,"Gemini",&format!("old-{n}"),"上周问过的",catalog::now(),&row);
+        activate(&space).unwrap();
+        let pane=current().unwrap().panes[0];
+        let look=||pane.inspect(|a|(a.sessions.others.len(),a.chat.agent()));
+        assert_eq!(look(),(0,agent));
+        if fresh { pane.inspect(|a|assert!(a.add_agent("Gemini",Mode::Full))); } else { feed::reopen(key).unwrap(); }
+        assert_eq!(look(),(0,"Gemini"),"{agent} {access:?} {fresh}");
+    }}}
+    // 「顺便问」问过答完的，空白标签里只有这一问，也不能清掉。
+    access_first("Claude");
+    let space=root.0.join("btw");
+    std::fs::create_dir_all(&space).unwrap();
+    let key=catalog::insert_for_test(&space,0,"Gemini","old-btw","上周问过的",catalog::now(),&row);
+    activate(&space).unwrap();
+    let pane=current().unwrap().panes[0];
+    let asked=pane.inspect(|a|{ a.side_question_for_test("顺便问的","答完了"); a.chat.key });
+    feed::reopen(key).unwrap();
+    pane.inspect(|a|assert!(a.find_key(asked).is_some()));
+}
+
+fn access_first(agent:&str) { access(|b|b.shelf.reserved.insert("new_project".into(),agent.into())); }
+
 /// 协作子会话有待审批时冒泡到主会话行，按冒泡后的状态排序，归属位置行仍在。
 #[test]
 fn team_requests_bubble_up_sort_first_and_keep_the_place() {

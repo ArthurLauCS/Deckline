@@ -70,7 +70,7 @@ impl Processes {
     }
 
     fn label(&self,before:&Self,interval:f64) -> String {
-        if self.count==0 { return "无法读取".into() }
+        if self.count==0 { return crate::language::tr("无法读取","Unavailable").into() }
         let cores=std::thread::available_parallelism().map_or(1,usize::from);
         let cpu=100.*self.seconds(before)/interval/cores as f64;
         let note=if self.skipped>0 { crate::language::tr(" · 部分"," · partial") } else { "" };
