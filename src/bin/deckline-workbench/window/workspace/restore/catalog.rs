@@ -167,12 +167,18 @@ pub(in crate::window) fn superseded(space:&Path,v:&Json)->bool {
     CATALOG.with_borrow(|m|m.contains_key(&t)) || GONE.with_borrow(|g|g.contains(&t))
 }
 
+/// 目录身份对应的轮次标记的键。标记不分工作区，只记哪一家的哪一条。
+pub(super) fn note_tag(t:&str)->Option<String> {
+    let mut parts=t.rsplitn(3,'|');
+    let (id,agent)=(parts.next()?,parts.next()?);
+    Some(session_tag(agent,id))
+}
+
 /// 较新索引里已删除的会话，旧现场带进来的工作台标记一并剔除，历史入口不再显示删除前的旧名。
 pub(in crate::window) fn purge_gone() {
     for t in GONE.with_borrow(Clone::clone) {
         CLOSED.with_borrow_mut(|m|m.remove(&t));
-        let mut parts=t.rsplitn(3,'|');
-        if let (Some(id),Some(agent))=(parts.next(),parts.next()) { NOTES.with_borrow_mut(|m|m.remove(&session_tag(agent,id))); }
+        if let Some(note)=note_tag(&t) { NOTES.with_borrow_mut(|m|m.remove(&note)); }
     }
 }
 
@@ -271,6 +277,12 @@ fn read_row(path:&Path)->io::Result<String> {
     let text=String::from_utf8(protect(&bytes,false)?).map_err(|_|io::Error::from(INVALID))?;
     if !text.starts_with('{') { return Err(INVALID.into()) }
     Ok(text)
+}
+
+/// 目录索引里这一条，最近一次关闭时写下的整条记录。
+pub(super) fn body(listed:&Json)->Option<Json> {
+    let (_,entry,inline)=parse(listed)?;
+    Json::parse(&inline.map_or_else(||row(&entry).ok(),Some)?)
 }
 
 /// 关闭标签页：已发生实际对话、关闭后能按工作台记录完整重开的主会话收进目录，返回目录里的会话编号。

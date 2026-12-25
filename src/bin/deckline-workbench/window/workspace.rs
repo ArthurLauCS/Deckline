@@ -1,5 +1,6 @@
 //! 两栏独立接收输入、计时器和异步结果。布局在单窗和双窗间切换时沿用原来的子窗口。
 use super::*;
+use crate::language::tr;
 #[cfg(test)]
 mod tests;
 
@@ -43,7 +44,7 @@ pub(super) fn join(hwnd:HWND) {
 pub(super) use sidebar::{main_frame,record,Change,seen,visited};
 pub(super) use sidebar::{branch,redirect};
 pub(super) use sidebar::shelf::extension;
-pub(super) use sidebar::{file_preferences,new_permission,remember_permission,questions,set_questions,flow,remember_flow,prefers_cli,remember_face,team_skills};
+pub(super) use sidebar::{file_preferences,new_permission,remember_permission,questions,set_questions,flow,remember_flow,prefers_cli,remember_face,team_skills,starters};
 use std::{cell::Cell,path::Path};
 use crate::projects::{self,key};
 
@@ -54,6 +55,12 @@ struct Desk {
     last:[Cell<HWND>;2],
     /// 只放一栏时，上次在这棵工作树里看的是哪一栏。
     side:Cell<Option<usize>>,
+    /// 按团队分栏时主对话在哪一栏。各记各的，去别的项目转一圈回来还是原来那条在前面。
+    lead:Cell<Option<usize>>,
+    /// 主对话是单人的，队友是用户点开来看的。
+    visiting:Cell<bool>,
+    /// 这是哪个仓库的工作树，记主仓库的位置。文件夹删了以后，没发的草稿还在原来的项目下面。
+    home:RefCell<Option<PathBuf>>,
 }
 
 thread_local! {
@@ -251,11 +258,48 @@ fn open_desk(dir:&Path,gfx:Rc<Gfx>) -> Result<usize> {
     b.space=dir.into();
     b.sessions.highest=a.sessions.highest.clone();
     b.chat.number=a.next_number();
-    let desk=Desk { dir:dir.into(),panes:[left,right],apps:[RefCell::new(a),RefCell::new(b)],last:[Cell::new(left.draft),Cell::new(right.draft)],side:Cell::new(None) };
+    let desk=Desk { dir:dir.into(),panes:[left,right],apps:[RefCell::new(a),RefCell::new(b)],last:[Cell::new(left.draft),Cell::new(right.draft)],side:Cell::new(None),lead:Cell::new(None),visiting:Cell::new(false),home:RefCell::new(projects::linked_primary(real)) };
     Ok(DESKS.with_borrow_mut(|list| { list.push(Rc::new(desk)); list.len()-1 }))
 }
 
 fn activate(dir:&Path) -> Result<()> { panes::open(dir,None) }
+
+/// 两栏各垫一条选好的第一家，露出来时不会冒出没选的那家。不算用户开的，有了真的会话就让开。
+fn bed(desk:&Desk) { for app in &desk.apps { app.borrow_mut().start_as(sessions::starters()[0]); } }
+
+/// 这棵工作树里有关掉的旧会话。
+fn closed_before(desk:&Desk)->bool {
+    let mut known=false;
+    restore::catalog::each(|e|known|=key(&e.space)==key(&desk.dir));
+    known
+}
+
+/// 旧会话一条都没开着，写明它们在哪里。
+fn point_to_closed(desk:&Desk) {
+    if !closed_before(desk) || desk.apps.iter().any(|a|a.borrow().used()>0) { return }
+    for app in &desk.apps { app.borrow_mut().info=crate::language::tr("以前的会话都关了，在左侧「会话」里能重新打开","Earlier chats are closed. Reopen them from Chats on the left").into(); }
+}
+
+/// 第一次打开的项目，先开好用户选的那几家。两栏并排时最后一家放右栏，别的都在左栏。
+/// 以前聊过、标签都关了的不另开一批，只留垫着的那条。
+fn stock(desk:&Desk) {
+    if closed_before(desk) { bed(desk); point_to_closed(desk); return }
+    let mut left=sessions::starters();
+    let right=if screens::gathered() || left.len()<2 { Vec::new() } else { left.split_off(left.len()-1) };
+    let [mut a,mut b]=desk.apps.each_ref().map(RefCell::borrow_mut);
+    // 编号跟着标签从左到右排，右栏的最后编。
+    a.sessions.highest.update(|n|n-1);
+    a.preset(&left,prefers_cli());
+    b.chat.number=b.next_number();
+    if right.is_empty() { b.start_as(left[0]); } else { b.preset(&right,prefers_cli()); }
+}
+
+/// 这棵工作树里的会话最近一次用是什么时候，没有聊过的为空。
+fn last_used(dir:&Path)->Option<u64> {
+    let id=key(dir);
+    let desk=DESKS.with_borrow(|ds|ds.iter().find(|d|key(&d.dir)==id).cloned())?;
+    desk.apps.iter().filter_map(|a|{ let a=a.try_borrow().ok()?; (0..=a.sessions.others.len()).map(|i|a.slot(i)).filter(|c|!c.marks.archived && a.filled(c)).map(|c|c.activity.get()).max() }).max()
+}
 
 pub(super) fn remember(hwnd:HWND,focus:HWND) {
     if let Some((d,side))=owner(hwnd) { panes::remember(&d,side,focus); }
@@ -294,7 +338,7 @@ impl Pane {
         with_app(self.hwnd,|app|{
             let Some(reader)=app.reading().filter(|r|r.searching()) else { return SearchState::Idle };
             if let Some(found)=reader.search_slice() {
-                if !found { app.info="正文中没有找到，折叠内容请先展开".into(); }
+                if !found { app.info=tr("正文中没有找到，折叠内容请先展开","Not found in the text. Expand folded parts first").into(); }
                 unsafe { let _=InvalidateRect(Some(self.hwnd),None,false); }
                 SearchState::Idle
             } else if reader.waiting_for_output() { SearchState::Waiting }
@@ -527,6 +571,7 @@ fn frame_event(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM) -> LRESULT {
                 match wp.0 {
                     0=>{
                         crate::bridge::restore(relay::resume_parked);
+                        sidebar::refresh_usage();
                         // 首屏或断线期间跳过的模型预读在握手后补上，不发送草稿。
                         if let Some(pair)=panes::visible() {
                             for pane in pair { let _=InvalidateRect(Some(pane.hwnd),None,false); }
@@ -651,7 +696,7 @@ fn frame_event(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM) -> LRESULT {
             WM_SETFOCUS => screens::focus(hwnd),
             WM_POWERBROADCAST=>{
                 power(wp.0 as u32);
-                if !cfg!(test) && wp.0 as u32==PBT_APMSUSPEND && restore::save().is_err() { sidebar::error("休眠前未能保存，草稿仍在当前窗口"); }
+                if !cfg!(test) && wp.0 as u32==PBT_APMSUSPEND && restore::save().is_err() { sidebar::error(tr("休眠前未能保存，草稿仍在当前窗口","Could not save before sleep. Drafts are still in this window")); }
                 return LRESULT(1)
             }
             WM_ACTIVATEAPP if wp.0==0=>{ sidebar::monitor::close(); return DefWindowProcW(hwnd,msg,wp,lp) }
@@ -695,7 +740,7 @@ fn build() -> Result<(HWND,[Pane;2])> {
         let width=((1440.*scale) as i32).min(area.right-area.left);
         let height=((900.*scale) as i32).min(area.bottom-area.top);
         // 不裁掉子窗口所在的区域：几栏同时挪动时位置和大小不是同一瞬间生效，缝隙里要露出窗口自己的底色，不能是后面的软件。
-        let frame=CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP,w!("DecklineWorkbench"),w!("Deckline / AI 工作台"),WS_OVERLAPPEDWINDOW,
+        let frame=CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP,w!("DecklineWorkbench"),w!("Deckline"),WS_OVERLAPPEDWINDOW,
             area.left+(area.right-area.left-width)/2,area.top+(area.bottom-area.top-height)/2,width,height,None,None,Some(instance),None)?;
         if let Some(id)=crate::isolation()? {
             SetPropW(frame,w!("Deckline.Isolated"),Some(HANDLE(1 as _)))?;
@@ -787,7 +832,7 @@ fn full_draft(text:&str)->Option<usize> {
         a.chat.explicit=true;
         a.draft.replace(text);
         a.sync_draft_badge();
-        a.info="新建 Codex 完整权限会话，交接草稿尚未发送".into();
+        a.info=tr("新建 Codex 完整权限会话，交接草稿尚未发送","New Codex chat with full access. The handoff draft is not sent yet").into();
         notify();
         Some(side)
     })?
@@ -886,8 +931,9 @@ pub fn run() -> Result<()> {
         windows::Win32::System::Ole::OleInitialize(None)?;
         let (frame,_)=build()?;
         SetTimer(Some(frame),IDLE,60000,None);
-        crate::kit::sync();
         sidebar::install(frame)?;
+        // 自带的团队说明跟着界面语言走，要等侧栏读出语言以后再对。
+        crate::kit::sync();
         health::watch(frame);
         let mut side=restore::start(frame);
         auto_archive();
@@ -899,7 +945,7 @@ pub fn run() -> Result<()> {
         if path.as_deref()==Some(std::ffi::OsStr::new("--codex-full-draft")) {
             path=None;
             if let Some(selected)=args.next().and_then(|s|full_draft(&s.to_string_lossy())) { side=selected; }
-            else { sidebar::error("未能创建交接草稿，请核对当前项目"); }
+            else { sidebar::error(tr("未能创建交接草稿，请核对当前项目","Could not create the handoff draft. Check the current project")); }
         }
         let panes=panes::visible().unwrap();
         panes::show(side,false);

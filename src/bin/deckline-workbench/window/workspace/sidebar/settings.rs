@@ -23,6 +23,8 @@ pub(in crate::window::workspace) enum Setting {
     /// 标题栏时钟按哪个时区走，空的是本地时间。
     Zone(String),
     MoreZones,
+    /// 新项目先开的几家里加上或去掉这一家。
+    Starter(&'static str),
     /// 新会话开在 CLI 还是聊天，空的是跟上次一样；单人还是团队、用哪档权限。
     OpenAs(Option<bool>),
     /// 队友在 CLI 里还是聊天里干活：前一个是主对话在不在 CLI 里。
@@ -81,6 +83,8 @@ pub(in crate::window::workspace) fn set(setting:Setting)->String {
         Setting::English(en)=>{
             crate::language::set(en);
             crate::bridge::control(crate::wire::Action::Language(en));
+            // 没改过的分工约定、流程和入门技能跟着换语言。
+            crate::kit::sync();
             let _=appearance(PAL.theme(),large(),false);
             access(|b|{ b.shelf.english=en; b.save_later(); });
             refresh_panes();
@@ -97,6 +101,15 @@ pub(in crate::window::workspace) fn set(setting:Setting)->String {
         Setting::ResetSizes=>{ splitter::reset(); screens::dock::reset(); return tr("各栏宽度已还原","Sizes reset").into() }
         Setting::Zone(zone)=>{ set_clock_zone(zone); chrome::redraw(); }
         Setting::MoreZones=>chrome::choose_zone(),
+        Setting::Starter(agent)=>{
+            let mut list=starters();
+            match list.iter().position(|a|*a==agent) {
+                Some(_) if list.len()==1=>return tr("至少留一家","Keep at least one").into(),
+                Some(i)=>{ list.remove(i); }
+                None=>list.push(agent),
+            }
+            keep("new_project",&list.join(","));
+        }
         Setting::OpenAs(None)=>{ access(|b|{ b.shelf.reserved.remove("open_as"); b.save_later(); }); }
         Setting::OpenAs(Some(cli))=>keep("open_as",if cli { "cli" } else { "chat" }),
         Setting::Mates(lead,cli)=>keep(mates_key(lead),if cli { "cli" } else { "chat" }),
@@ -107,7 +120,7 @@ pub(in crate::window::workspace) fn set(setting:Setting)->String {
             access(|b|{ b.shelf.archive_days=days; b.save_later(); });
             let n=auto_archive();
             redraw();
-            if n>0 { return tr("已归档 {} 条会话","{} chats archived").replace("{}",&n.to_string()) }
+            if n>0 { return crate::language::many(n,"已归档 {} 条会话","{} chat archived","{} chats archived").replace("{}",&n.to_string()) }
         }
         Setting::Remind(mode)=>monitor::reminder(mode),
         Setting::Sound(on)=>if saved().silent==on { monitor::sound(); },
@@ -123,7 +136,12 @@ pub(in crate::window::workspace) fn set(setting:Setting)->String {
         Setting::OpenWith=>if open_with::show().is_err() { return tr("无法打开应用设置","Could not open app settings").into() },
         Setting::AddRoot=>{
             let Some(dir)=pick(center::owner(),true) else { return String::new() };
-            access(|b|if !b.shelf.roots.iter().any(|p|key(p)==key(&dir)) { b.shelf.roots.push(dir); b.save_later(); });
+            access(|b|{
+                // 重新加上的文件夹，里面移除过的项目也放回来。
+                b.shelf.hidden.retain(|id|!projects::under_roots(Path::new(id),std::slice::from_ref(&dir)));
+                if !b.shelf.roots.iter().any(|p|key(p)==key(&dir)) { b.shelf.roots.push(dir); }
+                b.save_later();
+            });
             refresh();
         }
         Setting::Forget(dir)=>{ access(|b|{ b.shelf.roots.retain(|p|key(p)!=key(&dir)); b.save_later(); b.refresh(); }); }

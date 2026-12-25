@@ -12,14 +12,12 @@ thread_local! {
     static FLIP:Cell<bool>=const { Cell::new(false) };
     /// 团队分栏时主对话放右边。用户换过就记住。
     static MAIN_RIGHT:Cell<bool>=const { Cell::new(false) };
-    /// 正按团队分栏的工作树，和主对话所在的栏。
-    static LEAD:Cell<Option<(usize,usize)>>=const { Cell::new(None) };
     /// 队友栏现在展开着。
     static OPEN:Cell<bool>=const { Cell::new(false) };
     /// 用户收起了队友栏的主对话，和工作现场一起保存。
     static FOLDED:RefCell<HashSet<u64>>=RefCell::new(HashSet::new());
     /// 刚关掉或拖走最后一个标签的那一栏。
-    static EMPTIED:Cell<Option<usize>>=const { Cell::new(None) };
+    static EMPTIED:Cell<Option<HWND>>=const { Cell::new(None) };
     /// 已经替用户翻到前面的那个请求，同一个只翻一次。
     static RAISED:Cell<(u64,u64)>=const { Cell::new((0,0)) };
     static BUSY:Cell<bool>=const { Cell::new(false) };
@@ -31,7 +29,6 @@ pub(super) const ROOM:f32=944.;
 pub(super) fn reset() {
     FLIP.set(false);
     MAIN_RIGHT.set(false);
-    LEAD.set(None);
     OPEN.set(false);
     EMPTIED.set(None);
     RAISED.set((0,0));
@@ -46,7 +43,7 @@ pub(in crate::window) fn right(side:usize)->bool { (side==1)!=FLIP.get() }
 /// 左边（0）或右边（1）现在是第几栏。
 pub(super) fn at(position:usize)->usize { position^FLIP.get() as usize }
 /// 主对话所在的栏。没有按团队分栏时为空。
-pub(super) fn lead()->Option<usize> { LEAD.get().filter(|l|l.0==panes::view()).map(|l|l.1) }
+pub(super) fn lead()->Option<usize> { current().and_then(|d|d.lead.get()) }
 /// 按团队分栏时，队友栏是不是展开着。
 pub(super) fn split()->Option<bool> { lead().map(|_|OPEN.get()) }
 
@@ -61,8 +58,8 @@ fn team(a:&App)->bool {
     c.active && !c.temporary && !c.relay.background() && (c.flow.is_some() || c.relay.live())
 }
 
-/// 这一栏前面是用户自己开的会话，不能拿来放队友。选了两栏时，新开还没用的也算。
-fn taken(a:&App)->bool { !a.chat.relay.background() && (a.filled(&a.chat) || a.chat.explicit && !screens::prefers_single()) }
+/// 这一栏前面是用户自己开的会话，不能拿来放队友。两边都归用户放时，新开还没用的也算。
+fn taken(a:&App)->bool { !a.chat.relay.background() && (a.filled(&a.chat) || a.chat.explicit && !screens::gathered()) }
 
 /// 用户点开的队友，派活的那条已经关了：没有人带它，单独看，不塞进别人的队友栏。
 fn orphan(member:&App,other:&App)->bool {
@@ -70,28 +67,35 @@ fn orphan(member:&App,other:&App)->bool {
     c.relay.background() && member.sessions.previews.contains(&c.key) && !(0..=other.sessions.others.len()).map(|i|other.slot(i)).any(|l|l.relay.leads(c) && !l.marks.archived)
 }
 
-fn find_lead(apps:&[&App;2])->Option<usize> {
+fn find_lead(apps:&[&App;2],visiting:bool)->Option<usize> {
     let own=|i:usize|team(apps[i]) && !taken(apps[1-i]) && !orphan(apps[1-i],apps[i]);
+    // 单人会话里点开它以前的队友，两条并排看。关掉队友、换到别的会话就收回一栏。
+    let beside=|i:usize|apps[1-i].chat.relay.background() && !apps[i].chat.relay.background() && apps[i].chat.relay.leads(&apps[1-i].chat);
     // 点到队友栏上时，主对话还是原来那条。
-    if let Some(l)=lead() && own(l) { return Some(l) }
+    if let Some(l)=lead() && (own(l) || visiting && beside(l)) { return Some(l) }
     let side=panes::side();
     if own(side) { return Some(side) }
-    (apps[side].chat.relay.background() && own(1-side)).then_some(1-side)
+    // 停在队友上，或停在垫着的空白会话上，主对话都是对面那条。
+    let front=&apps[side].chat;
+    (front.relay.background() && beside(1-side) || (front.relay.background() || apps[side].spare(front)) && own(1-side)).then_some(1-side)
 }
 
 /// 用户点名要看这一栏里自己的会话：这一栏就不再当队友栏，由它重新决定谁是主对话。
 pub(super) fn claim(side:usize) {
-    if lead().is_some_and(|l|l!=side) { LEAD.set(None); }
+    if let Some(desk)=current() && desk.lead.get().is_some_and(|l|l!=side) { desk.lead.set(None); }
     panes::settle_on(side);
     follow();
 }
 
 /// 一条消息处理完后，按现在的会话重新决定怎么分栏。
 pub(super) fn follow() {
+    /// 中途出错也要放开，不然以后都不再自动分栏。
+    struct Free;
+    impl Drop for Free { fn drop(&mut self) { BUSY.set(false); } }
     if splitter::dragging() || BUSY.replace(true) { return }
+    let _free=Free;
     let was=screens::single();
     if settle() || was!=screens::single() { screens::reflow(was); }
-    BUSY.set(false);
 }
 
 /// 只更新归属和角色，不动窗口。返回要不要重新摆放。
@@ -99,36 +103,46 @@ pub(super) fn settle()->bool {
     let Some(desk)=current() else { return false };
     if desk.apps.iter().any(|a|a.try_borrow_mut().is_err()) { return false }
     let mut moved=merge(&desk);
-    open_owner(&desk);
-    let found=find_lead(&[&desk.apps[0].borrow(),&desk.apps[1].borrow()]);
-    let one=screens::prefers_single() && screens::mode()!=screens::Mode::Chats;
+    let visiting=desk.visiting.get();
+    let found=find_lead(&[&desk.apps[0].borrow(),&desk.apps[1].borrow()],visiting);
+    // 看完队友关掉了，或主对话改成单人了，回到那条主对话，不停在垫着的空白会话上。
+    if found.is_none() && let Some(l)=lead() && panes::side()!=l && { let a=desk.apps[1-l].borrow(); a.spare(&a.chat) || visiting && !a.filled(&a.chat) } { panes::settle_on(l); }
+    desk.visiting.set(found.is_some_and(|l|!team(&desk.apps[l].borrow())));
+    let one=screens::gathered();
     if one { gather(&desk,found.unwrap_or(panes::side())); }
     dress(&desk,found);
     let key=found.map(|l|desk.apps[l].borrow().chat.key);
     let open=key.is_some_and(|k|!folded(k)) && screens::roomy();
-    let next=found.map(|l|(panes::view(),l));
-    moved|=LEAD.replace(next)!=next;
+    moved|=desk.lead.replace(found)!=found;
     moved|=OPEN.replace(open)!=open;
     // 一栏变两栏时，主对话放到用户选的那一边。用户自己分好的两栏不去动它。
     if one && let Some(l)=found { moved|=FLIP.replace((l==1)!=MAIN_RIGHT.get())!=((l==1)!=MAIN_RIGHT.get()); }
     moved
 }
 
-/// 用户分出来的一栏没有会话了，合回一栏。
+/// 用户分出来的一栏没有会话了，合回一栏。不在眼前的项目，等回到那里再合。
 fn merge(desk:&Desk)->bool {
-    let Some(side)=EMPTIED.take() else { return false };
+    let Some(side)=EMPTIED.get().and_then(|h|desk.panes.iter().position(|p|p.hwnd==h)) else { return false };
+    EMPTIED.set(None);
     if screens::prefers_single() || screens::mode()==screens::Mode::Chats || desk.apps[side].borrow().used()>0 { return false }
     panes::settle_on(1-side);
     screens::keep_single();
     true
 }
 
-/// 从侧栏打开队友时，它的主对话也一起到前面。
-fn open_owner(desk:&Desk) {
+/// 从侧栏、提醒或「全部会话」打开队友时，它的主对话也一起到前面。
+/// 只在点名打开时才换：队友栏的说明底下可能还压着别的主对话的队友，点一下说明不算。
+pub(super) fn open_owner() {
+    let Some(desk)=current() else { return };
     let side=panes::side();
     let n={
         let (a,b)=(desk.apps[side].borrow(),desk.apps[1-side].borrow());
-        if !a.chat.relay.background() || b.chat.relay.leads(&a.chat) { return }
+        if !a.chat.relay.background() { return }
+        if b.chat.relay.leads(&a.chat) {
+            // 主对话是单人的，点开队友就是要两条对着看，以前收起过也展开。
+            if !team(&b) { FOLDED.with_borrow_mut(|f|f.remove(&b.chat.key)); }
+            return
+        }
         (0..=b.sessions.others.len()).find(|&i|!b.slot(i).marks.archived && b.slot(i).relay.leads(&a.chat))
     };
     if let Some(n)=n {
@@ -228,7 +242,7 @@ pub(super) fn set_main_right(value:bool) {
 }
 
 /// 这一栏最后一个标签没了。
-pub(in crate::window) fn emptied(side:usize) { EMPTIED.set(Some(side)); }
+pub(in crate::window) fn emptied(pane:HWND) { EMPTIED.set(Some(pane)); }
 
 /// 能不能搬走：正在读记录、协作或顺便问的先留在原处。
 fn movable(a:&App,c:&chat::Chat)->bool {
@@ -240,12 +254,13 @@ fn take(a:&mut App,key:u64)->Option<chat::Chat> {
     let n=a.find_key(key)?;
     if n==a.sessions.active {
         let next=(0..=a.sessions.others.len()).filter(|&i|i!=n && !a.slot(i).marks.archived && !a.slot(i).relay.background()).min_by_key(|&i|i.abs_diff(n));
-        let next=next.unwrap_or_else(||{
+        if let Some(i)=next { a.select_slot_quietly(i); }
+        else {
             let c=a.new_slot();
             a.sessions.others.push(c);
-            a.sessions.others.len()
-        });
-        a.select_slot_quietly(next);
+            a.select_slot_quietly(a.sessions.others.len());
+            a.start_as(sessions::starters()[0]);
+        }
     }
     let n=a.find_key(key)?;
     let active=a.sessions.active;
@@ -257,10 +272,10 @@ fn take(a:&mut App,key:u64)->Option<chat::Chat> {
     Some(c)
 }
 
-/// 搬来会话后，原先占位的空白标签不再留着。开着 CLI 的不是占位，里面可能正停在信任目录之类的问题上。
+/// 搬来会话后，原先垫着的空白标签不再留着。
 fn drop_blank(b:&mut App) {
     let keep=b.chat.key;
-    let blank=(0..=b.sessions.others.len()).map(|i|b.slot(i)).filter(|c|c.key!=keep && !b.filled(c) && c.terminal.is_none() && c.cli_left.is_none() && !c.loading && !b.has_unsent(c) && !c.reviews.pending() && !c.marks.pinned && c.marks.name.is_empty()).map(|c|c.key).collect::<Vec<_>>();
+    let blank=(0..=b.sessions.others.len()).map(|i|b.slot(i)).filter(|c|c.key!=keep && b.spare(c)).map(|c|c.key).collect::<Vec<_>>();
     for key in blank { if let Some(mut c)=take(b,key) { c.client=None; } }
 }
 
@@ -323,7 +338,7 @@ pub(super) fn drop_tab(from:HWND,key:u64,to_right:bool) {
         FLIP.set((side==0)!=to_right);
         panes::settle_on(1-side);
         screens::set_single(false);
-    } else if only { emptied(side); }
+    } else if only { emptied(from); }
     panes::locate(1-side);
     follow();
 }

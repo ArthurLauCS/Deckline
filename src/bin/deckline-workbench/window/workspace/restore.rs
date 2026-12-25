@@ -336,10 +336,10 @@ fn capture(a:&App,c:&chat::Chat,current:bool,images:&mut [usize;2],patches:&mut 
 // v2 增加会话 reviews、relay 的派单历史和后台标记。v1 缺失字段均按空值读取，不恢复执行权。
 pub(super) fn snapshot()->io::Result<String> {
     let v=panes::view();
-    let focus=panes::focus().map_or(0,|(pane,_)|usize::from(panes::visible().unwrap()[1].hwnd==pane.hwnd));
+    let focus=columns::lead().unwrap_or(panes::side());
     DESKS.with_borrow(|ds|{
-        let mut data=format!(r#"{{"format":2,"host":{},"left":{},"right":{},"selected":{},"pinL":{},"pinR":{},"focus":{},"tab":{},"windows":{},"diffWidths":{},"desks":["#,
-            quote(&crate::bridge::instance()),path(&ds[v].dir),path(&ds[v].dir),path(&ds[v].dir),false,false,focus,sidebar::page(),screens::placement::capture(),changes::widths());
+        let mut data=format!(r#"{{"format":2,"host":{},"left":{},"right":{},"selected":{},"pinL":{},"pinR":{},"focus":{},"tab":{},"windows":{},"diffWidths":{},"recent":{},"desks":["#,
+            quote(&crate::bridge::instance()),path(&ds[v].dir),path(&ds[v].dir),path(&ds[v].dir),false,false,focus,sidebar::page(),screens::placement::capture(),changes::widths(),sidebar::recent());
         let mut first=true;
         let mut images=[12*1024*1024;2];
         let mut patches=12*1024*1024;
@@ -365,7 +365,10 @@ pub(super) fn snapshot()->io::Result<String> {
             if index!=v && panes.iter().all(Vec::is_empty) { continue }
             if !first { data.push(','); }
             first=false;
-            data.push_str(&format!(r#"{{"dir":{},"panes":[[{}],[{}]]}}"#,path(&d.dir),panes[0].join(","),panes[1].join(",")));
+            // 主对话在哪一栏，没分团队的是上次用的那一栏。
+            let side=d.lead.get().or(d.side.get()).map_or_else(||"null".into(),|s|s.to_string());
+            let home=d.home.borrow().as_deref().map_or_else(||"null".into(),path);
+            data.push_str(&format!(r#"{{"dir":{},"home":{home},"side":{side},"panes":[[{}],[{}]]}}"#,path(&d.dir),panes[0].join(","),panes[1].join(",")));
             if data.len()>LIMIT { return Err(too_large()) }
         }
         let closed=CLOSED.with_borrow(|map|map.iter().map(|(k,v)|format!("[{},{},{},{}]",quote(k),quote(&v.name),v.pinned,v.archived)).collect::<Vec<_>>());
@@ -580,6 +583,7 @@ fn load_draft(v:&Json)->io::Result<(String,attachments::Attachments)> {
 }
 
 fn install(a:&mut App,rows:&[Json])->io::Result<()> {
+    if rows.is_empty() { a.start_as(sessions::starters()[0]); return Ok(()) }
     let mut current=None;
     let mut unread=Vec::new();
     let mut numbers=std::collections::HashSet::new();
@@ -601,8 +605,10 @@ fn install(a:&mut App,rows:&[Json])->io::Result<()> {
     for (n,_) in rows.iter().enumerate().filter(|(_,v)|matches!(v,Json::Null)) {
         a.slot_mut(n).number=a.next_number();
     }
-    if let Some(n)=current { a.select_slot(n); }
-    else if !rows.is_empty() && a.create_slot() { a.full_thread(); }
+    // 前面那条没存下来（临时会话，或刚关掉还没来得及存）就回到最近用过的那条，一条都没有才补空白的。
+    let latest=||(0..rows.len()).filter(|&n|{ let c=a.slot(n); rows[n]!=Json::Null && !c.marks.archived && !c.relay.background() }).max_by_key(|&n|{ let c=a.slot(n); (a.filled(c),c.activity.get()) });
+    if let Some(n)=current.or_else(latest) { a.select_slot(n); }
+    else if a.create_slot() { a.start_as(sessions::starters()[0]); }
     for n in unread {
         let c=a.slot_mut(n);
         c.unread=true;
@@ -769,8 +775,11 @@ fn adopt(d:&Json) {
     }
 }
 
-/// 去掉旧现场里已被较新目录收进列表或已删除的会话页签，其余字段原样保留。
-fn superseded_removed(j:&Json)->Json {
+/// 去掉旧现场里已被较新目录收进列表或已删除的会话页签。
+fn superseded_removed(j:&Json)->Json { without(j,catalog::superseded) }
+
+/// 现场里去掉这几条会话的页签，其余字段原样保留。
+fn without(j:&Json,drop:impl Fn(&Path,&Json)->bool)->Json {
     let mut out=j.clone();
     let Json::Obj(fields)=&mut out else { return out };
     let Some(Json::Arr(desks))=fields.get_mut("desks") else { return out };
@@ -779,7 +788,7 @@ fn superseded_removed(j:&Json)->Json {
         let Json::Obj(desk)=d else { continue };
         let Some(Json::Arr(panes))=desk.get_mut("panes") else { continue };
         for rows in panes.iter_mut() {
-            if let Json::Arr(rows)=rows { rows.retain(|v|!catalog::superseded(&space,v)); }
+            if let Json::Arr(rows)=rows { rows.retain(|v|!drop(&space,v)); }
         }
     }
     out
@@ -810,7 +819,13 @@ pub(super) fn restore(j:&Json)->io::Result<usize> {
             let [t,n,s,rest @ ..]=v.arr() else { return None };
             Some((t.u64(),n.u64() as usize,s.str()?.to_owned(),rest.first().and_then(|j|j.str()).unwrap_or("").to_owned()))
         }).collect::<Vec<_>>();
-        if !list.is_empty() { map.insert(tag.into(),list); }
+        // 接回来的存档里，同一条会话可能前后各有一份：同一问用后面的，超出上限先丢最早的。
+        let all=map.entry(tag.into()).or_default();
+        all.retain(|old|list.iter().all(|new|new.1!=old.1));
+        all.extend(list);
+        let extra=all.len().saturating_sub(NOTES_PER_SESSION);
+        all.drain(..extra);
+        if all.is_empty() { map.remove(tag); }
     });
     // 关闭或删除后、工作现场还没来得及自动保存就退出时，单独落盘的目录索引更新。按它恢复列表，
     // 旧现场里已收进列表或已删除的会话不再装回页签，不会丢掉刚关的会话，也不会带回已删除或过期的副本。
@@ -833,16 +848,28 @@ pub(super) fn restore(j:&Json)->io::Result<usize> {
         if !crate::projects::real(&dir).is_dir() && !needs_recovery(d) { continue }
         let index=open_desk(&dir,gfx.clone()).map_err(|_|INVALID)?;
         let desk=DESKS.with_borrow(|ds|ds[index].clone());
+        if desk.home.borrow().is_none() { desk.home.replace(d.get("home").str().map(PathBuf::from)); }
         for (app,rows) in desk.apps.iter().zip(d.get("panes").arr()) {
             install(&mut app.borrow_mut(),rows.arr())?;
         }
+        // 没有存档的那一栏只垫着一张空白页，编号让开另一栏装回来的。
+        for (i,_) in d.get("panes").arr().iter().take(2).enumerate().filter(|(_,rows)|rows.arr().is_empty()) {
+            let (mut a,b)=(desk.apps[i].borrow_mut(),desk.apps[1-i].borrow());
+            if (0..=b.sessions.others.len()).any(|n|b.slot(n).number==a.chat.number) { a.chat.number=a.next_number(); }
+        }
         relay::recover(&desk,d.get("panes").arr());
+        point_to_closed(&desk);
+        // 装标签时光标到过哪一栏不算数。
+        desk.side.set(d.get("side").num().map(|n|usize::from(n==1.)));
+        desk.lead.set(None);
     }
-    let index=|field|DESKS.with_borrow(|ds|ds.iter().position(|d|crate::projects::real(&d.dir).is_dir() && key(&d.dir)==key(Path::new(value(j,field)))).unwrap_or(0));
-    // 旧现场的左右栏可能属于两棵树，按当时侧栏选中的目录恢复整对，其余会话留在后台。
-    panes::display(index("selected"),[false;2]).map_err(|_|INVALID)?;
+    sidebar::recall(j.get("recent"));
+    // 旧现场的左右栏可能属于两棵树，按当时侧栏选中的目录恢复整对，其余会话留在后台。那个目录没了就落到第一棵的左栏。
+    let last=DESKS.with_borrow(|ds|ds.iter().position(|d|crate::projects::real(&d.dir).is_dir() && key(&d.dir)==key(Path::new(value(j,"selected")))));
+    let (next,side)=last.map_or((0,0),|i|(i,usize::from(j.get("focus").u64()==1)));
+    panes::enter(next,side).map_err(|_|INVALID)?;
     sidebar::reopen(j.get("tab").u64());
-    Ok(usize::from(j.get("focus").u64()==1))
+    Ok(panes::side())
 }
 
 pub(super) fn start(frame:HWND)->usize {
@@ -888,7 +915,7 @@ pub(super) fn start(frame:HWND)->usize {
             if let Some(x)=catalog::read_index() { catalog::load_index(&x); catalog::settle_open(&Default::default()); }
             0
         };
-        if !restored { for app in &initial.apps { app.borrow_mut().preset(); } }
+        if !restored { stock(&initial); }
         if recovered { sidebar::error(crate::language::tr("已恢复可用会话，异常记录已隔离，原文件已保留","Recovered available sessions. The original file is kept.")); }
         if rejoined {
             changed();

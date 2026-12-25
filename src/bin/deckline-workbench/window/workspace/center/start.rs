@@ -79,6 +79,7 @@ impl Page {
             }
             s.item(Some(a.tone()),a.name(),&note,ink,None,buttons);
         }
+        s.row(tr("新项目先开","New projects"),starters());
 
         s.group(tr("协作","Teamwork"));
         let flow=sidebar::flow();
@@ -97,7 +98,7 @@ impl Page {
             else if n==0 { (tr("你放的技能都共用给三家了","All your skills are shared with all three").into(),vec![]) }
             else {
                 let armed=self.armed==Some(Act::ShareAll);
-                (tr("{} 个技能还没共用给三家","{} skills are not shared with all three").replace("{}",&n.to_string()),vec![button(if armed { tr("确认，全部共用","Confirm") } else { tr("全部共用","Share all") },Act::ShareAll)])
+                (crate::language::many(n,"{} 个技能还没共用给三家","{} skill is not shared with all three","{} skills are not shared with all three").replace("{}",&n.to_string()),vec![button(if armed { tr("确认，全部共用","Confirm") } else { tr("全部共用","Share all") },Act::ShareAll)])
             };
         s.item(None,tr("三家共用","Shared"),&note,PAL.text,None,buttons);
 
@@ -110,6 +111,15 @@ impl Page {
         s.group(tr("让 AI 帮忙","Ask an AI"));
         s.buttons([Help::Skill,Help::Hook,Help::Flow].map(|h|button(h.label(),Act::Ask(h))).into());
     }
+}
+
+/// 新项目先开哪几家，可以多选。选了不止一家时标出先后，1 在最前面。
+pub(super) fn starters()->Vec<super::settings::Choice> {
+    let now=sidebar::starters();
+    sidebar::STARTERS.into_iter().map(|a|{
+        let at=now.iter().position(|v|*v==a);
+        choice(match at { Some(i) if now.len()>1=>format!("{} {a}",i+1),_=>a.into() },at.is_some(),Setting::Starter(a))
+    }).collect()
 }
 
 /// 单人和六种流程，选中的是新会话默认用的那个。

@@ -266,6 +266,11 @@ fn each_setting_takes_effect_at_once_and_shows_as_chosen() {
     change(page,Setting::Sound(false));
     let now=sidebar::settings::saved();
     assert_eq!((now.redirect,now.archive,now.reminders,now.silent),(true,7,Reminders::Important,true));
+    // 新项目先开的几家：点一下去掉，再点排到最后，最后一家去不掉。
+    for (agent,left) in [("Claude",&["Codex","Gemini"][..]),("Claude",&["Codex","Gemini","Claude"]),("Codex",&["Gemini","Claude"]),("Gemini",&["Claude"]),("Claude",&["Claude"])] {
+        change(page,Setting::Starter(agent));
+        assert_eq!(sidebar::starters(),left);
+    }
 
     press(page,&Act::Tab(Tab::Layout));
     let right=columns::main_right();

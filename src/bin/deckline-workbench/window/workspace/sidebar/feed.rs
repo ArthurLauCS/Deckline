@@ -60,6 +60,7 @@ impl Change {
                 "已交接"=>(crate::language::tr("已交接 ✓","Handed off ✓"),PAL.pos),
                 "迟到回复"=>(crate::language::tr("迟到回复","Late reply"),PAL.muted),
                 "已收到"=>(crate::language::tr("已收到 · 待交接","Received · not handed off"),PAL.link),
+                "已写入"=>(crate::language::tr("已写入","Written"),PAL.muted),
                 "未选中"=>(crate::language::tr("未选中 · 未交接","Not selected"),PAL.muted),
                 "已选择"=>(crate::language::tr("已选择 · 待交接","Selected · not sent yet"),PAL.link),
                 _=>(label,PAL.muted),
@@ -532,8 +533,11 @@ pub(super) fn reopen(key:u64)->std::result::Result<(),&'static str> {
     let space=entry.space.clone();
     let opened=(||{
         let gfx=current()?.apps[0].try_borrow().ok()?.gfx.clone();
+        let count=DESKS.with_borrow(Vec::len);
         let index=open_desk(&space,gfx).ok()?;
-        DESKS.with_borrow(|ds|ds.get(index).cloned())
+        let desk=DESKS.with_borrow(|ds|ds.get(index).cloned())?;
+        if index==count { bed(&desk); }
+        Some(desk)
     })();
     let Some(desk)=opened else {
         catalog::put_back(entry);
@@ -646,6 +650,7 @@ fn go(mut target:Target,back:Option<Place>)->std::result::Result<(),&'static str
         Some((focus,visible || target.request.is_some() && a.chat.tasks.open()))
     }).flatten().ok_or(crate::language::tr("会话正忙，请重试","Chat busy. Try again."))?;
     // 分栏会跟着前面的会话重新安排，它可能被判成队友栏整个盖住，或收在没露出来的那一栏。到了以后再核对一遍。
+    columns::open_owner();
     columns::follow();
     chase(&mut target);
     if back.is_none() && !landed(target) {
@@ -673,7 +678,7 @@ fn go(mut target:Target,back:Option<Place>)->std::result::Result<(),&'static str
             if b.feed.back.is_none() { b.feed.back=from; }
             b.feed.last=Some(target);
         }
-        b.reveal();
+        b.show_current();
     });
     let _=screens::resize();
     refresh_panes();

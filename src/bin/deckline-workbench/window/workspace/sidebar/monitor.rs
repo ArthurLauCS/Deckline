@@ -170,10 +170,15 @@ fn tasks(near:impl Fn(&Path)->bool)->Vec<Task> {
                     rows.push(Task {target:Target::display(a.hwnd,chat,state),desk,side:a.side,slot,state});
                     continue
                 }
+                let count=rows.len();
                 task_states(chat,|state,_|{
                     let request=if let Change::Request(k,_)=state { Some(k) } else { None };
                     rows.push(Task { target:Target::at(a.hwnd,chat,request),desk,side:a.side,slot,state });
                 });
+                // 队长派完活就停笔，队友还在做，这件事仍在进行。
+                if rows.len()==count && chat.relay.underway(chat.key) {
+                    rows.push(Task { target:Target::at(a.hwnd,chat,None),desk,side:a.side,slot,state:Change::Running });
+                }
             }
         }
     });
@@ -253,9 +258,11 @@ impl Task {
             let left=52.;
             let running=self.state==Change::Running;
             let stamp=if running {
-                let seconds=chat.started.map_or(0,|t|t.elapsed().as_secs());
                 let label=if chat.stopping { crate::language::tr("停止中","Stopping") } else { state };
-                format!("{label} {}:{:02}",seconds/60,seconds%60)
+                chat.started.map_or_else(||label.into(),|t|{
+                    let seconds=t.elapsed().as_secs();
+                    format!("{label} {}:{:02}",seconds/60,seconds%60)
+                })
             } else { state.into() };
             if let Ok((sx,layout))=stamp_layout(p.fonts,x,width,&stamp) {
                 p.layout(sx,y+4.,&layout,color);
@@ -270,13 +277,15 @@ impl Task {
                 chat.tasks.items().find(|r|r.0==id).map_or("",|r|r.2)
             } else if self.state==Change::Unread || running && !chat.busy && chat.terminal.is_some() { &chat.subject }
                 else if self.state==Change::Asking { chat.cli_note() } else { &chat.status };
-            let summary=if running && !chat.stopping && let Some((n,total,current))=chat.tasks.progress() {
+            // 队长停笔等队友时，写队友做到哪一步。
+            let waiting=running && !chat.busy && chat.terminal.is_none();
+            let summary=if waiting || self.state==Change::RelayDecision { chat.relay.status().unwrap_or_default() }
+            else if running && !chat.stopping && let Some((n,total,current))=chat.tasks.progress() {
                 let bar=(width-184.).max(0.);
                 p.fill(x+160.,y+56.,bar,3.,super::usage::track());
                 p.fill(x+160.,y+56.,bar*n as f32/total as f32,3.,PAL.pos);
                 format!("{n} / {total} · {}",if current.is_empty() { detail } else { current })
-            } else if self.state==Change::RelayDecision { chat.relay.status().unwrap_or_default() }
-            else { detail.chars().take(96).collect() };
+            } else { detail.chars().take(96).collect() };
             if self.state==Change::Running && b.animation.is_some() {
                 b.runner(p,x+24.,y+68.+extra,width-48.);
                 let text=summary.replace(['\r','\n']," ");
@@ -668,7 +677,7 @@ fn monitor_event(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
 #[cfg(test)]
 fn sample_workflow(left:Pane,right:Pane) {
     use crate::json::Json;
-    for pane in [left,right] { pane.inspect(|a|a.preset()); }
+    for (pane,list) in [(left,&["Claude","Codex"][..]),(right,&["Gemini"][..])] { pane.inspect(|a|a.preset(list,false)); }
     left.inspect(|a|{
         for (i,n) in [(0,21),(1,20)] {
             let c=a.slot_mut(i);
@@ -690,8 +699,10 @@ fn main_tasks_skip_dispatch_history_and_background_workers() {
     sample_workflow(left,right);
     left.inspect(|a|{ a.slot_mut(0).busy=true; a.slot_mut(1).unread=true; });
     assert!(tasks(|_|true).is_empty());
+    // 队长派完活自己停笔，队友还在做：列一条队长的，不列两位队友。
     relay::sample_progress(left,right);
-    assert!(tasks(|_|true).is_empty());
+    let rows=tasks(|_|true);
+    assert_eq!(rows.iter().map(|r|(r.side,r.slot,r.state)).collect::<Vec<_>>(),[(1,0,Change::Running)]);
     right.inspect(|a|a.chat.busy=true);
     let rows=tasks(|d|d==root);
     assert_eq!(rows.len(),1);

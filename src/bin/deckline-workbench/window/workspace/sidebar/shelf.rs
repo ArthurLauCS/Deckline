@@ -3,6 +3,15 @@ use super::*;
 
 /// 「不常用」分组以中文名保存，只在显示时翻译，切换语言不会另建一组。
 pub(super) const TUCKED:&str="不常用";
+/// 第一次打开、还没存过设置时照这个选语言：Windows 显示中文或者装了中文键盘的人用中文，其余用英文。
+fn knows_chinese()->bool {
+    use windows::Win32::Globalization::GetUserDefaultUILanguage;
+    let mut keyboards=[HKL::default();32];
+    let n=unsafe { GetKeyboardLayoutList(Some(&mut keyboards)) }.clamp(0,32) as usize;
+    // 语言编号的低 10 位是哪种语言，4 是中文，简体繁体都算。
+    keyboards[..n].iter().map(|k|k.0 as usize as u16).chain([unsafe { GetUserDefaultUILanguage() }]).any(|id|id & 0x3ff==4)
+}
+
 pub(super) fn group_label(name:&str)->&str { if name==TUCKED { crate::language::tr(TUCKED,"Infrequent") } else { name } }
 use crate::deck::{Deck,Item,Key,Target as DropTo};
 use std::{fs,io};
@@ -27,6 +36,8 @@ pub(super) struct Shelf {
     pub aliases:std::collections::BTreeMap<String,String>,
     pub colors:std::collections::BTreeMap<String,usize>,
     pub icons:std::collections::BTreeMap<String,String>,
+    /// 用户从侧边栏移除的项目。
+    pub hidden:std::collections::BTreeSet<String>,
     pub fixed:usize,
     pub layouts:[splitter::Layout;3],
     pub dock:screens::Dock,
@@ -64,7 +75,7 @@ impl Shelf {
         if let Some(file)=&shelf.file {
             match fs::read_to_string(file) {
                 Ok(text)=>{ shelf.read(&text); shelf.saved=Some(text); }
-                Err(e) if e.kind()==io::ErrorKind::NotFound=>shelf.first=true,
+                Err(e) if e.kind()==io::ErrorKind::NotFound=>{ shelf.first=true; shelf.english=!cfg!(test) && !knows_chinese(); }
                 Err(_)=>shelf.file=None,
             }
         }
@@ -107,7 +118,7 @@ impl Shelf {
         let mut group=None;
         for (tag,value) in text.lines().filter_map(|s|s.split_once('|')) {
             // reading_font 是「纯等宽 / 阅读双字体」开关，写入时随保留项保存，读回也必须认。
-            if matches!(tag,"theme"|"density"|"clock_tz2"|"font_size"|"reading_font"|"heat_single"|"heat_dual"|"monitor_all"|"team_flow"|"team_last"|"team_skills"|"face"|"open_as"|"mates_of_chat"|"mates_of_cli"|"columns"|"main_side"|"review"|"settings_place") { self.reserved.insert(tag.into(),value.into()); }
+            if matches!(tag,"theme"|"density"|"clock_tz2"|"font_size"|"reading_font"|"heat_single"|"heat_dual"|"monitor_all"|"team_flow"|"team_last"|"team_skills"|"face"|"open_as"|"new_project"|"mates_of_chat"|"mates_of_cli"|"columns"|"main_side"|"review"|"settings_place") { self.reserved.insert(tag.into(),value.into()); }
             else if tag=="worktree-root" {
                 if Path::new(value).is_absolute() && !value.contains('|') { self.worktree_root=Some(value.into()); }
             }
@@ -123,6 +134,7 @@ impl Shelf {
             }
             else if tag=="language" { self.english=value=="en"; }
             else if tag=="pin" { self.pins.push(value.to_owned()); }
+            else if tag=="hidden" { self.hidden.insert(value.to_owned()); }
             else if tag=="skill-star" { self.skills.stars.insert(value.to_owned()); }
             else if tag=="skill-recent" { self.skills.recent.push(value.to_owned()); }
             else if tag=="skill-file" && let Some((dir,path))=value.split_once('|') {
@@ -203,6 +215,7 @@ impl Shelf {
         }
         for (i,layout) in self.layouts.iter().enumerate() { s+=&layout.encode(i); }
         for id in &self.pins { s+=&format!("pin|{id}\n"); }
+        for id in &self.hidden { s+=&format!("hidden|{id}\n"); }
         for id in &self.skills.stars { s+=&format!("skill-star|{id}\n"); }
         for id in &self.skills.recent { s+=&format!("skill-recent|{id}\n"); }
         for (dir,path) in &self.skills.manual { s+=&format!("skill-file|{dir}|{path}\n"); }
