@@ -30,7 +30,7 @@
 
 ![六张小图。自动：队长看着分。分工实现：Codex 写，Gemini 审。并行调研：Codex 和 Gemini 一人查一半。独立复核：Claude 做完，Codex 从头再查。双方案：同一份任务书，各出一个方案。拉群讨论：Codex 和 Gemini 当面争，Claude 拍板。](docs/images/readme/zh/flows.webp)
 
-### 意见不合？让他们当面争
+### 意见不合？让两位当面争
 
 <picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/images/readme/zh/still-debate.webp"><img src="docs/images/readme/zh/debate.webp" alt="Gemini 主张轮流，Codex 主张总是第一位出。Gemini 拿出一张表，Codex 重算以后改了主意，最后由 Claude 裁决。"></picture>
 
@@ -58,7 +58,7 @@
 2. **[下载安装包](https://github.com/ArthurLauCS/Deckline/releases/latest)**，双击安装。要 Windows 11 x64，只装给当前用户，不需要管理员权限。安装包没有签名，SmartScreen 拦下时点「更多信息」→「仍要运行」。
 3. **打开软件，照着第一页走**。哪家能用一眼就看得到，没装、没登录的，旁边有安装说明和登录按钮。然后点左边的「＋」选项目文件夹，点标签行的「团队」，说要做什么。
 
-| 1. 看看谁能用 | 2. 选一种分法 | 3. 看着他们干活 |
+| 1. 看看谁能用 | 2. 选一种分法 | 3. 看着队友干活 |
 |---|---|---|
 | [![教程图：开始使用](docs/images/tutorial/zh/01-start.webp)](docs/tutorial.zh-CN.md#1-装好先看开始使用) | [![教程图：切到团队](docs/images/tutorial/zh/06-team.webp)](docs/tutorial.zh-CN.md#6-点团队选一种分工) | [![教程图：队友在干活](docs/images/tutorial/zh/09-watch.webp)](docs/tutorial.zh-CN.md#9-旁边一栏看队友干活) |
 
