@@ -5,7 +5,7 @@ sys.stderr=open(root/('err%d'%os.getpid()),'a',encoding='utf8')
 agent=sys.argv[1]
 case=os.environ['LAB_CASE']
 # 这些场景要重开程序或切到 CLI，Codex 会话留一份本地记录。
-KEPT=('terminal','tour','tourcli','toursmall','split','finder','teamchain','teampair','teamtalk','teamcli','teammates')
+KEPT=('terminal','tour','tourcli','toursmall','split','finder','projects','teamchain','teampair','teamtalk','teamcli','teammates')
 adjust=case.startswith(('restrict','withdraw'))
 def send(**v):
     print(json.dumps(v),flush=True)
@@ -162,13 +162,13 @@ def lead_cli(sid):
     told=sys.argv[sys.argv.index('--append-system-prompt')+1] if '--append-system-prompt' in sys.argv else ''
     call=tools(sys.argv[sys.argv.index('--mcp-config')+1]) if told else None
     tell('idle')
-    log('CLI-READY '+('LEAD ' if '你是这条会话的队长' in told and 'ask 工具' in told else 'SOLO ')+sid)
+    log('CLI-READY '+('LEAD ' if any(lead in told and tool in told for lead,tool in (('你是这条会话的队长','ask 工具'),('You lead this chat',"deckline's ask tool"))) else 'SOLO ')+sid)
     print('CLI session connected')
     while True:
         question=input('> ')
         tell('busy');save('user',question)
         if not call:answer='SOLO-'+question
-        elif question.startswith('队友做完了'):
+        elif question.startswith(('队友做完了','Your teammates finished task')):
             answer='LATE-OK '+call('wait')['content'][0]['text'][:30]
         else:
             print('● 叫 Gemini 和 Codex 分头查')
@@ -306,7 +306,7 @@ def answer(text,sid):
         # 自带指令必须原样送到，后面不带任何工作台的说明。
         log('NATIVE '+repr(text))
         return '已执行 '+text
-    if '请汇总以上回复' in text:
+    if '请汇总以上回复' in text or 'Summarize the replies above' in text:
         log('REPORT '+sid+' '+text[:400].replace('\n',' '))
         if case=='teamtalk':return '采用 **Codex** 的方案：列表缓存放内存，启动时从硬盘读一次。\n\n- 决定胜负的证据：`cache.rs:88` 的实测，读硬盘每次 6 毫秒，滚动一屏要读 40 次。\n- Gemini 仍坚持：断电时会丢最近几秒的改动。\n- 如果以后要多个窗口共用缓存，这个结论要重新看。'
         return 'SUMMARY-OK'
@@ -329,7 +329,7 @@ def answer(text,sid):
         assert hook.returncode==126 and b'Deckline' in error,error
         log('denied')
     if case=='teamtalk':
-        n=int(re.search('这是讨论的第 (\\d) 轮',text)[1])
+        n=int(re.search('(?:这是讨论的第|This is round) (\\d)',text)[1])
         log(f'TALK{n} '+text.replace('\n',' '))
         waitfile(agent+str(n))
         return TALK[agent][n-1]
@@ -406,7 +406,7 @@ else:
         m=cmd.get('method','')
         if m=='config/read':r=dict(config=dict(model='local',model_reasoning_effort='medium'))
         elif m=='model/list':r=dict(data=[dict(model='local',defaultReasoningEffort='medium',supportedReasoningEfforts=[dict(reasoningEffort='medium')])])
-        elif m=='account/rateLimits/read':r={}
+        elif m=='account/rateLimits/read':r=dict(rateLimits=dict(limitId='codex',primary=dict(usedPercent=26,windowDurationMins=300,resetsAt=int(time.time())+9900))) if case=='welcome' else {}
         elif m=='skills/list':
             home=pathlib.Path(os.environ['USERPROFILE'])
             files=[*(home/'.codex/skills').glob('*/SKILL.md'),*(home/'.agents/skills').glob('*/SKILL.md'),*(pathlib.Path(cmd['params']['cwds'][0])/'.agents/skills').glob('*/SKILL.md')]
@@ -441,8 +441,9 @@ else:
                 r['thread'].update(path=str(path),originator='deckline_workbench')
             if case in KEPT and m=='thread/start':
                 path.write_text(json.dumps(dict(type='session_meta',payload=dict(id=sid,cwd=p['cwd'],originator='deckline_workbench')))+'\n',encoding='utf8')
-                record(path,'user','BEFORE-CLI')
-                record(path,'assistant','RESULT-codex')
+                if case!='projects':
+                    record(path,'user','BEFORE-CLI')
+                    record(path,'assistant','RESULT-codex')
         if m=='turn/start':
             if case=='delay':waitfile('running')
             turn=str(uuid.uuid4())
@@ -482,7 +483,7 @@ else:
                 q=incoming()
                 log('STEER '+str(q)[:380])
                 assert q['method']=='turn/steer'
-                if adjust:assert '〔文件 · example.txt〕' in str(q)
+                if adjust:assert any(s in str(q) for s in ('〔文件 · example.txt〕','〔File · example.txt〕'))
                 if adjust and case.endswith('late'):
                     waitfile('codex')
                     send(id=q['id'],error=dict(code=-32001,message="Steer not accepted"))
@@ -516,6 +517,9 @@ else:
                             time.sleep(.04)
                     log('WAVE '+str(wave))
             a=answer(text,t)
+            if case=='projects':
+                record(root/(t+'.jsonl'),'user',text)
+                record(root/(t+'.jsonl'),'assistant',a)
             event('item/agentMessage/delta',itemId='output',delta=a)
             event('item/completed',item=dict(id='output',type='agentMessage',phase='final_answer',text=streamed+a))
             send(method='turn/completed',params=dict(threadId=t,turn={'id':turn,'status':'completed'}))

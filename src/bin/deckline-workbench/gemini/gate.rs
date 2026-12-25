@@ -1,7 +1,7 @@
 //! 每条直连会话有自己的附加目录，续聊使用同一位置。规则只随本轮客户端加载，
 //! 不修改用户项目和全局权限。依赖 Antigravity 的工具钩子，不提供操作系统隔离。
 use super::*;
-mod long_prompt;
+pub(super) mod long_prompt;
 use std::{fs::{self,File,OpenOptions},io::{self,Write},os::windows::fs::{MetadataExt,OpenOptionsExt},time::SystemTime};
 use windows::Win32::System::Com::CoCreateGuid;
 
@@ -16,11 +16,13 @@ impl Access {
     pub fn label(self)->&'static str {
         match self { Self::Read=>crate::codex::Access::Read,Self::Review=>crate::codex::Access::Review,Self::Full=>crate::codex::Access::Full }.label()
     }
-    pub fn hint(self)->&'static str {
+    pub fn hint(self)->&'static str { let (zh,en)=self.hints(); tr(zh,en) }
+    /// 中英文两种说法。换过语言后，会话状态里可能还留着另一种。
+    pub fn hints(self)->(&'static str,&'static str) {
         match self {
-            Self::Read=>"只读 · 允许读取项目文件，不执行命令",
-            Self::Review=>"改动前询问 · 写文件、执行命令和 Git 操作前确认",
-            Self::Full=>"完整权限 · 可直接运行命令、Git 操作、联网和修改项目内外文件",
+            Self::Read=>("只读 · 允许读取项目文件，不执行命令","Read only · reads project files, runs no commands"),
+            Self::Review=>("改动前询问 · 写文件、执行命令和 Git 操作前确认","Ask first · confirms before writing files, running commands and Git"),
+            Self::Full=>("完整权限 · 可直接运行命令、Git 操作、联网和修改项目内外文件","Full access · runs commands, Git and the network, edits files anywhere"),
         }
     }
     pub(super) fn tag(self)->&'static str {
@@ -40,6 +42,22 @@ const DENY:&str=r#"{"decision":"deny","reason":"Deckline：未执行。工具、
 const READ_ONLY:&str=r#"{"decision":"deny","reason":"Deckline：未执行。当前会话只读，不能运行命令或修改文件。"}"#;
 const OUTSIDE:&str=r#"{"decision":"deny","reason":"Deckline：未执行。这个路径在项目外。能读的是项目内文件、三家的技能和规则文档，以及派单时列出的文件。"}"#;
 const LIMITED:&str=r#"{"decision":"deny","reason":"Deckline：未执行。当前会话只读，只能读文件、搜索和列目录。需要这个工具时，请用户把权限改成「改动前询问」或「完整权限」。"}"#;
+pub(super) const WORDS:&[(&str,&str)]=&[
+    (UNAVAILABLE,"Could not load this turn's Gemini permission rules. Not sent. Check the workbench path, or close the chat if it is open twice"),
+    (MISSING,"Gemini did not confirm this turn's permission rules, so it was disconnected. Check the project. Nothing was resent"),
+];
+/// 回执在代码里用中文比对，打印给客户端时换成界面语言。
+fn spoken(reply:&str)->&str {
+    if !crate::language::is_en() { return reply }
+    match reply {
+        DENY=>r#"{"decision":"deny","reason":"Deckline: not run. The tool, its input or the chat identity does not fit the current access. Check it before trying again."}"#,
+        READ_ONLY=>r#"{"decision":"deny","reason":"Deckline: not run. This chat is read-only. It can't run commands or change files."}"#,
+        OUTSIDE=>r#"{"decision":"deny","reason":"Deckline: not run. This path is outside the project. You can read project files, the skills and rule files of all three clients, and files listed with the task."}"#,
+        LIMITED=>r#"{"decision":"deny","reason":"Deckline: not run. This chat is read-only. It can only read files, search and list folders. If you need this tool, ask the user to switch access to Ask first or Full access."}"#,
+        long_prompt::HALT=>r#"{"terminationBehavior":"terminate","injectSteps":[{"errorMessage":{"userMessage":"Deckline could not deliver all of this turn's text, so the turn was stopped."}}]}"#,
+        _=>reply,
+    }
+}
 const ASK:&str=r#"{"decision":"force_ask","reason":"Confirm this single change or command in Deckline."}"#;
 const PASS:&str=r#"{"decision":"allow"}"#;
 const TEAM:&str="mcp_config.json";
@@ -173,9 +191,10 @@ fn folder(id:&str)->Checked<PathBuf> {
 }
 
 pub(crate) fn hook(mode:&str,id:&str) {
-    let Ok(root)=folder(id) else { println!("{DENY}"); return };
-    if env::current_dir().ok().as_ref()!=Some(&root.join(".agents")) { println!("{DENY}"); return }
-    let policy=match mode { "btw"|"read"=>Access::Read,"review"=>Access::Review,"full"=>Access::Full,_=>{ println!("{DENY}"); return } };
+    let deny=spoken(DENY);
+    let Ok(root)=folder(id) else { println!("{deny}"); return };
+    if env::current_dir().ok().as_ref()!=Some(&root.join(".agents")) { println!("{deny}"); return }
+    let policy=match mode { "btw"|"read"=>Access::Read,"review"=>Access::Review,"full"=>Access::Full,_=>{ println!("{deny}"); return } };
     let mut line=String::new();
     let input=io::stdin().take(16*1024*1024).read_to_string(&mut line).ok().and_then(|_|Json::parse(&line));
     if let Some(j)=&input {
@@ -183,7 +202,7 @@ pub(crate) fn hook(mode:&str,id:&str) {
         if let Some(result)=long_prompt::route(&root.join(".agents"),mode,j,&mut out) {
             // 长任务的正文占了第一次，说明等下一次再给。
             if result=="{}" { let _=writeln!(out,"{}",brief(Path::new(""),j)); }
-            else if !result.is_empty() { let _=writeln!(out,"{result}"); }
+            else if !result.is_empty() { let _=writeln!(out,"{}",spoken(result)); }
             return
         }
     }
@@ -208,12 +227,12 @@ pub(crate) fn hook(mode:&str,id:&str) {
                 crate::projects::key(Path::new(&dir))!=crate::projects::key(Path::new(field(&j,"cwd")))) {
                 result=OUTSIDE.into();
             }
-            println!("{result}");
+            println!("{}",spoken(&result));
             return
         }
         None=>DENY,
     };
-    println!("{response}");
+    println!("{}",spoken(response));
 }
 
 /// 这次派单多放行的项目外文件：终端里的随时会换，每次用工具都重新看；聊天里的一轮一换，启动时就定下。
@@ -282,7 +301,7 @@ impl Gate {
         cmd.env(FILES,format!("[{}]",files.iter().map(|s|quote(s)).collect::<Vec<_>>().join(",")));
         let mut gate=Self::open(cmd,policy,id,btw,false)?;
         if policy==Access::Read && !btw {
-            fs::write(gate.folder.join(BRIEF),files::HOW).map_err(|_|UNAVAILABLE)?;
+            fs::write(gate.folder.join(BRIEF),files::how()).map_err(|_|UNAVAILABLE)?;
             gate.tools=files::server(&host()?,dir).ok_or(UNAVAILABLE)?;
         }
         gate.files=files;

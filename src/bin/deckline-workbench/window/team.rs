@@ -96,7 +96,7 @@ impl App {
                     p.round(x+12.,y+height*0.5-3.5,7.,7.,3.5,a.tone());
                     p.line(x+26.,line,name-4.,a.name(),&f.single_body,PAL.text);
                     let edge=skill_edge(f);
-                    if let Some(n)=skills { p.line_end(x+width-12.,line,edge,&if crate::language::is_en() { format!("{} skills ›",n[i]) } else { format!("{} 个技能 ›",n[i]) },&f.single,PAL.link); }
+                    if let Some(n)=skills { p.line_end(x+width-12.,line,edge,&if crate::language::is_en() { format!("{} {} ›",n[i],if n[i]==1 { "skill" } else { "skills" }) } else { format!("{} 个技能 ›",n[i]) },&f.single,PAL.link); }
                     let about=roles[i].line();
                     let about=match (a.name()==agent,about.is_empty()) { (true,true)=>tr("队长","Lead").into(),(true,false)=>format!("{} · {about}",tr("队长","Lead")),(false,true)=>tr("不限","Any").into(),_=>about };
                     let (about,ink)=match troubles[i] { Some(t)=>(t.label(),PAL.gold),None=>(about,PAL.muted) };

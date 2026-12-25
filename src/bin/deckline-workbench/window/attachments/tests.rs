@@ -11,7 +11,7 @@ fn sent_paste_preserves_prompts_blank_lines_unicode_and_replay() {
     app.draft.select(4,4);
     app.paste_text(body.clone()).unwrap();
     let draft=app.draft.text();
-    assert!(draft.contains(PREFIX));
+    assert!(pasted(&draft));
     let (prompt,display)=app.files.prepare(&draft).unwrap();
     assert_eq!(display,format!("检查这段{body}"));
     assert_eq!(display,prompt.text);
@@ -299,7 +299,7 @@ fn preview_image_and_text_in_native_window() {
     app.files.add(vec![image]).unwrap();
     let (prompt,summary)=app.files.prepare(&app.draft.text()).unwrap();
     assert!(summary.starts_with(&prompt.text) && summary.contains("纯色.png"));
-    assert!(!summary.contains(PREFIX));
+    assert!(!pasted(&summary));
     let mut history=History::default();
     history.begin_with_images(&summary,"Codex",prompt.images.clone());
     assert!(history.rows[1].text.contains("600 行"));

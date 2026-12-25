@@ -58,12 +58,13 @@ fn main() {
             exit(126);
         }
     }
+    language::load();
     let result=match cmd.spawn() {
         Ok(mut child)=>match child.wait().ok().and_then(|s|s.code()) {
             Some(code)=>code,
-            None=>{ eprintln!("Deckline Git 已启动，结果未知。请先核对实际状态，不要直接重试。"); 125 }
+            None=>{ eprintln!("{}",command::UNKNOWN[usize::from(language::is_en())]); 125 }
         },
-        Err(_)=>{ eprintln!("Deckline Git 启动失败，未执行。请检查本机命令路径。"); 126 }
+        Err(_)=>{ eprintln!("{}",language::tr("Deckline Git 启动失败，未执行。请检查本机命令路径。","Deckline Git could not start, so nothing ran. Check the command path on this PC.")); 126 }
     };
     exit(result);
 }

@@ -61,6 +61,23 @@ fn approval_titles_keep_command_spacing_intact() {
     assert!(matches!(&h.0[4],Part::Line(Kind::Code,s) if s=="    echo  hello"));
 }
 
+// 英文界面里批准页也是英文，命令和文件内容原样。
+#[test]
+fn approval_pages_read_in_english_too() {
+    use crate::protocol::Part;
+    crate::language::set(true);
+    let p=Project::new(Path::new("C:/")).unwrap();
+    let cases=[("Bash",r#"{"command":"pwd","timeout":1000}"#,None),("Edit",r#"{"file_path":"a","old_string":"x","new_string":""}"#,Some("x")),
+        ("Edit",r#"{"file_path":"a","old_string":"x","new_string":"y","replace_all":true}"#,Some("x")),("Write",r#"{"file_path":"a","content":"x"}"#,Some("y")),
+        ("Write",r#"{"file_path":"a","content":"x"}"#,None),("ExitPlanMode",r#"{"plan":"go"}"#,None),("WebFetch",r#"{"url":"https://example.com"}"#,None)];
+    for (tool,input,before) in cases {
+        for part in &preview(&p,tool,&Json::parse(input).unwrap(),before).0 {
+            if let Part::Line(_,s)=part { assert!(!s.chars().any(|c|c>'\u{2fff}'),"{tool}: {s}"); }
+        }
+    }
+    crate::language::set(false);
+}
+
 #[test]
 fn stale_or_repeated_choices_cannot_grant_permission() {
     let (write,lines)=mpsc::channel();

@@ -1,6 +1,6 @@
 //! Claude 原生的权限询问和提问。工作台显示成待办，用户答复后按原参数交回，只管当前这一次。
 use super::*;
-use crate::{codex::{RequestKind,requests::Question},protocol::{Preview,Line as Kind,next_key}};
+use crate::{codex::{RequestKind,requests::Question},language::tr,protocol::{Preview,Line as Kind,next_key}};
 use std::{fs,path::Path};
 #[cfg(test)]
 mod tests;
@@ -40,7 +40,7 @@ pub(super) fn patch(dir:&Path,input:&Json,before:Option<&str>)->Option<String> {
 }
 
 fn lines(h:&mut Preview,kind:Kind,text:&str) {
-    if text.is_empty() { h.line(kind,"〔空〕"); return }
+    if text.is_empty() { h.line(kind,tr("〔空〕","(empty)")); return }
     for s in text.split('\n') { h.line(kind,s.trim_end_matches('\r')); }
 }
 
@@ -49,34 +49,34 @@ fn preview(p:&Project,tool:&str,input:&Json,before:Option<&str>)->Preview {
     let field=|k:&str|input.get(k).str().unwrap_or("");
     match tool {
         "Bash"|"PowerShell"=>{
-            h.line(Kind::Heading,"Claude / 运行命令");
-            h.line(Kind::Text,"以本机权限运行，可能修改项目外文件或访问网络。请核对完整命令。");
-            h.line(Kind::Label,&format!("启动目录 {}",p.dir.display()));
-            if let Some(ms)=input.get("timeout").num() { h.line(Kind::Label,&format!("超时 {ms} 毫秒")); }
+            h.line(Kind::Heading,tr("Claude / 运行命令","Claude / Run command"));
+            h.line(Kind::Text,tr("以本机权限运行，可能修改项目外文件或访问网络。请核对完整命令。","Runs with your own rights. It may change files outside the project or use the network. Check the full command."));
+            h.line(Kind::Label,&format!("{} {}",tr("启动目录","Folder"),p.dir.display()));
+            if let Some(ms)=input.get("timeout").num() { h.line(Kind::Label,&format!("{} {ms} {}",tr("超时","Timeout"),tr("毫秒","ms"))); }
             lines(&mut h,Kind::Code,field("command"));
         }
         "Edit"|"Write"=>{
             let edit=tool=="Edit" && !field("old_string").is_empty();
-            let label=if edit { if input.get("replace_all").bool() { "替换全部匹配内容" } else { "替换一处内容" } }
-                else if before.is_some() { "覆盖整个文件" } else { "新建文件" };
+            let label=if edit { if input.get("replace_all").bool() { tr("替换全部匹配内容","Replace every match") } else { tr("替换一处内容","Replace one match") } }
+                else if before.is_some() { tr("覆盖整个文件","Overwrite the file") } else { tr("新建文件","New file") };
             h.line(Kind::Heading,&format!("Claude / {label}"));
             h.line(Kind::Code,field("file_path"));
             if edit {
-                h.line(Kind::Label,"替换前");
+                h.line(Kind::Label,tr("替换前","Before"));
                 lines(&mut h,Kind::Remove,field("old_string"));
             } else if let Some(old)=before {
-                h.line(Kind::Label,"原文件");
+                h.line(Kind::Label,tr("原文件","Current file"));
                 lines(&mut h,Kind::Remove,old);
             }
-            h.line(Kind::Label,"写入内容");
+            h.line(Kind::Label,tr("写入内容","New content"));
             lines(&mut h,Kind::Add,field(if tool=="Edit" { "new_string" } else { "content" }));
         }
         "ExitPlanMode"=>{
-            h.line(Kind::Heading,"Claude / 按这份计划开始");
+            h.line(Kind::Heading,tr("Claude / 按这份计划开始","Claude / Start with this plan"));
             lines(&mut h,Kind::Text,field("plan"));
         }
         _=>{
-            h.line(Kind::Heading,&format!("Claude / {}",describe(tool,input).0));
+            h.line(Kind::Heading,&format!("Claude / {}",crate::operation::shown(&describe(tool,input).0)));
             let Json::Obj(fields)=input else { return h };
             let mut fields=fields.iter().collect::<Vec<_>>();
             fields.sort_by_key(|(k,_)|k.as_str());
@@ -94,7 +94,7 @@ fn questions(input:&Json)->Option<RequestKind> {
     let questions=input.get("questions").arr().iter().map(|q|{
         let text=q.get("question").str().filter(|s|!s.trim().is_empty())?;
         let options=q.get("options").arr().iter().filter_map(|o|Some((o.get("label").str()?.to_owned(),o.get("description").str().unwrap_or("").to_owned()))).collect();
-        let more=if q.get("multiSelect").bool() { crate::language::tr(" · 可多选，写在下方"," · choose several by typing below") } else { "" };
+        let more=if q.get("multiSelect").bool() { tr(" · 可多选，写在下方"," · choose several by typing below") } else { "" };
         Some(Question { id:text.into(),title:q.get("header").str().unwrap_or("").into(),text:format!("{text}{more}"),options,custom:true })
     }).collect::<Option<Vec<_>>>()?;
     (!questions.is_empty()).then_some(RequestKind::Ask { questions,blocking:true })
@@ -108,14 +108,14 @@ fn allow(tag:&str,input:&Json)->String { response(tag,&format!(r#"{{"behavior":"
 
 impl Turn {
     pub(super) fn ask(&mut self,j:&Json,write:&Sender<String>,out:&Publisher)->Result<(),&'static str> {
-        let tag=j.get("request_id").str().filter(|s|!s.is_empty()).ok_or("Claude 审批缺少编号")?;
+        let tag=j.get("request_id").str().filter(|s|!s.is_empty()).ok_or(tr("Claude 审批缺少编号","Claude sent an approval without an ID"))?;
         let r=j.get("request");
-        let send=|line:String|write.send(line).map_err(|_|"无法答复 Claude 的询问");
+        let send=|line:String|write.send(line).map_err(|_|tr("无法答复 Claude 的询问","Could not answer Claude"));
         if r.get("subtype").str()!=Some("can_use_tool") {
             return send(format!(r#"{{"type":"control_response","response":{{"subtype":"error","request_id":{},"error":"Not supported by Deckline"}}}}"#,quote(tag)))
         }
-        let Some(p)=self.project.as_ref().filter(|p|p.access!=Access::Read && self.busy) else { return send(deny(tag,"当前会话不能授权")) };
-        if self.interrupted.is_some() { return send(deny(tag,"本轮已停止")) }
+        let Some(p)=self.project.as_ref().filter(|p|p.access!=Access::Read && self.busy) else { return send(deny(tag,tr("当前会话不能授权","This chat can't approve actions"))) };
+        if self.interrupted.is_some() { return send(deny(tag,tr("本轮已停止","This turn was stopped"))) }
         let (item,tool,input)=(r.get("tool_use_id").str().unwrap_or(""),r.get("tool_name").str().unwrap_or(""),r.get("input"));
         let before=snapshot(input);
         let request=match if tool=="AskUserQuestion" { questions(input) } else { None } {
@@ -124,7 +124,7 @@ impl Turn {
         };
         let history=preview(p,tool,input,before.as_deref());
         self.pending.push(Approval { tag:tag.into(),item:item.into(),request:request.clone(),input:input.clone(),before });
-        out.send(Event::Request(request,history)).map_err(|_|"审批窗口已关闭")
+        out.send(Event::Request(request,history)).map_err(|_|tr("审批窗口已关闭","The approval window is closed"))
     }
 
     pub(super) fn answer(&mut self,request:&RequestKey,reply:Reply,write:&Sender<String>,out:&Publisher)->Result<(),&'static str> {
@@ -143,7 +143,7 @@ impl Turn {
             op.approved=Some(granted);
             if granted && let Some(p)=&self.project { op.patch=patch(&p.dir,&a.input,a.before.as_deref()); }
         }
-        write.send(if granted { allow(&a.tag,&a.input) } else { deny(&a.tag,"用户拒绝了这次操作，不要重复请求或换工具重试") }).map_err(|_|"未能提交本次审批")?;
+        write.send(if granted { allow(&a.tag,&a.input) } else { deny(&a.tag,tr("用户拒绝了这次操作，不要重复请求或换工具重试","The user declined this. Do not ask again or retry with another tool")) }).map_err(|_|tr("未能提交本次审批","Could not submit this approval"))?;
         let _=out.send(Event::Resolved(a.request.key()));
         Ok(())
     }

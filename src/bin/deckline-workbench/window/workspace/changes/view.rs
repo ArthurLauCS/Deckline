@@ -549,7 +549,7 @@ impl Panel {
             else if self.selection.is_some() {
                 let n=self.selected().iter().filter(|r|self.lane.accepts(r)).take(101).count();
                 if n>100 { tr("已超过 100 行，请分段评论","Select up to 100 lines").into() }
-                else { format!("{} · {file} · {} · {n} {}",tr("批注","Note"),data::location(self.selected(),self.lane),tr("行","lines")) }
+                else { format!("{} · {file} · {} · {n} {}",tr("批注","Note"),data::location(self.selected(),self.lane),crate::language::many(n,"行","line","lines")) }
             }
             else if let Some(n)=self.editing.and_then(|i|self.notes.get(i)) { format!("{} · {} · {}",tr("修改批注","Editing note"),n.file.path,n.range) }
             else if self.motion.hovered().is_some_and(|r|r==self.buttons()[0]) { tr("拖选代码 · Enter 保存 · Esc 返回","Drag to select · Enter save · Esc back").into() }

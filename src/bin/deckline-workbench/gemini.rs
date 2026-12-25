@@ -1,5 +1,6 @@
 //! 通过本机 Antigravity 直连 Gemini，按项目和会话编号恢复。
 use crate::{codex::Event,protocol::Record,json::{Json,quote},projects::key};
+use crate::language::tr;
 mod progress;
 mod receipt;
 mod archive;
@@ -18,6 +19,10 @@ use std::{env,io::Read,os::windows::process::CommandExt,path::{Path,PathBuf},pro
 
 const MODEL:&str="gemini-4-neon";
 type Checked<T>=Result<T,&'static str>;
+
+/// 固定的失败说明在模块里用中文比对，交出去和显示时才换成界面语言。存下的记录里两种都可能有。
+pub(crate) fn said(reason:&'static str)->&'static str { if crate::language::is_en() { english(reason).unwrap_or(reason) } else { reason } }
+fn english(reason:&str)->Option<&'static str> { acp::WORDS.iter().chain(gate::WORDS).chain(gate::long_prompt::WORDS).find(|w|w.0==reason).map(|w|w.1) }
 
 // 对话和历史里优先显示项目内的相对路径。审批仍用原始路径。
 fn local_name(tree:&str,file:&Path)->String {
@@ -86,9 +91,9 @@ impl Session {
     pub fn access(&self)->Access { self.native.access }
     pub fn switch_access(&mut self,access:Access)->Checked<()> {
         let n=&mut self.native;
-        if !n.inflight.is_empty() { return Err("请等本轮结束再切换权限") }
+        if !n.inflight.is_empty() { return Err(tr("请等本轮结束再切换权限","Wait for this turn to end before changing access")) }
         if n.access!=access {
-            n.scope=if matches!(access,Access::Read|Access::Review) { gate::scope()? } else { String::new() };
+            n.scope=if matches!(access,Access::Read|Access::Review) { gate::scope().map_err(said)? } else { String::new() };
             n.access=access;
         }
         Ok(())
@@ -192,9 +197,9 @@ impl Session {
     }
 
     pub fn submit_message(&mut self,dir:&Path,text:String,summary:&str,choice:Option<Settings>,images:Vec<Arc<str>>)->Checked<()> {
-        if text.contains('\0') { return Err("消息含无效字符，请检查内容") }
+        if text.contains('\0') { return Err(tr("消息含无效字符，请检查内容","The message contains invalid characters")) }
         self.receipts.remove(&self.turns.len());
-        self.start_native(dir,text,summary,choice,images)
+        self.start_native(dir,text,summary,choice,images).map_err(said)
     }
 
     pub fn stop(&self) { self.cancelled.store(true,Ordering::Release); }
@@ -219,7 +224,7 @@ impl Session {
     pub fn next(&mut self)->Result<Event,TryRecvError> {
         let update=match self.rx.as_ref().ok_or(TryRecvError::Disconnected)?.try_recv() {
             Err(TryRecvError::Disconnected) if !self.native.inflight.is_empty()=>
-                Update::Progress(Event::Failed("Gemini 通信中断，已保留收到的内容，未自动重发".into())),
+                Update::Progress(Event::Failed(tr("Gemini 通信中断，已保留收到的内容，未自动重发","Lost the connection to Gemini. What arrived is kept. Nothing was resent").into())),
             other=>other?,
         };
         Ok(match update {

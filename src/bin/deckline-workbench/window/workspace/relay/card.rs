@@ -29,8 +29,7 @@ impl Job {
     pub(super) fn reply_at(&self,i:usize)->Option<&str> {
         if let Some(pair)=&self.parallel && let Branch::Done(text)=&pair[i-1] && !text.is_empty() { return Some(text) }
         if self.parallel.is_some() {
-            let label=parallel::source_label(self.people[i],i-1);
-            return self.answers.iter().find(|(seat,_)|*seat==label).map(|(_,s)|s.as_str())
+            return self.answers.iter().find(|(seat,_)|parallel::from(seat,self.people[i],i-1)).map(|(_,s)|s.as_str())
         }
         self.answers.get(i-usize::from(self.ordered || self.followup)).map(|(_,s)|s.as_str())
     }
@@ -95,7 +94,7 @@ impl Job {
         } else if !self.awake() { tr("已暂停后续步骤","Next steps paused") } else if self.state==State::Partial { tr("待选择回传内容","Select a reply") }
             else if self.step==Step::Report { tr("正在汇总","Summarizing") } else { tr("协作进度","Team progress") };
         let state=app.chat.display(app.slot_draft(&app.chat));
-        let status=if let Some(reason)=self.failure { reason } else if done { title } else if state.priority()<=2 { state.label().0 } else { self.git_pause.map(shown).or(self.renewal.as_deref()).unwrap_or(title) };
+        let status=if let Some(reason)=self.failure { shown(reason) } else if done { title } else if state.priority()<=2 { state.label().0 } else { self.git_pause.map(shown).or(self.renewal.as_deref()).unwrap_or(title) };
         (status,if self.failure.is_some() { PAL.neg } else if self.git_pause.is_some() || self.pending.iter().any(Option::is_some) { PAL.gold } else if done && self.delivered { PAL.pos } else { PAL.text })
     }
 
@@ -124,7 +123,7 @@ impl Job {
         use std::hash::{Hash,Hasher};
         let done=self.state==State::Ended;
         let mut h=std::collections::hash_map::DefaultHasher::new();
-        for line in self.lines() { self.display_log(&line).hash(&mut h); }
+        for line in self.lines() { menu::display_log(&line).hash(&mut h); }
         for i in 1..self.people.len() { (self.member(i,done).state,self.reply_at(i).map(str::len),self.default_note(i)).hash(&mut h); }
         self.entry.as_ref().map(|e|(e.borrow().summary.len(),e.borrow().task.len())).hash(&mut h);
         format!("{}|{:x}|{}",self.id,h.finish(),crate::language::is_en())
@@ -209,7 +208,7 @@ impl Ticket {
     pub(in crate::window) fn display_key(&self)->u64 {
         use std::hash::{Hash,Hasher};
         let mut h=std::collections::hash_map::DefaultHasher::new();
-        (self.history.len(),self.title.len(),crate::language::is_en(),[PAL.link,PAL.pos,PAL.neg,PAL.accent,PAL.muted,PAL.gold]).hash(&mut h);
+        (self.history.len(),self.title(),crate::language::is_en(),[PAL.link,PAL.pos,PAL.neg,PAL.accent,PAL.muted,PAL.gold]).hash(&mut h);
         for entry in &self.history {
             let r=entry.borrow();
             (r.ended,r.delivered,r.summary.len(),r.task.len(),r.handed.as_ref().map(Vec::len)).hash(&mut h);
@@ -279,7 +278,7 @@ impl App {
     fn card(&self)->Option<Shared> {
         let job=self.chat.relay.job.as_ref()?;
         let j=job.borrow();
-        if !j.direct || j.people[0].key!=self.chat.key || self.chat.relay.title.is_empty() ||
+        if !j.direct || j.people[0].key!=self.chat.key || self.chat.relay.title().is_none() ||
             j.state==State::Ended && !j.ordered { return None }
         Some(job.clone())
     }
@@ -455,7 +454,7 @@ impl App {
         let done=j.state==State::Ended;
         let mut h=History::default();
         // 工作台自产的过程记录按当前语言显示；模型回复原文不翻译。
-        for line in j.lines() { h.line(Kind::Label,&j.display_log(&line)); }
+        for line in j.lines() { h.line(Kind::Label,&menu::display_log(&line)); }
         h.line(Kind::Markdown(2),tr("成员进度","Members"));
         let mut actions=Vec::new();
         for (i,addr) in j.people.iter().enumerate().skip(1) {

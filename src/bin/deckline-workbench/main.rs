@@ -28,7 +28,6 @@ mod quota;
 mod agy;
 mod deck;
 mod gfx;
-mod relay_text;
 mod history;
 mod highlight;
 mod reader;
@@ -121,7 +120,7 @@ fn main() {
     // 清理守卫目录只由成功持有管道的 Host 执行。
     fonts::register();
     if let Err(e) = window::run() {
-        let msg = windows::core::HSTRING::from(format!("无法打开工作台\n{e}"));
+        let msg = windows::core::HSTRING::from(format!("无法打开工作台\nCould not open the workbench\n{e}"));
         unsafe {
             windows::Win32::UI::WindowsAndMessaging::MessageBoxW(None, &msg, windows::core::w!("Deckline"), windows::Win32::UI::WindowsAndMessaging::MB_ICONERROR);
         }

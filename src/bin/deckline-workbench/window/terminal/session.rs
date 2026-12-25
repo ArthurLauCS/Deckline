@@ -6,8 +6,8 @@ use std::{fs::{self,File},io::{BufRead,BufReader,Read,Seek,SeekFrom},path::Path,
 
 pub(super) type Turns=Vec<(String,String)>;
 pub(super) type Checked<T>=std::result::Result<T,String>;
-const MISSING:&str="未找到本机 CLI，请先安装";
-const RECORD:&str="CLI 里的新内容没能带回聊天，原记录仍在 CLI 的历史里";
+fn missing()->&'static str { tr("未找到本机 CLI，请先安装","The CLI was not found on this PC. Install it first") }
+fn unread()->&'static str { tr("CLI 里的新内容没能带回聊天，原记录仍在 CLI 的历史里","The new messages could not be brought back into the chat. They are still in the CLI's own history") }
 
 /// `Menu` 是 Claude 报告的「有菜单开着」，不一定要用户处理。
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -157,7 +157,7 @@ impl Target {
                 Ok((cmd,p.dir.clone(),None,None))
             }
             Self::Codex { dir,id,access,profile,settings,.. }=>{
-                let exe=crate::codex::executable().ok_or(MISSING)?;
+                let exe=crate::codex::executable().ok_or(missing())?;
                 let mut cmd=Command::new(&exe);
                 // 和聊天里一样：不是完整权限的，高危 Git 由工作台弹窗确认，本机规则放行了也照问。
                 let guard=if *access==Permission::Full { crate::guard::plain(&mut cmd)?; None } else { Some(crate::guard::codex(&mut cmd)?) };
@@ -184,7 +184,7 @@ impl Target {
                 Ok((cmd,dir.clone(),None,guard))
             }
             Self::Gemini { dir,id,access,profile,settings }=>{
-                let mut cmd=Command::new(gemini::acp::executable().ok_or(MISSING)?);
+                let mut cmd=Command::new(gemini::acp::executable().ok_or(missing())?);
                 crate::guard::plain(&mut cmd)?;
                 cmd.env("DECKLINE_GEMINI_DIR",dir);
                 if !id.is_empty() { cmd.args(["--conversation",id]); }
@@ -192,7 +192,7 @@ impl Target {
                 if !settings.model.is_empty() { cmd.args(["--model",&settings.model]); }
                 if !settings.effort.is_empty() { cmd.args(["--effort",&settings.effort]); }
                 let tools=seat.and_then(|s|s.gemini()).or_else(||hire.filter(|_|*access==gemini::Access::Read).and_then(|_|gemini::files::watched(dir)));
-                let gate=gemini::gate::Gate::watch(&mut cmd,*access,&gemini::gate::scope()?,tools)?;
+                let gate=gemini::gate::scope().and_then(|id|gemini::gate::Gate::watch(&mut cmd,*access,&id,tools)).map_err(gemini::said)?;
                 if let (Some(g),Some(h))=(&gate,hire) { g.lend(&h.files); }
                 Ok((cmd,dir.clone(),gate,None))
             }
@@ -320,7 +320,7 @@ impl Parsed {
             if ["<local-command-","<command-name>","<bash-std"].iter().any(|s|text.starts_with(s)) { return None }
             self.running=!text.starts_with("[Request interrupted by user");
             if !self.running { return None }
-            let text=if text.starts_with("<task-notification>") { tr("后台任务有了结果","A background task finished").into() }
+            let text=if text.starts_with("<task-notification>") { tr(super::NOTICE[0],super::NOTICE[1]).into() }
                 else if text.starts_with("<command-message>") { format!("{} {}",between(&text,"command-name"),between(&text,"command-args")).trim().to_owned() }
                 else if text.starts_with("<bash-input>") { format!("! {}",between(&text,"bash-input")) }
                 else { text };
@@ -366,7 +366,7 @@ type Replay=thread::JoinHandle<Checked<Turns>>;
 
 fn replay(dir:&Path,id:&str)->Checked<Replay> {
     let (dir,id)=(dir.to_owned(),id.to_owned());
-    thread::Builder::new().name("cli-replay".into()).spawn(move ||gemini::acp::replay(&dir,&id).map_err(Into::into)).map_err(|_|RECORD.into())
+    thread::Builder::new().name("cli-replay".into()).spawn(move ||gemini::acp::replay(&dir,&id).map_err(Into::into)).map_err(|_|unread().into())
 }
 
 /// 只有记录能看的 CLI：记录说在答就是在忙，画面停住说明在等用户。
@@ -377,7 +377,7 @@ fn recorded(running:bool,was:State,ms:u64)->State {
 impl Watch {
     fn new(target:&Target)->Checked<Self> {
         Ok(match target {
-            Target::Claude(p,_)=>Self::Claude { project:p.clone(),tail:Tail::end(transcript(p).ok_or(RECORD)?),parsed:Default::default(),pid:None,seat:None,
+            Target::Claude(p,_)=>Self::Claude { project:p.clone(),tail:Tail::end(transcript(p).ok_or(unread())?),parsed:Default::default(),pid:None,seat:None,
                 since:SystemTime::now().duration_since(UNIX_EPOCH).map_or(0,|d|d.as_millis() as u64),quiet:0 },
             Target::Codex { dir,file,id,.. }=>{
                 if !id.is_empty() { workspace::restore::codex_record(dir,id,file).ok_or(tr("找不到这条会话的本地记录，请从历史恢复","Session record not found. Restore it from history."))?; }
@@ -522,7 +522,7 @@ impl Watch {
                 if parsed.running { out.send(Output::Said(parsed.said.clone())); }
                 // 中途退出的最后一轮也留下已经写出的部分。
                 if parsed.save(&project,true) { out.send(Output::Turn); }
-                if parsed.saved<parsed.turns.len() { Err(RECORD.into()) } else { Ok(Vec::new()) }
+                if parsed.saved<parsed.turns.len() { Err(unread().into()) } else { Ok(Vec::new()) }
             }
             Self::Codex { running,said,.. }=>{ if running { out.send(Output::Said(said)); } Ok(Vec::new()) }
             Self::Gemini { dir,id,before,seat,mut left,.. }=>{
@@ -536,9 +536,9 @@ impl Watch {
 
 /// 这条会话里打开 CLI 以后新增的问答。
 fn fresh(dir:&Path,id:&str,before:Option<Replay>)->Checked<Turns> {
-    let before=before.map_or(Ok(Ok(Vec::new())),|t|t.join()).map_err(|_|RECORD.to_owned())??;
+    let before=before.map_or(Ok(Ok(Vec::new())),|t|t.join()).map_err(|_|unread().to_owned())??;
     let mut after=gemini::acp::replay(dir,id)?;
-    if !after.starts_with(&before) { return Err(RECORD.into()) }
+    if !after.starts_with(&before) { return Err(unread().into()) }
     Ok(after.split_off(before.len()))
 }
 

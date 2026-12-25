@@ -178,6 +178,17 @@ fn posted_generated_and_archived_pictures_draw_and_zoom_without_following_links(
     live.generated_image(url.split_once(',').unwrap().1,true);
     live.append("已经画好了",true);
     live.finish(false);
+    // 英文界面写的图片行一样挂得上缩略图，再长的提问也只折叠文字。
+    let mut english=Reader::new(History::default());
+    english.begin_with_images("What is in this picture?\n〔Image · 880×640 · sample.png〕","Codex",vec![url.clone()]);
+    english.finish(false);
+    let mut long=Reader::new(History::default());
+    long.begin_with_images(&format!("{}〔Image · 880×640 · sample.png〕","one line\n".repeat(8)),"Codex",vec![url.clone()]);
+    long.finish(false);
+    for r in [&mut english,&mut long] {
+        let (&row,_)=r.history.images.iter().next().expect("图片挂在图片那一行");
+        assert!(r.history.images.len()==1 && r.history.text(row).starts_with("〔Image · "));
+    }
     let archive=format!(r#"{{"role":"user","content":[{{"type":"input_image","image_url":"{url}"}}]}}
 {{"role":"assistant","content":[{{"type":"output_image","url":"{url}"}}]}}
 {{"role":"assistant","content":[{{"type":"image","url":"https://example.invalid/ignore.png"}},{{"type":"image","url":"file:///C:/ignore.png"}}]}}"#);

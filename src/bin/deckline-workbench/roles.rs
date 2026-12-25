@@ -21,11 +21,11 @@ impl Duty {
     pub fn brief(self)->&'static str {
         match self {
             Self::Any=>"",
-            Self::Build=>"按任务书改代码，改完自己跑一遍，写明改了哪些文件、怎么验证的。",
-            Self::Review=>"对照任务书找实际问题，每条给出文件、行号和触发步骤，没有证据的只写成疑问。",
-            Self::Research=>"查代码和资料，每个结论附出处，查不到就写查不到。",
-            Self::Design=>"给出方案、取舍理由和放弃的做法，写清哪些地方要用户决定。",
-            Self::Test=>"先写能复现或能证明的测试，再实际运行，贴出命令和结果。",
+            Self::Build=>tr("按任务书改代码，改完自己跑一遍，写明改了哪些文件、怎么验证的。","Change the code as the brief says, run it yourself when done, and say which files changed and how you checked them."),
+            Self::Review=>tr("对照任务书找实际问题，每条给出文件、行号和触发步骤，没有证据的只写成疑问。","Check against the brief for real problems. Give the file, line and steps to trigger each one. Without evidence it is only a question."),
+            Self::Research=>tr("查代码和资料，每个结论附出处，查不到就写查不到。","Look through code and sources. Back every finding with its source, and say so when something can't be found."),
+            Self::Design=>tr("给出方案、取舍理由和放弃的做法，写清哪些地方要用户决定。","Propose a design with its trade-offs and what you decided against. Say clearly what the user has to decide."),
+            Self::Test=>tr("先写能复现或能证明的测试，再实际运行，贴出命令和结果。","Write a test that reproduces or proves it first, then actually run it. Paste the command and its result."),
         }
     }
 }
@@ -55,38 +55,40 @@ impl Role {
         if self.duty!=Duty::Any { all.push(self.duty.label().to_owned()); }
         if self.read_only { all.push(tr("只看不改","Read only").into()); }
         if let Some(note)=self.note.lines().map(str::trim).find(|l|!l.is_empty()) { all.push(note.into()); }
-        if !self.skills.is_empty() { all.push(format!("{} {}",tr("先读","Reads"),self.skills.iter().map(|s|s.name.as_str()).collect::<Vec<_>>().join("、"))); }
+        if !self.skills.is_empty() { all.push(format!("{} {}",tr("先读","Reads"),self.skills.iter().map(|s|s.name.as_str()).collect::<Vec<_>>().join(tr("、",", ")))); }
         all.join(" · ")
     }
 
     /// 一段话说清职责。`lead` 是给队长看的，说的是别人；否则是说给它自己听。
     fn text(&self,lead:bool)->String {
         let mut all=Vec::new();
-        if self.duty!=Duty::Any { all.push(if lead { format!("负责{}",self.duty.label()) } else { self.duty.brief().to_owned() }); }
+        if self.duty!=Duty::Any { all.push(if lead { format!("{}{}{}",tr("负责",""),self.duty.label(),tr(""," duty")) } else { self.duty.brief().to_owned() }); }
         let note=self.note.lines().map(str::trim).filter(|l|!l.is_empty()).collect::<Vec<_>>().join(" ");
         if !note.is_empty() { all.push(note); }
-        if self.read_only { all.push(if lead { "只看不改，派给它的任务一律只读" } else { "只看不改，不写任何文件。" }.into()); }
+        if self.read_only { all.push(if lead { tr("只看不改，派给它的任务一律只读","read only, so every task for it is read-only") } else { tr("只看不改，不写任何文件。","Read only. Do not write any files.") }.into()); }
         if !self.skills.is_empty() {
-            let list=self.skills.iter().map(|s|if lead { s.name.clone() } else { format!("{}（{}）",s.name,s.path.display()) }).collect::<Vec<_>>().join("、");
-            all.push(if lead { format!("开工前会先读技能 {list}") } else { format!("动手前先读这些技能的 SKILL.md 并照做：{list}。") });
+            let list=self.skills.iter().map(|s|if lead { s.name.clone() } else { format!("{}{}{}{}",s.name,tr("（"," ("),s.path.display(),tr("）",")")) }).collect::<Vec<_>>().join(tr("、",", "));
+            all.push(if lead { format!("{}{list}",tr("开工前会先读技能 ","reads these skills before starting: ")) } else { format!("{}{list}{}",tr("动手前先读这些技能的 SKILL.md 并照做：","Before you start, read the SKILL.md of these skills and follow them: "),tr("。",".")) });
         }
-        if lead { all.join("；") } else { all.join("\n") }
+        if lead { all.join(tr("；","; ")) } else { all.join("\n") }
     }
 }
 
-pub(crate) const MARK:&str="\n\n〔工作台 · 你的职责〕\n";
+/// 职责前面的标题，按界面语言写，重开历史时两种都认。
+pub(crate) const MARKS:[&str;2]=["\n\n〔工作台 · 你的职责〕\n","\n\n〔Workbench · your role〕\n"];
+pub(crate) fn mark()->&'static str { MARKS[usize::from(crate::language::is_en())] }
 
 /// 随任务一起发给队友的职责。没设过就不加。
 pub fn brief(agent:&str)->String { brief_of(&load(),agent) }
 
 pub fn brief_of(roles:&Roles,agent:&str)->String {
-    AGENTS.iter().position(|a|*a==agent).map(|i|&roles[i]).filter(|r|!r.plain()).map_or_else(String::new,|r|format!("{MARK}{}",r.text(false)))
+    AGENTS.iter().position(|a|*a==agent).map(|i|&roles[i]).filter(|r|!r.plain()).map_or_else(String::new,|r|format!("{}{}",mark(),r.text(false)))
 }
 
 /// 队长的分工说明里关于三家职责的一段。
 pub fn guide(roles:&Roles)->String {
-    let list=AGENTS.iter().zip(roles).filter(|(_,r)|!r.plain()).map(|(a,r)|format!("- {a}：{}。",r.text(true).trim_end_matches('。'))).collect::<Vec<_>>();
-    if list.is_empty() { String::new() } else { format!("\n用户给三家定好了分工，派单时按分工选人，流程里没点名的位置也照这个来：\n{}",list.join("\n")) }
+    let list=AGENTS.iter().zip(roles).filter(|(_,r)|!r.plain()).map(|(a,r)|format!("- {a}{}{}{}",tr("：",": "),r.text(true).trim_end_matches(['。','.']),tr("。","."))).collect::<Vec<_>>();
+    if list.is_empty() { String::new() } else { format!("\n{}\n{}",tr("用户给三家定好了分工，派单时按分工选人，流程里没点名的位置也照这个来：","The user has set who does what. Follow it when you pick people, also for the places a flow leaves open:"),list.join("\n")) }
 }
 
 /// 设成只看不改的几家，派给它们的会话直接用只读权限打开。
@@ -131,7 +133,7 @@ fn duties_reach_both_the_lead_and_the_teammate() {
     let guide=guide(&roles);
     assert!(guide.contains("- Codex：负责写代码；只改 src 别动界面。") && guide.contains("- Claude：负责挑错；只看不改") && !guide.contains("Gemini：") && !guide.contains("\n\n"),"{guide}");
     let own=brief_of(&roles,"Claude");
-    assert!(own.starts_with(MARK) && own.contains("找实际问题") && own.contains("不写任何文件") && own.contains("审查清单（C:/s/SKILL.md）"),"{own}");
+    assert!(own.starts_with(mark()) && own.contains("找实际问题") && own.contains("不写任何文件") && own.contains("审查清单（C:/s/SKILL.md）"),"{own}");
     assert!(brief_of(&roles,"Gemini").is_empty());
     roles[2].paused=true;
     assert!(brief_of(&roles,"Gemini").is_empty(),"只是暂停，不算设过职责");

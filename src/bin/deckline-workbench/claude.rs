@@ -1,5 +1,6 @@
 //! 每条 Claude 会话只在用户提交时启动。临时会话纯文字，项目会话可按原编号恢复。
 use crate::events::{Publisher,Subscription};
+use crate::language::tr;
 use crate::codex::{Access,Reply,Request,RequestKey};
 mod approval;
 pub mod usage;
@@ -141,9 +142,9 @@ impl Session {
 
     pub fn submit_with_settings(&mut self,text:String,summary:&str,choice:Option<Settings>)->Result<(),String> {
         if let Some(choice)=choice && choice!=self.settings {
-            if !self.can_switch() { return Err("请新建 Claude 会话再选择模型".into()) }
+            if !self.can_switch() { return Err(tr("请新建 Claude 会话再选择模型","Start a new Claude chat to pick a model").into()) }
             if !known_model(&choice.model) || !choice.effort.is_empty() && !LEVELS.contains(&choice.effort.as_str()) {
-                return Err("请重新选择 Claude 模型和推理档位".into())
+                return Err(tr("请重新选择 Claude 模型和推理档位","Pick the Claude model and effort again").into())
             }
             // 项目会话沿用同一个会话编号，新线程会等原进程保存完记录再恢复。
             self.sleep();
@@ -163,17 +164,17 @@ impl Session {
             let closing=self.sleeping.take().or_else(||project.as_ref().and_then(|p|CLOSING.with_borrow_mut(|m|m.remove(&p.id))));
             let thread=thread::Builder::new().spawn(move || {
                 if let Some(old)=closing { let _=old.join(); }
-                let result=claude_exe::find().ok_or("未找到 Claude Code，请先安装并登录")
+                let result=claude_exe::find().ok_or(tr("未找到 Claude Code，请先安装并登录","Claude Code not found. Install it and sign in first"))
                     .and_then(|exe|run(exe,pipe,rx,&out,project.as_ref(),&settings,dispatch.as_ref()));
                 if let Err(e)=result {
                     let _=out.send(Event::Closed(e.into()));
                 }
-            }).map_err(|_|"无法启动 Claude 工作线程")?;
+            }).map_err(|_|tr("无法启动 Claude 工作线程","Could not start the Claude worker"))?;
             self.worker=Some(Worker { tx,events,thread:Some(thread) });
         }
         if self.worker.as_ref().unwrap().tx.send(Input::Send(text,summary.to_owned())).is_err() {
             self.sleep();
-            return Err(if self.asleep() { "连接已断开，草稿已保留，请重新发送" } else { "Claude 已退出，请重新打开会话" }.into())
+            return Err(if self.asleep() { tr("连接已断开，草稿已保留，请重新发送","Disconnected. Your draft is kept, send it again") } else { tr("Claude 已退出，请重新打开会话","Claude exited. Reopen the chat") }.into())
         }
         Ok(())
     }
@@ -255,7 +256,7 @@ impl Drop for Session {
 
 fn command(exe:std::path::PathBuf,project:Option<&Project>,settings:&Settings)->Result<Command,&'static str> {
     let mut cmd=Command::new(exe);
-    crate::guard::plain(&mut cmd).map_err(|_|"无法隔离 Claude 命令入口，未发送")?;
+    crate::guard::plain(&mut cmd).map_err(|_|tr("无法隔离 Claude 命令入口，未发送","Could not isolate Claude's command path. Not sent"))?;
     cmd.creation_flags(0x08000000);
     cmd.args(["-p","--input-format","stream-json","--output-format","stream-json","--include-partial-messages","--verbose","--replay-user-messages"]);
     if !settings.model.is_empty() { cmd.args(["--model",&settings.model]); }
@@ -263,7 +264,7 @@ fn command(exe:std::path::PathBuf,project:Option<&Project>,settings:&Settings)->
     if let Some(p)=project { p.configure(&mut cmd,false)?; }
     else {
         cmd.current_dir(std::env::temp_dir()).args(["--safe-mode","--strict-mcp-config","--disable-slash-commands","--setting-sources","","--tools","","--no-session-persistence",
-            "--system-prompt","你是 Deckline 里的 Claude 临时对话助手。只根据本次对话中用户提供的内容作答，默认使用简体中文。你没有文件、命令或其他工具权限，不要声称看过没有提供的内容。先写结论，再写依据。"]);
+            "--system-prompt",tr("你是 Deckline 里的 Claude 临时对话助手。只根据本次对话中用户提供的内容作答，默认使用简体中文。你没有文件、命令或其他工具权限，不要声称看过没有提供的内容。先写结论，再写依据。","You are Claude in a temporary chat inside Deckline. Answer only from what the user provides in this chat, in the language the user writes in. You have no access to files, commands or other tools, so never claim to have seen anything that was not provided. Give the conclusion first, then the reasons.")]);
     }
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     Ok(cmd)
@@ -360,7 +361,7 @@ impl Turn {
     fn saved_tool(&mut self,label:&str,name:&str,title:&str,path:&str,output:&str,diff:&str)->String {
         let data=format!("[{},{},{},{},{},{}]",quote(label),quote(name),quote(title),quote(path),quote(output),quote(diff));
         if data.len()>1024*1024 || self.detail_bytes+data.len()>2*1024*1024 {
-            return format!(r#"[{},{},{},"","详情超过保存上限，仅保留摘要",""]"#,quote(label),quote(name),quote(title))
+            return format!(r#"[{},{},{},"",{},""]"#,quote(label),quote(name),quote(title),quote(tr("详情超过保存上限，仅保留摘要","Too long to save. Only a summary was kept")))
         }
         self.detail_bytes+=data.len();
         data
@@ -369,9 +370,9 @@ impl Turn {
     fn tool(&mut self,j:&Json,out:&Publisher)->Result<(),&'static str> {
         let kind=j.get("type").str().unwrap_or("");
         if !matches!(kind,"tool_use"|"tool_result") { return Ok(()) }
-        if self.project.is_none() { return Err("临时会话不允许工具操作") }
+        if self.project.is_none() { return Err(tr("临时会话不允许工具操作","Temporary chats can't use tools")) }
         let op=if kind=="tool_use" {
-            let id=j.get("id").str().ok_or("缺少操作编号")?;
+            let id=j.get("id").str().ok_or(tr("缺少操作编号","An action came without an ID"))?;
             if self.tools.contains_key(id) { return Ok(()) }
             let input=j.get("input");
             let tool=j.get("name").str().unwrap_or("");
@@ -381,7 +382,7 @@ impl Turn {
                 if self.detail_bytes+text.len()<=2*1024*1024 {
                     self.detail_bytes+=text.len();
                     self.actions.push(text);
-                } else { self.actions.push(quote("中间回复过长，未保存全文")); }
+                } else { self.actions.push(quote(tr("中间回复过长，未保存全文","An interim reply was too long to save in full"))); }
             }
             self.streamed.clear();
             let index=self.actions.len();
@@ -390,7 +391,7 @@ impl Turn {
             self.tools.insert(id.into(),Call { index,name:tool.into(),title:title.clone(),path:path.clone(),original,approved:None,patch:None });
             Operation::local(id,tool,title,State::Running,&path,"")
         } else {
-            let id=j.get("tool_use_id").str().ok_or("缺少操作结果编号")?;
+            let id=j.get("tool_use_id").str().ok_or(tr("缺少操作结果编号","An action result came without an ID"))?;
             let Some(Call { index,name,title,path,approved,patch,.. })=self.tools.remove(id) else { return Ok(()) };
             let failed=j.get("is_error").bool();
             if let Some(a)=self.pending.iter().position(|a|a.item==id) {
@@ -408,10 +409,10 @@ impl Turn {
             let diff=patch.as_deref().filter(|_|state==State::Passed).unwrap_or("");
             if !diff.is_empty() { let _=out.send(Event::Patch(diff.into())); }
             let (title,path)=if unknown {
-                detail="操作已发出，但未收到最终结果。先核对实际状态，不要直接重试。".into();
+                detail=tr("操作已发出，但未收到最终结果。先核对实际状态，不要直接重试。","The action was sent, but no result came back. Check the actual state before retrying.").into();
                 ("结果未知，请先核对".into(),String::new())
             } else if state==State::Declined {
-                detail="用户已拒绝，未执行。".into();
+                detail=tr("用户已拒绝，未执行。","Declined by the user. Not run.").into();
                 ("已拒绝 · 未执行".into(),String::new())
             } else { (title,path) };
             self.actions[index]=self.saved_tool(label,&name,&title,&path,&detail,diff);
@@ -432,14 +433,14 @@ impl Turn {
     fn line(&mut self,j:&Json,out:&Publisher)->Result<(),&'static str> {
         let emit=|event|{ let _=out.send(event); };
         if let Some(p)=&self.project && j.get("session_id").str().is_some_and(|id|id!=p.id) {
-            return Err("Claude 返回的会话编号不一致，已断开")
+            return Err(tr("Claude 返回的会话编号不一致，已断开","Claude returned a different chat ID. Disconnected"))
         }
         match j.get("type").str().unwrap_or("") {
             "system" if j.get("subtype").str()==Some("init")=>{
                 if let Some(p)=&self.project {
-                    if j.get("session_id").str()!=Some(&p.id) { return Err("Claude 返回的会话编号不符") }
-                    if p.access==Access::Full && j.get("permissionMode").str()!=Some("bypassPermissions") { return Err("Claude 未确认完整权限，已断开") }
-                } else if !tool_free_init(j) { return Err("Claude 的工具范围与会话设置不符，已断开") }
+                    if j.get("session_id").str()!=Some(&p.id) { return Err(tr("Claude 返回的会话编号不符","Claude returned the wrong chat ID")) }
+                    if p.access==Access::Full && j.get("permissionMode").str()!=Some("bypassPermissions") { return Err(tr("Claude 未确认完整权限，已断开","Claude did not confirm full access. Disconnected")) }
+                } else if !tool_free_init(j) { return Err(tr("Claude 的工具范围与会话设置不符，已断开","Claude's tools do not match this chat's settings. Disconnected")) }
                 if let Some(model)=j.get("model").str() { emit(Event::Rerouted(model.into())); }
             }
             // 回显的用户消息。只认自己写入的运行中追加，回显即说明 Claude 已开始处理它。
@@ -448,7 +449,7 @@ impl Turn {
                     let (_,token,text)=self.steers.remove(i);
                     if self.busy && self.interrupted.is_none() {
                         if self.question.is_empty() { self.question=text; }
-                        else { self.question.push_str(&format!("\n\n〔运行中追加〕\n{text}")); }
+                        else { self.question.push_str(&format!("\n\n{}\n{text}",tr("〔运行中追加〕","〔Added while running〕"))); }
                         emit(Event::Steered(token,true));
                     }
                 }
@@ -531,34 +532,34 @@ impl Turn {
                 if self.interrupted.is_some() { emit(Event::Stopped); }
                 else if j.get("is_error").bool() || j.get("subtype").str()!=Some("success") {
                     let why=j.get("result").str().unwrap_or("").to_ascii_lowercase();
-                    let error=if why.contains("login") || why.contains("auth") || why.contains("401") { "请先在本机登录 Claude Code" }
-                        else if why.contains("context window") || why.contains("prompt is too long") { "Claude 上下文过长，请缩短输入或新建会话" }
-                        else if why.contains("max turns") || j.get("subtype").str()==Some("error_max_turns") { "Claude 已达到本轮执行次数上限" }
+                    let error=if why.contains("login") || why.contains("auth") || why.contains("401") { tr("请先在本机登录 Claude Code","Not signed in. Sign in to Claude Code on this PC first") }
+                        else if why.contains("context window") || why.contains("prompt is too long") { tr("Claude 上下文过长，请缩短输入或新建会话","Claude's context is full. Shorten the input or start a new chat") }
+                        else if why.contains("max turns") || j.get("subtype").str()==Some("error_max_turns") { tr("Claude 已达到本轮执行次数上限","Claude reached its step limit for this turn") }
                         else if ["429","quota","rate limit","rate_limit","usage limit","hit your limit","session limit","weekly limit","too many requests"].iter().any(|s|why.contains(s)) {
-                            "Claude 用量受限，请稍后再试"
+                            tr("Claude 用量受限，请稍后再试","Claude usage limit reached. Try again later")
                         }
-                        else { "Claude 没能完成这轮，请检查网络和登录状态" };
+                        else { tr("Claude 没能完成这轮，请检查网络和登录状态","Claude could not finish this turn. Check the network and your sign-in") };
                     emit(Event::Failed(error.into()));
                 } else if j.get("stop_reason").str().is_some_and(|s|s!="end_turn" && s!="stop_sequence") {
-                    emit(Event::Failed("Claude 回复未完成".into()));
+                    emit(Event::Failed(tr("Claude 回复未完成","Claude's reply is incomplete").into()));
                 } else if !self.tools.is_empty() {
-                    emit(Event::Failed("工具结果未知，已暂停排队。请先核对实际结果，不要直接重试".into()));
+                    emit(Event::Failed(tr("工具结果未知，已暂停排队。请先核对实际结果，不要直接重试","A tool result is unknown and the queue is paused. Check what happened before retrying").into()));
                 } else if let Some(full)=j.get("result").str().map(visible_reply).filter(|s|!s.trim().is_empty()).or(silent) {
                     if !self.running { emit(Event::Running); }
                     let rest=crate::codex::final_chunk(self.visible_stream(),full);
                     if !rest.is_empty() { emit(Event::Text(rest)); }
                     emit(Event::Duration(j.get("duration_ms").u64()));
                     if self.project.as_ref().is_some_and(|p|p.save(&self.question,full,&self.actions,usage).is_err()) {
-                        emit(Event::Failed("已收到回复，但未能保存工作台历史".into()));
+                        emit(Event::Failed(tr("已收到回复，但未能保存工作台历史","Reply received, but Deckline could not save it to history").into()));
                     } else {
                         emit(Event::FinalText(full.into()));
                         emit(Event::Done);
                     }
-                } else { emit(Event::Failed("Claude 未返回文字".into())); }
+                } else { emit(Event::Failed(tr("Claude 未返回文字","Claude returned no text").into())); }
                 let orphan=!self.steers.is_empty();
                 *self=Self::default();
                 // 停止或失败时仍有排着的追加：Claude 之后会接着处理它，关闭本次连接，不让它在界面之外继续运行。
-                if orphan { return Err("运行中追加的消息未被处理，已关闭本次 Claude 连接，请核对记录后再发") }
+                if orphan { return Err(tr("运行中追加的消息未被处理，已关闭本次 Claude 连接，请核对记录后再发","The message you added was not handled and the Claude connection was closed. Check the record before sending again")) }
             }
             _=>{}
         }
@@ -569,7 +570,7 @@ impl Turn {
 fn run(exe:std::path::PathBuf,tx:Sender<Input>,rx:Receiver<Input>,out:&Publisher,project:Option<&Project>,settings:&Settings,dispatch:Option<&crate::dispatch::Endpoint>)->Result<(),&'static str> {
     let mut cmd=command(exe,project,settings)?;
     crate::dispatch::Endpoint::configure(&mut cmd,dispatch);
-    let (mut child,mut job)=crate::process::launch(&mut cmd,"Claude").map_err(|_|"无法启动 Claude Code，请检查本机安装")?;
+    let (mut child,mut job)=crate::process::launch(&mut cmd,"Claude").map_err(|_|tr("无法启动 Claude Code，请检查本机安装","Could not start Claude Code. Check the installation"))?;
     let stdout=child.stdout.take().unwrap();
     let mut stdin=child.stdin.take().unwrap();
     let send=tx.clone();
@@ -611,7 +612,7 @@ fn run(exe:std::path::PathBuf,tx:Sender<Input>,rx:Receiver<Input>,out:&Publisher
 const GATE_MCP:&str=r#"{"type":"control_request","request_id":"deckline-gate-mcp","request":{"subtype":"mcp_status"}}"#;
 const GATE_TOOLS:&str=r#"{"type":"control_request","request_id":"deckline-gate-tools","request":{"subtype":"get_context_usage"}}"#;
 const GATE_PROBE:&str=r#"{"type":"user","message":{"role":"user","content":"/context"}}"#;
-const GATE_REFUSED:&str="未能确认 Claude 临时通道没有工具和 MCP 服务，问题未发出";
+fn gate_refused()->&'static str { tr("未能确认 Claude 临时通道没有工具和 MCP 服务，问题未发出","Could not confirm that this temporary Claude chat has no tools or MCP servers. The question was not sent") }
 
 #[derive(Default)]
 struct Gate { pending:Option<(String,String)>, mcp:Option<bool>, tools:Option<bool>, init:Option<bool>, probed:bool, passed:bool, deadline:Option<Instant> }
@@ -679,21 +680,21 @@ fn tool_free_context(body:&Json)->bool {
 fn pump(rx:Receiver<Input>,write:&Sender<String>,out:&Publisher,project:Option<&Project>)->Result<(),&'static str> {
     let mut turn=Turn::default();
     let mut gate=Gate::default();
-    let lost="Claude 已断开。如有已发出的操作，请先核对实际结果，不要直接重试";
+    let lost=tr("Claude 已断开。如有已发出的操作，请先核对实际结果，不要直接重试","Claude disconnected. If an action was already sent, check its result before retrying");
     let result=(||loop {
         let input=if let Some(deadline)=gate.deadline {
-            rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).map_err(|_|GATE_REFUSED)?
+            rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).map_err(|_|gate_refused())?
         } else if let Some(deadline)=turn.interrupted {
-            if Instant::now()>=deadline { return Err("停止超时，已关闭本次 Claude 连接") }
-            rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).map_err(|_|"停止超时，已关闭本次 Claude 连接")?
+            if Instant::now()>=deadline { return Err(tr("停止超时，已关闭本次 Claude 连接","Stopping took too long. The Claude connection was closed")) }
+            rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).map_err(|_|tr("停止超时，已关闭本次 Claude 连接","Stopping took too long. The Claude connection was closed"))?
         } else if turn.busy && turn.pending.is_empty() {
-            rx.recv_timeout(Duration::from_secs(900)).map_err(|_|"Claude 长时间无响应，已断开，请检查网络")?
+            rx.recv_timeout(Duration::from_secs(900)).map_err(|_|tr("Claude 长时间无响应，已断开，请检查网络","Claude stopped responding and was disconnected. Check the network"))?
         } else { rx.recv().map_err(|_|lost)? };
         match input {
             Input::Close=>return Ok(()),
             Input::Lost=>return Err(lost),
             Input::Send(text,summary)=>{
-                if turn.busy || gate.pending.is_some() { return Err("上一轮仍在运行，Claude 连接已关闭") }
+                if turn.busy || gate.pending.is_some() { return Err(tr("上一轮仍在运行，Claude 连接已关闭","The previous turn was still running. The Claude connection was closed")) }
                 if project.is_none() && !gate.passed {
                     // 临时零工具会话：先确认无工具与无 MCP，问题暂存在本线程，确认通过才写入。
                     gate.begin(text,summary);
@@ -738,7 +739,7 @@ fn pump(rx:Receiver<Input>,write:&Sender<String>,out:&Publisher,project:Option<&
                                     turn.busy=true;
                                     write.send(message(&text)).map_err(|_|lost)?;
                                 }
-                                Some(false)=>return Err(GATE_REFUSED),
+                                Some(false)=>return Err(gate_refused()),
                                 None=>{}
                             }
                         }

@@ -70,7 +70,7 @@ impl Sealed {
         let body=self.0.lock().unwrap().clone();
         match body {
             Body::Plain(text)=>Ok(text),
-            Body::Packed(block)=>block.unpack().map(Arc::new).ok_or_else(||"无法解压工具输出".into()),
+            Body::Packed(block)=>block.unpack().map(Arc::new).ok_or_else(||crate::language::tr("无法解压工具输出","Could not unpack the tool output").into()),
         }
     }
 }

@@ -1460,7 +1460,7 @@ fn choose(hwnd: HWND) -> Option<PathBuf> {
     let mut data = vec![0u16; 32768];
     let mut dialog = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32, hwndOwner: hwnd, lpstrFile: PWSTR(data.as_mut_ptr()), nMaxFile: data.len() as u32,
-        lpstrFilter: w!("Codex 对话记录\0*.jsonl;*.ndjson\0\0"), Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_DONTADDTORECENT | OFN_EXPLORER,
+        lpstrFilter: if crate::language::is_en() { w!("Codex chat records\0*.jsonl;*.ndjson\0\0") } else { w!("Codex 对话记录\0*.jsonl;*.ndjson\0\0") }, Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_DONTADDTORECENT | OFN_EXPLORER,
         ..Default::default()
     };
     if !unsafe { GetOpenFileNameW(&mut dialog) }.as_bool() { return None }
@@ -1609,7 +1609,7 @@ fn pane_event(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 if let Some(paths)=attachments::clipboard::choose_files(hwnd,skill) {
                     with_app(hwnd,|app| {
                         if source!=Some((app.chat.key,app.chat.active)) {
-                            app.info="会话已切换，未添加附件".into();
+                            app.info=crate::language::tr("会话已切换，未添加附件","The chat changed. Nothing was attached").into();
                             return
                         }
                         app.info=if skill { app.attach_skill(hwnd,paths,true).err().unwrap_or_default() }
@@ -1625,7 +1625,7 @@ fn pane_event(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 if let Some(path) = choose(hwnd) {
                     with_app(hwnd,|app| {
                         if source==Some((app.chat.key,app.chat.active)) { app.open(hwnd,path); }
-                        else { app.info="会话已切换，未打开记录".into(); }
+                        else { app.info=crate::language::tr("会话已切换，未打开记录","The chat changed. The record was not opened").into(); }
                     });
                     let _ = InvalidateRect(Some(hwnd),None,false);
                 }

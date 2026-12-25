@@ -408,6 +408,33 @@ fn claude_checks_tools_and_missing_claude_keeps_the_question() {
     close(hwnd,a);
 }
 
+// 英文界面里发给 AI 的说明、上下文标签和截断说明都是英文，长度仍在上限内。
+#[test]
+fn english_side_questions_carry_no_chinese_labels() {
+    let chinese=|s:&str|s.chars().any(|c|('\u{4e00}'..='\u{9fff}').contains(&c));
+    crate::language::set(true);
+    let mut h=History::default();
+    for i in 0..5 {
+        h.begin(&format!("question {i}"),"Claude");
+        h.append(&"answer ".repeat(400));
+        h.finish(false);
+    }
+    let s=snapshot("",&mut h);
+    let mut log=Log::new();
+    log.selection=Some(selection(&"picked ".repeat(1000)));
+    log.exchanges.push(Exchange { question:"earlier".into(),answer:"DECKLINE_DISPATCH ".repeat(400),state:State::Done });
+    let carried=log.carried();
+    log.ask("What is this?".into(),||s.clone()).unwrap();
+    let sent=last_fake().borrow().sent[0].clone();
+    let (first,again)=(pack(Some(preamble()),&s,None,&carried,"q").unwrap(),selection("short"));
+    crate::language::set(false);
+    assert!(sent.len()<=LIMIT && sent.starts_with(PREAMBLE_EN) && sent.ends_with("\nQuestion: What is this?"),"{sent}");
+    for part in ["Current task: (untitled)","question 4\nA: answer","Selected text:\npicked","〔Selected text was cut〕","〔The context above was cut to fit the 12 KB limit〕"] { assert!(sent.contains(part),"{part}\n{sent}"); }
+    for part in ["Earlier side questions:\n","(BTW does not dispatch)"] { assert!(first.contains(part),"{part}\n{first}"); }
+    assert_eq!(again,"short");
+    for text in [sent,first] { assert!(!chinese(&text),"{text}"); }
+}
+
 // 最终合包统一不超过 12 KB；问题完整保留，截断处可辨认。
 #[test]
 fn the_whole_btw_package_stays_within_twelve_kilobytes_and_keeps_the_question() {
@@ -415,21 +442,21 @@ fn the_whole_btw_package_stays_within_twelve_kilobytes_and_keeps_the_question() 
     let selection=self::selection(&"选".repeat(5000));
     let carried="旁".repeat(1500);
     let question="这个问题必须完整保留".repeat(20);
-    let text=pack(Some(PREAMBLE),&snapshot,Some(&selection),&carried,&question).unwrap();
+    let text=pack(Some(preamble()),&snapshot,Some(&selection),&carried,&question).unwrap();
     assert!(text.len()<=LIMIT,"{}",text.len());
     assert!(text.starts_with(PREAMBLE) && text.ends_with(&format!("问题：{question}")));
-    assert!(text.contains(PACK_CUT) && text.contains("选中文字："),"截断说明在问题之前");
-    assert!(text.find(PACK_CUT).unwrap()<text.find("问题：").unwrap());
+    assert!(text.contains(pack_cut()) && text.contains("选中文字："),"截断说明在问题之前");
+    assert!(text.find(pack_cut()).unwrap()<text.find("问题：").unwrap());
     // 换通道后补回的旧问答与快照合计也不超。
-    let text=pack(Some(PREAMBLE),&"x".repeat(12*1024),None,&"y".repeat(4*1024),"q").unwrap();
-    assert!(text.len()<=LIMIT && text.contains(PACK_CUT));
+    let text=pack(Some(preamble()),&"x".repeat(12*1024),None,&"y".repeat(4*1024),"q").unwrap();
+    assert!(text.len()<=LIMIT && text.contains(pack_cut()));
     // 追问带新选区同样受限。
     let text=pack(None,"",Some(&"选".repeat(5000)),"","追问").unwrap();
     assert!(text.len()<=LIMIT && text.ends_with("问题：追问"));
     // 放得下时不加截断说明；问题本身过长时不发出。
-    let small=pack(Some(PREAMBLE),"当前任务：x\n",Some("一段"),"","q").unwrap();
-    assert!(!small.contains(PACK_CUT));
-    assert!(pack(Some(PREAMBLE),"",None,"",&"长".repeat(5000)).is_err());
+    let small=pack(Some(preamble()),"当前任务：x\n",Some("一段"),"","q").unwrap();
+    assert!(!small.contains(pack_cut()));
+    assert!(pack(Some(preamble()),"",None,"",&"长".repeat(5000)).is_err());
     // 首问经 Log 发出时也走同一合包。
     let mut log=Log::new();
     log.selection=Some(selection);

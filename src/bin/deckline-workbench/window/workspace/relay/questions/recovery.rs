@@ -157,7 +157,7 @@ pub(in crate::window::workspace) fn recover(d:&Desk,panes:&[Json]) {
     }
     for (_,mut members) in jobs {
         members.sort_by_key(|m|m.row.get("role").u64());
-        if bind(d,&members).is_none() { sidebar::error("接力成员或记录不匹配，已保留原对话，未恢复派单"); }
+        if bind(d,&members).is_none() { sidebar::error(crate::language::tr("接力成员或记录不匹配，已保留原对话，未恢复派单","The relay members or records do not match. The chats are kept, the relay was not restored.")); }
     }
 }
 
@@ -257,7 +257,7 @@ fn restore_choice(d:&Desk,members:&[Member])->Option<()> {
         let mut a=d.apps[m.side].borrow_mut();
         let c=a.slot_mut(m.slot);
         c.relay.job=Some(job.clone());
-        if c.key==owner.address.key { c.status="已恢复协作回复，请选择回传内容".into(); }
+        if c.key==owner.address.key { c.status=crate::language::tr("已恢复协作回复，请选择回传内容","Replies restored. Choose what to return.").into(); }
     }
     Some(())
 }

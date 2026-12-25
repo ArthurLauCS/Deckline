@@ -189,7 +189,7 @@ impl Host {
         // 客户端自带的指令原样送出，后面不能跟任何说明。
         if s.dispatch && s.profile.team && !s.temporary && !crate::profile::native_command(&s.prompt.text) {
             let same=lane.guide.0==s.profile.guide;
-            let guide=if same && !lane.guide.1.is_multiple_of(10) { "沿用这条会话已给出的团队约定和流程。" } else { &s.profile.guide };
+            let guide=if same && !lane.guide.1.is_multiple_of(10) { crate::language::tr("沿用这条会话已给出的团队约定和流程。","Keep following the team rules and the flow already given in this chat.") } else { &s.profile.guide };
             lane.guide.1=if same { lane.guide.1+1 } else { 1 };
             let endpoint=if s.access==Access::Read { None } else { match &mut lane.model {
                 Some(Model::Claude(c))=>c.dispatch_endpoint(),Some(Model::Gemini(g))=>g.dispatch_endpoint(),_=>None
@@ -197,7 +197,7 @@ impl Host {
             lane.dispatch=dispatch::Turn::begin(&mut s.prompt.text,&s.dir,endpoint,guide);
             lane.guide.0=std::mem::take(&mut s.profile.guide);
             if lane.dispatch.as_ref().is_some_and(|t|t.continuation) && !s.previous.is_empty() {
-                s.prompt.text.push_str(&format!("\n上次任务号 {}，同任务续问时可用 follow。",s.previous));
+                s.prompt.text.push_str(&crate::language::tr("\n上次任务号 {}，同任务续问时可用 follow。","\nThe last task number is {}. Use follow to continue the same task.").replace("{}",&s.previous));
             }
         }
         let guard=lane.publish(self.frame,&s.agent,&guard_id);
@@ -331,7 +331,7 @@ impl Host {
                             Some(Model::Codex(c))=>c.reply(key.clone(),reply),None=>false,
                         };
                         if !sent { l.stop(); self.emit(id,Data::Stopping); return }
-                        if changed { self.emit(id,Data::Event(Event::Activity("未执行。仓库、分支或远端配置已变化，请重新核对目标".into()))); }
+                        if changed { self.emit(id,Data::Event(Event::Activity(crate::language::tr("未执行。仓库、分支或远端配置已变化，请重新核对目标","Not run. The repository, branch or remote settings changed. Check the target again").into()))); }
                         self.emit(id,Data::Event(Event::Resolved(key)));
                     }
                     // Claude 在运行中追加不中断，回执由 Claude 回显后报回，与 Codex 共用同一套确认。

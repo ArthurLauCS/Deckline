@@ -1,5 +1,6 @@
 //! 本地记录的显示模型。图片单独存放，编码不进入正文、复制和搜索。
 use crate::json::Json;
+use crate::language::{many,tr};
 #[path = "pages.rs"]
 mod pages;
 #[path = "details.rs"]
@@ -9,6 +10,11 @@ mod stream;
 pub(crate) use crate::operation;
 use operation::{Operation,State};
 use std::{collections::HashMap, fs::File, hash::{DefaultHasher, Hash, Hasher}, io::{BufRead, BufReader, Read, Seek, SeekFrom}, path::{Path, PathBuf}, sync::Arc};
+
+/// 提问里图片那一行的开头。跟着界面语言写，认的时候两种都认。
+const PICTURES:[&str;2]=["〔图片 · ","〔Image · "];
+/// 记录里只知道有图、不知道名字时写的那一行。
+fn unnamed()->&'static str { tr("〔图片〕","〔Image〕") }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -286,8 +292,8 @@ impl Output {
                 Source::Record(s) => s.load()?,
                 Source::Live(j) => details::details(j,stream),
                 Source::Packed(page) => {
-                    let raw=page.unpack().ok_or("无法解压工具输出")?;
-                    let value=record(&raw).ok_or("无法解析工具输出")?;
+                    let raw=page.unpack().ok_or(tr("无法解压工具输出","Could not unpack the tool output"))?;
+                    let value=record(&raw).ok_or(tr("无法解析工具输出","Could not read the tool output"))?;
                     details::details(value.get("params").get("item"),stream)
                 }
             });
@@ -298,16 +304,16 @@ impl Output {
 
 impl Segment {
     fn load(&self) -> Result<Vec<Row>, String> {
-        let mut file = File::open(&*self.path).map_err(|e| format!("无法打开原记录 · {e}"))?;
+        let mut file = File::open(&*self.path).map_err(|e| format!("{} · {e}",tr("无法打开原记录","Could not open the original record")))?;
         let mut buf = vec![0; self.bytes];
-        file.seek(SeekFrom::Start(self.start)).and_then(|_| file.read_exact(&mut buf)).map_err(|e| format!("读取输出失败 · {e}"))?;
-        let s = std::str::from_utf8(&buf).map_err(|_| "记录编码已改变")?;
-        if fingerprint(s) != self.fingerprint { return Err("原记录已改变，请重新打开".into()) }
-        let obj = record(s.trim_start_matches('\u{feff}').trim()).ok_or("无法解析输出")?;
+        file.seek(SeekFrom::Start(self.start)).and_then(|_| file.read_exact(&mut buf)).map_err(|e| format!("{} · {e}",tr("读取输出失败","Could not read the output")))?;
+        let s = std::str::from_utf8(&buf).map_err(|_| tr("记录编码已改变","The record's encoding changed"))?;
+        if fingerprint(s) != self.fingerprint { return Err(tr("原记录已改变，请重新打开","The original record changed. Open it again").into()) }
+        let obj = record(s.trim_start_matches('\u{feff}').trim()).ok_or(tr("无法解析输出","Could not read the output"))?;
         if let Some(j) = structured(&obj) { return Ok(details::details(j,None)) }
         let p = if obj.get("type").str() == Some("response_item") { obj.get("payload") } else { &obj };
-        if self.input { return Ok(detail_rows("操作",p.get("input").str().or_else(|| p.get("arguments").str()).unwrap_or(""))) }
-        Ok(detail_rows("返回内容",&content(p.get("output"),false)))
+        if self.input { return Ok(detail_rows(tr("操作","Input"),p.get("input").str().or_else(|| p.get("arguments").str()).unwrap_or(""))) }
+        Ok(detail_rows(tr("返回内容","Output"),&content(p.get("output"),false)))
     }
 }
 
@@ -435,9 +441,9 @@ impl History {
 
     /// 重开 Codex 记录时把保存的成员交接标记放回各自轮次。
     pub fn from_rollout_noted(path: &Path,notes:std::collections::BTreeMap<usize,String>) -> Result<Self,String> {
-        let file = File::open(path).map_err(|e| format!("无法打开文件 · {e}"))?;
+        let file = File::open(path).map_err(|e| format!("{} · {e}",tr("无法打开文件","Could not open the file")))?;
         let stop=std::sync::atomic::AtomicBool::new(false);
-        let mut h=parse_noted(BufReader::new(file),Some((Arc::new(path.to_owned()),&stop)),notes).map_err(|e| format!("读取失败 · {e}"))?;
+        let mut h=parse_noted(BufReader::new(file),Some((Arc::new(path.to_owned()),&stop)),notes).map_err(|e| format!("{} · {e}",tr("读取失败","Could not read it")))?;
         h.close_notes();
         Ok(h)
     }
@@ -505,7 +511,7 @@ impl History {
         // 文件名和尺寸已经写入提问摘要，直接把缩略图挂到对应的一行。
         let mut before=self.rows.len();
         for image in images.into_iter().rev() {
-            let Some(i)=(start..before).rev().find(|&i|self.text(i).starts_with("〔图片 · ")) else { break };
+            let Some(i)=(start..before).rev().find(|&i|PICTURES.iter().any(|p|self.text(i).starts_with(p))) else { break };
             self.picture(i,image);
             before=i;
         }
@@ -533,7 +539,7 @@ impl History {
         if let Some(text)=task.filter(|t|!t.trim().is_empty()) {
             use crate::language::tr;
             let topic=text.lines().map(str::trim).find(|l|!l.is_empty()).unwrap_or("").chars().take(48).collect::<String>();
-            let i=self.push(Kind::Tool,format!("{} · {topic} · {} {} {}",tr("协作任务","Team task"),tr("原文","Full text"),text.lines().count(),tr("行","lines")));
+            let i=self.push(Kind::Tool,format!("{} · {topic} · {} {} {}",tr("协作任务","Team task"),tr("原文","Full text"),text.lines().count(),many(text.lines().count(),"行","line","lines")));
             self.rows[i].details=Some(Vec::new());
             self.outputs.insert(i,Output { sources:vec![Source::Text(Arc::from(text))],revision:crate::protocol::next_key(),..Default::default() });
         }
@@ -594,7 +600,7 @@ impl History {
 
     pub fn generated_image(&mut self,data:&str) {
         self.format_tail();
-        let row=self.push(Kind::Label,"〔生成的图片〕");
+        let row=self.push(Kind::Label,tr("〔生成的图片〕","〔Generated image〕"));
         if data.is_empty() || data.len()>IMAGE_LIMIT { return }
         let url=if data.starts_with("data:") { Arc::from(data) }
             else if data.starts_with("iVBOR") { format!("data:image/png;base64,{data}").into() }
@@ -982,11 +988,11 @@ impl History {
                 self.questions.push((self.rows.len(), text.split_whitespace().take(12).map(|s| s.chars().take(50).collect::<String>()).collect::<Vec<_>>().join(" ")));
                 self.push(kind, format!("{} #{}", crate::language::tr("你","You"), self.questions.len()));
                 // 正文只保留一份，沿用原来的展开、收起与复制。图片行仍需单独挂缩略图。
-                let (body,images)=text.split_at(text.find("\n〔图片 · ").unwrap_or(text.len()));
+                let (body,images)=text.split_at(PICTURES.iter().filter_map(|p|text.find(&format!("\n{p}"))).min().unwrap_or(text.len()));
                 let lines=body.lines().count();
                 if lines>5 || body.chars().count()>1000 {
                     let preview=body.lines().find(|line|!line.trim().is_empty()).unwrap_or("").trim().chars().take(64).collect::<String>();
-                    let i=self.push(Kind::Tool,format!("{} · {lines} {} · {} {} · {preview}",crate::language::tr("原文","Full text"),crate::language::tr("行","lines"),body.chars().count(),crate::language::tr("字","chars")));
+                    let i=self.push(Kind::Tool,format!("{} · {lines} {} · {} {} · {preview}",crate::language::tr("原文","Full text"),many(lines,"行","line","lines"),body.chars().count(),crate::language::tr("字","chars")));
                     self.rows[i].details=Some(Vec::new());
                     self.outputs.insert(i,Output { sources:vec![Source::Text(Arc::from(body))],revision:crate::protocol::next_key(),..Default::default() });
                     for line in images.lines().skip(1) { self.line(kind,line); }
@@ -1067,8 +1073,8 @@ impl History {
             h.message(Kind::User, &format!("第 {} 轮 · {topic}，帮我检查这次改动，列出验证结果。", i + 1));
             h.message(Kind::Progress, "正在检查消息列表和可见区域，核对滚动前后的显示位置。");
             let at = h.push(Kind::Tool, "读取文件 · reader.rs · 已返回");
-            h.detail(at, "操作", "读取 reader.rs");
-            h.detail(at, "返回内容", "fn paint(view: &View) {\n    draw(view.visible_rows());\n}");
+            h.detail(at, tr("操作","Input"), "读取 reader.rs");
+            h.detail(at, tr("返回内容","Output"), "fn paint(view: &View) {\n    draw(view.visible_rows());\n}");
             h.calls += 1;
             h.paired += 1;
             h.message(Kind::Answer, &format!("## {topic} · 验证记录\n只绘制屏幕内的消息。向上翻阅时保留阅读位置，回到底部后跟随新消息。\n\n| 场景 | 操作 | 预期 |\n| --- | --- | --- |\n| 查看历史 | 向上滚动 | 保留当前位置 |\n| 持续输出 | 回到末尾 | 跟随最新内容 |\n\n```diff\n- draw(history);\n+ draw(view.visible_rows());\n```\n```rust\nfn paint(view: &View) {{\n    draw(view.visible_rows());\n}}\n```\n示例结束。以上内容只用于检查排版。"));
@@ -1146,7 +1152,7 @@ fn content(value: &Json, user: bool) -> String {
     let mut parts = Vec::new();
     for p in value.arr() {
         let t = p.get("type").str().unwrap_or("");
-        if matches!(t, "input_image" | "image" | "output_image") { parts.push("〔图片〕"); continue }
+        if matches!(t, "input_image" | "image" | "output_image") { parts.push(unnamed()); continue }
         if !matches!(t, "input_text" | "output_text" | "text" | "") { continue }
         let s = p.get("text").str().or_else(|| p.str()).unwrap_or("");
         if user && (s.starts_with("# AGENTS.md instructions") || s.starts_with("<environment_context>") || s.starts_with("<image name=") || s == "</image>") { continue }
@@ -1172,8 +1178,8 @@ fn record(s: &str) -> Option<Json> {
 }
 
 pub fn read(path: &Path, cancelled: &std::sync::atomic::AtomicBool) -> Result<History, String> {
-    let file = File::open(path).map_err(|e| format!("无法打开文件 · {e}"))?;
-    parse(BufReader::new(file),Some((Arc::new(path.to_owned()),cancelled))).map_err(|e| format!("读取失败 · {e}"))
+    let file = File::open(path).map_err(|e| format!("{} · {e}",tr("无法打开文件","Could not open the file")))?;
+    parse(BufReader::new(file),Some((Arc::new(path.to_owned()),cancelled))).map_err(|e| format!("{} · {e}",tr("读取失败","Could not read it")))
 }
 
 fn structured(obj: &Json) -> Option<&Json> {
@@ -1251,7 +1257,7 @@ pub(super) fn parse_noted(mut input: impl BufRead, source: Option<(Arc<PathBuf>,
                 if let Some(part) = segment(true) {
                     h.rows[idx].details = Some(Vec::new());
                     h.outputs.entry(idx).or_default().sources.push(Source::Record(part));
-                } else { h.detail(idx, "操作", data); }
+                } else { h.detail(idx, tr("操作","Input"), data); }
                 if !id.is_empty() { pending.insert(id.to_owned(),(idx,name=="exec")); }
                 h.calls += 1;
             }
@@ -1268,7 +1274,7 @@ pub(super) fn parse_noted(mut input: impl BufRead, source: Option<(Arc<PathBuf>,
                     h.rows[idx].details.get_or_insert_with(Vec::new);
                     h.outputs.entry(idx).or_default().sources.push(Source::Record(part));
                 } else {
-                    h.detail(idx, "返回内容", &content(p.get("output"), false));
+                    h.detail(idx, tr("返回内容","Output"), &content(p.get("output"), false));
                 }
             }
             Some("message") | None => {
@@ -1290,7 +1296,7 @@ pub(super) fn parse_noted(mut input: impl BufRead, source: Option<(Arc<PathBuf>,
                 h.message(kind,summary.as_deref().unwrap_or(&text));
                 for part in p.get("content").arr() {
                     if !matches!(part.get("type").str(),Some("input_image"|"output_image"|"image")) { continue }
-                    let Some(i)=(from..h.rows.len()).find(|&i|h.text(i)=="〔图片〕") else { break };
+                    let Some(i)=(from..h.rows.len()).find(|&i|h.text(i)==unnamed()) else { break };
                     from=i+1;
                     let image=part.get("image_url");
                     if let Some(url)=image.str().or_else(||image.get("url").str()).or_else(||part.get("url").str()).filter(|url|embedded(url)) {
@@ -1302,7 +1308,7 @@ pub(super) fn parse_noted(mut input: impl BufRead, source: Option<(Arc<PathBuf>,
         }
     }
     if !h.agents.is_empty() { h.finish(false); }
-    if h.rows.is_empty() { return Err(std::io::Error::other("没有找到 Codex 消息，请选择对话记录 JSONL 文件")) }
+    if h.rows.is_empty() { return Err(std::io::Error::other(tr("没有找到 Codex 消息，请选择对话记录 JSONL 文件","No Codex messages found. Choose a chat record (JSONL)"))) }
     Ok(h)
 }
 
@@ -1488,6 +1494,16 @@ mod tests {
             h.message(Kind::Answer,&example);
             assert!(h.rows.iter().all(|r|r.kind!=Kind::Tool),"{example}");
         }
+    }
+
+    // 英文界面里一行写 line，几行写 lines。
+    #[test]
+    fn english_counts_use_the_singular_for_one() {
+        crate::language::set(true);
+        let row=|task:&str|{ let mut h=History::default(); h.received_rows(Some(task),&[]); h.rows.iter().find(|r|r.text.starts_with("Team task")).unwrap().text.clone() };
+        let (one,two)=(row("only line"),row("first\nsecond"));
+        crate::language::set(false);
+        assert!(one.ends_with("Full text 1 line") && two.ends_with("Full text 2 lines"),"{one} | {two}");
     }
 
     #[test]

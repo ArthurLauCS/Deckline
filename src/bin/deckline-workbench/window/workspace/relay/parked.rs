@@ -29,7 +29,7 @@ impl Ticket {
 impl Ticket {
     pub(in crate::window) fn interrupted(&self) {
         if let Some(job)=&self.job && self.live() {
-            let reason=crate::language::tr("未核实本轮完整答复，已停发","Final reply unverified. Delivery stopped.");
+            let reason="未核实本轮完整答复，已停发";
             let mut j=job.borrow_mut();
             j.failure=Some(reason);
             j.end(reason);
@@ -276,7 +276,7 @@ fn mark_invalid(v:&Json)->Option<()> {
             people.push(Address::at(&peer,peer.slot(i)));
         }
     }
-    let reason=crate::language::tr("成员或轮次已变，已停发","Session or turn changed. Delivery stopped.");
+    let reason="成员或轮次已变，已停发";
     let mut j=Job::new(id.into(),people,String::new());
     j.direct=true;
     j.ordered=true;
@@ -284,7 +284,7 @@ fn mark_invalid(v:&Json)->Option<()> {
     j.entry=Some(entry);
     j.end(reason);
     let c=a.slot_mut(index);
-    c.status=reason.into();
+    c.status=shown(reason).into();
     c.outcome=Some(Change::Failed);
     let job=Rc::new(RefCell::new(j));
     c.relay.job=Some(job.clone());

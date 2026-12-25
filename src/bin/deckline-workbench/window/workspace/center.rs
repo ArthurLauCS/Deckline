@@ -19,6 +19,9 @@ pub(super) use history::{start as watch_skills,turn_ended};
 
 const READY:u32=WM_APP+61;
 
+/// 换下来的内容放在团队目录里的哪个文件夹。
+fn shelf()->&'static str { crate::profile::folder().map_or(tr("旧版","Older versions"),|d|crate::kit::shelf(&d)) }
+
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(in crate::window) enum Tab { Start, Look, Layout, General, Roles, Prompts, Skills, Hooks, Context, About }
 
@@ -486,7 +489,7 @@ fn act(action:Act) {
             Act::Open(piece)=>p.opened=if p.opened==Some(*piece) { None } else { Some(*piece) },
             Act::Whole=>p.whole=!p.whole,
             Act::Starter=>{ if let Err(e)=crate::kit::add_skills() { p.hint=format!("{} · {e}",tr("没放进去","Could not add")); } p.load(); }
-            Act::Restore(piece)=>if let Err(e)=piece.restore() { p.hint=format!("{} · {e}",tr("没换成","Could not restore")); } else { p.hint=tr("已换好，原来那份在「旧版」文件夹","Done. Your version is in the 旧版 folder").into(); },
+            Act::Restore(piece)=>if let Err(e)=piece.restore() { p.hint=format!("{} · {e}",tr("没换成","Could not restore")); } else { p.hint=tr("已换好，原来那份在「{}」文件夹","Done. Your version is in the \"{}\" folder").replace("{}",shelf()); },
             Act::Keep(piece)=>if let Err(e)=piece.keep() { p.hint=format!("{} · {e}",tr("没存上","Could not save")); },
             Act::Share|Act::Unshare(_)|Act::Adopt(_)|Act::ShareAll if p.busy=>p.hint=tr("正在处理…","Working…").into(),
             Act::Share|Act::Unshare(_)|Act::Adopt(_)=>{
@@ -494,25 +497,25 @@ fn act(action:Act) {
                 let Some(folder)=s.folder().map(Path::to_owned) else { return None };
                 let (home,loads)=(p.home.clone(),s.loads);
                 // 建链接要等系统命令，挪文件夹也可能慢，放到后台做，窗口不卡。
-                let work:Box<dyn FnOnce()->std::result::Result<&'static str,String>+Send>=match &action {
-                    Act::Share=>Box::new(move ||share::share(&home,&folder,&loads).map(|_|tr("三家读的都是这一份了","All three now read this copy"))),
-                    Act::Unshare(at)=>{ let at=at.clone(); Box::new(move ||share::unshare(&home,&folder,&at).map(|_|tr("已取消，正本还在","Unshared. The original stays"))) }
+                let work:Box<dyn FnOnce()->std::result::Result<String,String>+Send>=match &action {
+                    Act::Share=>Box::new(move ||share::share(&home,&folder,&loads).map(|_|tr("三家读的都是这一份了","All three now read this copy").into())),
+                    Act::Unshare(at)=>{ let at=at.clone(); Box::new(move ||share::unshare(&home,&folder,&at).map(|_|tr("已取消，正本还在","Unshared. The original stays").into())) }
                     Act::Adopt(other)=>{
-                        let Some(old)=crate::profile::folder().map(|d|d.join("旧版")) else { return None };
+                        let Some(old)=crate::profile::folder().map(|d|d.join(shelf())) else { return None };
                         let other=other.clone();
-                        Box::new(move ||share::adopt(&home,&folder,&other,&old).map(|_|tr("换好了，原来那份在「旧版」文件夹","Done. The other copy is in the 旧版 folder")))
+                        Box::new(move ||share::adopt(&home,&folder,&other,&old).map(|_|tr("换好了，原来那份在「{}」文件夹","Done. The other copy is in the \"{}\" folder").replace("{}",shelf())))
                     }
                     _=>return None,
                 };
                 (p.busy,p.hint)=(true,tr("正在处理…","Working…").into());
-                p.send(move ||News::Shared(work().map_or_else(|e|e,str::to_owned)));
+                p.send(move ||News::Shared(work().unwrap_or_else(|e|e)));
             }
             Act::ShareAll=>{
                 let (home,list)=(p.home.clone(),std::mem::take(&mut p.apart));
                 (p.busy,p.hint)=(true,tr("正在共用…","Sharing…").into());
                 p.send(move ||{
                     let bad=list.iter().filter_map(|(f,l)|share::share(&home,f,l).err().map(|e|format!("{}：{e}",projects::name(f)))).collect::<Vec<_>>();
-                    News::Shared(match bad.first() { None=>tr("{} 个技能已共用","{} skills shared").replace("{}",&list.len().to_string()),Some(e)=>format!("{} · {e}",tr("{} 个没成功","{} failed").replace("{}",&bad.len().to_string())) })
+                    News::Shared(match bad.first() { None=>crate::language::many(list.len(),"{} 个技能已共用","{} skill shared","{} skills shared").replace("{}",&list.len().to_string()),Some(e)=>format!("{} · {e}",tr("{} 个没成功","{} failed").replace("{}",&bad.len().to_string())) })
                 });
             }
             Act::ReadOnly(i)=>{ p.roles[*i].read_only=!p.roles[*i].read_only; p.keep_roles(); }

@@ -1,5 +1,6 @@
 //! 冻结用户选中的内容或完整回复。菜单只保留来源和目标的身份，落入草稿前再次核对。
 use super::*;
+use crate::language::tr;
 
 pub(in crate::window) fn conversation(a:&App)->bool {
     a.chat.active && !a.cli_visible() && !a.chat.menu && !a.chat.loading && !a.chat.meter.open() && !a.chat.tasks.open() && !a.files.open()
@@ -24,13 +25,16 @@ enum Recipient {
     Gemini,
 }
 
-const GOALS:[(&str,&str);5]=[
-    ("梳理需求","请梳理下面的需求、约束和需要我确认的问题。"),
-    ("制定实现步骤","请根据下面的内容，梳理实现步骤和验证办法。"),
-    ("审查改动与风险","请复核下面的内容，指出遗漏和需要确认的问题。"),
-    ("核对审查意见","请根据项目逐条核对下面的审查意见，说明哪些需要修改以及如何验证。"),
-    ("仅复制原文",""),
-];
+/// 交接时要对方做什么：菜单里的名字，和写进草稿的那句话。最后一项只复制原文。
+fn goals()->[(&'static str,&'static str);5] {
+    [
+        (tr("梳理需求","Sort out the requirements"),tr("请梳理下面的需求、约束和需要我确认的问题。","Go through the requirements below. List the constraints and the questions you need me to answer.")),
+        (tr("制定实现步骤","Plan the steps"),tr("请根据下面的内容，梳理实现步骤和验证办法。","Based on the content below, work out the implementation steps and how to verify them.")),
+        (tr("审查改动与风险","Review changes and risks"),tr("请复核下面的内容，指出遗漏和需要确认的问题。","Review the content below. Point out what is missing and which questions need an answer.")),
+        (tr("核对审查意见","Check review comments"),tr("请根据项目逐条核对下面的审查意见，说明哪些需要修改以及如何验证。","Check each review comment below against the project. Say which ones need a change and how to verify it.")),
+        (tr("仅复制原文","Copy the text only"),""),
+    ]
+}
 
 pub(super) struct Delivery {
     source:Rc<Source>,
@@ -44,42 +48,42 @@ pub(super) struct OptionRow {
 }
 
 fn extract(a:&mut App)->std::result::Result<Rc<Source>,&'static str> {
-    if a.cli_visible() { return Err("请先从 CLI 切回聊天再交接") }
-    if !conversation(a) { return Err("请返回对话再交接") }
+    if a.cli_visible() { return Err(tr("请先从 CLI 切回聊天再交接","Switch from the CLI back to the chat before handing off")) }
+    if !conversation(a) { return Err(tr("请返回对话再交接","Go back to the chat before handing off")) }
     let selected=a.reader.has_selection();
-    let text=if selected { a.reader.selected_up_to(chat::MAX_HANDOFF).ok_or("所选内容超过 64 KB，请分段复制")? }
+    let text=if selected { a.reader.selected_up_to(chat::MAX_HANDOFF).ok_or(tr("所选内容超过 64 KB，请分段复制","The selection is over 64 KB. Copy it in parts"))? }
         else if a.chat.complete {
-            let reply=a.chat.last_reply.as_ref().ok_or("没有可交接的回复，请选中文字")?;
-            if reply.len()>chat::MAX_HANDOFF { return Err("回复超过 64 KB，请选中部分原文再复制") }
+            let reply=a.chat.last_reply.as_ref().ok_or(tr("没有可交接的回复，请选中文字","No reply to hand off. Select some text"))?;
+            if reply.len()>chat::MAX_HANDOFF { return Err(tr("回复超过 64 KB，请选中部分原文再复制","The reply is over 64 KB. Select part of it and copy that")) }
             reply.clone()
         }
-        else { return Err("请选中文字，或等本轮回复完成再交接") };
-    if text.trim().is_empty() { return Err("没有可交接的文字，请重新选择") }
-    if text.contains('\0') { return Err("内容中含有无效字符，请重新选择正文") }
-    if text.contains(attachments::PREFIX) { return Err("交接里含粘贴摘要，请只选正文，或重新粘贴原文") }
+        else { return Err(tr("请选中文字，或等本轮回复完成再交接","Select some text, or wait for this reply to finish")) };
+    if text.trim().is_empty() { return Err(tr("没有可交接的文字，请重新选择","No text to hand off. Select again")) }
+    if text.contains('\0') { return Err(tr("内容中含有无效字符，请重新选择正文","The text contains invalid characters. Select again")) }
+    if attachments::pasted(&text) { return Err(tr("交接里含粘贴摘要，请只选正文，或重新粘贴原文","The selection contains a paste marker. Select only the text, or paste the original again")) }
     Ok(Rc::new(Source { hwnd:a.hwnd,side:a.side,key:a.chat.key,turn:a.chat.turn,agent:a.chat.agent(),selected,text }))
 }
 
 fn unavailable(a:&App,c:&chat::Chat)->Option<&'static str> {
-    if c.relay.live() { Some("接力中") }
-    else if c.disconnected { Some("已断开") }
-    else if c.busy || c.queued() || c.loading || c.terminal.as_ref().is_some_and(|t|t.in_use()) { Some("正在运行") }
-    else if a.slot_draft(c) || c.has_spare() { Some("有草稿或附件") }
+    if c.relay.live() { Some(tr("接力中","In a relay")) }
+    else if c.disconnected { Some(tr("已断开","Disconnected")) }
+    else if c.busy || c.queued() || c.loading || c.terminal.as_ref().is_some_and(|t|t.in_use()) { Some(tr("正在运行","Running")) }
+    else if a.slot_draft(c) || c.has_spare() { Some(tr("有草稿或附件","Has a draft or attachments")) }
     else { None }
 }
 
 fn place(a:&mut App,source:&Source,(label,goal):(&str,&str))->std::result::Result<(),&'static str> {
-    if a.cli_visible() { return Err("另一栏正开着 CLI，请先切回聊天") }
-    if !conversation(a) { return Err("请让另一栏先返回对话") }
-    if a.chat.relay.live() { return Err("另一栏正在接力，请选择其他会话") }
-    if a.chat.disconnected { return Err("另一栏已断开，请先新建或恢复会话") }
-    if a.chat.busy || a.chat.queued() { return Err("另一栏正在运行，完成后再交接") }
+    if a.cli_visible() { return Err(tr("另一栏正开着 CLI，请先切回聊天","The other column is showing a CLI. Switch it back to the chat first")) }
+    if !conversation(a) { return Err(tr("请让另一栏先返回对话","Bring the other column back to its chat first")) }
+    if a.chat.relay.live() { return Err(tr("另一栏正在接力，请选择其他会话","The other column is in a relay. Choose another chat")) }
+    if a.chat.disconnected { return Err(tr("另一栏已断开，请先新建或恢复会话","The other column is disconnected. Start or resume a chat first")) }
+    if a.chat.busy || a.chat.queued() { return Err(tr("另一栏正在运行，完成后再交接","The other column is running. Hand off when it finishes")) }
     if a.slot_draft(&a.chat) || a.chat.has_spare() {
-        return Err("另一栏有草稿或附件，已保留原内容")
+        return Err(tr("另一栏有草稿或附件，已保留原内容","The other column has a draft or attachments. They were kept"))
     }
     a.draft.insert(&source.draft(goal));
     a.chat.draft_origin=Some(chat::DraftOrigin {
-        title:format!("来自 {} · {label}",source.agent),
+        title:format!("{} {} · {label}",tr("来自","From"),source.agent),
         excerpt:crate::reader::excerpt(&source.text),
     });
     a.sync_draft_badge();
@@ -92,14 +96,14 @@ fn place(a:&mut App,source:&Source,(label,goal):(&str,&str))->std::result::Resul
 }
 
 fn destination(from:HWND,side:usize)->std::result::Result<Pane,&'static str> {
-    let pair=panes::visible().ok_or("对话窗口已关闭")?;
-    if pair[side].hwnd!=from { return Err("来源已切换，请重新选择") }
+    let pair=panes::visible().ok_or(tr("对话窗口已关闭","The chat window was closed"))?;
+    if pair[side].hwnd!=from { return Err(tr("来源已切换，请重新选择","The source changed. Choose again")) }
     Ok(pair[1-side])
 }
 
 fn finish(from:HWND,to:Pane,result:std::result::Result<(),&'static str>) {
     if let Err(e)=result { feedback(from,e); return }
-    feedback(from,"已放入另一栏草稿，尚未发送");
+    feedback(from,tr("已放入另一栏草稿，尚未发送","Added to the other column's draft. Not sent yet"));
     notify();
     // 只放一栏时换到收到草稿的那一栏，方便接着核对。
     if let Some((_,side))=owner(to.hwnd) { panes::show(side,true); }
@@ -113,19 +117,19 @@ fn finish(from:HWND,to:Pane,result:std::result::Result<(),&'static str>) {
 impl Source {
     fn draft(&self,goal:&str)->String {
         if goal.is_empty() { return self.text.clone() }
-        let content=if self.selected { "选中内容" } else { "最近回复" };
+        let content=if self.selected { tr("选中内容","Selection") } else { tr("最近回复","Latest reply") };
         format!("{goal}\r\n\r\n〔{} · {content}〕\r\n{}",self.agent,self.text)
     }
 }
 
 impl Delivery {
     fn insert(self,a:&mut App)->std::result::Result<(),&'static str> {
-        if !conversation(a) || a.details.is_some() { return Err("请让另一栏先返回对话，或等加载完成") }
+        if !conversation(a) || a.details.is_some() { return Err(tr("请让另一栏先返回对话，或等加载完成","Bring the other column back to its chat, or wait until it has loaded")) }
         let opened=match self.recipient {
             Recipient::Existing(key,turn)=>{
                 let Some(slot)=(0..=a.sessions.others.len()).find(|&i|a.slot(i).key==key && a.slot(i).turn==turn)
-                    else { return Err("目标会话已更换，请重新选择") };
-                if unavailable(a,a.slot(slot)).is_some() { return Err("目标已开始任务或有了草稿，未交接") }
+                    else { return Err(tr("目标会话已更换，请重新选择","The target chat changed. Choose again")) };
+                if unavailable(a,a.slot(slot)).is_some() { return Err(tr("目标已开始任务或有了草稿，未交接","The target started a task or has a draft now. Not handed off")) }
                 if slot!=a.sessions.active { a.select_slot(slot); }
                 a.chat.key==key && a.chat.turn==turn
             }
@@ -134,7 +138,7 @@ impl Delivery {
             Recipient::Temporary=>a.new_claude(),
             Recipient::Gemini=>a.new_gemini(),
         };
-        if !opened { return Err("无法打开目标会话，未交接") }
+        if !opened { return Err(tr("无法打开目标会话，未交接","Could not open the target chat. Not handed off")) }
         place(a,&self.source,self.goal)
     }
 
@@ -143,9 +147,9 @@ impl Delivery {
         let from=s.hwnd;
         let to=match destination(from,s.side) { Ok(to)=>to,Err(e)=>return feedback(from,e) };
         if with_app(from,|a|conversation(a) && a.chat.key==s.key && a.chat.turn==s.turn)!=Some(true) {
-            return feedback(from,"来源会话已变化，请重新选择")
+            return feedback(from,tr("来源会话已变化，请重新选择","The source chat changed. Choose again"))
         }
-        let result=with_app(to.hwnd,|a|self.insert(a)).unwrap_or(Err("另一栏正在切换，请稍后重试"));
+        let result=with_app(to.hwnd,|a|self.insert(a)).unwrap_or(Err(tr("另一栏正在切换，请稍后重试","The other column is switching. Try again in a moment")));
         finish(from,to,result);
     }
 }
@@ -153,7 +157,7 @@ impl Delivery {
 fn options(source:Rc<Source>,a:&App)->Vec<OptionRow> {
     let mut rows=Vec::new();
     let mut add=|title:String,to:Option<Recipient>|{
-        let actions=to.map(|recipient|GOALS.into_iter().map(|goal|{
+        let actions=to.map(|recipient|goals().into_iter().map(|goal|{
             (goal.0,Delivery { source:source.clone(),recipient,goal })
         }).collect()).unwrap_or_default();
         rows.push(OptionRow { title,actions });
@@ -163,13 +167,13 @@ fn options(source:Rc<Source>,a:&App)->Vec<OptionRow> {
         let blocked=unavailable(a,c);
         let title=if let Some(why)=blocked { format!("{} · {why}",c.agent()) }
             else { format!("{} {} · {}",c.agent(),c.mode(),a.slot_title(c).chars().take(28).collect::<String>()) };
-        add(format!("{}#{} · {title}",if c.active { "当前 " } else { "" },c.number),
+        add(format!("{}#{} · {title}",if c.active { tr("当前 ","Current ") } else { "" },c.number),
             blocked.is_none().then_some(Recipient::Existing(c.key,c.turn)));
     }
-    add("＋ 新建 Codex · 完整权限".into(),Some(Recipient::Codex));
-    add("＋ 新建 Claude · 完整权限".into(),Some(Recipient::Claude));
-    add("＋ 新建 Claude 临时".into(),Some(Recipient::Temporary));
-    add("＋ 新建 Gemini · 完整权限".into(),Some(Recipient::Gemini));
+    add(tr("＋ 新建 Codex · 完整权限","＋ New Codex · Full access").into(),Some(Recipient::Codex));
+    add(tr("＋ 新建 Claude · 完整权限","＋ New Claude · Full access").into(),Some(Recipient::Claude));
+    add(tr("＋ 新建 Claude 临时","＋ New temporary Claude").into(),Some(Recipient::Temporary));
+    add(tr("＋ 新建 Gemini · 完整权限","＋ New Gemini · Full access").into(),Some(Recipient::Gemini));
     rows
 }
 
@@ -182,14 +186,14 @@ pub(super) fn choose(from:HWND,side:usize) {
     };
     let caption=crate::language::tr("复制到另一栏草稿","Copy to other draft").to_string();
     let Some(rows)=with_app(to.hwnd,|a|options(source,a)) else { return };
-    if sidebar::menu::handoff_menu(from,caption,rows).is_err() { feedback(from,"无法打开交接菜单，请重试"); }
+    if sidebar::menu::handoff_menu(from,caption,rows).is_err() { feedback(from,tr("无法打开交接菜单，请重试","Could not open the handoff menu. Try again")); }
 }
 
 pub(in crate::window) fn transfer(from:HWND,side:usize) {
     let to=match destination(from,side) { Ok(to)=>to,Err(e)=>return feedback(from,e) };
-    let goal=GOALS[4];
-    let result=with_app(from,extract).unwrap_or(Err("请稍后重试")).and_then(|source|{
-        with_app(to.hwnd,|a|place(a,&source,goal)).unwrap_or(Err("另一栏正在切换，请稍后重试"))
+    let goal=goals()[4];
+    let result=with_app(from,extract).unwrap_or(Err(tr("请稍后重试","Try again in a moment"))).and_then(|source|{
+        with_app(to.hwnd,|a|place(a,&source,goal)).unwrap_or(Err(tr("另一栏正在切换，请稍后重试","The other column is switching. Try again in a moment")))
     });
     finish(from,to,result);
 }

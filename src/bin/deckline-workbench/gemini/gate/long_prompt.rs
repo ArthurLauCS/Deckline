@@ -14,9 +14,13 @@ const PART:usize=64*1024;
 const TICKET:&str="input.ticket";
 /// 正文送到后的回执。`ready` 只写权限档位，用户自己的钩子靠它认出这条会话的权限。
 pub(super) const RECEIPT:&str="input.receipt";
-const HALT:&str=r#"{"terminationBehavior":"terminate","injectSteps":[{"errorMessage":{"userMessage":"Deckline 未能完整送达本轮材料，已停止。"}}]}"#;
+pub(super) const HALT:&str=r#"{"terminationBehavior":"terminate","injectSteps":[{"errorMessage":{"userMessage":"Deckline 未能完整送达本轮材料，已停止。"}}]}"#;
 const UNDELIVERED:&str="无法准备 Gemini 长消息，未发送。请保留原文并检查本机可用内存";
 pub(super) const UNCONFIRMED:&str="Gemini 未确认收到完整材料，已停止。请核对原文，工作台不会自动重发";
+pub(in crate::gemini) const WORDS:&[(&str,&str)]=&[
+    (UNDELIVERED,"Could not prepare the long message for Gemini. Not sent. Keep your text and check the free memory on this PC"),
+    (UNCONFIRMED,"Gemini did not confirm that it received everything, so it was stopped. Check the original text. Nothing is resent automatically"),
+];
 
 pub(super) struct Holding {
     _memory:OwnedHandle,

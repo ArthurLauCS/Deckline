@@ -45,12 +45,28 @@ impl Development {
 
     pub fn message(&self,j:&Job,display:bool)->String {
         let name=self.target.name();
-        let step=j.step.title();
+        let step=j.step.display_title();
         let token=format!("{}-{}",j.id,j.log.len()+1);
-        let mut text=format!("{step} · {}\n\n开发接力 {} · 只可提议修改 {name}\n已确认写入 {} 次",j.question,j.id,self.writes);
+        let (open,scope)=crate::relay_text::editing();
+        let written=crate::language::tr("已确认写入 {} 次","Confirmed writes so far: {}").replace("{}",&self.writes.to_string());
+        let mut text=format!("{step} · {}{open}{}{scope}{name}\n{written}",j.question,j.id);
         for (label,answer) in &j.answers { text.push_str(&format!("\n\n〔{label}〕\n{answer}")); }
         if display { return text }
-        text.push_str(crate::relay_text::DEVELOPMENT);
+        text.push_str(crate::relay_text::development());
+        if crate::language::is_en() {
+            match j.step {
+                Step::Plan=>text.push_str("You are the owner. Give a short analysis of the request, the acceptance criteria and a checklist, then wait for the workbench to arrange the work."),
+                Step::Work|Step::Revise=>{
+                    if j.step==Step::Revise { text.push_str("Fix once more, only the problems the independent review raised, on top of the file as it is now."); }
+                    text.push_str(&format!("\nYou are the worker. Read {name} first. The workbench shows the diff, the user confirms it, and the workbench does the writing. Propose exactly one replacement of consecutive whole lines, choose the smallest original text that matches only once, and keep the indentation. Output only the format below, with no code fence, explanation or ellipsis. If it cannot be changed, say why.\nEDIT {token}\n<<<\nthe original whole lines\n===\nthe replacement whole lines\n>>>"));
+                }
+                Step::Review=>text.push_str(&format!("You are the independent reviewer. Read {name} again and compare the diff the workbench read back with the actual file and the acceptance criteria. Read the target file only and do no unrelated probing. Write only PASS or RECHECK on the first line, then the basis, what was not tested and the problems to fix on the next.")),
+                Step::Report=>text.push_str("You are the original owner. Report to the user what was actually written, the conclusion of the independent review, the evidence and what was not tested. If the review did not pass, say so clearly."),
+                Step::Clarify=>text.push_str("You are the owner. Answer only with existing technical facts and do not decide for the user."),
+            }
+            j.instructions(&mut text);
+            return text
+        }
         match j.step {
             Step::Plan=>text.push_str("你是发起人，给出简短需求分析、验收标准和检查清单，等待本工作台安排执行。"),
             Step::Work|Step::Revise=>{
@@ -68,17 +84,19 @@ impl Development {
     }
 
     pub fn preview(&self,j:&Job)->History {
+        use crate::language::{is_en,tr};
         let edit=self.pending.as_ref().unwrap();
         let mut h=History::default();
-        h.line(Kind::Heading,&format!("{} 提议修改 · 等你确认",j.current().seat()));
-        h.line(Kind::Label,&format!("任务 {} · {}",j.id,j.subject()));
-        h.line(Kind::Text,&format!("{} 发起 → {} 执行 → {} 复核",j.people[0].seat(),j.people[1].seat(),j.people[2].seat()));
+        h.line(Kind::Heading,&format!("{} {}",j.current().seat(),tr("提议修改 · 等你确认","proposes an edit · waiting for you")));
+        h.line(Kind::Label,&format!("{} {} · {}",tr("任务","Task"),j.id,j.subject()));
+        let [a,b,c]=[0,1,2].map(|i|j.people[i].seat());
+        h.line(Kind::Text,&if is_en() { format!("{a} starts → {b} works → {c} reviews") } else { format!("{a} 发起 → {b} 执行 → {c} 复核") });
         h.line(Kind::Code,&self.target.path.display().to_string());
-        h.line(Kind::Label,&format!("第 {} 行起 · 仅替换下列内容，拒绝会结束接力",edit.line));
+        h.line(Kind::Label,&tr("第 {} 行起 · 仅替换下列内容，拒绝会结束接力","From line {} · Only the lines below are replaced. Declining ends the relay").replace("{}",&edit.line.to_string()));
         for (kind,sign,block) in [(Kind::Remove,"−",&edit.old),(Kind::Add,"+",&edit.new)] {
             for line in block.split('\n') { h.line(kind,&format!("{sign}  {line}")); }
         }
-        h.line(Kind::Label,"仅本次修改生效。修改前后内容会随任务交给复核者和发起人。");
+        h.line(Kind::Label,tr("仅本次修改生效。修改前后内容会随任务交给复核者和发起人。","Applies to this edit only. The reviewer and the owner get the text before and after with the task."));
         h
     }
 }
@@ -96,7 +114,9 @@ impl Job {
         let dev=self.development.as_mut().unwrap();
         dev.incomplete=Some(reason);
         *self.log.last_mut().unwrap()=reason.into();
-        self.answers.push(("工作台 · 复核未完成".into(),format!("{reason}。只汇报已写入的内容和未完成项，提醒用户查看复核会话。不能宣称通过。")));
+        use crate::language::tr;
+        self.answers.push((tr("工作台 · 复核未完成","Workbench · review incomplete").into(),
+            format!("{}{}",shown(reason),tr("。只汇报已写入的内容和未完成项，提醒用户查看复核会话。不能宣称通过。",". Report only what was written and what is unfinished, and remind the user to look at the reviewer's chat. Do not claim it passed."))));
         self.step=Step::Report;
         self.state=State::Ready;
         self.warned=false;
@@ -126,7 +146,7 @@ impl Job {
                         if !retry && verdict=="RECHECK" { dev.incomplete=Some("文件已改，返工后复核仍未通过"); }
                         let status=if retry { "退回原执行者" } else if verdict=="PASS" { "通过" } else { "仍未通过，请人工核对" };
                         *self.log.last_mut().unwrap()=format!("复核 · {actor} · {status}");
-                        self.answers.push((format!("{actor} 独立复核 · {status}"),reply.into()));
+                        self.answers.push((format!("{actor} {} · {}",crate::language::tr("独立复核","independent review"),menu::state_text(status)),reply.into()));
                         self.step=if retry { dev.revised=true; Step::Revise } else { Step::Report };
                         self.state=State::Ready;
                     })
@@ -149,9 +169,11 @@ impl Job {
         let actor=self.current().seat();
         let dev=self.development.as_mut().ok_or("修改已失效")?;
         let edit=dev.pending.take().ok_or("修改已处理")?;
-        let receipt=format!("{} 第 {} 行起\n原文\n{}\n写入后\n{}",dev.target.name(),edit.line,edit.old,edit.new);
+        use crate::language::{is_en,tr};
+        let (name,line,before,after)=(dev.target.name(),edit.line,&edit.old,&edit.new);
+        let receipt=if is_en() { format!("{name} from line {line}\nBefore\n{before}\nAfter\n{after}") } else { format!("{name} 第 {line} 行起\n原文\n{before}\n写入后\n{after}") };
         let mut target=dev.target.clone();
-        self.answers.push((format!("工作台 · 已确认并回读 · {actor}"),receipt));
+        self.answers.push((format!("{} · {actor}",tr("工作台 · 已确认并回读","Workbench · confirmed and read back")),receipt));
         let old=std::mem::replace(&mut self.step,Step::Review);
         let fits=!too_long(self.current(),&self.message(false));
         self.step=old;
@@ -182,13 +204,13 @@ impl Job {
 impl App {
     pub(in crate::window) fn decide_edit(&mut self,key:u64,accept:bool)->Check<()> {
         let addr=Address::at(self,&self.chat);
-        let job=self.chat.relay.job.clone().ok_or("修改已失效")?;
+        let job=self.chat.relay.job.clone().ok_or(shown("修改已失效"))?;
         {
             let j=job.borrow();
             if self.chat.tasks.current_key()!=Some(key) || !self.chat.tasks.relay_edit() ||
-                j.state!=State::Waiting(key) || j.current()!=addr { return Err("修改已变化，请重新核对") }
+                j.state!=State::Waiting(key) || j.current()!=addr { return Err(crate::language::tr("修改已变化，请重新核对","The edit changed. Check it again.")) }
             if accept {
-                if !j.awake() { return Err("接力已暂停，请先继续接力，再确认修改") }
+                if !j.awake() { return Err(shown("接力已暂停，请先继续接力，再确认修改")) }
                 arm(j.people[0].pane)?;
             }
         }
@@ -199,12 +221,14 @@ impl App {
         questions::clear(self,addr);
         if let Err(reason)=result {
             failed(&job,reason);
+            let reason=shown(reason);
             self.chat.status=reason.into();
             self.chat.outcome=Some(Change::Failed);
             record(self.hwnd,&self.chat,Change::Failed,reason);
             return Err(reason)
         }
-        self.chat.status=if accept { "正在写入并回读" } else { "已拒绝，本次未写入" }.into();
+        use crate::language::tr;
+        self.chat.status=if accept { tr("正在写入并回读","Writing and reading back") } else { tr("已拒绝，本次未写入","Declined. Nothing written") }.into();
         repaint(&job);
         Ok(())
     }
@@ -219,11 +243,12 @@ pub(super) fn poll(job:&Shared) {
         let Some(n)=addr.locate(a) else { return };
         let c=a.slot_mut(n);
         if let Err(reason)=result {
+            let reason=shown(reason);
             c.status=reason.into();
             c.outcome=Some(Change::Failed);
             record(addr.pane,c,Change::Failed,reason);
         } else {
-            c.status="已写入并回读，等待独立复核".into();
+            c.status=crate::language::tr("已写入并回读，等待独立复核","Written and read back. Waiting for the independent review").into();
             record(addr.pane,c,Change::Session("已写入"),&c.status);
         }
     });

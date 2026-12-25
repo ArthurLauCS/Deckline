@@ -1,7 +1,10 @@
 //! 两个会话各自确认接收，只把最终回答按选择顺序交回原会话。
 use super::*;
 
-pub(super) const PARTIAL_NOTICE:&str="\n\n〔工作台〕并行任务只交接了 1/2 份回复。请说明本次汇总仅依据下方这一份，不推断另一份的结论。";
+pub(super) fn partial_notice()->&'static str {
+    crate::language::tr("\n\n〔工作台〕并行任务只交接了 1/2 份回复。请说明本次汇总仅依据下方这一份，不推断另一份的结论。",
+        "\n\n〔Workbench〕Only 1 of the 2 parallel replies was handed over. Say that this summary rests on the one below only, and do not guess what the other one concluded.")
+}
 
 pub(super) enum Branch {
     Ready,
@@ -57,8 +60,7 @@ impl Job {
 
     /// 第 i 位并行成员的回复已经合并或被选中，排进了发给发起人的汇总，但不一定已实际发出。
     pub(super) fn collected(&self,i:usize)->bool {
-        let label=source_label(self.people[i],i-1);
-        self.answers.iter().any(|(seat,_)|*seat==label)
+        self.answers.iter().any(|(seat,_)|from(seat,self.people[i],i-1))
     }
 
     /// 第 i 位并行成员的回复已实际发到发起会话。只在汇总真正发出后登记，暂停、取消或发送失败都不算。
@@ -130,7 +132,7 @@ impl Job {
     pub(super) fn fits(&self,only:Option<usize>)->bool {
         let Some(pair)=&self.parallel else { return false };
         let mut text=self.expanded.as_ref().map_or(&self.question,|p|&p.0).clone();
-        if only.is_some() { text.push_str(PARTIAL_NOTICE); }
+        if only.is_some() { text.push_str(partial_notice()); }
         let mut included=false;
         for (i,branch) in pair.iter().enumerate() {
             if only.is_some_and(|n|n!=i) { continue }
@@ -145,7 +147,7 @@ impl Job {
         }
         text.push_str(&self.debate_extra());
         if self.debate.is_some() { text.push_str(&self.debate_rule("")); }
-        text.push_str(super::REPORT_RULE);
+        text.push_str(report_rule());
         included && text.len()<=MAX_REPORT
     }
 
@@ -180,12 +182,16 @@ impl Ticket {
         let peers=j.parallel.as_ref()?;
         Some([0,1].map(|i|{
             let addr=j.people[i+1];
-            (addr.seat(),peers[i].label(),addr.key)
+            (addr.seat(),peers[i].display_label(),addr.key)
         }))
     }
 }
 
-pub(super) fn source_label(addr:Address,i:usize)->String { format!("{} · 第 {} 份",addr.seat(),i+1) }
+pub(super) fn source_label(addr:Address,i:usize)->String { if crate::language::is_en() { format!("{} · Reply {}",addr.seat(),i+1) } else { format!("{} · 第 {} 份",addr.seat(),i+1) } }
+/// 这份答复是不是第 i 位的。两种写法都认，做到一半换了界面语言也对得上。
+pub(super) fn from(seat:&str,addr:Address,i:usize)->bool {
+    seat.strip_prefix(&addr.seat()).is_some_and(|s|s.strip_prefix(" · Reply ").or_else(||s.strip_prefix(" · 第 ")?.strip_suffix(" 份")).is_some_and(|n|n==(i+1).to_string()))
+}
 
 // 只由发起页确认。旧成员不再持有推进权，成功分支、原始顺序和回传目标保持不变。
 pub(super) fn replace(job:&Shared,source:Address,old:Address,agent:&str,epoch:u64)->Check<()> {
@@ -209,12 +215,12 @@ pub(super) fn replace(job:&Shared,source:Address,old:Address,agent:&str,epoch:u6
     if !bound(prior) || prior.busy || prior.awaiting() || prior.temporary || prior.stopping { return Err(changed) }
     if let Some(t)=crate::roles::AGENTS.iter().position(|a|*a==agent).and_then(crate::members::trouble) { return Err(if t==crate::members::Trouble::Paused { tr("这一家已暂停，先在设置的「团队」里恢复","That agent is paused. Resume it under Team in Settings") } else { tr("这一家现在用不了，换一家","That agent is unavailable. Pick another") }) }
     let access=job.borrow().stand_in(source,old,agent);
-    if agent=="Claude" && access==Permission::Read && !job.borrow().files.is_empty() { return Err(BLIND) }
+    if agent=="Claude" && access==Permission::Read && !job.borrow().files.is_empty() { return Err(blind()) }
     let mut fresh=menu::prepare(dst,agent,access)?;
     let addr=Address::at(dst,&fresh);
     if addr.access()!=access { return Err(changed) }
     arm(source.pane)?;
-    fresh.relay.bind(job,tr("协作","Team"));
+    fresh.relay.bind(job,"协作");
     fresh.relay.dedicated=true;
     fresh.relay.latest=job.borrow().id.clone();
     let prior=dst.slot_mut(slot);
@@ -250,7 +256,7 @@ pub(super) fn replace(job:&Shared,source:Address,old:Address,agent:&str,epoch:u6
     j.state=State::Parallel;
     j.since=Instant::now();
     j.warned=false;
-    j.log.push(format!("{} → {} · {}",old.seat(),addr.seat(),tr("已确认替换，仅补发失败项","Replacement confirmed for failed task only")));
+    j.log.push(format!("{} → {} · 已确认替换，仅补发失败项",old.seat(),addr.seat()));
     let entry=j.entry.as_ref().unwrap().clone();
     {
         let mut record=entry.borrow_mut();
@@ -272,9 +278,10 @@ pub(super) fn replace(job:&Shared,source:Address,old:Address,agent:&str,epoch:u6
 
 pub(super) fn use_one(job:&Shared,index:usize)->Check<()> {
     let mut j=job.borrow_mut();
-    if j.state!=State::Partial { return Err("进度已变化，请重新查看") }
-    if j.ordered && j.epoch!=POWER_EPOCH.get() { return Err("系统已休眠，请查看原文，未继续派单") }
-    if !j.fits(Some(index)) { return Err("这份回复无法单独回传，请查看原文") }
+    use crate::language::tr;
+    if j.state!=State::Partial { return Err(tr("进度已变化，请重新查看","Progress changed. Check again.")) }
+    if j.ordered && j.epoch!=POWER_EPOCH.get() { return Err(tr("系统已休眠，请查看原文，未继续派单","The system slept. Read the replies. Nothing more was sent.")) }
+    if !j.fits(Some(index)) { return Err(tr("这份回复无法单独回传，请查看原文","This reply can't be returned on its own. Open it instead.")) }
     arm(j.people[0].pane)?;
     j.epoch=POWER_EPOCH.get();
     j.paused=false;
@@ -287,13 +294,19 @@ pub(super) fn use_one(job:&Shared,index:usize)->Check<()> {
     Ok(())
 }
 
+/// 等久了的提示。
+pub(super) fn late(accepted:bool)->&'static str {
+    use crate::language::tr;
+    if accepted { tr("已接收，仍在等回复","Received. Still waiting for the reply.") } else { tr("还未确认接收，未重复发送","Receipt not confirmed yet. Not sent twice.") }
+}
+
 fn delayed(job:&Shared,addr:Address,accepted:bool) {
     with_app(addr.pane,|a|{
         let Some(n)=addr.locate(a) else { return };
         let c=a.slot(n);
         if c.git_request().is_some() || c.tasks.pending().is_some() || c.terminal.as_ref().is_some_and(|t|t.waiting()) { return }
         if let Some(Branch::Pending { warned,.. })=job.borrow_mut().branch_mut(addr.key,addr.turn) { *warned=true; }
-        record(addr.pane,c,Change::Delayed,if accepted { "已接收，仍在等回复" } else { "还未确认接收，未重复发送" });
+        record(addr.pane,c,Change::Delayed,late(accepted));
         repaint(job);
     });
 }

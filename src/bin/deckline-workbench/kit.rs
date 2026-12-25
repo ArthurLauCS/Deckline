@@ -1,12 +1,27 @@
 //! 自带的分工约定、各流程的说明和入门团队技能，开箱就能用。
 //! 用户没改过的跟着版本更新；改过的原样留着，自带的有了新版只提示，由用户决定换不换。换下来的那份放进「旧版」。
-use crate::profile::{self,Flow};
+use crate::{language::{is_en,tr},profile::{self,Flow}};
 use std::{fs,io,path::{Path,PathBuf}};
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Piece { Rules, Flow(Flow), Skill(usize) }
 
-const SKILLS:[(&str,&str);3]=[("写任务书",include_str!("kit/brief.md")),("独立复核",include_str!("kit/review.md")),("合并结论",include_str!("kit/merge.md"))];
+/// 名字和正文，先中文后英文。
+const SKILLS:[[(&str,&str);2];3]=[
+    [("写任务书",include_str!("kit/brief.md")),("write-a-brief",include_str!("kit/en/brief.md"))],
+    [("独立复核",include_str!("kit/review.md")),("review-independently",include_str!("kit/en/review.md"))],
+    [("合并结论",include_str!("kit/merge.md")),("merge-findings",include_str!("kit/en/merge.md"))],
+];
+
+/// 团队目录里已经有哪种名字就接着用，都没有才照界面语言起名。换了语言不会多出一份。
+fn named(dir:&Path,zh:&'static str,en:&'static str)->&'static str {
+    let (first,second)=if is_en() { (en,zh) } else { (zh,en) };
+    if !dir.join(first).exists() && dir.join(second).exists() { second } else { first }
+}
+fn rules_file(dir:&Path)->&'static str { named(dir,"分工约定.md","team-rules.md") }
+fn flow_folder(dir:&Path)->&'static str { named(dir,"流程","flows") }
+/// 换下来的内容放在哪个文件夹。
+pub fn shelf(dir:&Path)->&'static str { named(dir,"旧版","Older versions") }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum State {
@@ -38,16 +53,20 @@ impl Piece {
     pub fn skills()->impl Iterator<Item=Self> { (0..SKILLS.len()).map(Self::Skill) }
 
     /// 在团队目录里的位置，也当作它的编号。
-    fn file(self)->String {
+    fn file(self,dir:&Path)->String {
         match self {
-            Self::Rules=>"分工约定.md".into(),
-            Self::Flow(f)=>format!("流程/{}.md",f.key()),
-            Self::Skill(i)=>format!("skills/{}/SKILL.md",SKILLS[i].0),
+            Self::Rules=>rules_file(dir).into(),
+            Self::Flow(f)=>format!("{}/{}.md",flow_folder(dir),f.key()),
+            Self::Skill(i)=>format!("skills/{}/SKILL.md",named(&dir.join("skills"),SKILLS[i][0].0,SKILLS[i][1].0)),
         }
     }
-    fn factory(self)->&'static str { match self { Self::Rules=>profile::RULES,Self::Flow(f)=>f.steps(),Self::Skill(i)=>SKILLS[i].1 } }
-    pub fn name(self)->&'static str { match self { Self::Rules=>crate::language::tr("分工约定","Team rules"),Self::Flow(f)=>f.label(),Self::Skill(i)=>SKILLS[i].0 } }
-    fn path(self,dir:&Path)->PathBuf { dir.join(self.file()) }
+    /// 自带的内容，先中文后英文。
+    fn built_in(self)->[&'static str;2] { match self { Self::Rules=>[profile::RULES,profile::RULES_EN],Self::Flow(f)=>[f.chinese(),f.english()],Self::Skill(i)=>SKILLS[i].map(|s|s.1) } }
+    fn factory(self)->&'static str { self.built_in()[usize::from(is_en())] }
+    /// 是不是这一版自带的，中英文都算。
+    fn ours(self,m:u64)->bool { self.built_in().iter().any(|t|mark(t)==m) }
+    pub fn name(self)->&'static str { match self { Self::Rules=>tr("分工约定","Team rules"),Self::Flow(f)=>f.label(),Self::Skill(i)=>SKILLS[i][usize::from(is_en())].0 } }
+    fn path(self,dir:&Path)->PathBuf { dir.join(self.file(dir)) }
 
     /// 磁盘上那份原样的字节，没有或是空文件就返回空。读不了的要报错，不能当成没有，不然会被自带的内容盖掉。
     fn raw(self,dir:&Path)->io::Result<Option<Vec<u8>>> {
@@ -71,16 +90,16 @@ impl Piece {
             Ok(None)=>return if matches!(self,Self::Skill(_)) { State::Absent } else { State::Factory },
             _=>return State::Unreadable,
         };
-        let (text,factory)=(mark(&text),mark(self.factory()));
-        if text==factory { return State::Factory }
-        match seen(dir,&self.file()) { Some(m) if m==text=>State::Factory,Some(m) if m!=factory=>State::Newer,_=>State::Edited }
+        let text=mark(&text);
+        if self.ours(text) { return State::Factory }
+        match seen(dir,&self.file(dir)) { Some(m) if m==text=>State::Factory,Some(m) if !self.ours(m)=>State::Newer,_=>State::Edited }
     }
 
     fn write(self,dir:&Path)->io::Result<PathBuf> {
         let path=self.path(dir);
         fs::create_dir_all(path.parent().unwrap())?;
         fs::write(&path,self.factory())?;
-        note(dir,&self.file(),mark(self.factory()))?;
+        note(dir,&self.file(dir),mark(self.factory()))?;
         Ok(path)
     }
 
@@ -101,14 +120,14 @@ impl Piece {
     fn shelve(self,dir:&Path)->io::Result<()> {
         if self.state_in(dir)==State::Factory { return Ok(()) }
         let Some(text)=self.raw(dir)? else { return Ok(()) };
-        let old=dir.join("旧版");
+        let old=dir.join(shelf(dir));
         fs::create_dir_all(&old)?;
         let stamp=crate::fault::stamp().replace([':','.'],"-");
-        fs::write(old.join(format!("{} {stamp}.md",self.file().replace('/',"-").trim_end_matches(".md"))),text)
+        fs::write(old.join(format!("{} {stamp}.md",self.file(dir).replace('/',"-").trim_end_matches(".md"))),text)
     }
 
     /// 继续用自己改的这份，不再提示这一版。
-    pub fn keep(self)->io::Result<()> { note(&profile::folder().ok_or(io::ErrorKind::NotFound)?,&self.file(),mark(self.factory())) }
+    pub fn keep(self)->io::Result<()> { let dir=profile::folder().ok_or(io::ErrorKind::NotFound)?; note(&dir,&self.file(&dir),mark(self.factory())) }
 }
 
 fn ledger(dir:&Path)->Vec<(String,u64)> {
@@ -129,28 +148,34 @@ pub enum Help { Skill, Hook, Flow }
 
 impl Help {
     pub fn label(self)->&'static str {
-        use crate::language::tr;
         match self { Self::Skill=>tr("让 AI 写一个技能","Have an AI write a skill"),Self::Hook=>tr("让 AI 配一个钩子","Have an AI set up a hook"),Self::Flow=>tr("让 AI 调整协作方式","Have an AI tune the teamwork") }
     }
     pub fn text(self)->String {
-        let text=match self { Self::Skill=>include_str!("kit/ask-skill.md"),Self::Hook=>include_str!("kit/ask-hook.md"),Self::Flow=>include_str!("kit/ask-flow.md") };
-        plain(text).replace("{TEAM}",&profile::folder().map(|d|d.display().to_string().replace('/',"\\")).unwrap_or_default())
+        let text=match self {
+            Self::Skill=>tr(include_str!("kit/ask-skill.md"),include_str!("kit/en/ask-skill.md")),
+            Self::Hook=>tr(include_str!("kit/ask-hook.md"),include_str!("kit/en/ask-hook.md")),
+            Self::Flow=>tr(include_str!("kit/ask-flow.md"),include_str!("kit/en/ask-flow.md")),
+        };
+        let dir=profile::folder().unwrap_or_default();
+        plain(text).replace("{TEAM}",&dir.display().to_string().replace('/',"\\")).replace("{RULES}",rules_file(&dir)).replace("{FLOWS}",flow_folder(&dir))
     }
 }
 
-/// 打开工作台时对一遍：没改过的旧内容换成这一版的，改过的只记下来。
+/// 打开工作台和换界面语言时对一遍：没改过的内容换成这一版、这种语言的，改过的只记下来。
 pub fn sync() { if let Some(dir)=profile::folder() { let _=sync_in(&dir); } }
 
 fn sync_in(dir:&Path)->io::Result<()> {
     for piece in Piece::all() {
         let Some(text)=piece.mine(dir) else { continue };
         let (text,factory)=(mark(&text),mark(piece.factory()));
-        match seen(dir,&piece.file()) {
+        let file=piece.file(dir);
+        match seen(dir,&file) {
+            // 没改过，但不是这一版、这种语言的。
+            m if text!=factory && (m==Some(text) || piece.ours(text))=>{ piece.write(dir)?; }
             Some(m) if m==factory=>{}
-            Some(m) if m==text=>{ piece.write(dir)?; }
             // 以前的版本没有这份记录。内容一样就记上；不一样算用户改过，从这一版开始跟。
-            None=>note(dir,&piece.file(),factory)?,
-            _ if text==factory=>note(dir,&piece.file(),factory)?,
+            None=>note(dir,&file,factory)?,
+            _ if text==factory=>note(dir,&file,factory)?,
             _=>{}
         }
     }
@@ -174,7 +199,7 @@ fn untouched_content_follows_the_app_and_edits_are_never_overwritten() {
     fs::create_dir_all(&dir).unwrap();
     let path=rules.path(&dir);
     fs::write(&path,"旧的自带内容\r\n").unwrap();
-    note(&dir,&rules.file(),mark("旧的自带内容")).unwrap();
+    note(&dir,&rules.file(&dir),mark("旧的自带内容")).unwrap();
     assert_eq!(rules.state_in(&dir),State::Factory);
     sync_in(&dir).unwrap();
     assert_eq!(plain(&fs::read_to_string(&path).unwrap()),plain(profile::RULES));
@@ -183,7 +208,7 @@ fn untouched_content_follows_the_app_and_edits_are_never_overwritten() {
     sync_in(&dir).unwrap();
     assert_eq!((rules.state_in(&dir),fs::read_to_string(&path).unwrap().as_str()),(State::Edited,"只派给 Codex。"));
     // 改过以后自带的又更新了：只提示。
-    note(&dir,&rules.file(),mark("上一版自带的")).unwrap();
+    note(&dir,&rules.file(&dir),mark("上一版自带的")).unwrap();
     sync_in(&dir).unwrap();
     assert_eq!((rules.state_in(&dir),fs::read_to_string(&path).unwrap().as_str()),(State::Newer,"只派给 Codex。"));
     // 换回自带的，自己那份留在「旧版」。
@@ -203,12 +228,44 @@ fn untouched_content_follows_the_app_and_edits_are_never_overwritten() {
     // 没有记录的老文件：和自带的一样就算没改过。
     fs::remove_file(dir.join(LEDGER)).unwrap();
     sync_in(&dir).unwrap();
-    assert_eq!(seen(&dir,&rules.file()),Some(mark(profile::RULES)));
+    assert_eq!(seen(&dir,&rules.file(&dir)),Some(mark(profile::RULES)));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+// 换界面语言：没改过的跟着换，改过的不动，也不提示有新版。文件和文件夹沿用原来的名字，不多出一份。
+#[test]
+fn built_in_content_follows_the_interface_language() {
+    let dir=std::env::temp_dir().join(format!("deckline-kit-language-{}",std::process::id()));
+    let _=fs::remove_dir_all(&dir);
+    let (rules,flow,skill)=(Piece::Rules,Piece::Flow(Flow::Build),Piece::Skill(0));
+    for piece in [rules,flow,skill] { piece.write(&dir).unwrap(); }
+    fs::write(flow.path(&dir),"只用 one。").unwrap();
+    crate::language::set(true);
+    sync_in(&dir).unwrap();
+    assert_eq!(plain(&fs::read_to_string(dir.join("分工约定.md")).unwrap()),plain(profile::RULES_EN));
+    assert!(fs::read_to_string(dir.join("skills/写任务书/SKILL.md")).unwrap().contains("name: write-a-brief"));
+    assert_eq!((flow.state_in(&dir),fs::read_to_string(dir.join("流程/build.md")).unwrap().as_str()),(State::Edited,"只用 one。"));
+    assert_eq!((rules.state_in(&dir),skill.state_in(&dir)),(State::Factory,State::Factory));
+    assert!(!dir.join("team-rules.md").exists() && !dir.join("flows").exists());
+    // 一开始就用英文的，名字也是英文的，之后换成中文照旧用它。
+    fs::remove_dir_all(&dir).unwrap();
+    for piece in [rules,flow,skill] { piece.write(&dir).unwrap(); }
+    assert!(["team-rules.md","flows/build.md","skills/write-a-brief/SKILL.md"].iter().all(|f|dir.join(f).is_file()));
+    crate::language::set(false);
+    sync_in(&dir).unwrap();
+    assert_eq!(plain(&fs::read_to_string(dir.join("team-rules.md")).unwrap()),plain(profile::RULES));
+    assert!(!dir.join("分工约定.md").exists());
     fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn starter_skills_have_a_name_and_a_reason_to_be_read() {
-    for help in [Help::Skill,Help::Hook,Help::Flow] { assert!(!help.text().contains("{TEAM}") && !help.label().is_empty()); }
-    for (name,text) in SKILLS { assert!(text.starts_with(&format!("---\nname: {name}\ndescription: ")) || text.starts_with(&format!("---\r\nname: {name}\r\ndescription: ")),"{name}"); }
+    for (name,text) in SKILLS.into_iter().flatten() { assert!(text.starts_with(&format!("---\nname: {name}\ndescription: ")) || text.starts_with(&format!("---\r\nname: {name}\r\ndescription: ")),"{name}"); }
+    let han=|s:&str|s.contains(|c:char|('\u{4e00}'..='\u{9fff}').contains(&c));
+    for en in [false,true] {
+        crate::language::set(en);
+        for help in [Help::Skill,Help::Hook,Help::Flow] { let text=help.text(); assert!(!["{TEAM}","{RULES}","{FLOWS}"].iter().any(|s|text.contains(s)) && !help.label().is_empty() && han(&text)!=en,"{text}"); }
+        for piece in Piece::all() { assert!(han(piece.factory())!=en && !piece.name().is_empty(),"{:?}",piece); }
+    }
+    crate::language::set(false);
 }

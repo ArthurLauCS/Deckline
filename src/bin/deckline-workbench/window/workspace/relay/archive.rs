@@ -51,7 +51,9 @@ impl Record {
             let tail=text.chars().rev().take(450).collect::<Vec<_>>().into_iter().rev().collect::<String>();
             format!("{head}…{tail}")
         }
-        format!("上次任务：{}\n原答复：{}\n汇总与未决问题：{}",excerpt(&self.task),excerpt(&answer.text),excerpt(&self.summary))
+        let (task,reply,summary)=(excerpt(&self.task),excerpt(&answer.text),excerpt(&self.summary));
+        if crate::language::is_en() { return format!("Last task: {task}\nOriginal reply: {reply}\nSummary and open questions: {summary}") }
+        format!("上次任务：{task}\n原答复：{reply}\n汇总与未决问题：{summary}")
     }
     pub(super) fn load(v:&Json)->Option<Entry> {
         let mut answers=vec![];
@@ -145,20 +147,23 @@ impl Ticket {
 pub(in crate::window) fn visit_history(from:HWND,key:u64,index:usize,peer:usize) {
     let Some((desk,_))=owner(from) else { return };
     let Some(entry)=with_app(from,|a|if a.chat.key==key { a.chat.relay.history.get(index).cloned() } else { None }).flatten() else { return };
-    let h=entry.borrow();
-    let Some(ans)=h.answers.get(peer) else { return };
-    let pane=desk.panes[ans.side].hwnd;
-    let addr=with_app(pane,|a|std::iter::once(&a.chat).chain(&a.sessions.others).find(|c|c.number==ans.number && c.agent()==ans.agent)
+    // 过去的路上会话可能换栏，这份记录要跟着改，先把要用的取出来。
+    let Some((side,number,agent))=entry.borrow().answers.get(peer).map(|a|(a.side,a.number,a.agent.clone())) else { return };
+    let pane=desk.panes[side].hwnd;
+    let addr=with_app(pane,|a|std::iter::once(&a.chat).chain(&a.sessions.others).find(|c|c.number==number && c.agent()==agent)
         .map(|c|Address::at(a,c))).flatten();
     if !addr.is_some_and(|a|sidebar::visit_step(pane,a.key,a.turn).is_ok()) {
-        with_app(from,|a|a.reader.show_reply(&ans.agent,if ans.text.is_empty() { &h.task } else { &ans.text }));
+        let h=entry.borrow();
+        let Some(ans)=h.answers.get(peer) else { return };
+        let home=desk.panes.iter().map(|p|p.hwnd).find(|&p|with_app(p,|a|a.chat.key==key)==Some(true)).unwrap_or(from);
+        with_app(home,|a|a.reader.show_reply(&ans.agent,if ans.text.is_empty() { &h.task } else { &ans.text }));
     }
 }
 
 pub(super) fn rollover(context:Option<(u64,u64,u64)>,count:u8,prompt:usize)->Option<String> {
     match context {
-        Some((used,size,pct)) if pct>=65 || used.saturating_add(prompt as u64)>=size=>Some(format!("已换新会话 · 原占用 {pct}%")),
-        None if count>=3=>Some("已换新会话".into()),
+        Some((used,size,pct)) if pct>=65 || used.saturating_add(prompt as u64)>=size=>Some(crate::language::tr("已换新会话 · 原占用 {}%","New chat · the old one was {}% full").replace("{}",&pct.to_string())),
+        None if count>=3=>Some(crate::language::tr("已换新会话","New chat").into()),
         _=>None,
     }
 }

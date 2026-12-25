@@ -2,6 +2,7 @@
 use crate::{history::{History, Kind, Row}, style::*};
 use crate::history::operation::{Operation,State};
 use crate::highlight::{self,Lang,Open,Tone};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use windows::Win32::Graphics::{Direct2D::*, DirectWrite::*};
 use windows::core::{BOOL, Result};
@@ -991,7 +992,7 @@ impl Reader {
                 if matches!(self.row(n).kind,Kind::Answer|Kind::User|Kind::Heading) { break }
                 if self.order[n].1!=0 || !matches!(self.row(n).kind,Kind::Text|Kind::Code|Kind::Add|Kind::Remove|Kind::Table|Kind::Markdown(_)) { continue }
                 if !answer.is_empty() && !self.row(n).continued { answer.push_str("\r\n"); }
-                answer+=self.text(n);
+                answer+=&self.text(n);
             }
             return Some(answer)
         }
@@ -1090,7 +1091,7 @@ impl Reader {
         if self.fence.after.is_empty() || i<self.fence.first || i>self.fence.first+self.fence.after.len() || self.block_first(i) {
             let mut first=i;
             while !self.block_first(first) { first-=1; }
-            let lang=if first>0 && self.row(first-1).kind==Kind::Label { Lang::of_label(self.text(first-1)) } else { Lang::Plain };
+            let lang=if first>0 && self.row(first-1).kind==Kind::Label { Lang::of_label(&self.text(first-1)) } else { Lang::Plain };
             self.fence=Fence { first,lang,after:Vec::new() };
         }
         let lang=self.fence.lang;
@@ -1099,7 +1100,7 @@ impl Reader {
             let n=self.fence.first+self.fence.after.len();
             let mut open=self.fence.after.last().copied().unwrap_or_default();
             let s=self.text(n);
-            if open!=Open::None || lang.opens(s) { highlight::scan(s,lang,&mut open); }
+            if open!=Open::None || lang.opens(&s) { highlight::scan(&s,lang,&mut open); }
             self.fence.after.push(open);
         }
         let mut open=if index==0 { Open::None } else { self.fence.after[index-1] };
@@ -1129,9 +1130,17 @@ impl Reader {
     #[cfg(test)]
     pub fn column(&self)->(f32,f32) { (self.left,self.width) }
 
-    fn text(&mut self, i: usize) -> &str {
+    fn text(&mut self, i: usize) -> Cow<'_,str> {
         let (n, inner) = self.order[i];
-        if inner == 0 { self.history.text(n) } else { &self.row(i).text }
+        if inner!=0 { return self.row(i).text.as_str().into() }
+        let kind=self.history.rows[n].kind;
+        let text=self.history.text(n);
+        match kind {
+            Kind::Tool=>crate::history::operation::shown(text),
+            // 讨论里最后那行表态是写给工作台认的，界面上换成一句话。
+            Kind::Text if crate::relay_text::stance_line(text)=>crate::relay_text::stance_text(text).map_or(text.into(),Cow::from),
+            _=>text.into(),
+        }
     }
 
     fn measure(&mut self, i: usize, fonts: &Fonts) -> Result<f32> {
@@ -1142,7 +1151,7 @@ impl Reader {
         let w = if self.order[i].1==BATCH { full-72. } else if row.kind == Kind::Tool { full-tool_slots(fonts.tool_width)[0].0-4. } else if self.block_at(i) { full-78. } else { full };
         let w = w-self.indent(i);
         let (kind,number)=(row.kind,row.number);
-        let mut line = Line::new(kind,self.text(i),fonts,w,number)?;
+        let mut line = Line::new(kind,&self.text(i),fonts,w,number)?;
         if kind==Kind::Code { line.tokens=self.code_tokens(i,&line.cells[0].source); }
         if kind==Kind::Table && self.order[i].1==0 && let Some((weights,_))=self.history.table(self.order[i].0) && line.cells.len()<=weights.len() {
             let mut x=0.;
@@ -1505,7 +1514,8 @@ impl Reader {
                 p.paragraph(rect(x,self.header+y+3.,68.,23.),crate::language::tr("复制整段","Copy"),&p.fonts.caption,PAL.link);
             }
             if main && self.order[i].1==0 && width>=380. && let Some(&(label,tone))=self.receipt_states.get(&self.order[i].0) {
-                p.line_end(self.left+width-12.,self.header+y+1.5,110.,label,&p.fonts.single,tone);
+                // 最长的是「已选择 · 待交到发起会话」和「Received · not handed off」。
+                p.line_end(self.left+width-12.,self.header+y+1.5,150.,label,&p.fonts.single,tone);
             }
             // 窄栏里抬头可能很长，用时让给它。
             if self.order[i].1==0 && width>=340. && self.row(i).kind==Kind::Answer && let Some(&seconds)=self.durations.get(&self.order[i].0) {
@@ -1717,7 +1727,7 @@ impl Reader {
         let base=self.text(i);
         let len=base.len();
         let joined;
-        let line=if extra.is_empty() { base } else { joined=[base,&extra].concat(); &joined };
+        let line=if extra.is_empty() { &*base } else { joined=[&*base,&extra].concat(); &joined };
         let mut matches=occurrences(line,query).take_while(|(at,_)|*at<len);
         if let Some(n)=ordinal { (0,matches.nth(n)) } else { (matches.count(),None) }
     }
@@ -1842,6 +1852,26 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // 讨论里那行表态是写给工作台认的，正文里换成一句话；用户自己写的、代码里的和认不准的照原样。
+    #[test]
+    fn the_stance_line_reads_as_a_sentence_in_the_members_own_chat() {
+        let shown=|text:&str|{
+            let mut r=Reader::new(History::default());
+            r.begin("〔讨论〕坚持，有新证据","Codex");
+            r.append(text,true);
+            r.finish(false);
+            (0..r.order.len()).map(|i|r.text(i).into_owned()).collect::<Vec<_>>()
+        };
+        let rows=shown("我还是这个看法。\n\n〔讨论〕坚持，有新证据");
+        assert!(rows.iter().any(|s|s=="坚持原来的主张 · 拿出了新证据") && rows.iter().filter(|s|s.contains("〔讨论〕")).count()==1,"{rows:?}");
+        assert!(shown("```text\n〔讨论〕坚持，有新证据\n```").iter().filter(|s|s.contains("〔讨论〕坚持")).count()==2);
+        assert!(shown("〔讨论〕坚持 或 改主意，有新证据").iter().any(|s|s=="〔讨论〕坚持 或 改主意，有新证据"));
+        crate::language::set(true);
+        let english=shown("Same view.\n\n〔Debate〕changed my mind, no new evidence");
+        crate::language::set(false);
+        assert!(english.iter().any(|s|s=="Changed its mind · no new evidence"),"{english:?}");
+    }
 
     // 只认行首标签加冒号，三类锚点分别用青、红、橙，普通叙述不染色。
     #[test]

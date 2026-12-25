@@ -163,11 +163,17 @@ def prefs(more=''):
     """写好界面设置。tour 留着默认布局，其余场景明确选两栏和第二块屏幕。"""
     wb.mkdir(parents=True,exist_ok=True)
     # toursmall 模拟旧版留下的双屏设置：没选过布局，升级后应回到一个窗口。
-    chosen='' if case in ('tour','tourcli','split','skills','finder','teamchain','teampair','teamtalk','teamcli','teammates','terminalclear') else 'dock|true|true|626|0|0\n'+('' if case=='toursmall' else 'columns|'+os.environ.get('LAB_COLUMNS','2')+'\nreview|0\n')
+    chosen='' if case in ('tour','tourcli','split','skills','finder','projects','teamchain','teampair','teamtalk','teamcli','teammates','terminalclear') else 'dock|true|true|626|0|0\n'+('' if case=='toursmall' else 'columns|'+os.environ.get('LAB_COLUMNS','2')+'\nreview|0\n')
     (wb/'projects.txt').write_text('theme|'+theme+'\nlanguage|'+os.environ.get('LAB_LANGUAGE','zh')+'\n'+chosen+more,encoding='utf8')
 if case!='welcome':prefs(('team_flow|auto\n' if team else '')+('mates_of_chat|cli\nmates_of_cli|cli\n' if case=='teammates' or os.environ.get('LAB_MATES')=='cli' else ''))
+def saved():
+    """工作台正把新存的那份换上来时，这一下读不到，等一等再读。"""
+    for _ in range(20):
+        try:return desk.read_bytes()
+        except PermissionError:time.sleep(.05)
+    return desk.read_bytes()
 def snapshot():
-    b=desk.read_bytes()
+    b=saved()
     if not b.startswith(b'DLWB3\0'):return json.loads(decode(b))
     i=10+struct.unpack('<I',b[6:10])[0]
     parts=decode(b[10:i]).split('\n')
@@ -948,6 +954,8 @@ def late_host():
     if gemini:d=edit(p,h,-1)
     settext(d,'保留首次草稿')
     probe='agy models' if gemini else 'config/read'
+    # 连上后台以后，会话自己读一次配置，侧栏查 Codex 额度也会读一次。restart 卡在第一次，后一次还没轮到。
+    once=1 if gemini or case=='restart' else 2
     bg=livehost()
     wait(lambda:probe in calls(),5)
     if case in ('restart','restartagy'):
@@ -960,13 +968,13 @@ def late_host():
     if case=='restarthalf':
         wait(lambda:'account/rateLimits/read' in calls())
         time.sleep(.45)
-        assert calls().count(probe)==1,'同一个后台不能循环查询'
+        assert calls().count(probe)==once,'同一个后台不能循环查询'
     if case.startswith('restart'):
         bg.terminate()
         bg.wait(3)
         touch('config-ready')
         bg=livehost()
-        wait(lambda:calls().count(probe)>=2,7)
+        wait(lambda:calls().count(probe)>once,7)
     time.sleep(.6)
     print('加载配置次数',calls().count(probe),'草稿保留',text(d)=='保留首次草稿')
     assert text(d)=='保留首次草稿'
@@ -977,7 +985,7 @@ def late_host():
     touch(who)
     wait(lambda:who+' DONE' in calls())
     assert calls().count(who+' WORK')==1
-    assert calls().count(probe)==(2 if case.startswith('restart') else 1),calls()
+    assert calls().count(probe)==once+case.startswith('restart'),calls()
     stop(p,h)
 
 def adjust():
@@ -1342,12 +1350,71 @@ def finder():
         time.sleep(.5);check('再点一次按钮收起 %d'%wide,not pop())
     stop(p,h)
     assert not wrong,wrong
+def projects():
+    """几个项目来回切、关掉再开，都回到原来那条会话；第一次打开的项目按「新项目先开」来。"""
+    folders={name:root/name for name in ('notes','shop','tools')}
+    for f in folders.values():
+        f.mkdir();(f/'README.md').write_text('# '+f.name+'\n')
+        subprocess.run([tool,'-C',str(f),'init','-q','-b','main'],check=True,capture_output=True)
+    file=wb/'projects.txt'
+    file.write_text(file.read_text(encoding='utf8')+'roots|2\n'+''.join(f'root|{f}\n' for f in folders.values())+'new_project|Codex,Claude\n',encoding='utf8')
+    os.chdir(folders['shop'])
+    livehost()
+    p,h,d=start()
+    u.SetWindowPos(h,0,0,0,1500,820,0x16)
+    check,wrong=checker(p,h)
+    def go(name):
+        click(child(p,h,'DecklineProjects'),64,138+36*list(folders).index(name));time.sleep(.9)
+    def strip(name):
+        """主对话那一栏的标签行：有几条、哪条在前面都在上面。"""
+        grab(h,name);return grab(columns(p,h)[0],name+'-main').crop((0,0,500,36)).tobytes()
+    def chats(name):
+        """这个项目存下的会话，空白的不算。"""
+        return [v['title'] for x in snapshot()['desks'] if pathlib.Path(x['dir']).name==name for pane in x['panes'] for v in pane if v and v['title']]
+    initial_config();time.sleep(1)
+    # 先在 shop 里跟 Codex 聊一句，点一下空着的队友栏再走。
+    submit(d,'帮 shop 写个价格表');wait(lambda:'codex RUNNING' in calls());touch('codex');time.sleep(1.5)
+    main,mate=columns(p,h)
+    width,height=client(mate);click(main,300,480);click(mate,width//2,height-60)
+    shop=strip('01-shop')
+    go('notes');fresh=strip('02-notes')
+    main=columns(p,h)[0];click(main,330,18);time.sleep(1)
+    submit(edit(p,main),'给 notes 起个标题');wait(lambda:'claude WORK' in calls(),10);touch('claude');time.sleep(1.5);click(main,300,480)
+    notes=strip('03-notes-claude')
+    go('shop');check('回到 shop 还是原来那条',strip('04-shop-back')==shop)
+    go('notes');check('回到 notes 还是原来那条',strip('05-notes-back')==notes)
+    wait(lambda:chats('shop')==['帮 shop 写个价格表'] and chats('notes')==['给 notes 起个标题'],14)
+    stop(p,h)
+    p,h,d=start();u.SetWindowPos(h,0,0,0,1500,820,0x16);time.sleep(1.5)
+    check('重开停在 notes 那条',strip('06-restart')==notes)
+    go('shop');check('重开后点 shop 还是原来那条',strip('07-restart-shop')==shop)
+    go('notes');check('重开后再回 notes',strip('08-restart-notes')==notes)
+    # 设置里加上 Gemini、去掉 Codex，再打开没去过的项目。
+    titlebar(p,h,'settings');m=wait(lambda:settings(p));time.sleep(.6)
+    settings_tab(m,'start','general');grab(m,'09-general')
+    click(m,488,109);click(m,420,109);grab(m,'10-chosen')
+    wait(lambda:'new_project|Claude,Gemini' in file.read_text(encoding='utf8'))
+    u.PostMessageW(m,0x100,27,0);time.sleep(.4)
+    seen=calls().count('claude WORK')
+    go('tools');strip('11-tools');main=columns(p,h)[0]
+    submit(edit(p,main),'给 tools 写个说明');wait(lambda:calls().count('claude WORK')>seen,10);time.sleep(1.2)
+    check('后面那条没点到就没启动','agy catalog-ready' not in calls())
+    click(main,330,18);wait(lambda:'agy catalog-ready' in calls(),10);time.sleep(.6);strip('12-tools-second')
+    # 把 shop 的标签全关掉再走开，重开后点它：一条空白的，不另开一套，写明旧的在哪。
+    go('shop');main=columns(p,h)[0]
+    for x in (260,272):click(main,x,18);time.sleep(.5)
+    go('notes');wait(lambda:not chats('shop'),14)
+    stop(p,h)
+    p,h,d=start();u.SetWindowPos(h,0,0,0,1500,820,0x16);time.sleep(1.5)
+    go('shop');strip('13-shop-closed')
+    stop(p,h)
+    assert not wrong,wrong
 def mates():
     """主对话在聊天里派活，两位队友在各自的 CLI 里做：任务书放进输入框、答完自动交回、主对话汇总。"""
     bg=livehost()
     p,h,d=start()
     check,wrong=checker(p,h)
-    wait(lambda:'agy catalog-ready' in calls());time.sleep(.6)
+    wait(lambda:'claude CONTROL initialize' in calls());time.sleep(.6)
     main,mate=columns(p,h);grab(h,'01-board')
     submit(edit(p,main),'请让另外两位协作处理 LAB-ORDER')
     wait(lambda:'agy CLI-TASK' in calls(),15);time.sleep(.8);grab(h,'02-working')
@@ -1369,9 +1436,11 @@ def welcome():
     bg=livehost()
     p,h,d=start()
     check,wrong=checker(p,h)
-    m=wait(lambda:settings(p));time.sleep(1.5);grab(m,'01-welcome');grab(h,'02-main')
+    m=wait(lambda:settings(p));wait(lambda:'account/rateLimits/read' in calls(),5);time.sleep(1.5);grab(m,'01-welcome');grab(h,'02-main')
     team=root/'Deckline/Workbench/Team'
-    check('入门技能放好了',sorted(f.name for f in (team/'skills').iterdir())==sorted(['写任务书','独立复核','合并结论']))
+    # 第一次用哪种语言看这台电脑：有中文键盘或 Windows 显示中文就是中文
+    names=['write-a-brief','review-independently','merge-findings'] if 'language|en' in (wb/'projects.txt').read_text(encoding='utf8') else ['写任务书','独立复核','合并结论']
+    check('入门技能放好了',sorted(f.name for f in (team/'skills').iterdir())==sorted(names))
     stop(p,h)
     p,h,d=start();time.sleep(1);check('第二次打开不再弹',not settings(p))
     stop(p,h)
@@ -1385,7 +1454,7 @@ def teamwork():
     bg=livehost()
     p,h,d=start()
     check,wrong=checker(p,h)
-    wait(lambda:'agy catalog-ready' in calls());time.sleep(.6)
+    wait(lambda:'claude CONTROL initialize' in calls());time.sleep(.6)
     two=columns(p,h);check('团队会话自动分两栏',len(two)==2);grab(h,'01-board')
     main,mate=two
     check('队友栏没有输入框',edit(p,mate) is None)
@@ -1413,7 +1482,7 @@ def talk():
     bg=livehost()
     p,h,d=start()
     check,wrong=checker(p,h)
-    wait(lambda:'agy catalog-ready' in calls());time.sleep(.6)
+    wait(lambda:'claude CONTROL initialize' in calls());time.sleep(.6)
     main,mate=columns(p,h)
     submit(edit(p,main),'请让另外两位讨论 LAB-ORDER：列表缓存放内存还是放硬盘')
     wait(lambda:'agy TALK1' in calls() and 'codex TALK1' in calls());time.sleep(.6);grab(h,'01-writing')
@@ -1438,7 +1507,7 @@ def leadcli():
     bg=livehost()
     p,h,d=start()
     check,wrong=checker(p,h)
-    wait(lambda:'agy catalog-ready' in calls());time.sleep(.6)
+    wait(lambda:'claude CONTROL initialize' in calls());time.sleep(.6)
     main,mate=columns(p,h)
     click(main,*narrow(main)['cli']);wait(lambda:'CLI-READY LEAD' in calls());time.sleep(.6);grab(h,'01-lead')
     check('分工说明随工具一起给了 CLI','CLI-GUIDE' in calls())
@@ -1462,7 +1531,7 @@ def leadcli():
     stop(p,h)
     assert not wrong,wrong
 def reallead():
-    """真的三家：LAB_LEAD 指定谁当队长，在 CLI 里叫另外的人看一个有错的小文件，LAB_ASK=debate 时改成让两位争一个方案。每 15 秒留一张画面。
+    """真的三家：LAB_LEAD 指定谁当队长，在 CLI 里叫另外的人看一个有错的小文件，LAB_ASK=debate 时改成让两位争一个方案，LAB_SAY 自己写要说的话（{file} 换成那个文件）。每 15 秒留一张画面。
     LAB_FACE=chat 时队长留在聊天里，LAB_MATES=cli 时队友在 CLI 里做。后一种要用 LAB_DIR 指一个三家都信任过的仓库目录，新目录会停在信任提示上。"""
     lead=os.environ.get('LAB_LEAD','claude')
     shop=root/'shop';shop.mkdir()
@@ -1483,6 +1552,7 @@ def reallead():
     others=os.environ.get('LAB_WHO') or {'claude':'Codex 和 Gemini 分头','codex':'Claude ','gemini':'Codex '}[lead]
     ask='让'+others+'看 '+name+' 有没有错，只读，每人三句话以内回答，然后你用一句话总结。'
     if os.environ.get('LAB_ASK')=='debate':ask='让另外两位当面争一争 '+name.replace('price.py','notes.md')+' 里的甲和乙选哪个，每人每轮不超过 150 字，只读，最后你来裁决。'
+    ask=os.environ.get('LAB_SAY',ask).replace('{file}',name)
     if chatting:submit(edit(p,main),ask)
     else:
         for ch in ask:u.PostMessageW(main,258,ord(ch),1)
@@ -1810,6 +1880,7 @@ try:
     elif case=='teamcli':reallead() if real else leadcli()
     elif case=='teammates':mates()
     elif case=='finder':finder()
+    elif case=='projects':projects()
     elif case.startswith('tour'):tour()
     elif agents:relay()
     else:other()

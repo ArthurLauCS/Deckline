@@ -1,6 +1,7 @@
 //! 项目线程靠 Claude Code 的原会话编号续聊。工作台另外保存自己创建的会话的可见问答，
 //! 不扫描 Claude 用户目录，不把工具输出、系统提示或附件原文复制到列表。
 use super::*;
+use crate::language::tr;
 use std::{fs::{self,OpenOptions},path::{Path,PathBuf},io::{self,BufRead,BufReader},time::UNIX_EPOCH};
 use crate::{protocol::Record,projects::key};
 use windows::Win32::System::Com::CoCreateGuid;
@@ -120,7 +121,7 @@ impl Project {
             if reader.read_line(&mut head).is_err() || !reader.fill_buf().is_ok_and(|b|!b.is_empty()) { continue }
             let Some(j)=Json::parse(&head) else { continue };
             if j.get("source").str()!=Some("deckline") || j.get("id").str()!=Some(id) || j.get("cwd").str()!=Some(&root) { continue }
-            let title=j.get("title").str().unwrap_or("项目对话").to_owned();
+            let title=j.get("title").str().unwrap_or(tr("项目对话","Project chat")).to_owned();
             list.push(Self { dir:dir.into(),id:id.into(),title,updated,resume:true,access:Access::Read,profile:Default::default(),folder:base.into() });
         }
         list.sort_by_key(|p|std::cmp::Reverse(p.updated));
@@ -139,7 +140,7 @@ impl Project {
         for line in lines {
             let j=parse(&line?).unwrap_or(Json::Null);
             let (Some(question),Some(answer))=(j.get("question").str(),j.get("answer").str()) else {
-                emit(Record::Note("有一轮记录不完整，已跳过".into()));
+                emit(Record::Note(tr("有一轮记录不完整，已跳过","One turn was incomplete and was skipped").into()));
                 continue
             };
             any|=!question.trim().is_empty();
@@ -148,11 +149,11 @@ impl Project {
                 if let Some(title)=action.str() {
                     let state=if title.starts_with("失败") { State::Failed } else if title.starts_with("拒绝") { State::Declined }
                         else if title.starts_with("完成") { State::Passed } else { State::Unknown };
-                    emit(Record::Tool(Operation::local("","",title.into(),state,"","旧记录只保留操作摘要")));
+                    emit(Record::Tool(Operation::local("","",title.into(),state,"",tr("旧记录只保留操作摘要","Only a summary was kept for this older record"))));
                     continue
                 }
                 let Some(data)=action.get("protected").str().and_then(crate::protected::read).and_then(|s|Json::parse(&s)) else {
-                    emit(Record::Note("本轮操作详情无法解密".into()));
+                    emit(Record::Note(tr("本轮操作详情无法解密","The details of this turn can't be decrypted").into()));
                     continue
                 };
                 for entry in data.arr() {
@@ -173,15 +174,15 @@ impl Project {
 
     /// 在终端里接着这条会话。
     pub(crate) fn interactive(&self)->Result<Command,&'static str> {
-        let mut cmd=Command::new(claude_exe::find().ok_or("未找到 Claude Code")?);
-        crate::guard::plain(&mut cmd).map_err(|_|"无法隔离 Claude 命令入口")?;
+        let mut cmd=Command::new(claude_exe::find().ok_or(tr("未找到 Claude Code","Claude Code not found"))?);
+        crate::guard::plain(&mut cmd).map_err(|_|tr("无法隔离 Claude 命令入口","Could not isolate Claude's command path"))?;
         self.configure(&mut cmd,true)?;
         Ok(cmd)
     }
 
     /// 只指定会话编号、权限和要隐藏的技能。提示词、技能、指令、插件、MCP、钩子和记忆都用 Claude 自己的。
     pub(super) fn configure(&self,cmd:&mut Command,interactive:bool)->Result<(),&'static str> {
-        if !self.dir.is_dir() { return Err("项目目录已移动，请重新打开项目") }
+        if !self.dir.is_dir() { return Err(tr("项目目录已移动，请重新打开项目","The project folder moved. Open the project again")) }
         let mut settings=r#"{"attribution":{"commit":"","pr":"","sessionUrl":false}"#.to_owned();
         if self.access==Access::Review { settings+=r#","permissions":{"ask":["Edit","Write","NotebookEdit","Bash","PowerShell"]}"#; }
         if !self.profile.hide.is_empty() { settings+=&format!(r#","skillOverrides":{{{}}}"#,self.profile.claude_overrides()); }

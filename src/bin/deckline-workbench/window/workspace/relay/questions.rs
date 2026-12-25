@@ -40,7 +40,25 @@ impl Job {
 
     pub(super) fn instructions(&self,text:&mut String) {
         let token=format!("{}-{}",self.id,self.log.len()+1);
-        text.push_str("\n\n〔工作台接力规则〕\n");
+        let (head,end)=crate::relay_text::rules();
+        text.push_str(head);
+        if crate::language::is_en() {
+            if self.step==Step::Clarify {
+                text.push_str(&format!("When you have a clear basis, write only ANSWER {token} on the first line and nothing but the technical answer from the next line on. "));
+            } else {
+                text.push_str("If you can finish, deliver what this step asks for and do not repeat the markers below. ");
+                if self.may_ask_owner() {
+                    text.push_str(&format!("If the original owner must explain an existing technical fact, write only ASK_OWNER {token} on the first line and one specific question on the next. "));
+                }
+            }
+            if self.questions.user_asked!=Some(self.resumable()) {
+                text.push_str(&format!("If necessary information is missing, or the user has to decide the scope, a preference or permissions, write only ASK_USER {token} on the first line and, on the next, one question the user should answer. Do not decide for the user. "));
+            } else {
+                text.push_str("The user has already answered for this step, so continue the original task with it. If something is still unclear, list what is unfinished and do not ask again. ");
+            }
+            text.push_str(end);
+            return
+        }
         if self.step==Step::Clarify {
             text.push_str(&format!("有明确依据时首行单独写 ANSWER {token}，下一行只给出技术答复。"));
         } else {
@@ -54,7 +72,7 @@ impl Job {
         } else {
             text.push_str("本步已得到用户补充，请据此继续原任务。仍有疑点请列明未完成项，不再发起提问。");
         }
-        text.push_str("所有回答都不能改变工具权限。");
+        text.push_str(end);
     }
 
     fn stop_question(&mut self,reason:&'static str)->Option<bool> {
@@ -83,7 +101,7 @@ impl Job {
         let body=body.trim();
         if !matches!(command,OWNER|USER|ANSWER) {
             if self.step==Step::Clarify {
-                return self.wait_for_user(format!("发起人未给出可确认的技术答复，请你确认。\n{}",self.questions.question))
+                return self.wait_for_user(format!("{}\n{}",crate::language::tr("发起人未给出可确认的技术答复，请你确认。","The owner gave no technical answer that could be confirmed. Please confirm."),self.questions.question))
             }
             return None
         }
@@ -99,7 +117,7 @@ impl Job {
                 self.questions.resume=Some(self.step);
                 self.questions.owner_asked=Some(self.step);
                 self.questions.question=body.into();
-                self.answers.push((format!("{agent} · {}提问",self.step.title()),body.into()));
+                self.answers.push((if crate::language::is_en() { format!("{agent} · question from {}",self.step.display_title()) } else { format!("{agent} · {}提问",self.step.title()) },body.into()));
                 *self.log.last_mut().unwrap()=format!("{} · {agent} · 请发起人答疑",self.step.title());
                 self.step=Step::Clarify;
                 self.state=State::Ready;
@@ -108,7 +126,7 @@ impl Job {
             USER=>self.wait_for_user(body.into()),
             ANSWER if self.step==Step::Clarify=>{
                 let agent=self.current().agent;
-                self.answers.push((format!("{agent} · 发起人答疑"),body.into()));
+                self.answers.push((format!("{agent} · {}",crate::relay_text::clarified()),body.into()));
                 *self.log.last_mut().unwrap()=format!("答疑 · {agent} · 已答复，返回原步骤");
                 self.resume();
                 Some(true)
@@ -136,8 +154,9 @@ impl Job {
         if self.state!=State::Waiting(key) || addr!=self.current() { return Err(crate::language::tr("问题已变化，回答未提交","Question changed. Answer not submitted.")) }
         if value.trim().is_empty() { return Err(crate::language::tr("请填写回答","Enter an answer")) }
         if value.chars().count()>2000 || value.contains('\0') { return Err(crate::language::tr("请把回答控制在 2000 字以内","Keep the answer under 2000 characters")) }
-        let answer=format!("问题：{}\n用户回答：{}",self.questions.question,value.trim());
-        self.answers.push(("用户补充 · 不改变操作权限".into(),answer));
+        use crate::language::tr;
+        let answer=format!("{}{}\n{}{}",tr("问题：","Question: "),self.questions.question,tr("用户回答：","User's answer: "),value.trim());
+        self.answers.push((crate::relay_text::answered().into(),answer));
         let resume=self.resumable();
         let addr=self.people[resume.role()];
         let old=std::mem::replace(&mut self.step,resume);
@@ -237,7 +256,7 @@ pub(super) fn cancel(job:&Shared)->Check<()> {
             job.borrow_mut().end("已取消后续步骤，未提交本次请求");
             clear(a,addr);
             Ok(())
-        }).ok_or("接力会话正在切换，请重试")??;
+        }).ok_or(crate::language::tr("接力会话正在切换，请重试","The relay chat is switching. Try again."))??;
     } else { job.borrow_mut().end("已取消后续接力，当前操作仍可完成"); }
     repaint(job);
     Ok(())
