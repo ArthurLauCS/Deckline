@@ -149,6 +149,10 @@ Run `python scripts/icon.py` after changing the icon, and `python scripts/notice
 
 </details>
 
+## Thanks
+
+Thanks to the [LINUX DO](https://linux.do) community (Chinese).
+
 ## License
 
 [MIT](LICENSE). Third-party notices are in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).

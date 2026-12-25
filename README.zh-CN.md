@@ -149,6 +149,10 @@ powershell -ExecutionPolicy Bypass -File scripts\installer.ps1
 
 </details>
 
+## 致谢
+
+感谢 [LINUX DO](https://linux.do) 社区。
+
 ## 许可证
 
 [MIT 许可证](LICENSE)，第三方声明见 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)。
